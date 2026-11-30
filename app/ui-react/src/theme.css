@@ -128,6 +128,12 @@
   --pf-xiaomi-ink: #ff6900;
   --pf-ok-12: rgba(22, 163, 74, 0.12);
   --pf-ok-15: rgba(22, 163, 74, 0.15);
+
+  /* 集市顶部控件（表盘/快应用分段、搜索框、筛选胶囊）：浅色沿用原值 */
+  --pf-seg-bg: rgba(0, 0, 0, 0.04);
+  --pf-seg-on: #ffffff;
+  --pf-control-bg: #ffffff;
+  --pf-control-bd: rgba(0, 0, 0, 0.05);
 }
 
 [data-theme="dark"] {
@@ -238,6 +244,13 @@
   --pf-xiaomi-ink: #ff8b3d;
   --pf-ok-12: rgba(52, 211, 153, 0.14);
   --pf-ok-15: rgba(52, 211, 153, 0.2);
+
+  /* 集市顶部控件：深色下页面底只有 #0e1014，原「卡片白」换成 #191c21 后
+     与轨道几乎同色，选中滑块会消失。这里把轨道压暗、滑块与输入框抬亮一档。 */
+  --pf-seg-bg: rgba(255, 255, 255, 0.055);
+  --pf-seg-on: #2f353e;
+  --pf-control-bg: #22262d;
+  --pf-control-bd: rgba(255, 255, 255, 0.1);
 }
 
 html {

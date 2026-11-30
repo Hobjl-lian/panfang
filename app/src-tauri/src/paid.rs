@@ -1624,6 +1624,18 @@ pub async fn paid_install(
             .as_str()
             .and_then(|n| n.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()))
             .unwrap_or_else(|| "bin".to_string());
+        // 诊断现场：付费批量安装也要留下「这次装的是哪个文件」。
+        // 不写的话失败后 report.json 里还是上一条安装（可能是集市）的身份，对不上人。
+        crate::diag::set_context(
+            "install",
+            serde_json::json!({
+                "source": "paid",
+                "file_id": &file_id,
+                "file_name": file["file_name"],
+                "bytes": file["size"],
+                "tag": &tag,
+            }),
+        );
         let install_result =
             crate::bridge::install_file_bytes_id(&app, &addr, plain, ext, None).await;
         let installed_id: Option<String> = match install_result {

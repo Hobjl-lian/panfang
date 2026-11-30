@@ -29,6 +29,7 @@ pub async fn list(
     device: Option<&str>,
     member: Option<&str>,
     vendor: Option<&str>,
+    restype: Option<&str>,
 ) -> Result<Value> {
     let mut url = format!("{}/v1/market/list", base.trim_end_matches('/'));
     let mut sep = '?';
@@ -37,6 +38,10 @@ pub async fn list(
         sep = '&';
     }
     url.push_str(&format!("{sep}app={}", urlencode(app)));
+    // 资源类型：不带 = 表盘（旧版行为）；快应用分类显式带 quickapp
+    if let Some(t) = restype.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str(&format!("&restype={}", urlencode(t)));
+    }
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         url.push_str(&format!("&model={}", urlencode(m)));
     }
@@ -189,6 +194,36 @@ fn record_install(dir: &Path, rec: MarketInstall) {
     }
 }
 
+/// 删掉一条安装记录（卸载成功后调用，让「已安装」状态立刻消失）。
+fn forget_install(dir: &Path, variant_id: &str) {
+    let mut all = load_installs(dir);
+    let before = all.len();
+    all.retain(|r| r.variant_id != variant_id);
+    if all.len() != before {
+        if let Ok(b) = serde_json::to_vec_pretty(&all) {
+            let _ = std::fs::write(installs_path(dir), b);
+        }
+    }
+}
+
+/// 卸载集市里装的快应用：按包名让手表删除，成功后删掉本机安装记录。
+#[tauri::command]
+pub async fn market_uninstall(
+    state: tauri::State<'_, AppState>,
+    addr: String,
+    variant_id: String,
+    package_name: String,
+) -> Result<(), String> {
+    let pkg = package_name.trim().to_string();
+    if pkg.is_empty() {
+        return Err("缺少包名，无法卸载".to_string());
+    }
+    // bridge 的卸载会先刷新应用列表缓存，再让手表删除
+    crate::bridge::quickapp_uninstall(addr, pkg).await?;
+    forget_install(&market_dir(&state), &variant_id);
+    Ok(())
+}
+
 /// 给服务端列表补上 `installed` / `has_update`：UI 只读这两个字段。
 /// 列表里一条 = 一个资源 + 当前设备对应的设备行，安装记录按 `variantId` 对。
 fn annotate_installs(v: &mut Value, dir: &Path) {
@@ -220,6 +255,8 @@ pub async fn market_list(
     // 设备品牌：xiaomi（缺省）/ vivo。同屏跨品牌（vivo 432 与红米 432×514）必须靠它区分，
     // 不传就按小米看（与老版本行为一致）。
     vendor: Option<String>,
+    // 资源类型：watchface（缺省）/ quickapp
+    restype: Option<String>,
 ) -> Result<Value, String> {
     let base = paid::service_base(&state)?;
     let version = app.package_info().version.to_string();
@@ -232,6 +269,7 @@ pub async fn market_list(
         device.as_deref(),
         member.as_deref(),
         vendor.as_deref(),
+        restype.as_deref(),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -250,7 +288,10 @@ pub async fn market_install(
     device_name: Option<String>,
     device_model: Option<String>,
     face_name: Option<String>,
+    // 资源类型：watchface（缺省）/ quickapp。快应用按 rpk 交给安装通道，没有表盘 id。
+    restype: Option<String>,
 ) -> Result<Option<String>, String> {
+    let is_app = restype.as_deref() == Some("quickapp");
     let base = paid::service_base(&state)?;
     let (secret, fp, pub_b64) = paid::device_identity(&state).map_err(|e| e.to_string())?;
 
@@ -286,8 +327,12 @@ pub async fn market_install(
     paid::emit_progress(&app, "transfer", "正在传输到手环…", None, None);
 
     // 安装前先认头：记安装账号（更新提示）要用表盘 id 与名称。
-    // 复用了 .bin 头部，不另外让界面传。
-    let header = crate::watchface_bin::parse_header(&plain).ok();
+    // 复用了 .bin 头部，不另外让界面传。快应用没有 .bin 头，跳过。
+    let header = if is_app {
+        None
+    } else {
+        crate::watchface_bin::parse_header(&plain).ok()
+    };
     let watchface_id = header
         .as_ref()
         .map(|h| h.watchface_id.clone())
@@ -303,7 +348,26 @@ pub async fn market_install(
         })
         .unwrap_or_default();
 
-    let id = crate::bridge::install_file_bytes_id(&app, &addr, plain, "bin".to_string(), None)
+    // 诊断：先把这一单的身份写进安装现场。安装核心随后补包大小/剩余空间，
+    // 失败时补结果码 —— 导出的 report.json 里才能对上「是哪个表盘、为什么被拒」。
+    crate::diag::set_context(
+        "install",
+        serde_json::json!({
+            "source": "market",
+            "restype": if is_app { "quickapp" } else { "watchface" },
+            "product_id": &product_id,
+            "variant_id": &variant_id,
+            "face_name": &name,
+            "watchface_id": &watchface_id,
+            "sha": &sha,
+            "bytes": plain.len(),
+            "mb": plain.len() / 1_048_576,
+        }),
+    );
+
+    // 表盘传 "bin"；快应用传 "rpk"（安装通道按扩展名走快应用分支）
+    let ext = if is_app { "rpk" } else { "bin" };
+    let id = crate::bridge::install_file_bytes_id(&app, &addr, plain, ext.to_string(), None)
         .await
         .map_err(|e| {
             let msg = format!("安装失败：{e}");
@@ -328,7 +392,17 @@ pub async fn market_install(
         },
     );
 
-    paid::emit_progress(&app, "done", "安装完成，正在激活…", None, None);
+    paid::emit_progress(
+        &app,
+        "done",
+        if is_app {
+            "安装完成"
+        } else {
+            "安装完成，正在激活…"
+        },
+        None,
+        None,
+    );
     Ok(id)
 }
 

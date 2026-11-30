@@ -110,6 +110,53 @@ export function squirclePath(w: number, h: number, r: number, smoothing = 0.6): 
   ].join(" ");
 }
 
+/**
+ * 快应用图标外壳：圆形，套用与表盘预览同款的玻璃反光、边缘高光和外阴影。
+ *
+ * 与 DialPreviewFrame 共用 `.pf-market-dial` 的阴影和 `.pf-market-dial-sheen`
+ * 的斜向反光，保证集市里「表盘预览」和「应用图标」的质感一致。
+ */
+export function AppIconFrame({
+  src,
+  size,
+  className,
+}: {
+  src: string;
+  size: number;
+  className?: string;
+}) {
+  return (
+    <div
+      className={`pf-market-dial shrink-0 ${className ?? ""}`}
+      style={{ width: size, height: size, borderRadius: "50%" }}
+    >
+      <div className="relative w-full h-full overflow-hidden rounded-full">
+        <img
+          src={src}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          className="w-full h-full block object-cover"
+        />
+        {/* 盖板玻璃：斜向反光（与表盘预览同一条 CSS 变量） */}
+        <span
+          aria-hidden="true"
+          className="pf-market-dial-sheen pointer-events-none absolute inset-0"
+        />
+        {/* 圆形边缘高光：内圈顶部亮、底部暗，加一圈极细的白色描边 */}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 rounded-full"
+          style={{
+            boxShadow:
+              "inset 0 1px 1.5px rgba(255,255,255,0.45), inset 0 -1px 2px rgba(0,0,0,0.10), inset 0 0 0 1px rgba(255,255,255,0.10)",
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
 export interface DialPreviewFrameProps {
   /** 设备画布尺寸（物理像素），用来算真实圆角与胶囊屏微放大 */
   screen: [number, number];

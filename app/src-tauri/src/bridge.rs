@@ -1213,6 +1213,30 @@ pub(crate) async fn install_file_bytes_id(
         None
     };
 
+    // 安装现场进诊断：这次装的是什么、多大、手环还剩多少空间。
+    // 「手环回了 InstallFailed」时，只有把包大小和剩余空间摆在一起，才分得清是空间/数量满了，
+    // 还是这份包和手环固件不匹配 —— 否则诊断包里只剩一句带源码路径的英文。
+    let is_watchface = matches!(data_type, MassDataType::Watchface);
+    let install_bytes = file_data.len();
+    let free_before = if is_watchface {
+        device_free_bytes(addr).await
+    } else {
+        None
+    };
+    crate::diag::update_context(
+        "install",
+        serde_json::json!({
+            "platform": "xiaomi",
+            "kind": if is_watchface { "watchface" } else { "other" },
+            "ext": &ext,
+            "bytes": install_bytes,
+            "mb": install_bytes / 1_048_576,
+            "watchface_id": &watchface_id,
+            "free_before_bytes": free_before,
+            "free_before_mb": free_before.map(|v| v / 1_048_576),
+        }),
+    );
+
     // 留档：安装成功后把 .bin 存到 <data>/watchface_archive/<MAC>/<id>.bin
     // （编辑「已装表盘」的唯一数据源：设备上的表盘无法回读，必须安装时留档）
     // **必须在复写 ID 之后取**：留档要与真正装上去的那份字节一致。
@@ -1314,6 +1338,40 @@ pub(crate) async fn install_file_bytes_id(
     }
     drop(progress_tx);
     let _ = forward.await;
+
+    // 失败现场：先记原始结果码（InstallFailed / VerifyFailed 就在这句里），
+    // 再后台补一份「失败后手环还剩多少空间、这张表盘是不是其实已经落地」。
+    // 后台做是为了不把设备查询叠到已经失败的安装上 —— 买家点重试不该多等十几秒。
+    if let Err(err) = &result {
+        let raw = err.to_string();
+        log::warn!("[install] 失败：{raw}");
+        crate::diag::update_context(
+            "install",
+            serde_json::json!({ "error": raw, "failed": true }),
+        );
+        if is_watchface {
+            let addr_after = addr.to_string();
+            let id_after = watchface_id.clone();
+            tauri::async_runtime::spawn(async move {
+                let free_after = device_free_bytes(&addr_after).await;
+                let present = match device_watchface_ids(&addr_after).await {
+                    Ok(ids) => id_after
+                        .as_ref()
+                        .map(|id| ids.iter().any(|x| x == id)),
+                    Err(_) => None,
+                };
+                crate::diag::update_context(
+                    "install",
+                    serde_json::json!({
+                        "free_after_bytes": free_after,
+                        "free_after_mb": free_after.map(|v| v / 1_048_576),
+                        "present_after_failure": present,
+                    }),
+                );
+            });
+        }
+    }
+
     let mut resolved_id = watchface_id;
     if result.is_ok() {
         // 表盘 id 是设备往返解析出来的，偶发失败不该让「装成功」变成「失败」：
@@ -1350,6 +1408,24 @@ async fn device_watchface_ids(addr: &str) -> anyhow::Result<Vec<String>> {
     .await?;
     let items = await_oneshot(list, "设备未返回表盘列表").await?;
     Ok(items.into_iter().map(|it| it.id).collect())
+}
+
+/// 小米设备剩余空间（字节）。查不到（老固件 / 链路忙 / 不回包）就返回 None。
+///
+/// 只进诊断、不拦安装：给「手环回了 InstallFailed」留一份空间快照，
+/// 否则只能靠买家描述去猜是空间满了还是包不适配。超时压到 4 秒，
+/// 不能让一次设备查询把已经失败的安装再拖长。
+async fn device_free_bytes(addr: &str) -> Option<u64> {
+    use corelib::device::xiaomi::components::info::InfoSystem;
+    let rx = with_device_system::<InfoSystem, _, _>(addr, |sys| sys.request_device_storage())
+        .await
+        .ok()?;
+    let info = tokio::time::timeout(std::time::Duration::from_secs(4), rx)
+        .await
+        .ok()?
+        .ok()?
+        .ok()?;
+    Some(info.total.saturating_sub(info.used))
 }
 
 /// 设备上若已有同 ID 表盘 → 卸载它，返回是否真的卸了。
@@ -1609,6 +1685,10 @@ pub async fn device_install(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    crate::diag::set_context(
+        "install",
+        serde_json::json!({ "source": "local", "ext": &ext }),
+    );
     install_file_bytes(&app, &addr, file_data, ext).await
 }
 
@@ -1628,6 +1708,10 @@ pub async fn device_install_payload(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_b64.as_bytes())
         .map_err(|e| format!("安装数据解码失败: {e}"))?;
+    crate::diag::set_context(
+        "install",
+        serde_json::json!({ "source": "local", "ext": &ext }),
+    );
     install_file_bytes_id(&app, &addr, bytes, ext, rewrite_watchface_id)
         .await
         .map(|_| "安装完成".to_string())
@@ -1775,6 +1859,27 @@ pub async fn watchface_uninstall(
     .await
     .map_err(|e| e.to_string())?;
     await_oneshot(rx, "设备未确认卸载")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 卸载快应用（集市用）：先刷新一次应用列表，再按包名让手表删除。
+///
+/// core 的卸载接口按包名查 ResourceComponent 的 `quick_apps` 缓存，缓存为空会报
+/// 「AppInfo not found」；这里先主动拉一次列表再卸，失败也继续尝试（缓存可能本来就有）。
+#[tauri::command]
+pub async fn quickapp_uninstall(addr: String, package_name: String) -> Result<(), String> {
+    use corelib::device::xiaomi::components::resource::ResourceSystem;
+    if !crate::vivo::is_vivo(&addr).await {
+        if let Ok(rx) = with_device_system::<ResourceSystem, _, _>(&addr, move |sys| {
+            sys.request_quick_app_list()
+        })
+        .await
+        {
+            let _ = await_oneshot(rx, "设备未返回应用列表").await;
+        }
+    }
+    corelib::device::thirdparty_app::uninstall(addr, package_name)
         .await
         .map_err(|e| e.to_string())
 }

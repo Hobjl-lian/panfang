@@ -438,6 +438,16 @@ pub async fn video_project_install(
     })
     .await
     .map_err(|e| format!("读取成品失败: {e}"))??;
+    // 视频作品的成品 .bin 也走同一条安装通道：留下作品 id，失败时才对得上是哪一支
+    crate::diag::set_context(
+        "install",
+        serde_json::json!({
+            "source": "video",
+            "project_id": &project_id,
+            "bytes": bytes.len(),
+            "mb": bytes.len() / 1_048_576,
+        }),
+    );
     crate::bridge::install_file_bytes_id(&app, &addr, bytes, "bin".to_string(), None)
         .await
         .map(|_| "安装完成".to_string())

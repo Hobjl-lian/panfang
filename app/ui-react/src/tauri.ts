@@ -673,6 +673,16 @@ export interface MarketFace {
   watchfaceId?: string;
   /** 内容指纹（sha256），与本地安装记录比较判断可更新 */
   sha?: string;
+  /** 资源类型：watchface（缺省）/ quickapp（集市新增分类） */
+  restype?: "watchface" | "quickapp";
+  /** 快应用作者（表盘为空） */
+  author?: string | null;
+  /** 快应用包名 / 版本（当前设备那一份的） */
+  appPackage?: string | null;
+  appVersion?: string | null;
+  appVersionCode?: number | null;
+  /** 快应用可用型号白名单（服务端已按当前设备过滤，这里只做展示兜底） */
+  onlyModels?: string | null;
   /** free = 集市上传的免费表盘；paid = 从付费资源同步来的（已购走授权通道安装，否则跳爱发电） */
   kind?: "free" | "paid";
   /** kind=paid 时的爱发电商品页 */
@@ -694,7 +704,15 @@ export interface MarketFace {
   block9Pro?: boolean;
   /** 资源来源：'own' = 自家，'ext' = 第三方（AstroBox 官方源同步进来的）。老服务端没有这字段 = 自家。 */
   source?: string;
+  /** 第三方来源署名（详情页「作者 · 来自 AstroBox」） */
+  sourceLabel?: string | null;
   size?: number;
+  /** 上架时间（秒级时间戳）：用于推流的新品加权（14 天内） */
+  createdAt?: number;
+  /** 下载量：用于推流的热度加权 */
+  downloads?: number;
+  /** 人工排序：负数 = 置顶（推流里给最高权重） */
+  sortOrder?: number;
 }
 
 /** 集市顶部 Banner（linkUrl 为空 = 点它去付费表盘页） */

@@ -14,7 +14,7 @@ import wp09 from "./assets/wallpapers/wp-09.svg";
 import wp10 from "./assets/wallpapers/wp-10.svg";
 import wp11 from "./assets/wallpapers/wp-11.svg";
 import wp12 from "./assets/wallpapers/wp-12.svg";
-import DialPreviewFrame, { previewImageScale } from "./DialPreviewFrame";
+import DialPreviewFrame, { AppIconFrame, previewImageScale } from "./DialPreviewFrame";
 import {
   invoke,
   listen,
@@ -68,6 +68,7 @@ import {
 } from "./tauri";
 import { DragSlider, GenCustomColorPanel, GenSlider } from "./Slider";
 import VideoWatchface from "./VideoWatchface";
+import SpotlightTour, { type SpotlightStep } from "./SpotlightTour";
 import { readScroll, resetScroll, useScrollMemory } from "./useScrollMemory";
 import {
   applyTheme,
@@ -89,7 +90,7 @@ import {
   Info, ShieldCheck, FileText, Scroll, Code, DotsThree, ArrowClockwise,
   ArrowCounterClockwise, MagnifyingGlassPlus, MagnifyingGlass, SunDim, Palette, Drop, IconContext,
   LockSimple, VideoCamera, Ticket,
-  User, Storefront, Copy, CopySimple
+  User, Storefront, Copy, CopySimple, CrownSimple
 } from "@phosphor-icons/react";
 
 /** 已购列表的设备型号简写：避免长设备名或双设备并排时挤占空间（如 小米手环 9 Pro / 10 Pro → Mi9P/Mi10P） */
@@ -314,8 +315,9 @@ interface PaidProduct {
 interface PaidListResponse {
   products?: PaidProduct[];
   afdian?: { user_id?: string; name?: string } | null;
-  /** 会员档位（老服务端没有这段）：top = 尊享/金主，basic = 轻悦；口径是历史上买过就算 */
-  member?: { is_member?: boolean; tier?: "top" | "basic" | null } | null;
+  /** 会员档位（老服务端没有这段）：top = 尊享/金主，basic = 轻悦；口径是历史上买过就算
+   *  `name` 是具体称呼（尊享 / 金主 / 轻悦）；老服务端没有，按 tier 兜底 */
+  member?: { is_member?: boolean; tier?: "top" | "basic" | null; name?: string | null } | null;
 }
 
 /** 一个版本里的包体（`paid_latest_file` 的 files 项；勾选安装用 file_id） */
@@ -474,6 +476,74 @@ const DEMO_CONTAINERS: ContainerCard[] = [
   { slot: null, label: "底部数据槽", options: LARGE_CONTAINERS_BOTTOM, ids: [], selectedId: null, selected: LARGE_CONTAINERS_BOTTOM[1], touched: false }
 ];
 
+/** 快应用图标占位（浏览器预览用）：纯色圆角方块 + 首字 */
+const demoAppIcon = (bg: string, ch: string) =>
+  `data:image/svg+xml;utf8,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" rx="22" fill="${bg}"/><text x="48" y="63" font-size="40" font-family="-apple-system,sans-serif" font-weight="600" fill="#fff" text-anchor="middle">${ch}</text></svg>`
+  )}`;
+
+/** 快应用列表的一句话简介：取完整简介（已去群号/链接）的第一句，最多 42 字 */
+function marketAppBrief(desc?: string | null): string {
+  const s = (desc || "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  const first = s.split(/[。！？!?]/)[0] || s;
+  return first.length > 42 ? `${first.slice(0, 42)}…` : first;
+}
+
+
+const DEMO_MARKET_APPS: MarketFace[] = [
+  {
+    id: "demo_app_1", variantId: "demo_v_1", name: "节拍器",
+    description: "可调速的节拍器，支持重音和震动提示，适合练琴和节奏训练。",
+    tags: ["工具"], screen: [212, 520], coverUrl: demoAppIcon("#d97757", "节"),
+    restype: "quickapp", author: "Zeora315", appVersion: "1.2.0", appVersionCode: 12, size: 180224
+  },
+  {
+    id: "demo_app_2", variantId: "demo_v_2", name: "进制转换器",
+    description: "二进制、八进制、十进制、十六进制相互转换，支持大数。",
+    tags: ["工具"], screen: [212, 520], coverUrl: demoAppIcon("#4f7a6a", "进"),
+    restype: "quickapp", author: "DDlhy", appVersion: "1.0.0", appVersionCode: 3, size: 20480,
+    installed: true
+  },
+  {
+    id: "demo_app_3", variantId: "demo_v_3", name: "2048N",
+    description: "经典 2048 数字合并游戏，支持手势滑动与最高分记录。",
+    tags: ["游戏"], screen: [212, 520], coverUrl: demoAppIcon("#c9a227", "2"),
+    restype: "quickapp", author: "CJackHwang", appVersion: "2.1.0", appVersionCode: 21, size: 111616,
+    has_update: true
+  },
+  {
+    id: "demo_app_4", variantId: "demo_v_4", name: "矩阵计算器",
+    description: "矩阵加减乘、转置、行列式与求逆，理工科随手腕计算。",
+    tags: ["工具"], screen: [212, 520], coverUrl: demoAppIcon("#5b6bd6", "矩"),
+    restype: "quickapp", author: "jes-benjamin", appVersion: "1.4.2", appVersionCode: 14, size: 171008
+  },
+  {
+    id: "demo_app_5", variantId: "demo_v_5", name: "羊了个羊",
+    description: "层层消除的休闲小游戏，一关比一关难。",
+    tags: ["游戏"], screen: [212, 520], coverUrl: demoAppIcon("#3f8f5b", "羊"),
+    restype: "quickapp", author: "HazeNoTea", appVersion: "1.0.3", appVersionCode: 3, size: 187392
+  },
+  {
+    id: "demo_app_6", variantId: "demo_v_6", name: "ATRI",
+    description: "基于 ATRI 主题的互动小应用，包含立绘与剧情片段。",
+    tags: ["其他"], screen: [212, 520], coverUrl: demoAppIcon("#b2567a", "A"),
+    restype: "quickapp", author: "liuyuze61", appVersion: "2.0.0", appVersionCode: 20, size: 4513792
+  },
+  {
+    id: "demo_app_7", variantId: "demo_v_7", name: "腕上词典",
+    description: "离线英汉词典，支持模糊匹配与生词本。",
+    tags: ["工具"], screen: [212, 520], coverUrl: demoAppIcon("#6b5b8a", "词"),
+    restype: "quickapp", author: "pcai7296", appVersion: "1.1.0", appVersionCode: 11, size: 2010112
+  },
+  {
+    id: "demo_app_8", variantId: "demo_v_8", name: "天空消消乐",
+    description: "三消玩法，支持连锁消除与道具，适合碎片时间。",
+    tags: ["游戏"], screen: [212, 520], coverUrl: demoAppIcon("#4a8fb5", "消"),
+    restype: "quickapp", author: "HazeNoTea", appVersion: "1.0.5", appVersionCode: 5, size: 209920
+  }
+];
+
 /** 容器卡片的展开态：一个卡片一个（`container-<下标>`） */
 type AccordionSection = "style" | "color" | `container-${number}` | null;
 
@@ -556,7 +626,7 @@ type TabKey = "home" | "market" | "manage" | "settings";
 const TAB_TITLES: Record<TabKey, string | null> = {
   home: null,
   market: "集市",
-  manage: "管理",
+  manage: "表盘管理",
   settings: "设置",
 };
 
@@ -579,7 +649,16 @@ const TITLE_SWITCH_AT = 44;
  * 因此滚动、overscroll 回弹都不会带走它。内容顶部由 subpage-top 留出状态栏 + 56px。
  * 无遮罩 2 层裁切高度纯渐进模糊底 + 左侧返回 + 屏幕正中 17px 标题（与一级页折叠后的小标题同一水平线）。
  */
-function SubPageTopBar({ title, onBack }: { title: string; onBack: () => void }) {
+function SubPageTopBar({
+  title,
+  onBack,
+  action
+}: {
+  title: string;
+  onBack: () => void;
+  /** 右侧文字动作（目前只有「使用指引」用：重看界面引导） */
+  action?: { label: string; onClick: () => void };
+}) {
   return (
     <div className="absolute top-0 left-0 right-0 z-40 pointer-events-none" style={{ height: TOPBAR_H }}>
       <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
@@ -602,6 +681,15 @@ function SubPageTopBar({ title, onBack }: { title: string; onBack: () => void })
           <span className="pointer-events-none absolute inset-x-0 text-center pf-fs-17 font-bold text-[var(--pf-ink)] tracking-tight leading-none">
             {title}
           </span>
+          {action && (
+            <button
+              type="button"
+              onClick={action.onClick}
+              className="pointer-events-auto ml-auto -mr-1 h-9 px-1.5 rounded-lg pf-fs-13 font-bold text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
+            >
+              {action.label}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -920,6 +1008,70 @@ function marketPriceLabel(face: MarketFace): string {
 }
 
 /**
+ * 集市条目对应的已购资源：只有付费条目才匹配。
+ * 新服务端带 paidProductId，直接按 product_id 对上；老服务端没有这个字段时按名称兜底
+ *（卖家改过名前的老条目会对不上，宁可当没买过，也不误判成已解锁）。
+ */
+function findOwnedPaidForMarketFace(
+  face: MarketFace,
+  paidProducts: PaidProduct[]
+): PaidProduct | undefined {
+  if (face.kind !== "paid") return undefined;
+  const productId = (face.paidProductId || "").trim();
+  if (productId) return paidProducts.find(p => p.product_id === productId);
+  const name = face.name.trim();
+  return paidProducts.find(p => (p.name || "").trim() === name);
+}
+
+/**
+ * 集市卡片名称下那一行：已购优先「已解锁」；会员价 / 尊享免费按档位展示；
+ * 其余保持原来的浅灰价格文案。
+ */
+function MarketCardPrice(props: {
+  face: MarketFace;
+  ownedPaid: PaidProduct | undefined;
+  memberTier: "top" | "basic" | null;
+}) {
+  const { face, ownedPaid, memberTier } = props;
+  if (ownedPaid) {
+    return <div className="pf-fs-13 font-semibold text-[var(--pf-ok)]">已解锁</div>;
+  }
+  if (face.kind === "paid") {
+    const price = (face.price || "").trim();
+    const listPrice = (face.listPrice || "").trim();
+    // 尊享 + 尊享免费表盘：0 元直接可获取
+    if (memberTier === "top" && face.memberOnly && price === "0") {
+      return <div className="pf-fs-13 font-semibold text-[var(--pf-amber)]">尊享免费</div>;
+    }
+    // 会员价：服务端已把 price 换成会员价，原价不同才划线
+    if (
+      (memberTier === "top" || memberTier === "basic") &&
+      !face.memberOnly &&
+      price !== "" &&
+      listPrice !== "" &&
+      price !== listPrice
+    ) {
+      return (
+        <div className="pf-fs-13 font-semibold text-[var(--pf-amber)]">
+          ¥{price}
+          <span className="ml-1 pf-fs-12 font-medium text-[var(--pf-i-30)] line-through">¥{listPrice}</span>
+        </div>
+      );
+    }
+    // 轻悦会员看尊享免费表盘：按普通原价计费，不亮暖金、不划线
+    if (memberTier === "basic" && face.memberOnly) {
+      const original = listPrice || price;
+      return (
+        <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">
+          {original ? `¥${original}` : "付费"}
+        </div>
+      );
+    }
+  }
+  return <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">{marketPriceLabel(face)}</div>;
+}
+
+/**
  * 集市排序轮换：不让「最上面永远是那几个」。
  *
  * 做法是**时间窗口 + 本机标识的确定性洗牌**：
@@ -973,15 +1125,45 @@ function mulberry32(a: number): () => number {
   };
 }
 
-/** 按种子洗一遍（Fisher-Yates；不改原数组） */
-function shuffleBySeed<T>(arr: T[], seed: number): T[] {
-  const rnd = mulberry32(seed);
-  const out = arr.slice();
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(rnd() * (i + 1));
-    const t = out[i];
-    out[i] = out[j];
-    out[j] = t;
+/** 32 位字符串哈希（FNV-1a）：同一 id 每次得到同一个数，给确定性洗牌当抖动种子 */
+function hashStr32(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/**
+ * 加权确定性排序：新品、下载热度、人工置顶 + 每台设备固定的抖动。
+ * 同一 seed 下顺序稳定；换窗口 seed 整体换一批，但权重高的更容易留在前排。
+ */
+function weightedShuffleBySeed(arr: MarketFace[], seed: number): MarketFace[] {
+  const nowSec = Date.now() / 1000;
+  const scored = arr.map(f => {
+    let newBoost = 0;
+    if (typeof f.createdAt === "number" && f.createdAt > 0) {
+      const ageDays = Math.max(0, (nowSec - f.createdAt) / 86400);
+      if (ageDays < 14) newBoost = 3.0 * (1 - ageDays / 14);
+    }
+    const hotBoost = Math.min(1.6, Math.log10((f.downloads || 0) + 1) * 0.7);
+    const pinBoost = typeof f.sortOrder === "number" && f.sortOrder < 0 ? 5.0 : 0;
+    const jitter = mulberry32((seed ^ hashStr32(f.id)) >>> 0)() * 2.2;
+    return { f, score: newBoost + hotBoost + pinBoost + jitter };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map(x => x.f);
+}
+
+/** 5:1 穿插：每放 5 个主推，插 1 个次推；任一方放完就把另一方剩余依次接上 */
+function interleaveRatio<T>(primary: T[], secondary: T[], ratio = 5): T[] {
+  const out: T[] = [];
+  let pi = 0;
+  let si = 0;
+  while (pi < primary.length || si < secondary.length) {
+    for (let k = 0; k < ratio && pi < primary.length; k++) out.push(primary[pi++]);
+    if (si < secondary.length) out.push(secondary[si++]);
   }
   return out;
 }
@@ -994,8 +1176,9 @@ function shuffleBySeed<T>(arr: T[], seed: number): T[] {
  *   2. 其次是自家做的免费表盘；
  *   3. 第三方免费表盘尽量往后靠。
  *
- * 分组内部仍按窗口种子洗牌（同一小时内顺序固定，不同买家看到的前排不同），
- * 这样「多推自家」的同时不会让所有人看到同一批。
+ * 默认推荐流（没选标签、没搜索）在分组基础上再叠推流权重：
+ *   未购自家付费按 5:1 穿插自家免费，已购付费与第三方免费排在后面；
+ *   新品 / 热度 / 人工置顶都参与加权，组内仍按窗口种子确定性排序。
  */
 function marketGroup(f: MarketFace): number {
   const isOwn = (f.source || "own") === "own";
@@ -1005,13 +1188,17 @@ function marketGroup(f: MarketFace): number {
 }
 
 /**
- * 按标签 + 搜索词筛（空选 = 全部），再按「自家付费 → 自家免费 → 第三方免费」分组，
- * 组内按当前窗口的种子洗牌。
+ * 按标签 + 搜索词筛（空选 = 全部），再按推荐流 / 筛选流排序。
  * 多选标签按交集（AND）过滤：表盘必须同时包含所有已选标签。
  * 筛选在本地做，集市条目只有几十个。
  * 搜索匹配表盘名与标签（关键字），不分大小写。
  */
-function filterMarketFaces(faces: MarketFace[], selectedTags: string[], query = ""): MarketFace[] {
+function filterMarketFaces(
+  faces: MarketFace[],
+  selectedTags: string[],
+  query = "",
+  paidProducts: PaidProduct[] = []
+): MarketFace[] {
   const q = query.trim().toLowerCase();
   const hit = faces.filter(f => {
     if (selectedTags.length > 0 && !selectedTags.every(t => (f.tags || []).includes(t))) return false;
@@ -1020,9 +1207,39 @@ function filterMarketFaces(faces: MarketFace[], selectedTags: string[], query = 
     return hay.includes(q);
   });
   const seed = marketRotateSeed();
+
+  // 默认推荐流：自家未购付费 + 自家免费（5:1 穿插），已购与第三方免费靠后
+  if (selectedTags.length === 0 && !q) {
+    const ownUnpaidPaid: MarketFace[] = [];
+    const ownFree: MarketFace[] = [];
+    const ownOwnedPaid: MarketFace[] = [];
+    const extFree: MarketFace[] = [];
+    for (const f of hit) {
+      const isOwn = (f.source || "own") === "own";
+      if (!isOwn) {
+        extFree.push(f);
+      } else if (f.kind === "paid") {
+        if (findOwnedPaidForMarketFace(f, paidProducts)) ownOwnedPaid.push(f);
+        else ownUnpaidPaid.push(f);
+      } else {
+        ownFree.push(f);
+      }
+    }
+    return [
+      ...interleaveRatio(
+        weightedShuffleBySeed(ownUnpaidPaid, seed),
+        weightedShuffleBySeed(ownFree, seed),
+        5
+      ),
+      ...weightedShuffleBySeed(ownOwnedPaid, seed),
+      ...weightedShuffleBySeed(extFree, seed)
+    ];
+  }
+
+  // 有标签或搜索词：保留原来的三组结构，组内按推流权重排
   const groups: MarketFace[][] = [[], [], []];
   for (const f of hit) groups[marketGroup(f)].push(f);
-  return groups.flatMap(g => shuffleBySeed(g, seed));
+  return groups.flatMap(g => weightedShuffleBySeed(g, seed));
 }
 
 /**
@@ -1412,8 +1629,13 @@ function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
       );
       if (initMax <= 2) return;
 
+      // data-rb-soft 的容器（详情页这类短内容页）：滑行到边界自然停住，不做触边回弹；
+      // 拖动到边界的阻尼回弹不受影响（那套在 onEnd 里，一级页面与详情页共用）。
+      const softEdge = el.dataset.rbSoft === "1";
+
       // 松手瞬间已贴死边界且余速足够大：直接转化为边界溢出弹性回弹
       if ((flingDir > 0 && initPos <= 0.5) || (flingDir < 0 && initPos >= initMax - 1.5)) {
+        if (softEdge) return;
         const impactVel = Math.min(1800, Math.abs(fingerVel) * 0.45);
         if (Math.abs(fingerVel) > 450 && impactVel >= 200) {
           startSpring(el, 0, flingDir * impactVel, ax);
@@ -1447,6 +1669,8 @@ function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
               ? scrollSpeed * Math.exp(-2.5 * sinceSample)
               : Math.abs(fingerVel) * Math.exp(-3.0 * sinceStart);
           finish();
+          // 详情页这类短内容页：滑到边界自然停住，不弹（拖拽回弹在 onEnd 里，不受影响）
+          if (softEdge) return true;
           const impactVel = Math.min(1800, rawRemain * 0.48);
           if (impactVel >= 200 && el.isConnected && !activeSprings.has(el)) {
             startSpring(el, 0, flingDir * impactVel, ax);
@@ -1651,10 +1875,9 @@ function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
           rawDrag = step;
         } else {
           const atTop = pos <= 0.5 && prevScrollPos <= 0.5;
-          const atBottom =
-            pos >= cachedMax - 1.5 &&
-            prevScrollPos >= cachedMax - 1.5 &&
-            Math.abs(pos - prevScrollPos) < 0.5;
+          // 连续两帧都在底部就算到底。★ 不要加「这一帧没滚动」的条件（以前有）：
+          // 那会让到底后先白卡一帧，下一帧才突然跟进一截，手感就是「停一下、猛地弹一下」。
+          const atBottom = pos >= cachedMax - 1.5 && prevScrollPos >= cachedMax - 1.5;
           if (atTop && step > 0) {
             const consumed = Math.max(0, prevScrollPos - pos);
             const excess = step - consumed;
@@ -1820,6 +2043,39 @@ function WebViewGateScreen({ major, onContinue }: { major: number; onContinue: (
   );
 }
 
+const SPOTLIGHT_STEPS: SpotlightStep[] = [
+  {
+    id: "device",
+    selector: '[data-tour="device"]',
+    title: "先看设备状态",
+    desc: "这里显示手环电量和连接状态，点一下可以随时切换或重连设备。"
+  },
+  {
+    id: "paid",
+    selector: '[data-tour="paid"]',
+    title: "已购表盘从这里装",
+    desc: "在爱发电买过的表盘，点这里绑定账号就能自动识别并一键安装。"
+  },
+  {
+    id: "video",
+    selector: '[data-tour="video"]',
+    title: "制作你的视频表盘",
+    desc: "想把喜欢的视频做成表盘，可以从这里挑模板直接制作并安装。"
+  },
+  {
+    id: "manage",
+    selector: '[data-tour="manage"]',
+    title: "管理和编辑表盘",
+    desc: "设备里已装的表盘都在这里，你可以随时切换、卸载或自定义编辑表盘样式。"
+  },
+  {
+    id: "market",
+    selector: '[data-tour="market"]',
+    title: "去集市逛更多表盘",
+    desc: "免费和付费表盘都在这里，会员还能直接看到专属优惠价。"
+  }
+];
+
 export default function App() {
   // 全页 Miuix 物理橡皮筋：Tab 上拉越过顶部/底部时同步回传竖向位移，联动大小标题平滑切换
   useRubberBand(offsetY => {
@@ -1974,6 +2230,8 @@ export default function App() {
   const LINK_HELP_FLAG = "panfang.linkHelpShown";
   /** 首页「第一次用？4 步上手」卡片：点开看过一次就不再出现（设置里仍可随时打开） */
   const ONBOARDING_FLAG = "panfang.onboardingSeen";
+  /** 5 步聚光灯界面引导：看过一次就不再自动弹出 */
+  const SPOTLIGHT_FLAG = "panfang.spotlightSeen";
   /** 编辑页「预览可能有差异」提示：点过「不再显示」就永久收起 */
   const EDIT_PREVIEW_HINT_FLAG = "panfang.editPreviewHintHidden";
 
@@ -2159,6 +2417,26 @@ export default function App() {
       msg = raw.includes("VerifyFailed")
         ? "手环没有通过这个快应用的校验，请换一个适配你设备的文件"
         : "快应用安装失败，请确认这个文件适配你的手环";
+    } else if (raw.includes("watchface install failed: InstallFailed")) {
+      // 手环收完包之后自己判定的安装失败（安装结果码 1）：传输没问题，
+      // 多数是表盘/存储满了，或者这份包和手环固件不匹配。原样重试同一张意义不大。
+      code = "dial_install_failed";
+      msg = "手环拒绝了这张表盘：表盘或存储可能已满，也可能这张表和手环固件不匹配。先删掉几个不用的表盘再试";
+    } else if (raw.includes("watchface install failed: VerifyFailed")) {
+      // 结果码 0：手环校验没通过，常见是文件没下完整
+      code = "dial_verify_failed";
+      msg = "手环没通过这张表盘的校验，多半是文件没下完整，重新下载一次再装";
+    } else if (raw.includes("failed to send MASS payload")) {
+      // 传输层写失败（链路抖动/手环离太远），跟表盘本身无关
+      code = "dial_transfer_lost";
+      msg = "传输中断：手环没接收完文件，请把手机靠近手环、保持 App 在前台后重试";
+    } else if (
+      raw.includes("install result message missing") ||
+      raw.includes("timed out waiting for install result")
+    ) {
+      // 包发完了但没等到结果：设备侧可能还在写盘，别让买家以为「已经装好」
+      code = "dial_no_result";
+      msg = "手环没有回复安装结果，这次安装大概率没完成，重连后再试一次";
     } else if (raw.includes("ExceedQuantityLimit")) {
       // 手环侧表盘数量上限（prepare 状态码 7）：重试没用，得先腾位置
       code = "dial_limit";
@@ -2335,6 +2613,19 @@ export default function App() {
   const [isPrimaryLocal, setIsPrimaryLocal] = useState(() => readStoredFlag("panfang.primaryLocal", false)); // false: 付费表盘为主；true: 本地表盘为主
   /** 首页「4 步上手」入口是否已看过（真实状态判断：走过一次就不再打扰） */
   const [onboardingSeen, setOnboardingSeen] = useState(() => readStoredFlag(ONBOARDING_FLAG, false));
+  /** 5 步聚光灯引导是否看过 */
+  const [spotlightSeen, setSpotlightSeen] = useState(() => readStoredFlag(SPOTLIGHT_FLAG, false));
+  const [spotlightOpen, setSpotlightOpen] = useState(false);
+  /** 关闭聚光灯：记已读；顺手把旧的新手卡也收掉，避免首页还留着一张过时入口 */
+  const closeSpotlight = () => {
+    setSpotlightOpen(false);
+    setSpotlightSeen(true);
+    storeFlag(SPOTLIGHT_FLAG, true);
+    if (!onboardingSeen) {
+      setOnboardingSeen(true);
+      storeFlag(ONBOARDING_FLAG, true);
+    }
+  };
 
   // 付费表盘：绑定态 / 已购列表 / 本机设备屏幕（判断"能不能装"）
   const [paidBound, setPaidBound] = useState(false);
@@ -2353,13 +2644,36 @@ export default function App() {
    */
   const [memberTier, setMemberTier] = useState<"top" | "basic" | null>(null);
   /**
+   * 会员称呼（尊享 / 金主 / 轻悦）：金主与尊享权限相同，只换文案。
+   * 老服务端不下发 `member.name`，按 tier 兜底成尊享 / 轻悦。
+   */
+  const [memberTierName, setMemberTierName] = useState<"尊享" | "金主" | "轻悦" | null>(null);
+  /** 集市徽章 / 权益弹窗用的会员称呼（金主会员 / 尊享会员 / 轻悦会员） */
+  const memberTitle =
+    memberTier === "top"
+      ? memberTierName === "金主"
+        ? "金主会员"
+        : "尊享会员"
+      : memberTier === "basic"
+        ? "轻悦会员"
+        : null;
+  /**
    * 从 `paid_list`（= 服务端 `/v1/me`）的响应里取爱发电身份与会员档位。
    * 老服务端没有 `afdian` 段就什么都不做，保持原值（账号页退回显示尾号）。
    */
   const applyAfdianIdentity = (d: PaidListResponse | null) => {
     // 会员档位（集市显示会员价用）：老服务端没有 `member` 段 → 按非会员处理
-    setMemberTier(
-      d?.member?.tier === "top" ? "top" : d?.member?.tier === "basic" ? "basic" : null
+    const tier = d?.member?.tier === "top" ? "top" : d?.member?.tier === "basic" ? "basic" : null;
+    setMemberTier(tier);
+    // 称呼：金主与尊享同权限，只换文案；老服务端没有 `name` → 沿用尊享 / 轻悦
+    setMemberTierName(
+      tier === "top"
+        ? d?.member?.name === "金主"
+          ? "金主"
+          : "尊享"
+        : tier === "basic"
+          ? "轻悦"
+          : null
     );
     if (!d?.afdian) return;
     setPaidAfdianId(d.afdian.user_id ?? "");
@@ -2522,9 +2836,33 @@ export default function App() {
   const [marketQuery, setMarketQuery] = useState("");
   const [marketBannerIndex, setMarketBannerIndex] = useState(0);
   const marketBannerRef = useRef<HTMLDivElement | null>(null);
+  /** 「我已购买」轻确认弹窗：未绑定爱发电时从详情页触发 */
+  const [marketOwnedAsk, setMarketOwnedAsk] = useState(false);
+  /** 「刷新授权」进行中：按钮转「刷新中…」并禁用，避免连点 */
+  const [marketOwnedRefreshing, setMarketOwnedRefreshing] = useState(false);
+  /** 会员权益说明弹窗（点集市标题右侧会员微章打开） */
+  const [memberBenefitOpen, setMemberBenefitOpen] = useState(false);
   /** 集市卡片网格与实测可用的图片宽度（一排 3 个，宽画布要等比缩） */
   const marketGridRef = useRef<HTMLDivElement | null>(null);
   const [marketCardInnerW, setMarketCardInnerW] = useState(0);
+  // —— 集市「快应用」分类（2026-11-30）：与表盘分开一套列表状态，切换时互不干扰 ——
+  const [marketMode, setMarketMode] = useState<"watchface" | "quickapp">("watchface");
+  /** 切换分类前那一刻的滚动位置：切换后保持在这个位置（同一个页面，只是内容替换） */
+  const marketSwitchScrollRef = useRef(0);
+  /** 上一次的集市分类：识别「这次刷新是不是分类切换」，切换那次走静默刷新 */
+  const marketModePrevRef = useRef<"watchface" | "quickapp">("watchface");
+  const [marketApps, setMarketApps] = useState<MarketFace[]>([]);
+  const [marketAppsLoaded, setMarketAppsLoaded] = useState(false);
+  const [marketAppsLoading, setMarketAppsLoading] = useState(false);
+  const [marketAppsError, setMarketAppsError] = useState<string | null>(null);
+  /** 快应用搜索词与表盘的 marketQuery 分开记 */
+  const [marketAppQuery, setMarketAppQuery] = useState("");
+  /** 快应用分类筛选（null = 全部；tags[0] 是服务端归好的 工具/游戏/其他） */
+  const [marketAppCat, setMarketAppCat] = useState<string | null>(null);
+  /** 快应用分类浮层展开状态 */
+  const [marketAppCatMenu, setMarketAppCatMenu] = useState(false);
+  /** 正在卸载的快应用资源 id：按钮显示「卸载中」并禁用，防连点 */
+  const [uninstallingId, setUninstallingId] = useState<string | null>(null);
   /**
    * 量一次集市卡片的内宽：列宽 = (网格宽 - 两个 gap) / 3，再减卡片左右 padding。
    * 用 ResizeObserver 而不是 CSS aspect-ratio —— 降级构建要跑 Chrome 83（aspect-ratio 要 88+）。
@@ -2549,14 +2887,17 @@ export default function App() {
 
   /** 标签浮层：点胶囊行外部关闭（只有展开时才挂监听） */
   useEffect(() => {
-    if (!marketTagMenu) return;
+    if (!marketTagMenu && !marketAppCatMenu) return;
     const onPointerDown = (e: PointerEvent) => {
       const wrap = marketTagWrapRef.current;
-      if (wrap && !wrap.contains(e.target as Node)) setMarketTagMenu(false);
+      if (wrap && !wrap.contains(e.target as Node)) {
+        setMarketTagMenu(false);
+        setMarketAppCatMenu(false);
+      }
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [marketTagMenu]);
+  }, [marketTagMenu, marketAppCatMenu]);
 
   /**
    * 切换一个筛选标签：null = 清空全部；已选中则移除，未选中则加入。
@@ -2598,6 +2939,20 @@ export default function App() {
   const [deviceIdFailed, setDeviceIdFailed] = useState(false);
 
   const [dials, setDials] = useState<InstalledDial[]>(() => boot.dials);
+  /** 首次进首页且设备 / 爱发电 / 表盘都还没齐：延迟 450ms 自动打开聚光灯引导 */
+  useEffect(() => {
+    if (
+      currentStep !== "main" ||
+      activeTab !== "home" ||
+      spotlightSeen ||
+      spotlightOpen ||
+      (isDeviceConnected && paidBound && dials.length > 0)
+    ) {
+      return;
+    }
+    const t = window.setTimeout(() => setSpotlightOpen(true), 450);
+    return () => window.clearTimeout(t);
+  }, [currentStep, activeTab, spotlightSeen, spotlightOpen, isDeviceConnected, paidBound, dials.length]);
   /** 本地视频表盘作品：按成品表盘 ID 索引，管理页据此标「视频」并接回制作页 */
   const [videoDialProjects, setVideoDialProjects] = useState<
     Record<string, VideoDialProject>
@@ -2910,6 +3265,8 @@ export default function App() {
     setDeviceMenu(null);
     setGenExitAsk(false);
     setMarketTagMenu(false);
+    setMarketOwnedAsk(false);
+    setMemberBenefitOpen(false);
     // 从「怎么连上手环」返回 → 把设备浮窗还回去（它才是上一级界面，用户 2026-10-07 要求）
     if (helpFromDrawer.current && step !== "connect_help") {
       helpFromDrawer.current = false;
@@ -2953,12 +3310,23 @@ export default function App() {
   const pushRoute = (route: string) => {
     if (route === currentRoute()) return;
     navStack.current = [...navStack.current, route];
-    navDepth.current += 1;
     topIsOverlay.current = false; // 新压的是一层真页面
-    try {
-      window.history.pushState({ panfang: true, route }, "", `#${route}`);
-    } catch {
-      /* 无 history（极少数环境）：返回键退化成系统默认行为 */
+    if (modalSentinelRef.current) {
+      // 弹窗内直接跳转新页面：接管弹窗占用的 history 哨兵槽位，
+      // 避免关闭弹窗的 useEffect 随后异步 window.history.back() 把新页面弹回去。
+      modalSentinelRef.current = false;
+      try {
+        window.history.replaceState({ panfang: true, route }, "", `#${route}`);
+      } catch {
+        /* 忽略 */
+      }
+    } else {
+      navDepth.current += 1;
+      try {
+        window.history.pushState({ panfang: true, route }, "", `#${route}`);
+      } catch {
+        /* 无 history（极少数环境）：返回键退化成系统默认行为 */
+      }
     }
     applyRoute(route);
   };
@@ -4146,6 +4514,7 @@ export default function App() {
   const modalClosedByPopRef = useRef(false);
 
   const hasModalOverlay = !!(
+    spotlightOpen ||
     deviceMenu ||
     uninstallConfirmDial ||
     activeActionSheetDial ||
@@ -4153,9 +4522,16 @@ export default function App() {
     deviceRemoveConfirm ||
     showLogoutConfirm ||
     showConnectHelpPrompt ||
-    (appUpdatePrompt && !appUpdate?.mandatory)
+    (appUpdatePrompt && !appUpdate?.mandatory) ||
+    marketOwnedAsk ||
+    memberBenefitOpen
   );
   closeTopModalRef.current = () => {
+    if (spotlightOpen) {
+      modalClosedByPopRef.current = true;
+      closeSpotlight();
+      return true;
+    }
     if (deviceMenu) {
       modalClosedByPopRef.current = true;
       setDeviceMenu(null);
@@ -4174,6 +4550,16 @@ export default function App() {
     if (paidAccountConfirm) {
       modalClosedByPopRef.current = true;
       setPaidAccountConfirm(null);
+      return true;
+    }
+    if (marketOwnedAsk) {
+      modalClosedByPopRef.current = true;
+      setMarketOwnedAsk(false);
+      return true;
+    }
+    if (memberBenefitOpen) {
+      modalClosedByPopRef.current = true;
+      setMemberBenefitOpen(false);
       return true;
     }
     if (deviceRemoveConfirm) {
@@ -5400,8 +5786,8 @@ export default function App() {
 
   // ================= 付费表盘：绑定 → 我的表盘 → 安装 =================
 
-  /** 绑定成功后要去哪：默认「我的表盘」；从视频表盘入口进来的话去视频表盘页 */
-  const afterBindRef = useRef<null | "video">(null);
+  /** 绑定成功后要去哪：默认「我的表盘」；从视频表盘 / 集市详情进来的话回原页面 */
+  const afterBindRef = useRef<null | "video" | "market_detail">(null);
 
   /** 进列表页（从绑定页过来时把栈顶改写成列表页，返回键直接回首页） */
   const goToList = () => {
@@ -5414,6 +5800,54 @@ export default function App() {
       } else {
         pushRoute("video");
       }
+      return;
+    }
+    if (afterBindRef.current === "market_detail") {
+      afterBindRef.current = null;
+      const stack = navStack.current;
+      if (currentRoute() === "paid") {
+        // 栈里前一项已经是详情页：直接弹掉绑定页，返回键不会再经过详情页
+        if (stack.length >= 2 && stack[stack.length - 2] === "market/item") {
+          navStack.current = stack.slice(0, -1);
+          applyRoute("market/item", "back");
+          if (navDepth.current > 0) {
+            navDepth.current -= 1;
+            expectSelfPop("market/item");
+            try {
+              window.history.back();
+            } catch {
+              cancelSelfPop();
+            }
+          }
+        } else {
+          navStack.current = [...stack.slice(0, -1), "market/item"];
+          try {
+            window.history.replaceState({ panfang: true, route: "market/item" }, "", "#market/item");
+          } catch {
+            /* 无 history：只改页面状态 */
+          }
+          applyRoute("market/item");
+        }
+      } else {
+        applyRoute("market/item");
+      }
+      // 回流后静默刷新已购列表与会员档位：买过的直接变「安装」，
+      // 没匹配到就提示一句，别让用户以为「绑了却没生效」。
+      void (async () => {
+        const inv = invoke;
+        if (!inv) return;
+        try {
+          const d = (await inv("paid_list")) as PaidListResponse | null;
+          const products = d?.products ?? [];
+          setPaidProducts(products);
+          applyAfdianIdentity(d);
+          if (marketDetail && !findOwnedPaidForMarketFace(marketDetail, products)) {
+            showToast("已绑定，暂未在该账号下找到此表盘的购买记录");
+          }
+        } catch {
+          /* 静默：回流已经完成，列表稍后进「我的表盘」还会再拉一次 */
+        }
+      })();
       return;
     }
     if (currentRoute() === "paid") {
@@ -5782,6 +6216,8 @@ export default function App() {
       setPaidAfdianId("");
       setPaidAfdianName("");
       setPaidProducts([]);
+      setMemberTier(null);
+      setMemberTierName(null);
       setPaidLoaded(false);
       setPaidError(null);
       setPaidOauthUrl(null);
@@ -5915,6 +6351,31 @@ export default function App() {
     }
   };
 
+  /**
+   * 详情页「刷新授权」：重新拉一次已购列表与会员档位。
+   * 认到了就提示一句（界面会自动切成「安装」）；没认到也明说，别让用户反复点。
+   */
+  const refreshMarketOwned = async () => {
+    const inv = invoke;
+    if (!inv || marketOwnedRefreshing) return;
+    setMarketOwnedRefreshing(true);
+    try {
+      const d = (await inv("paid_list")) as PaidListResponse | null;
+      const products = d?.products ?? [];
+      setPaidProducts(products);
+      applyAfdianIdentity(d);
+      if (marketDetail && findOwnedPaidForMarketFace(marketDetail, products)) {
+        showToast("已识别到购买记录");
+      } else {
+        showToast("暂未在当前爱发电账号下找到此表盘的购买记录");
+      }
+    } catch (err) {
+      showToast(humanize(err, "paid_list"), "error");
+    } finally {
+      setMarketOwnedRefreshing(false);
+    }
+  };
+
   /** 读本机安装记录（本地文件，每次安装后都会变）—— 管理页标「可更新」靠它 */
   const refreshPaidInstalls = async () => {
     const inv = invoke;
@@ -6007,8 +6468,9 @@ export default function App() {
         marketArgs.w = screen[0];
         marketArgs.h = screen[1];
       }
-      // 进集市 / 换设备都算一次「打开」：只有这里允许换一批排序（同一小时内还是原顺序）
-      marketRotateRefresh();
+      // 进集市 / 换设备都算一次「打开」：只有非静默加载允许换一批排序
+      // （分类来回切换是静默刷新，顺序不能变，否则切回表盘像换了个列表）
+      if (!silent) marketRotateRefresh();
       const d = (await inv("market_list", marketArgs)) as MarketList | null;
       const faces = Array.isArray(d?.faces) ? d.faces : [];
       setMarketNinePro(!!d?.ninePro);
@@ -6035,12 +6497,118 @@ export default function App() {
   /** 后台静默问一次（启动时把「免费表盘有更新」的角标点亮，不打扰界面） */
   const refreshMarketUpdatesBg = () => loadMarket(true);
 
+  /** 集市快应用：与表盘同一套设备画布/型号参数，额外带 restype=quickapp */
+  const loadMarketApps = async (silent = false) => {
+    const inv = invoke;
+    if (!inv) {
+      // 浏览器预览：直接用演示数据（画布与演示设备一致，详情页才能正常出安装按钮）
+      setMarketScreen([212, 520]);
+      setMarketApps(DEMO_MARKET_APPS);
+      setMarketAppsLoaded(true);
+      return;
+    }
+    if (!silent) {
+      setMarketAppsLoading(true);
+      setMarketAppsError(null);
+    }
+    try {
+      const model =
+        (isDeviceConnected ? connected.current.model || selectedDevice.model : selectedDevice.model) ||
+        "";
+      let screen: [number, number] | null = null;
+      try {
+        const s = (await inv("paid_device_screen", {
+          model,
+          addr: connected.current.addr || null,
+          device: connected.current.name || selectedDevice.name || null
+        })) as {
+          screen?: [number, number] | null;
+        } | null;
+        if (s?.screen) screen = s.screen;
+      } catch {
+        /* 认不出型号：不按画布过滤 */
+      }
+      setMarketScreen(screen);
+      const marketDeviceName = isDeviceConnected ? connected.current.name : null;
+      const args: Record<string, string | number | null> = {
+        model: model || null,
+        device: marketDeviceName || null,
+        vendor: deviceVendor(),
+        member: memberTier || null,
+        restype: "quickapp"
+      };
+      if (screen) {
+        args.w = screen[0];
+        args.h = screen[1];
+      }
+      const d = (await inv("market_list", args)) as MarketList | null;
+      setMarketApps(Array.isArray(d?.faces) ? d.faces : []);
+      setMarketAppsLoaded(true);
+    } catch (err) {
+      console.error("[market_list/quickapp]", err);
+      if (!silent) setMarketAppsError("加载失败，请检查网络后重试");
+      setMarketAppsLoaded(true);
+    } finally {
+      if (!silent) setMarketAppsLoading(false);
+    }
+  };
+
+  /** 集市两个分类切换：先记住当前滚动位置，切完恢复到目标分类上次的位置 */
+  const switchMarketMode = (mode: "watchface" | "quickapp") => {
+    if (mode === marketMode) return;
+    const el = tabMarketScroll.ref.current;
+    // 页面位置保持连续：切到另一个分类时停在原来的滚动高度（内容不足时由浏览器夹到底部）
+    marketSwitchScrollRef.current = el ? el.scrollTop : 0;
+    setMarketMode(mode);
+  };
+
+  /**
+   * 分类切换后，在浏览器绘制之前把滚动位置放回切换前的高度。
+   * 用 useLayoutEffect（不是 rAF）：新列表已经渲染、高度已确定，设置 scrollTop 的
+   * 中间态不会被画出来 —— 之前用 rAF 会先闪一帧「回到顶部」再跳回去。
+   */
+  useLayoutEffect(() => {
+    if (currentStep !== "main" || activeTab !== "market") return;
+    const el = tabMarketScroll.ref.current;
+    if (!el) return;
+    const target = marketSwitchScrollRef.current;
+    if (target > 0 && el.scrollTop !== target) el.scrollTop = target;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [marketMode]);
+
   /** 进集市、切设备（连接状态或选中设备变了）都刷新一次；会员档位到手后也要重算价格 */
   useEffect(() => {
     if (currentStep !== "main" || activeTab !== "market") return;
-    void loadMarket();
+    // ★ 只有「切换分类」这一次用静默刷新：不显示「正在加载」、不清空旧列表，
+    // 否则内容瞬间变矮 → 滚动位置被浏览器夹回顶部 → 看起来「抽搐一下闪回最顶上」。
+    // 进集市 / 切设备 / 会员档位到手仍走原来的非静默加载（会换一批排序、显示加载态）。
+    const modeChanged = marketModePrevRef.current !== marketMode;
+    marketModePrevRef.current = marketMode;
+    if (marketMode === "quickapp") {
+      void loadMarketApps(modeChanged);
+    } else {
+      void loadMarket(modeChanged);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentStep, activeTab, isDeviceConnected, selectedDevice.id, memberTier]);
+  }, [currentStep, activeTab, isDeviceConnected, selectedDevice.id, memberTier, marketMode]);
+
+  /**
+   * 已绑定用户进集市时，已购列表为空就静默补拉一次：
+   * 卡片「已解锁」、会员价和详情页「安装」都靠它。
+   * 每个「进集市」周期只试一次（失败不重试），离开集市再进来才允许重试。
+   */
+  const marketPaidBootstrapRef = useRef(false);
+  useEffect(() => {
+    if (activeTab !== "market") {
+      marketPaidBootstrapRef.current = false;
+      return;
+    }
+    if (!paidBound || paidProducts.length > 0) return;
+    if (marketPaidBootstrapRef.current) return;
+    marketPaidBootstrapRef.current = true;
+    void refreshPaidProductsBg();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, paidBound, paidProducts.length]);
 
   /**
    * 进「我的表盘」时静默补一次集市列表：卡片封面、点卡片看详情都复用集市数据。
@@ -6063,6 +6631,8 @@ export default function App() {
   /** 点表盘卡 → 详情页（详情对象在内存里；重启后回到集市列表） */
   const openMarketFace = (face: MarketFace) => {
     setMarketTagMenu(false);
+    // 表盘和快应用共用一页详情：不沿用上一个资源的滚动位置（否则长文案会互相串位置）
+    resetScroll("market/item");
     setMarketDetail(face);
     pushRoute("market/item");
   };
@@ -6107,9 +6677,10 @@ export default function App() {
     }
     if (installBusyRef.current) return;
     installBusyRef.current = true;
+    const isApp = face.restype === "quickapp";
     marketTarget.current = { face, addr };
     setInstallSource("market");
-    installKindRef.current = "watchface";
+    installKindRef.current = isApp ? "quickapp" : "watchface";
     setDialName(face.name);
     setInstallError(null);
     // 集市安装是单包，没有中断出口；上一次付费安装的「部分完成」提示不能带到成功页
@@ -6133,33 +6704,37 @@ export default function App() {
               productId: face.id,
               deviceName: connected.current.name || null,
               deviceModel: connected.current.model || null,
-              faceName: face.name
+              faceName: face.name,
+              restype: face.restype || "watchface"
             })
           )
         )) as string | null;
         setInstallProgress(100);
-        setProgressPhase("安装完成，正在激活...");
-        if (installedId) {
+        setProgressPhase(isApp ? "安装完成" : "安装完成，正在激活...");
+        if (!isApp && installedId) {
           try {
             await inv("watchface_set_current", { addr, watchfaceId: installedId });
           } catch {
             /* 忽略：用户也可以在管理页手动设为当前 */
           }
         }
-        await refreshDials(addr);
+        if (!isApp) await refreshDials(addr);
         // 本地安装记录已在 Rust 侧写好；界面先把这张卡的状态落下去，再后台拉一次校准
-        setMarketFaces(prev =>
-          prev.map(f =>
-            f.id === face.id ? { ...f, installed: true, has_update: false } : f
-          )
-        );
+        const markInstalled = (f: MarketFace) =>
+          f.id === face.id ? { ...f, installed: true, has_update: false } : f;
+        if (isApp) {
+          setMarketApps(prev => prev.map(markInstalled));
+          void loadMarketApps(true);
+        } else {
+          setMarketFaces(prev => prev.map(markInstalled));
+          if (face.has_update) setMarketUpdateCount(prev => Math.max(0, prev - 1));
+          void loadMarket(true);
+        }
         setMarketDetail(prev =>
           prev && prev.id === face.id ? { ...prev, installed: true, has_update: false } : prev
         );
-        if (face.has_update) setMarketUpdateCount(prev => Math.max(0, prev - 1));
-        void loadMarket(true);
         setCurrentStep("redeem_success");
-        if (installedId) void checkInstalledGenerator(installedId);
+        if (!isApp && installedId) void checkInstalledGenerator(installedId);
         setIsDeviceConnected(true);
         heartbeatFailures.current = 0;
       } catch (err) {
@@ -6168,6 +6743,45 @@ export default function App() {
       } finally {
         deviceBusy.current = false;
         installBusyRef.current = false;
+      }
+    })();
+  };
+
+  /** 卸载集市装过的快应用：按包名让手表删除，成功后把列表/详情里的「已安装」状态清掉 */
+  const uninstallMarketApp = (app: MarketFace) => {
+    const inv = invoke;
+    if (!inv || uninstallingId) return;
+    const addr = connected.current.addr;
+    if (!isDeviceConnected || !addr) {
+      showToast("请先连接设备", "error");
+      return;
+    }
+    const pkg = (app.appPackage || "").trim();
+    if (!pkg) {
+      showToast("这个应用缺少包名，无法卸载", "error");
+      return;
+    }
+    setUninstallingId(app.id);
+    void (async () => {
+      try {
+        await inv("market_uninstall", {
+          addr,
+          variantId: app.variantId,
+          packageName: pkg
+        });
+        showToast("已卸载");
+        const clear = (f: MarketFace) =>
+          f.id === app.id ? { ...f, installed: false, has_update: false } : f;
+        setMarketApps(prev => prev.map(clear));
+        setMarketFaces(prev => prev.map(clear));
+        setMarketDetail(prev =>
+          prev && prev.id === app.id ? { ...prev, installed: false, has_update: false } : prev
+        );
+      } catch (err) {
+        console.error("[market_uninstall]", err);
+        showToast("卸载失败，请确认设备已连接后重试", "error");
+      } finally {
+        setUninstallingId(null);
       }
     })();
   };
@@ -8011,6 +8625,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={openDeviceDrawer}
+                      data-tour="device"
                       className={`inline-flex items-center gap-2 px-3.5 h-[40px] bg-[var(--pf-card)] rounded-full cursor-pointer active:scale-95 transition-all shadow-[0_1px_3px_rgba(0,0,0,0.02)] border border-[var(--pf-bd-5)] ${
                         isDeviceSwitchingAnim ? "ring-2 ring-[var(--pf-primary)] scale-105" : ""
                       }`}
@@ -8028,40 +8643,6 @@ export default function App() {
                     </button>
                     </div>
                   </div>
-
-                  {/* 第一次用：4 步上手（看过一次就不再出现；设置里可随时打开） */}
-                  {!onboardingSeen && !(isDeviceConnected && paidBound && dials.length > 0) && (
-                    <div className="mt-4 flex items-center bg-[var(--pf-card)] pf-card-border rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                      <button
-                        type="button"
-                        onClick={openOnboardingGuide}
-                        className="flex-1 min-w-0 flex items-center gap-3 px-4 py-3 text-left active:bg-[var(--pf-bg-2)] rounded-l-2xl transition-colors cursor-pointer"
-                      >
-                        <span className="w-8 h-8 shrink-0 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center">
-                          <Scroll className="w-4.5 h-4.5 stroke-[2]" />
-                        </span>
-                        <span className="min-w-0">
-                          <span className="block pf-fs-13 font-bold text-[var(--pf-ink)] leading-tight">
-                            第一次用？4 步上手
-                          </span>
-                          <span className="block pf-fs-12 font-medium text-[var(--pf-i-45)] mt-0.5 truncate">
-                            连设备、登录爱发电、安装已购表盘
-                          </span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="不再显示"
-                        onClick={() => {
-                          setOnboardingSeen(true);
-                          storeFlag(ONBOARDING_FLAG, true);
-                        }}
-                        className="shrink-0 w-10 h-10 mr-1 rounded-full flex items-center justify-center text-[var(--pf-i-25)] hover:bg-[var(--pf-bg-5)] cursor-pointer"
-                      >
-                        <X className="w-4 h-4 stroke-[2]" />
-                      </button>
-                    </div>
-                  )}
 
                   <div className="my-auto py-4">
                     {/* 根据主次排序渲染卡片 */}
@@ -8092,6 +8673,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={openPaidFlow}
+                            data-tour="paid"
                             className="w-full flex items-center justify-between px-5 h-[52px] rounded-2xl bg-[var(--pf-card)] pf-card-border active:scale-[0.98] transition-all text-[var(--pf-i-80)] cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
                           >
                             <div className="flex items-center gap-3">
@@ -8118,6 +8700,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={openPaidFlow}
+                          data-tour="paid"
                           className="relative w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-6 shadow-[0_1px_3px_rgba(0,0,0,0.02)] active:scale-[0.97] transition-all duration-200 cursor-pointer group flex flex-col justify-between min-h-[168px]"
                         >
                           {paidUpdateCount > 0 && (
@@ -8172,6 +8755,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={openVideoFlow}
+                        data-tour="video"
                         className="mt-3 w-full flex items-center justify-between px-5 h-[52px] rounded-2xl bg-[var(--pf-card)] pf-card-border active:scale-[0.98] transition-all text-[var(--pf-i-80)] cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
                       >
                         <div className="flex items-center gap-3">
@@ -8192,7 +8776,19 @@ export default function App() {
               {/* Tab 2: 集市（免费表盘） */}
               {activeTab === "market" && (() => {
                 const marketTags = marketTagOptions(marketFaces);
-                const filteredMarketFaces = filterMarketFaces(marketFaces, marketTagsSelected, marketQuery);
+                const filteredMarketFaces = filterMarketFaces(marketFaces, marketTagsSelected, marketQuery, paidProducts);
+                // 快应用：按名称/作者/描述搜索 + 工具/游戏/其他分类
+                // 服务端 tags 里混着「免费」，分类名按内容找，不能取第一个
+                const appCatOf = (a: MarketFace) =>
+                  (a.tags || []).find(t => t === "工具" || t === "游戏" || t === "其他") || "其他";
+                const filteredMarketApps = marketApps.filter(a => {
+                  if (marketAppCat && appCatOf(a) !== marketAppCat) return false;
+                  const q = marketAppQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return [a.name, a.author || "", a.description || ""].some(s =>
+                    s.toLowerCase().includes(q)
+                  );
+                });
                 const tagLabel =
                   marketTagsSelected.length === 0
                     ? "全部"
@@ -8204,61 +8800,82 @@ export default function App() {
                   tabMarketScroll.onScroll(e);
                   handleTabScroll(e);
                 }} data-rb="y" data-rb-always="1" data-rb-tab="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 safe-top-tab pb-24 page-enter-anim">
-                  {/* 大标题回归滚动流：1:1 跟手滚出顶栏，短页不折叠 */}
-                  <h1
-                    ref={collapseTitleRef}
-                    className="pf-title-big h-[60px] shrink-0 pl-1 pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-none"
-                  >
-                    {TAB_TITLES.market}
-                  </h1>
+                  {/* 大标题行：与其他页面同一套写法（h1 自带 60px 高、文字顶部对齐），会员微章右侧居中 */}
+                  <div className="h-[60px] shrink-0 flex items-start justify-between gap-3">
+                    <h1
+                      ref={collapseTitleRef}
+                      className="pf-title-big h-[60px] shrink-0 pl-1 pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-none"
+                    >
+                      {TAB_TITLES.market}
+                    </h1>
+                    {(memberTier === "top" || memberTier === "basic") && (
+                      <button
+                        type="button"
+                        onClick={() => setMemberBenefitOpen(true)}
+                        className="mt-0.5 h-8 px-3 rounded-full bg-[var(--pf-amber-10)] border border-[var(--pf-amber-15)] text-[var(--pf-amber)] pf-fs-12 font-bold flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer shrink-0"
+                      >
+                        <CrownSimple className="w-3.5 h-3.5" />
+                        {memberTitle}
+                      </button>
+                    )}
+                  </div>
 
-                  {/* 搜索框 + 设备胶囊 + 标签胶囊：上面搜索，下面两颗胶囊共用一行 */}
-                  <div className="mb-5 shrink-0">
-                    <div className="relative mb-1.5">
-                      <MagnifyingGlass className="w-4 h-4 text-[var(--pf-i-25)] stroke-[2] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        value={marketQuery}
-                        onChange={e => setMarketQuery(e.target.value)}
-                        placeholder="搜索表盘"
-                        inputMode="search"
-                        enterKeyHint="search"
-                        className="w-full h-11 pl-11 pr-11 rounded-full bg-[var(--pf-card)] border border-[var(--pf-bd-5)] pf-fs-16 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-i-30)] outline-none"
-                      />
-                      {marketQuery.length > 0 && (
+                  {/* 分类切换：表盘 | 快应用（整行两段等宽；搜索词、滚动位置各自保留） */}
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[var(--pf-seg-bg)] border border-[var(--pf-control-bd)] mb-3 shrink-0">
+                    {(["watchface", "quickapp"] as const).map(m => {
+                      const active = marketMode === m;
+                      return (
                         <button
+                          key={m}
                           type="button"
-                          onClick={() => setMarketQuery("")}
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-[var(--pf-bg-6)] flex items-center justify-center text-[var(--pf-i-40)] active:scale-95 transition-transform cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5 stroke-[2.4]" />
-                        </button>
-                      )}
-                    </div>
-
-                    <div ref={marketTagWrapRef} className="relative z-30">
-                      <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={openDeviceDrawer}
-                          className={`flex-1 min-w-0 flex items-center justify-center gap-2 h-11 px-4 bg-[var(--pf-card)] rounded-full cursor-pointer active:scale-[0.98] transition-all shadow-[0_1px_3px_rgba(0,0,0,0.02)] border border-[var(--pf-bd-5)] ${
-                            isDeviceSwitchingAnim ? "ring-2 ring-[var(--pf-primary)]" : ""
+                          onClick={() => switchMarketMode(m)}
+                          className={`h-9 rounded-full pf-fs-14 font-bold transition-colors cursor-pointer ${
+                            active
+                              ? "bg-[var(--pf-seg-on)] text-[var(--pf-ink)] shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+                              : "text-[var(--pf-i-40)]"
                           }`}
                         >
-                          <span className={`w-2 h-2 rounded-full shrink-0 ${isDeviceConnected ? "bg-[var(--pf-ok-solid)]" : linkRetrying ? "bg-[var(--pf-amber-solid)]" : "bg-[var(--pf-danger-solid)]"}`} />
-                          <span className="pf-fs-13 font-bold text-[var(--pf-ink)] tracking-tight truncate">
-                            {isDeviceConnected ? selectedDevice.name : linkRetrying ? "重连中…" : "未连接设备"}
-                          </span>
-                          <CaretRight className="w-3.5 h-3.5 text-[var(--pf-i-25)] stroke-[2] shrink-0" />
+                          {m === "watchface" ? "表盘" : "快应用"}
                         </button>
+                      );
+                    })}
+                  </div>
 
-                        {!marketError && marketLoaded && marketTags.length > 0 && (
+                    {/* 搜索 + 筛选胶囊同一排（高度统一 h-9） */}
+                    <div ref={marketTagWrapRef} className="relative z-30 flex items-center gap-2 mb-5 shrink-0">
+                      <div className="relative flex-1 min-w-0">
+                        <MagnifyingGlass className="w-4 h-4 text-[var(--pf-i-25)] stroke-[2] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          value={marketMode === "quickapp" ? marketAppQuery : marketQuery}
+                          onChange={e =>
+                            (marketMode === "quickapp" ? setMarketAppQuery : setMarketQuery)(e.target.value)
+                          }
+                          placeholder={marketMode === "quickapp" ? "搜索快应用" : "搜索表盘"}
+                          inputMode="search"
+                          enterKeyHint="search"
+                          className="w-full h-9 pl-9 pr-9 rounded-full bg-[var(--pf-control-bg)] border border-[var(--pf-control-bd)] pf-fs-14 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-i-30)] outline-none"
+                        />
+                        {(marketMode === "quickapp" ? marketAppQuery : marketQuery).length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              (marketMode === "quickapp" ? setMarketAppQuery : setMarketQuery)("")
+                            }
+                            className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-[var(--pf-bg-6)] flex items-center justify-center text-[var(--pf-i-40)] active:scale-95 transition-transform cursor-pointer"
+                          >
+                            <X className="w-3 h-3 stroke-[2.4]" />
+                          </button>
+                        )}
+                      </div>
+                      {marketMode === "watchface" ? (
+                        !marketError && marketLoaded && marketTags.length > 0 && (
                           <button
                             type="button"
                             onClick={() => setMarketTagMenu(v => !v)}
-                            className={`shrink-0 min-w-[76px] max-w-[116px] h-11 px-2.5 rounded-full border flex items-center justify-center gap-1.5 pf-fs-13 font-bold tracking-tight shadow-[0_1px_3px_rgba(0,0,0,0.02)] active:scale-[0.98] transition-all cursor-pointer ${
+                            className={`shrink-0 h-9 px-3.5 rounded-full border flex items-center justify-center gap-1.5 pf-fs-13 font-bold tracking-tight active:scale-[0.98] transition-all cursor-pointer ${
                               marketTagsSelected.length > 0
                                 ? "border-[var(--pf-primary-25)] bg-[var(--pf-primary-5)] text-[var(--pf-primary)]"
-                                : "border-[var(--pf-bd-5)] bg-[var(--pf-card)] text-[var(--pf-ink)]"
+                                : "border-[var(--pf-control-bd)] bg-[var(--pf-control-bg)] text-[var(--pf-ink)]"
                             }`}
                           >
                             <span className="truncate">{tagLabel}</span>
@@ -8270,11 +8887,32 @@ export default function App() {
                               } ${marketTagMenu ? "rotate-180" : ""}`}
                             />
                           </button>
-                        )}
-                      </div>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setMarketAppCatMenu(v => !v)}
+                          className={`shrink-0 h-9 px-3.5 rounded-full border flex items-center justify-center gap-1.5 pf-fs-13 font-bold tracking-tight active:scale-[0.98] transition-all cursor-pointer ${
+                            marketAppCat
+                              ? "border-[var(--pf-primary-25)] bg-[var(--pf-primary-5)] text-[var(--pf-primary)]"
+                              : "border-[var(--pf-control-bd)] bg-[var(--pf-control-bg)] text-[var(--pf-ink)]"
+                          }`}
+                        >
+                          <span className="truncate">{marketAppCat ?? "全部"}</span>
+                          <CaretDown
+                            className={`w-3.5 h-3.5 stroke-[2] shrink-0 transition-transform duration-200 ${
+                              marketAppCat ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
+                            } ${marketAppCatMenu ? "rotate-180" : ""}`}
+                          />
+                        </button>
+                      )}
 
                       {/* 展开的标签浮层：绝对定位盖在 Banner / 列表上方，不撑高页面 */}
-                      {!marketError && marketLoaded && marketTagMenu && marketTags.length > 0 && (
+                      {marketMode === "watchface" &&
+                        !marketError &&
+                        marketLoaded &&
+                        marketTagMenu &&
+                        marketTags.length > 0 && (
                         <div
                           className="absolute top-full left-0 right-0 mt-2 z-30 bg-[var(--pf-card)] pf-card-border rounded-2xl p-2.5 page-enter-anim"
                           style={{ boxShadow: "var(--pf-popover-shadow)" }}
@@ -8320,11 +8958,41 @@ export default function App() {
                           </div>
                         </div>
                       )}
-                    </div>
-                  </div>
 
-                  {/* Banner：后台配置，滑动切换；点它去付费表盘（或后台填的链接） */}
-                  {marketBanners.length > 0 && (
+                      {/* 快应用分类浮层：全部 / 工具 / 游戏 / 其他 */}
+                      {marketMode === "quickapp" && marketAppCatMenu && (
+                        <div
+                          className="absolute right-0 top-full mt-2 z-30 bg-[var(--pf-card)] pf-card-border rounded-2xl p-2.5 page-enter-anim"
+                          style={{ boxShadow: "var(--pf-popover-shadow)" }}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            {(["全部", "工具", "游戏", "其他"] as const).map(cat => {
+                              const active = cat === "全部" ? marketAppCat === null : marketAppCat === cat;
+                              return (
+                                <button
+                                  key={cat}
+                                  type="button"
+                                  onClick={() => {
+                                    setMarketAppCat(cat === "全部" ? null : cat);
+                                    setMarketAppCatMenu(false);
+                                  }}
+                                  className={`h-8 px-3 rounded-full pf-fs-12 font-bold whitespace-nowrap transition-colors active:scale-95 cursor-pointer ${
+                                    active
+                                      ? "bg-[var(--pf-primary-solid)] text-white"
+                                      : "bg-[var(--pf-bg-4)] text-[var(--pf-i-60)]"
+                                  }`}
+                                >
+                                  {cat}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                  {/* Banner：后台配置，滑动切换；点它去付费表盘（或后台填的链接）—— 只在表盘分类显示 */}
+                  {marketMode === "watchface" && marketBanners.length > 0 && (
                     <div className="mb-6">
                       <div
                         ref={marketBannerRef}
@@ -8371,6 +9039,100 @@ export default function App() {
                     </div>
                   )}
 
+                  {/* —— 快应用：一行一个卡片，整卡点进详情，右侧按钮单独安装 —— */}
+                  {marketMode === "quickapp" && (
+                    <>
+                      {marketAppsLoading && !marketAppsLoaded && (
+                        <p className="pf-fs-13 font-medium text-[var(--pf-i-40)] text-center py-10">正在加载…</p>
+                      )}
+
+                      {marketAppsError && (
+                        <div className="px-1 py-8 text-center">
+                          <p className="pf-fs-13 font-bold text-[var(--pf-danger)]">{marketAppsError}</p>
+                          <button
+                            type="button"
+                            onClick={() => void loadMarketApps()}
+                            className="mt-3 h-[40px] px-5 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-bold pf-fs-13 active:scale-95 transition-all cursor-pointer"
+                          >
+                            重试
+                          </button>
+                        </div>
+                      )}
+
+                      {!marketAppsError && marketAppsLoaded && filteredMarketApps.length === 0 && (
+                        <div className="py-16 text-center">
+                          <p className="pf-fs-16 font-medium text-[var(--pf-i-40)]">
+                            {marketAppQuery.trim()
+                              ? "没有找到相关快应用"
+                              : "这台设备暂时没有可装的快应用"}
+                          </p>
+                        </div>
+                      )}
+
+                      {!marketAppsError && filteredMarketApps.length > 0 && (
+                        <div className="flex flex-col">
+                          {filteredMarketApps.map(app => {
+                            const uninstalling = uninstallingId === app.id;
+                            return (
+                            <div
+                              key={app.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => openMarketFace(app)}
+                              className="w-full flex items-center gap-4 py-3.5 text-left active:opacity-60 transition-opacity cursor-pointer"
+                            >
+                              <AppIconFrame src={app.coverUrl} size={56} />
+                              <div className="flex-1 min-w-0">
+                                <div className="pf-fs-17 font-bold text-[var(--pf-ink)] truncate">
+                                  {app.name}
+                                </div>
+                                {marketAppBrief(app.description) && (
+                                  <div
+                                    className="pf-fs-13 font-medium text-[var(--pf-i-45)] mt-1 leading-snug"
+                                    style={{
+                                      display: "-webkit-box",
+                                      WebkitLineClamp: 2,
+                                      WebkitBoxOrient: "vertical",
+                                      overflow: "hidden"
+                                    } as React.CSSProperties}
+                                  >
+                                    {marketAppBrief(app.description)}
+                                  </div>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={uninstalling}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  // 已安装且没有更新 → 卸载；有更新 → 更新；没装 → 安装
+                                  if (app.installed && !app.has_update) uninstallMarketApp(app);
+                                  else startMarketInstall(app);
+                                }}
+                                className={`shrink-0 w-[76px] h-9 rounded-full pf-fs-13 font-bold active:scale-95 transition-all cursor-pointer flex items-center justify-center disabled:opacity-60 disabled:active:scale-100 ${
+                                  app.installed && !app.has_update
+                                    ? "bg-[var(--pf-bg-6)] text-[var(--pf-i-45)]"
+                                    : "bg-[var(--pf-primary-solid)] text-white"
+                                }`}
+                              >
+                                {uninstalling
+                                  ? "卸载中"
+                                  : app.installed
+                                    ? app.has_update
+                                      ? "更新"
+                                      : "卸载"
+                                    : "安装"}
+                              </button>
+                            </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {marketMode === "watchface" && (
+                    <>
                   {marketLoading && !marketLoaded && (
                     <p className="pf-fs-13 font-medium text-[var(--pf-i-40)] text-center py-10">正在加载…</p>
                   )}
@@ -8418,6 +9180,7 @@ export default function App() {
                             Math.round((previewW * face.screen[1]) / face.screen[0])
                           );
                           const imgScale = previewImageScale(face.screen);
+                          const ownedPaid = findOwnedPaidForMarketFace(face, paidProducts);
                           return (
                             <button
                               key={face.id}
@@ -8450,13 +9213,13 @@ export default function App() {
                               <div className="mt-2 w-full pf-fs-14 font-semibold text-[var(--pf-ink)] leading-snug truncate">
                                 {face.name}
                               </div>
-                              <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">
-                                {marketPriceLabel(face)}
-                              </div>
+                              <MarketCardPrice face={face} ownedPaid={ownedPaid} memberTier={memberTier} />
                             </button>
                           );
                         })}
                       </div>
+                    </>
+                  )}
                     </>
                   )}
                 </div>
@@ -8564,12 +9327,12 @@ export default function App() {
                           <div
                             key={dial.id}
                             onClick={() => handleOpenDialEdit(dial)}
-                            className={`pf-list-item rounded-3xl p-4 cursor-pointer active:scale-[0.96] transition-transform duration-150 flex flex-col justify-between min-h-[142px] bg-[var(--pf-card)] border-2 shadow-[0_1px_3px_rgba(0,0,0,0.02)] relative group ${
+                            className={`pf-list-item rounded-3xl p-4 cursor-pointer active:scale-[0.96] transition-transform duration-150 flex flex-col justify-between min-h-[142px] bg-[var(--pf-card)] border shadow-[0_1px_3px_rgba(0,0,0,0.02)] relative group ${
                               isMenuOpen ? "z-40" : "z-0"
                             } ${
                               dial.isCurrent
                                 ? "border-[var(--pf-primary)]"
-                                : "border-transparent"
+                                : "border-[var(--pf-bd-5)]"
                             }`}
                           >
                             <div className="h-6 flex items-center justify-between">
@@ -9532,67 +10295,80 @@ export default function App() {
                   data-rb="y" data-rb-always="1"
                   className="flex-1 overflow-y-auto no-scrollbar px-7 subpage-top"
                 >
-                  <div className="min-h-full flex flex-col justify-center py-1">
-                  <div className="space-y-2.5">
-                    {steps.map((s, i) => (
-                      <button
-                        key={i}
-                        type="button"
-                        onClick={s.onAction}
-                        className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-3.5 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-start gap-3.5 active:scale-[0.99] transition-all cursor-pointer"
-                      >
-                        <span
-                          className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
-                            s.done
-                              ? "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]"
-                              : "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
+                  {/* 4 步收进一张卡：等宽行 + 分隔线，比四张独立卡更稳，也不会撑出屏幕 */}
+                  <div className="pb-6">
+                    <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+                      {steps.map((s, i) => (
+                        <button
+                          key={i}
+                          type="button"
+                          onClick={s.onAction}
+                          className={`w-full text-left flex items-start gap-3 px-5 py-3.5 active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer ${
+                            i > 0 ? "border-t border-[var(--pf-bd-5)]" : ""
                           }`}
                         >
-                          {s.done ? (
-                            <Check className="w-4.5 h-4.5 stroke-[2.5]" />
-                          ) : (
-                            <span className="pf-fs-16 font-bold">{i + 1}</span>
-                          )}
-                        </span>
-                        <span className="flex-1 min-w-0">
-                          <span className="flex items-center gap-2">
-                            <span className="pf-fs-16 font-bold text-[var(--pf-ink)] leading-tight">
-                              {s.title}
-                            </span>
-                            {s.done && (
-                              <span className="pf-fs-12 font-bold text-[var(--pf-ok)]">
-                                {s.doneText}
-                              </span>
+                          <span
+                            className={`mt-0.5 w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                              s.done
+                                ? "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]"
+                                : "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
+                            }`}
+                          >
+                            {s.done ? (
+                              <Check className="w-4 h-4 stroke-[2.5]" />
+                            ) : (
+                              <span className="pf-fs-15 font-bold">{i + 1}</span>
                             )}
                           </span>
-                          <span className="block pf-fs-13 font-medium text-[var(--pf-i-45)] mt-0.5 leading-snug">
-                            {s.desc}
+                          <span className="flex-1 min-w-0">
+                            <span className="flex items-center gap-2">
+                              <span className="pf-fs-16 font-bold text-[var(--pf-ink)] leading-tight">
+                                {s.title}
+                              </span>
+                              {s.done && (
+                                <span className="pf-fs-12 font-bold text-[var(--pf-ok)]">
+                                  {s.doneText}
+                                </span>
+                              )}
+                            </span>
+                            <span className="block pf-fs-13 font-medium text-[var(--pf-i-45)] mt-1 leading-snug">
+                              {s.desc}
+                            </span>
+                            <span className="mt-2 inline-flex items-center gap-0.5 pf-fs-13 font-bold text-[var(--pf-primary)]">
+                              {s.action}
+                              <CaretRight className="w-3.5 h-3.5 stroke-[2.5]" />
+                            </span>
                           </span>
-                          <span className="inline-block mt-1.5 pf-fs-13 font-bold text-[var(--pf-primary)]">
-                            {s.action} ›
-                          </span>
-                        </span>
+                        </button>
+                      ))}
+                    </div>
+
+                    <p className="mt-5 text-center pf-fs-13 font-medium text-[var(--pf-i-40)]">
+                      连不上手环？
+                      <button
+                        type="button"
+                        onClick={() => pushRoute("connect-help")}
+                        className="ml-1 font-bold text-[var(--pf-primary)] cursor-pointer"
+                      >
+                        看怎么连
                       </button>
-                    ))}
-                  </div>
+                    </p>
                   </div>
                 </div>
 
-                <div className="shrink-0 bg-[var(--pf-page)] px-7 pt-2 pb-4 safe-bottom">
-                  <p className="text-center pf-fs-13 font-medium text-[var(--pf-i-40)] mb-4">
-                    连不上手环？
-                    <button
-                      type="button"
-                      onClick={() => pushRoute("connect-help")}
-                      className="ml-1 font-bold text-[var(--pf-primary)] cursor-pointer"
-                    >
-                      看怎么连
-                    </button>
-                  </p>
+                {/* 底部只留一个主按钮；「重看引导」挪到顶栏右侧，不再两个按钮叠着 */}
+                <div className="relative shrink-0 bg-[var(--pf-page)] px-7 pt-3 pb-4 safe-bottom">
+                  <div
+                    className="pointer-events-none absolute -top-6 left-0 right-0 h-6"
+                    style={{
+                      backgroundImage:
+                        "linear-gradient(to top, var(--pf-page-veil), var(--pf-page-veil-0))"
+                    }}
+                  />
                   <button
                     type="button"
-                    onClick={() => goBackOr("main/home")}
-                    className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-bold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center tracking-tight"
+                    onClick={() => resetStackTo("main/home")}
+                    className="relative w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-bold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center tracking-tight"
                   >
                     开始使用
                   </button>
@@ -9963,12 +10739,11 @@ export default function App() {
           {/* 4.85 集市表盘详情：预览 → 名称/标签/简介 → 底部安装（已购的付费表盘也能直接装） */}
           {currentStep === "market_detail" && marketDetail && (() => {
             const face = marketDetail;
+            const isApp = face.restype === "quickapp";
             const isPaid = face.kind === "paid";
             const buyUrl = (face.buyUrl || "").trim() || "https://afdian.com/a/Hobjl";
             // 已购判断：付费集市条目对上「已购表盘」里的同一个付费资源 = 已买过
-            const ownedPaid = isPaid
-              ? paidProducts.find(p => p.product_id === face.paidProductId)
-              : undefined;
+            const ownedPaid = findOwnedPaidForMarketFace(face, paidProducts);
             const ownedVariant = ownedPaid
               ? ownedPaid.variants.find(
                   v =>
@@ -9986,61 +10761,119 @@ export default function App() {
             // 后台勾了「屏蔽小米手环 9 Pro」：列表里本来就不出现，
             // 这里兜住「详情页开着时换成 9 Pro」的情况，别让按钮还能点
             const blockedHere = !!face.block9Pro && marketNinePro;
+            // 已购但当前状态不是「可更新 / 已安装」时，补一枚「已解锁」胶囊
+            const showUnlocked =
+              isPaid &&
+              !!ownedPaid &&
+              !face.has_update &&
+              !face.installed &&
+              !ownedVariant?.has_update;
+            // 会员规则（只影响文案与价格行，真正扣款按爱发电那边配置的会员价）
+            const priceText = (face.price || "").trim();
+            const listPriceText = (face.listPrice || "").trim();
+            const topFreeDial = isPaid && !ownedPaid && memberTier === "top" && !!face.memberOnly && priceText === "0";
+            const memberOneYuan =
+              isPaid && !ownedPaid && (memberTier === "top" || memberTier === "basic") && !face.memberOnly && priceText === "1";
+            const payCtaLabel = topFreeDial
+              ? "尊享免费获取"
+              : memberOneYuan
+                ? "会员 1 元购买"
+                : "去爱发电";
             const previewH = 200;
             const previewW = Math.max(
               1,
               Math.round((face.screen[0] * previewH) / face.screen[1])
             );
             const detailScale = previewImageScale(face.screen);
+            // 作者：快应用有 author 字段；第三方表盘从来源署名里取；自家表盘就是开发者
+            const authorName =
+              (face.author || "").trim() ||
+              (face.source === "ext" && face.sourceLabel
+                ? (face.sourceLabel.split(/[｜·]/)[0] || "").trim()
+                : "") ||
+              "Hobjl";
+            // 历史数据里简介里有「表盘作者为…」整行：统一去掉，作者只在名称下面展示
+            const descriptionText = (face.description || "")
+              .replace(/^[ \t]*(?:表盘|应用)?作者(?:为|：|:)[^\n]*$/gm, "")
+              .replace(/\n{3,}/g, "\n\n")
+              .trim();
             return (
               <div className="relative flex-1 min-h-0 flex flex-col bg-[var(--pf-page)] overflow-hidden page-enter-anim">
+                {/* 详情页滚动：走与一级页面同一套 JS 回弹（useRubberBand）。
+                    data-rb-soft 只关「滑行触边回弹」（短页一滑就到底，那一下最突兀），
+                    拖动到边界的阻尼和松手回弹完整保留。
+                    overscroll 关掉 WebView 自己的效果，避免与 JS 回弹叠加。 */}
                 <div
                   ref={marketDetailScroll.ref}
                   onScroll={marketDetailScroll.onScroll}
                   data-rb="y"
                   data-rb-always="1"
+                  data-rb-soft="1"
                   className="flex-1 min-h-0 overflow-y-auto no-scrollbar px-6 pb-32 subpage-top"
-                  style={{ contain: "layout style" }}
+                  style={{ overscrollBehaviorY: "contain" }}
                 >
-                  <div className="flex justify-center pt-2 pb-6">
-                    <DialPreviewFrame
-                      screen={face.screen}
-                      width={previewW}
-                      height={previewH}
-                    >
-                      <img
-                        src={face.coverUrl}
-                        alt={face.name}
-                        style={
-                          detailScale > 1
-                            ? { transform: `scale(${detailScale})` }
-                            : undefined
-                        }
-                        className="w-full h-full block"
-                      />
-                    </DialPreviewFrame>
+                  {/* 预览：表盘用设备预览框，快应用用同款质感的圆形图标 */}
+                  <div className="flex justify-center pt-5 pb-7">
+                    {isApp ? (
+                      <AppIconFrame src={face.coverUrl} size={112} />
+                    ) : (
+                      <DialPreviewFrame
+                        screen={face.screen}
+                        width={previewW}
+                        height={previewH}
+                      >
+                        <img
+                          src={face.coverUrl}
+                          alt={face.name}
+                          style={
+                            detailScale > 1
+                              ? { transform: `scale(${detailScale})` }
+                              : undefined
+                          }
+                          className="w-full h-full block"
+                        />
+                      </DialPreviewFrame>
+                    )}
                   </div>
 
-                  <h1 className="pf-fs-26 font-bold text-[var(--pf-ink)] tracking-tight leading-tight text-center">
+                  <h1 className="pf-fs-24 font-bold text-[var(--pf-ink)] tracking-tight leading-tight text-center">
                     {face.name}
                   </h1>
 
-                  {(face.has_update || face.installed) && (
-                    <div className="flex items-center justify-center gap-2 mt-2.5">
+                  {/* 作者：表盘和快应用同一位置、同一字号，单独成行 */}
+                  <div className="mt-2 text-center pf-fs-13 font-medium text-[var(--pf-i-40)]">
+                    {authorName}
+                  </div>
+
+                  {(face.has_update || face.installed || showUnlocked) && (
+                    <div className="flex items-center justify-center gap-2 mt-3">
                       {face.has_update ? (
                         <span className="h-6 px-2.5 rounded-full bg-[var(--pf-amber-15)] pf-fs-12 font-bold text-[var(--pf-amber)] flex items-center">
                           可更新
                         </span>
-                      ) : (
+                      ) : face.installed ? (
                         <span className="h-6 px-2.5 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-bold text-[var(--pf-i-40)] flex items-center">
                           已安装
+                        </span>
+                      ) : (
+                        <span className="h-6 px-2.5 rounded-full bg-[var(--pf-ok-12)] pf-fs-12 font-bold text-[var(--pf-ok)] flex items-center">
+                          已解锁
                         </span>
                       )}
                     </div>
                   )}
 
-                  {(face.tags?.length ?? 0) > 0 && (
-                    <div className="flex flex-wrap justify-center gap-2 mt-3.5">
+                  {memberOneYuan && listPriceText && listPriceText !== priceText && (
+                    <div className="flex items-center justify-center gap-1.5 mt-2">
+                      <span className="pf-fs-12 font-semibold text-[var(--pf-amber)]">会员价 ¥1</span>
+                      <span className="pf-fs-12 font-medium text-[var(--pf-i-30)] line-through">
+                        ¥{listPriceText}
+                      </span>
+                    </div>
+                  )}
+
+                  {!isApp && (face.tags?.length ?? 0) > 0 && (
+                    <div className="flex flex-wrap justify-center gap-2 mt-4">
                       {face.tags.map(tag => (
                         <span
                           key={tag}
@@ -10052,9 +10885,9 @@ export default function App() {
                     </div>
                   )}
 
-                  {face.description && (
-                    <p className="pf-fs-16 font-medium text-[var(--pf-i-45)] leading-relaxed mt-5 whitespace-pre-wrap">
-                      {face.description}
+                  {descriptionText && (
+                    <p className="pf-fs-15 font-medium text-[var(--pf-i-55)] leading-[1.8] mt-7 whitespace-pre-wrap">
+                      {descriptionText}
                     </p>
                   )}
                 </div>
@@ -10063,19 +10896,80 @@ export default function App() {
                   data-pf-bottombar
                   className="absolute bottom-0 left-0 right-0 bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] px-6 pt-3 safe-bottom-panel z-20"
                 >
-                  {blockedHere ? (
+                  {isApp ? (
+                    // 快应用：安装 / 更新 / 卸载（装过显示灰色卸载）；按钮尺寸固定，文案变化不改大小
+                    (() => {
+                      const uninstalling = uninstallingId === face.id;
+                      return (
+                        <button
+                          type="button"
+                          disabled={!compatible || uninstalling}
+                          onClick={() => {
+                            if (face.installed && !face.has_update) uninstallMarketApp(face);
+                            else startMarketInstall(face);
+                          }}
+                          className={`w-full h-[52px] rounded-full font-bold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center tracking-tight disabled:active:scale-100 ${
+                            !compatible
+                              ? "bg-[var(--pf-bg-10)] text-[var(--pf-i-25)]"
+                              : face.installed && !face.has_update
+                                ? "bg-[var(--pf-bg-6)] text-[var(--pf-i-45)]"
+                                : "bg-[var(--pf-primary-solid)] text-white"
+                          }`}
+                        >
+                          {!compatible
+                            ? "不适配你的设备"
+                            : uninstalling
+                              ? "卸载中…"
+                              : face.installed
+                                ? face.has_update
+                                  ? "更新"
+                                  : "卸载"
+                                : "安装"}
+                        </button>
+                      );
+                    })()
+                  ) : blockedHere ? (
                     <div className="w-full h-[52px] rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] font-bold pf-fs-17 flex items-center justify-center tracking-tight">
                       不支持小米手环 9 Pro
                     </div>
-                  ) : isPaid && !canInstall ? (
-                    <a
-                      href={buyUrl}
-                      onClick={e => openLink(e, buyUrl)}
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-bold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
+                  ) : isPaid && !canInstall && !!ownedPaid ? (
+                    // 已买过这个资源，但当前设备没有适配包体：不去爱发电，直接说清楚
+                    <button
+                      type="button"
+                      disabled
+                      className="w-full h-[52px] rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] font-bold pf-fs-17 flex items-center justify-center tracking-tight cursor-default"
                     >
-                      <img src={afdianIcon} alt="" className="w-5 h-5 rounded" />
-                      去爱发电
-                    </a>
+                      已购买，暂未适配当前设备
+                    </button>
+                  ) : isPaid && !canInstall ? (
+                    <div className="flex items-center gap-2.5">
+                      {paidBound ? (
+                        <button
+                          type="button"
+                          disabled={marketOwnedRefreshing}
+                          onClick={() => void refreshMarketOwned()}
+                          className="w-[38%] shrink-0 h-[52px] rounded-full bg-[var(--pf-bg-6)] text-[var(--pf-i-75)] font-bold pf-fs-15 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center disabled:opacity-60 disabled:cursor-default"
+                        >
+                          {marketOwnedRefreshing ? "刷新中…" : "刷新授权"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setMarketOwnedAsk(true)}
+                          className="w-[38%] shrink-0 h-[52px] rounded-full bg-[var(--pf-bg-6)] text-[var(--pf-i-75)] font-bold pf-fs-15 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center"
+                        >
+                          我已购买
+                        </button>
+                      )}
+                      <a
+                        href={buyUrl}
+                        onClick={e => openLink(e, buyUrl)}
+                        className="flex-1 min-w-0 h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-bold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
+                      >
+                        <img src={afdianIcon} alt="" className="w-5 h-5 rounded shrink-0" />
+                        {payCtaLabel}
+                      </a>
+                    </div>
                   ) : (
                     <button
                       type="button"
@@ -10108,7 +11002,7 @@ export default function App() {
 
           {currentStep === "market_detail" && !marketDetail && (
             <div className="flex-1 flex flex-col items-center justify-center px-6">
-              <p className="pf-fs-16 font-medium text-[var(--pf-i-40)]">这个表盘已经不在集市里了</p>
+              <p className="pf-fs-16 font-medium text-[var(--pf-i-40)]">这个内容已经不在集市里了</p>
               <button
                 type="button"
                 onClick={() => resetStackTo("main/market")}
@@ -11788,7 +12682,7 @@ export default function App() {
                         >
                           {appUpdateKnown
                             ? `有新版本 v${appUpdateKnown}`
-                            : `当前版本 v${appVersion ?? "0.4.10"}`}
+                            : `当前版本 v${appVersion ?? "0.4.27"}`}
                         </p>
                       </div>
                     </div>
@@ -12140,7 +13034,27 @@ export default function App() {
         {(() => {
           const page = SECONDARY_PAGES[currentStep];
           if (!page) return null;
-          return <SubPageTopBar title={page.title} onBack={() => goBackOr(page.back)} />;
+          return (
+            <SubPageTopBar
+              title={
+                currentStep === "market_detail" && marketDetail?.restype === "quickapp"
+                  ? "应用详情"
+                  : page.title
+              }
+              onBack={() => goBackOr(page.back)}
+              action={
+                currentStep === "onboarding_guide"
+                  ? {
+                      label: "重看引导",
+                      onClick: () => {
+                        resetStackTo("main/home");
+                        window.setTimeout(() => setSpotlightOpen(true), 220);
+                      }
+                    }
+                  : undefined
+              }
+            />
+          );
         })()}
 
         {/* 底部 Tab 栏（半透明底 + 均匀模糊 + 0.5px 发丝线，Miuix 式） */}
@@ -12160,28 +13074,38 @@ export default function App() {
             <button
               type="button"
               onClick={() => switchTab("market")}
-              className={`flex-1 flex flex-col items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === "market" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
-              }`}
+              className="flex-1 flex items-center justify-center cursor-pointer"
             >
-              <span className="relative">
-                <Storefront className="w-6 h-6 stroke-[2.2]" />
-                {marketUpdateCount > 0 && (
-                  <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[var(--pf-amber-solid)] ring-2 ring-[var(--pf-card)]" />
-                )}
+              <span
+                data-tour="market"
+                className={`flex flex-col items-center gap-1 px-4 py-1 rounded-2xl transition-colors ${
+                  activeTab === "market" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
+                }`}
+              >
+                <span className="relative">
+                  <Storefront className="w-6 h-6 stroke-[2.2]" />
+                  {marketUpdateCount > 0 && (
+                    <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[var(--pf-amber-solid)] ring-2 ring-[var(--pf-card)]" />
+                  )}
+                </span>
+                <span className="pf-fs-12 font-semibold">集市</span>
               </span>
-              <span className="pf-fs-12 font-semibold">集市</span>
             </button>
 
             <button
               type="button"
               onClick={() => switchTab("manage")}
-              className={`flex-1 flex flex-col items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === "manage" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
-              }`}
+              className="flex-1 flex items-center justify-center cursor-pointer"
             >
-              <SlidersHorizontal className="w-6 h-6 stroke-[2.2]" />
-              <span className="pf-fs-12 font-semibold">管理</span>
+              <span
+                data-tour="manage"
+                className={`flex flex-col items-center gap-1 px-4 py-1 rounded-2xl transition-colors ${
+                  activeTab === "manage" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
+                }`}
+              >
+                <SlidersHorizontal className="w-6 h-6 stroke-[2.2]" />
+                <span className="pf-fs-12 font-semibold">管理</span>
+              </span>
             </button>
 
             <button
@@ -12932,6 +13856,88 @@ export default function App() {
             </div>
           );
         })()}
+
+        {/* 「我已购买」轻确认：未绑定爱发电时引导去绑定，绑完回原表盘详情页 */}
+        {marketOwnedAsk && (
+          <div
+            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-sm flex items-center justify-center p-6 animate-in fade-in duration-200"
+            onClick={() => setMarketOwnedAsk(false)}
+          >
+            <div
+              className="bg-[var(--pf-sheet)] backdrop-blur-2xl w-full max-w-[300px] rounded-3xl overflow-hidden shadow-[0_8px_24px_rgba(0,0,0,0.10)] animate-in zoom-in-95 duration-200 border border-[var(--pf-bd-5)] text-center"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="pt-6 px-6 pb-5 text-center">
+                <div className="mx-auto w-11 h-11 rounded-full bg-[var(--pf-primary-7)] flex items-center justify-center mb-3">
+                  <LockSimple className="w-5 h-5 text-[var(--pf-primary)]" weight="bold" />
+                </div>
+                <h3 className="pf-fs-17 font-bold text-[var(--pf-ink)] tracking-tight leading-snug text-center">
+                  绑定爱发电账号
+                </h3>
+                <p className="pf-fs-13 text-[var(--pf-i-45)] font-medium mt-1.5 leading-relaxed text-center">
+                  绑定购买该表盘的爱发电账号后，系统会自动识别你已购的全部表盘并直接安装。
+                </p>
+              </div>
+              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
+                <button
+                  type="button"
+                  onClick={() => setMarketOwnedAsk(false)}
+                  className="py-3.5 pf-fs-16 font-bold text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
+                >
+                  暂不
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMarketOwnedAsk(false);
+                    afterBindRef.current = "market_detail";
+                    goPaidBindPage();
+                  }}
+                  className="py-3.5 pf-fs-16 font-bold text-[var(--pf-primary)] active:bg-[var(--pf-primary-10)] transition-colors cursor-pointer"
+                >
+                  去绑定爱发电
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 会员权益说明：点集市标题右侧的会员微章打开 */}
+        {memberBenefitOpen && (
+          <div
+            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-sm flex items-center justify-center p-6 animate-in fade-in duration-200"
+            onClick={() => setMemberBenefitOpen(false)}
+          >
+            <div
+              className="bg-[var(--pf-sheet)] backdrop-blur-2xl w-full max-w-[300px] rounded-3xl overflow-hidden shadow-[0_8px_24px_rgba(0,0,0,0.10)] animate-in zoom-in-95 duration-200 border border-[var(--pf-bd-5)] text-center"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="pt-6 px-6 pb-5">
+                <div className="mx-auto w-11 h-11 rounded-full bg-[var(--pf-amber-10)] flex items-center justify-center mb-3">
+                  <CrownSimple className="w-5 h-5 text-[var(--pf-amber)]" weight="fill" />
+                </div>
+                <h3 className="pf-fs-17 font-bold text-[var(--pf-ink)] tracking-tight leading-snug">
+                  {memberTitle ?? "会员"}权益
+                </h3>
+                <p className="pf-fs-13 text-[var(--pf-i-45)] font-medium mt-1.5 leading-relaxed">
+                  {memberTier === "top"
+                    ? "全场普通付费表盘享 1 元会员价，尊享会员免费表盘可免费获取。"
+                    : "全场普通付费表盘享 1 元会员价，不含尊享会员免费表盘（尊享免费表盘按原价计费）。"}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMemberBenefitOpen(false)}
+                className="w-full py-3.5 border-t border-[var(--pf-bd-5)] pf-fs-16 font-bold text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
+              >
+                知道了
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 5 步聚光灯界面引导：全屏遮罩 + 精准圆角镂空 */}
+        <SpotlightTour open={spotlightOpen} steps={SPOTLIGHT_STEPS} onClose={closeSpotlight} />
 
         {/* 悬浮全局提示条：规范高 44 · 全圆角 · 底 #0C0D0E · 白字 13/700
             error 类（失败/拒绝/需先操作）用红叉，success 类用绿勾 */}

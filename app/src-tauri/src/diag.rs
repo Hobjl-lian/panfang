@@ -310,6 +310,23 @@ pub fn set_context(key: &str, value: Value) {
     }
 }
 
+/// 合并式写入一个上下文键：保留已有字段，只覆盖同名字段。
+///
+/// 安装现场由几层依次补：集市/本地入口写「这是哪个表盘」，安装核心写「包多大、手环剩多少空间」，
+/// 失败后再补「失败后的空间与表盘是否落地」。用覆盖式写会让后写的把前面的身份信息冲掉。
+pub fn update_context(key: &str, patch: Value) {
+    let Ok(mut m) = context_buf().lock() else { return };
+    let entry = m.entry(key.to_string()).or_insert_with(|| Value::Object(Default::default()));
+    match (entry.as_object_mut(), patch.as_object()) {
+        (Some(obj), Some(p)) => {
+            for (k, v) in p {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        _ => *entry = patch,
+    }
+}
+
 pub fn clear_context(key: &str) {
     if let Ok(mut m) = context_buf().lock() {
         m.remove(key);
