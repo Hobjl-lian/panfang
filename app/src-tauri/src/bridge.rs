@@ -1649,6 +1649,145 @@ pub async fn watchface_archive_photo_flags(
     .map_err(|e| format!("探测任务失败: {e}"))
 }
 
+/// 留档表盘预览项：PNG base64 + 真实宽高。
+/// 前端画廊按宽高算预览框比例，混合机型/未知型号也不会拉伸或裁切。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivePreviewItem {
+    pub png_b64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 读某个表盘第 1 张本地相册存档（只读文件，不建目录）
+fn load_first_saved_photo(
+    app: &tauri::AppHandle,
+    face_id: &str,
+) -> Option<(Vec<u8>, u32, u32, Option<crate::watchface_render::PhotoTransform>)> {
+    use base64::Engine;
+    use tauri::Manager;
+    let index = app
+        .path()
+        .app_data_dir()
+        .ok()?
+        .join("watchface_edit_photos")
+        .join(face_id)
+        .join("index.json");
+    let text = std::fs::read_to_string(index).ok()?;
+    let list: Vec<SavedPhoto> = serde_json::from_str(&text).ok()?;
+    let first = list.into_iter().find(|p| !p.b64.trim().is_empty())?;
+    let raw_b64 = first
+        .b64
+        .rsplit_once(',')
+        .map(|(_, tail)| tail)
+        .unwrap_or(first.b64.as_str())
+        .trim();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(raw_b64).ok()?;
+    let im = image::load_from_memory(&bytes).ok()?;
+    let rgba = im.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > 12_000 || h > 12_000 {
+        return None;
+    }
+    let transform = first
+        .crop
+        .and_then(|v| serde_json::from_value::<crate::watchface_render::PhotoTransform>(v).ok());
+    Some((rgba.into_raw(), w, h, transform))
+}
+
+/// 批量提取留档表盘的内嵌预览图 PNG（base64），供管理页真机画廊展示（不传明文 .bin 给 WebView）
+#[tauri::command]
+pub async fn watchface_archive_previews(
+    app: tauri::AppHandle,
+    addr: String,
+    face_ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, ArchivePreviewItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = std::collections::HashMap::new();
+        for fid in face_ids {
+            let Ok((bytes, _)) = read_archive_plain(&app, &addr, &fid) else {
+                continue;
+            };
+            // 静态/照片表盘走头部内嵌预览；宽高优先用模型画布（非 0 时）
+            let from_extract = |model: Option<&crate::watchface_render::LayerModelDoc>| {
+                crate::watchface_bin::extract_preview_png_with_size(&bytes)
+                    .ok()
+                    .map(|(png_b64, w, h)| {
+                        let (width, height) = model
+                            .filter(|m| m.width > 0 && m.height > 0)
+                            .map(|m| (m.width, m.height))
+                            .unwrap_or((w, h));
+                        ArchivePreviewItem { png_b64, width, height }
+                    })
+            };
+            let item = match crate::watchface_render::derive_model(&bytes, None) {
+                Ok(model) => {
+                    let theme = model
+                        .themes
+                        .iter()
+                        .find(|t| t.kind == "normal")
+                        .or_else(|| model.themes.first());
+                    let has_sprite = theme
+                        .map(|t| t.layers.iter().any(|l| l.kind == "sprite"))
+                        .unwrap_or(false);
+                    if has_sprite {
+                        // 视频表盘的头部预览常是模板默认图（橙子/绿叶），
+                        // 改为按真实图层渲染：用户底图/相框色 + 视频第 1 帧 + 真实时钟
+                        match crate::watchface_render::render_preview(
+                            &bytes,
+                            &model,
+                            theme.map(|t| t.index).unwrap_or(0),
+                            &crate::watchface_render::RenderOpts::default(),
+                        ) {
+                            Ok((rgba, w, h)) => crate::watchface_bin::encode_png_pub(&rgba, w, h)
+                                .ok()
+                                .map(|png_b64| ArchivePreviewItem { png_b64, width: w, height: h })
+                                .or_else(|| from_extract(Some(&model))),
+                            Err(_) => from_extract(Some(&model)),
+                        }
+                    } else if model.photo_album {
+                        // 照片表盘：用户改过壁纸时按第 1 张壁纸（含相框）+ 真实时间/日期/组件合成
+                        match load_first_saved_photo(&app, &fid) {
+                            Some((px, pw, ph, photo_transform)) => {
+                                match crate::watchface_render::render_preview(
+                                    &bytes,
+                                    &model,
+                                    theme.map(|t| t.index).unwrap_or(0),
+                                    &crate::watchface_render::RenderOpts {
+                                        photo: Some((&px, pw, ph)),
+                                        photo_transform,
+                                        slot_choices: None,
+                                        color_group: None,
+                                        overlay_only: false,
+                                    },
+                                ) {
+                                    Ok((rgba, w, h)) => {
+                                        crate::watchface_bin::encode_png_pub(&rgba, w, h)
+                                            .ok()
+                                            .map(|png_b64| ArchivePreviewItem { png_b64, width: w, height: h })
+                                            .or_else(|| from_extract(Some(&model)))
+                                    }
+                                    Err(_) => from_extract(Some(&model)),
+                                }
+                            }
+                            None => from_extract(Some(&model)),
+                        }
+                    } else {
+                        from_extract(Some(&model))
+                    }
+                }
+                Err(_) => from_extract(None),
+            };
+            if let Some(item) = item {
+                out.insert(fid, item);
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("预览提取任务失败: {e}"))
+}
+
 /// 校验并确认留档存在（返回元信息，不返明文字节）
 #[tauri::command]
 pub async fn watchface_archive_get(
@@ -1859,6 +1998,14 @@ pub async fn watchface_uninstall(
     .await
     .map_err(|e| e.to_string())?;
     await_oneshot(rx, "设备未确认卸载")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 拉取设备上已安装的快应用列表（小米 / vivo 统一走 corelib::device::resource）
+#[tauri::command]
+pub async fn quickapp_get_list(addr: String) -> Result<serde_json::Value, String> {
+    corelib::device::resource::request_quick_app_list_json(addr)
         .await
         .map_err(|e| e.to_string())
 }

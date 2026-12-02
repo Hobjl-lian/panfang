@@ -165,15 +165,98 @@ pub async fn app_update_check(
     Ok(out)
 }
 
+/// 校验一条下载地址：必须 https（调试态本地开发例外）且与授权服务同源。
+fn valid_apk_url(u: &str, base_host: Option<&str>) -> Result<String, String> {
+    let p = url::Url::parse(u).map_err(|_| "更新下载地址格式非法".to_string())?;
+    if cfg!(not(debug_assertions)) && p.scheme() != "https" {
+        return Err("安全限制：仅允许通过 HTTPS 下载更新包".into());
+    }
+    if p.host_str() != base_host {
+        return Err("安全限制：更新包域名与官方服务不一致".into());
+    }
+    Ok(u.to_string())
+}
+
+/// 下载候选地址：主地址在前，`/app/latest.apk` 永久链接兜底在后。
+///
+/// 主地址不合格 → 直接报错（保持原来的强校验语义）；兜底地址不合格 → 静默丢掉，
+/// 不让一条备选把整次下载拖死。
+fn apk_url_candidates(base: &str, primary: &str) -> Result<Vec<String>, String> {
+    let base_host = url::Url::parse(base)
+        .map_err(|_| "服务地址格式非法".to_string())?
+        .host_str()
+        .map(str::to_string);
+    let mut out = vec![valid_apk_url(primary, base_host.as_deref())?];
+    let fallback = format!("{}/app/latest.apk", base.trim_end_matches('/'));
+    if let Ok(u) = valid_apk_url(&fallback, base_host.as_deref()) {
+        if !out.iter().any(|x| x == &u) {
+            out.push(u);
+        }
+    }
+    Ok(out)
+}
+
+/// 单次下载尝试：流式写进 `dst`，边写边算 sha256（不整包攒内存）。
+/// 成功返回（收到的字节数，sha256 十六进制）；失败删掉半截文件并给出可展示的原因。
+async fn fetch_apk_to(
+    app: &tauri::AppHandle,
+    url: &str,
+    dst: &std::path::Path,
+    total_hint: u64,
+) -> Result<(u64, String), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+
+    let mut resp = http_download()?
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "下载安装包失败，请检查网络后重试".to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("下载安装包失败（HTTP {}）", status.as_u16()));
+    }
+
+    let mut file = std::fs::File::create(dst).map_err(|e| format!("创建临时包失败：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if let Err(e) = file.write_all(&chunk) {
+                    let _ = std::fs::remove_file(dst);
+                    return Err(format!("写入安装包失败：{e}"));
+                }
+                hasher.update(&chunk);
+                received += chunk.len() as u64;
+                let percent = if total_hint > 0 {
+                    ((received as f64 / total_hint as f64) * 100.0).min(100.0).round() as u64
+                } else {
+                    0
+                };
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    json!({ "sent": received, "total": total_hint, "percent": percent }),
+                );
+            }
+            Ok(None) => break,
+            Err(_) => {
+                let _ = std::fs::remove_file(dst);
+                return Err("下载中断，请重试".to_string());
+            }
+        }
+    }
+    let _ = file.sync_all();
+    drop(file);
+    Ok((received, hex::encode(hasher.finalize())))
+}
+
 /// 下载最新版 APK 到 cacheDir（流式写盘 + 流式 sha256 校验，不整包攒内存），返回可交给安装器的路径。
 #[tauri::command]
 pub async fn app_update_download(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<Value, String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Write as _;
-
     let base = crate::paid::service_base(&state)?;
     let d = fetch_latest(&base)
         .await?
@@ -194,15 +277,7 @@ pub async fn app_update_download(
     if want_sha.len() != 64 || !want_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("更新信息缺少有效的校验指纹，已拒绝下载".into());
     }
-    // 校验下载 URL 必须使用 https（调试态本地开发例外）且域名与授权服务同源
-    let parsed_url = url::Url::parse(&url).map_err(|_| "更新下载地址格式非法".to_string())?;
-    let parsed_base = url::Url::parse(&base).map_err(|_| "服务地址格式非法".to_string())?;
-    if cfg!(not(debug_assertions)) && parsed_url.scheme() != "https" {
-        return Err("安全限制：仅允许通过 HTTPS 下载更新包".into());
-    }
-    if parsed_url.host_str() != parsed_base.host_str() {
-        return Err("安全限制：更新包域名与官方服务不一致".into());
-    }
+    let candidates = apk_url_candidates(&base, &url)?;
 
     let dir = download_dir(&app).join("updates");
     std::fs::create_dir_all(&dir).map_err(|e| format!("建缓存目录失败：{e}"))?;
@@ -228,59 +303,39 @@ pub async fn app_update_download(
     let path = dir.join(&file_name);
     let tmp_path = dir.join(format!("{file_name}.part"));
 
-    let mut resp = http_download()?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|_| "下载安装包失败，请检查网络后重试".to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("下载安装包失败（HTTP {}）", resp.status().as_u16()));
-    }
-
-    let mut file = std::fs::File::create(&tmp_path).map_err(|e| format!("创建临时包失败：{e}"))?;
-    let mut hasher = Sha256::new();
-    let mut received: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-            "下载中断，请重试".to_string()
-        })?
-    {
-        if let Err(e) = file.write_all(&chunk) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("写入安装包失败：{e}"));
+    // 主地址试两次（弱网一过性抖动），兜底地址只试一次——别把 10 分钟超时叠成半小时。
+    let mut last_err = "下载安装包失败，请检查网络后重试".to_string();
+    for (idx, cand) in candidates.iter().enumerate() {
+        let attempts = if idx == 0 { 2 } else { 1 };
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            }
+            match fetch_apk_to(&app, cand, &tmp_path, total).await {
+                Ok((received, got_sha)) => {
+                    if got_sha != want_sha {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        last_err = "安装包校验失败（下载内容与服务端不一致），请重试".into();
+                        continue;
+                    }
+                    std::fs::rename(&tmp_path, &path).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        format!("保存安装包失败：{e}")
+                    })?;
+                    return Ok(json!({
+                        "path": path.to_string_lossy(),
+                        "version_name": d["version_name"].clone(),
+                        "size": received,
+                    }));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    last_err = e;
+                }
+            }
         }
-        hasher.update(&chunk);
-        received += chunk.len() as u64;
-        let percent = if total > 0 {
-            ((received as f64 / total as f64) * 100.0).min(100.0).round() as u64
-        } else {
-            0
-        };
-        let _ = app.emit(
-            PROGRESS_EVENT,
-            json!({ "sent": received, "total": total, "percent": percent }),
-        );
     }
-    let _ = file.sync_all();
-    drop(file);
-
-    let got_sha = hex::encode(hasher.finalize());
-    if got_sha != want_sha {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err("安装包校验失败（下载内容与服务端不一致），请重试".into());
-    }
-    std::fs::rename(&tmp_path, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("保存安装包失败：{e}")
-    })?;
-    Ok(json!({
-        "path": path.to_string_lossy(),
-        "version_name": d["version_name"].clone(),
-        "size": received,
-    }))
+    Err(last_err)
 }
 
 /// 调起系统安装器。
@@ -316,5 +371,43 @@ pub async fn app_update_install(app: tauri::AppHandle, path: String) -> Result<V
     {
         let _ = (app, path);
         Err("安装更新仅支持安卓版".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apk_url_candidates;
+
+    const BASE: &str = "https://shop.example.com";
+
+    #[test]
+    fn primary_first_then_permanent_link() {
+        let got = apk_url_candidates(BASE, "https://shop.example.com/app/1.2.3.apk").unwrap();
+        assert_eq!(
+            got,
+            vec![
+                "https://shop.example.com/app/1.2.3.apk".to_string(),
+                "https://shop.example.com/app/latest.apk".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn primary_on_another_host_is_rejected() {
+        // 主地址不同源 = 直接报错（保持原来的强校验语义，不静默降级）
+        assert!(apk_url_candidates(BASE, "https://evil.example.net/x.apk").is_err());
+    }
+
+    #[test]
+    fn same_url_is_not_duplicated() {
+        let got = apk_url_candidates(BASE, "https://shop.example.com/app/latest.apk").unwrap();
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn trailing_slash_on_base_is_tolerated() {
+        let got = apk_url_candidates("https://shop.example.com/", "https://shop.example.com/app/x.apk")
+            .unwrap();
+        assert_eq!(got[1], "https://shop.example.com/app/latest.apk");
     }
 }

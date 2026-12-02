@@ -1,15 +1,18 @@
 /**
  * 共用拖拽滑杆（表盘编辑 / 壁纸生成 / 视频表盘同一套）。
  *
- * **只有白点周围 44px 的圆形热区能起拖，轨道本身完全不响应触摸**（用户 2026-11-13）：
- * 原来用原生 `<input type=range>`，手指按在轨道任意位置都会立刻跳值并开始拖，
- * 一页里两层照片各有四根滑杆，上下滑动列表时几乎每次都误触。
- * 现在轨道只是画出来的，不接事件；改动参数必须按住白点。
- *
- * 白点热区用 `touch-action:none` 吃掉垂直手势，避免拖动时连带滚动整页。
+ * 交互约定（2026-12-01 修「摇杆拖不动 + 拖编辑区整页跟手变形」）：
+ * - **整行都能起拖**，但只有横向手势算拖滑杆（|dx| 先过 5px 且明显大于 |dy|）；
+ *   竖向手势原样留给列表滚动 —— 保留 2026-11-13「上下滑动列表不许误触跳值」的结论。
+ *   指示点只是视觉，不再只靠 44px 白点热区（那个热区小、还吃了竖向手势）。
+ * - 判定通过前不动值、不改高亮：`pointerdown` 里**不 setState**（本 WebView 里
+ *   手势中同步重渲染会把手势打断，见 0.3.78 的教训），高亮直接改 `style.borderColor`。
+ * - 行上标 `data-no-rb`：全局橡皮筋不再接管滑杆区域，拖滑杆时整块列表不跟着平移。
+ * - `touch-action: pan-y`：竖向照样能滚列表，横向手势不会被浏览器当成滚动/缩放。
  */
-import { useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import { useRef } from "react";
+import { useState } from "react";
+import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import type { GenNumCtl } from "./tauri";
 
 export function DragSlider(props: {
@@ -25,8 +28,9 @@ export function DragSlider(props: {
 }) {
   const { value, min, max, step, onChange, trackStyle, className, disabled } = props;
   const trackRef = useRef<HTMLDivElement | null>(null);
-  const dragging = useRef(false);
-  const [active, setActive] = useState(false);
+  const dotRef = useRef<HTMLDivElement | null>(null);
+  /** 本次按下的手势；`started=false` = 还没确认是横向拖动 */
+  const gesture = useRef<{ id: number; x: number; y: number; started: boolean } | null>(null);
 
   const lo = Math.min(min, max);
   const hi = Math.max(min, max);
@@ -44,56 +48,76 @@ export function DragSlider(props: {
     onChange(Math.min(hi, Math.max(lo, Number(snapped.toFixed(6)))));
   };
 
+  /** 拖拽中高亮：只改内联样式，不触发重渲染 */
+  const setDotActive = (on: boolean) => {
+    const el = dotRef.current;
+    if (el) el.style.borderColor = on ? "var(--pf-primary)" : "";
+  };
+
+  const endGesture = (e?: ReactPointerEvent<HTMLDivElement>) => {
+    if (!gesture.current) return;
+    gesture.current = null;
+    setDotActive(false);
+    if (e) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        /* 已经释放 */
+      }
+    }
+  };
+
   return (
-    <div className={`flex-1 min-w-0 h-10 flex items-center ${disabled ? "opacity-45" : ""}`}>
+    <div
+      className={`flex-1 min-w-0 h-10 flex items-center ${disabled ? "opacity-45" : ""}`}
+      data-no-rb="1"
+      style={{ touchAction: "pan-y" }}
+      onPointerDown={e => {
+        if (disabled) return;
+        gesture.current = { id: e.pointerId, x: e.clientX, y: e.clientY, started: false };
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          /* 老内核拿不到 capture 也能靠冒泡的 move 事件 */
+        }
+      }}
+      onPointerMove={e => {
+        if (disabled) return;
+        const g = gesture.current;
+        if (!g || g.id !== e.pointerId) return;
+        if (!g.started) {
+          const dx = e.clientX - g.x;
+          const dy = e.clientY - g.y;
+          // 竖向手势（>5px 且比横向大）= 用户在滚列表，不动值也不接管
+          if (Math.abs(dx) < 5 || Math.abs(dx) <= Math.abs(dy)) return;
+          g.started = true;
+          setDotActive(true);
+        }
+        setFromClientX(e.clientX);
+      }}
+      onPointerUp={e => endGesture(e)}
+      onPointerCancel={() => endGesture()}
+    >
       <div
         ref={trackRef}
         className={`relative w-full h-1.5 rounded-full ${className || "bg-[var(--pf-bg-10)]"}`}
         style={trackStyle}
       >
+        {/* 指示点：视觉 + 无障碍语义；指针事件交给整行，避免只有 44px 热区能拖 */}
         <div
           role="slider"
           aria-valuemin={lo}
           aria-valuemax={hi}
           aria-valuenow={cur}
           aria-disabled={disabled || undefined}
-          className={`absolute top-1/2 w-11 h-11 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center ${
+          className={`pointer-events-none absolute top-1/2 w-11 h-11 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center ${
             disabled ? "cursor-not-allowed" : "cursor-grab active:cursor-grabbing"
           }`}
-          style={{ left: `${pct * 100}%`, touchAction: "none" }}
-          onPointerDown={e => {
-            if (disabled) return;
-            dragging.current = true;
-            setActive(true);
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              /* 老内核拿不到 capture 也能靠后续 move 事件 */
-            }
-          }}
-          onPointerMove={e => {
-            if (disabled) return;
-            if (dragging.current) setFromClientX(e.clientX);
-          }}
-          onPointerUp={e => {
-            if (!dragging.current) return;
-            dragging.current = false;
-            setActive(false);
-            try {
-              e.currentTarget.releasePointerCapture(e.pointerId);
-            } catch {
-              /* 已经释放 */
-            }
-          }}
-          onPointerCancel={() => {
-            dragging.current = false;
-            setActive(false);
-          }}
+          style={{ left: `${pct * 100}%` }}
         >
           <div
-            className={`w-5 h-5 rounded-full bg-[var(--pf-card)] border-2 shadow-[0_1px_4px_rgba(0,0,0,0.2)] transition-colors ${
-              active ? "border-[var(--pf-primary)]" : "border-[var(--pf-bd-15)]"
-            }`}
+            ref={dotRef}
+            className="w-5 h-5 rounded-full bg-[var(--pf-card)] border-2 border-[var(--pf-bd-15)] shadow-[0_1px_4px_rgba(0,0,0,0.2)] transition-colors"
           />
         </div>
       </div>
@@ -117,7 +141,11 @@ export function GenSlider(props: {
 }) {
   const { icon, label, value, ctl, text, onChange, disabled } = props;
   return (
-    <div className="flex items-center gap-2.5 h-10">
+    <div
+      className="flex items-center gap-2.5 h-10"
+      data-no-rb="1"
+      style={{ touchAction: "pan-y" }}
+    >
       <div className="flex items-center gap-1 w-[52px] shrink-0 text-[var(--pf-i-45)] whitespace-nowrap">
         {icon}
         <span className="pf-fs-12 font-medium">{label}</span>

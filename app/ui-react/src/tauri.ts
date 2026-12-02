@@ -702,6 +702,9 @@ export interface MarketFace {
   has_update?: boolean;
   /** 后台勾了「屏蔽小米手环 9 Pro」（9 Pro 请求时服务端已把这条筛掉，仅作状态兜底） */
   block9Pro?: boolean;
+  /** 按型号屏蔽的设备代号（逗号分隔，如 "xmrw5"）：当前设备命中时服务端已筛掉，
+   *  这里拿它兜住「详情页开着时换了设备」的情况。老服务端没有这个字段 = 不屏蔽。 */
+  blockModels?: string | null;
   /** 资源来源：'own' = 自家，'ext' = 第三方（AstroBox 官方源同步进来的）。老服务端没有这字段 = 自家。 */
   source?: string;
   /** 第三方来源署名（详情页「作者 · 来自 AstroBox」） */
@@ -728,4 +731,6 @@ export interface MarketList {
   screen?: [number, number] | null;
   /** 当前请求的设备是不是小米手环 9 Pro（服务端按型号判定） */
   ninePro?: boolean;
+  /** 当前设备的 AstroBox 代号（如 xmrw5 = 红米手表 5；认不出为 null） */
+  deviceCode?: string | null;
 }

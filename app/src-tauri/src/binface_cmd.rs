@@ -279,6 +279,7 @@ pub async fn watchface_default_wallpaper(
 ///
 /// `slot_choices`：可编辑容器的选择（槽位序号 → 动作序号）；不传则每槽取第一个候选。
 /// `color_group`：多配色表盘选第几套配色（0 起；不传 = 0）。
+/// `overlay_only`：只渲染透明底前景叠层（跳过背景照片与 AOD 纯黑底）。
 #[tauri::command]
 pub async fn watchface_render_preview(
     app: tauri::AppHandle,
@@ -293,6 +294,7 @@ pub async fn watchface_render_preview(
     slot_choices: Option<std::collections::HashMap<u32, u32>>,
     photo_transform: Option<crate::watchface_render::PhotoTransform>,
     color_group: Option<u32>,
+    overlay_only: Option<bool>,
 ) -> Result<String, String> {
     let data = resolve_bin_bytes(&app, &state, data_b64, archive_addr, archive_face_id, video_project_id)?;
     let photo = match photo_b64 {
@@ -311,6 +313,7 @@ pub async fn watchface_render_preview(
             photo_transform,
             slot_choices: slot_choices.as_ref(),
             color_group,
+            overlay_only: overlay_only.unwrap_or(false),
         };
         let (rgba, w, h) =
             crate::watchface_render::render_preview(&data, &model, theme_index, &opts)?;

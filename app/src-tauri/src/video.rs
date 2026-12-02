@@ -290,11 +290,11 @@ pub async fn video_project_create(
     if let Some(b) = video_b64.filter(|s| !s.trim().is_empty()) {
         let raw = b64d(&b)?;
         if raw.len() > MAX_VIDEO {
-            return Err("视频超过 80MB，请先在相册里裁剪到 5 秒以内再试".into());
+            return Err("素材超过 80MB，请先在相册里裁剪到 5 秒以内再试".into());
         }
         let sealed =
             paid::seal_archive(&paid::paid_dir(&app_data(&state)?), &raw).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("video.enc"), sealed).map_err(|e| format!("保存视频失败: {e}"))?;
+        std::fs::write(dir.join("video.enc"), sealed).map_err(|e| format!("保存素材失败: {e}"))?;
         // 换了视频，上一版成品的预览图就不再代表当前项目
         let _ = std::fs::remove_file(dir.join("preview.png"));
         if let Some(obj) = meta.as_object_mut() {
@@ -397,15 +397,16 @@ pub async fn video_project_get(
     project_id: String,
     kind: String,
 ) -> Result<Value, String> {
-    if kind != "video" && kind != "bg_photo" {
+    if kind != "video" && kind != "bg" && kind != "bg_photo" {
         return Err("成品表盘与帧包不允许直接导出".into());
     }
     let dir = project_dir(&state, &project_id)?;
     let paid_dir = paid::paid_dir(&app_data(&state)?);
-    let file_name = if kind == "bg_photo" {
-        "bg_photo.enc"
-    } else {
-        "video.enc"
+    // bg 是双槽位合成好的整画布底图（PNG），让作品详情页也能实时播映拍立得类表盘
+    let file_name = match kind.as_str() {
+        "bg" => "bg.enc",
+        "bg_photo" => "bg_photo.enc",
+        _ => "video.enc",
     };
     tauri::async_runtime::spawn_blocking(move || {
         let raw = std::fs::read(dir.join(file_name)).map_err(|_| "本地没有这份留档".to_string())?;
@@ -722,7 +723,7 @@ pub async fn video_job_create(
         return Err("帧率需在 1~60".into());
     }
     if count as f64 / fps > 5.001 {
-        return Err("视频时长不能超过 5 秒".into());
+        return Err("素材时长不能超过 5 秒".into());
     }
     let mode = if mode == "once" { "once" } else { "loop" };
     let frame_color = frame_color
@@ -775,7 +776,7 @@ pub async fn video_job_create(
         .into_inner();
     if zip_bytes.len() > MAX_FRAMES_ZIP {
         return Err(format!(
-            "帧包 {:.1}MB，超过 {}MB 上限。请减少帧数或缩短视频后重试",
+            "帧包 {:.1}MB，超过 {}MB 上限。请减少帧数或缩短素材后重试",
             zip_bytes.len() as f64 / 1048576.0,
             MAX_FRAMES_ZIP / 1024 / 1024
         ));
@@ -785,7 +786,7 @@ pub async fn video_job_create(
     let limit = max_bin_for_canvas(cw, ch);
     let est = (zip_bytes.len() as f64 * 0.5) as usize + 1024 * 1024;
     if cw > 0 && ch > 0 && est > limit {
-        return Err("预计成品会超过本机型上限，请把流畅度调低一档，或缩短视频后重试。".into());
+        return Err("预计成品会超过本机型上限，请把流畅度调低一档，或缩短素材后重试。".into());
     }
 
     // 帧包留档（密文）先落盘：即使上传失败，用户重试/重新制作也不用再抽一次。

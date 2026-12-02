@@ -17,6 +17,33 @@ pub mod vivo;
 
 use bridge::AppState;
 
+/// 实况照片：按照片文件名去系统媒体库找配对视频。
+///
+/// vivo（OriginOS）把实况照片存成「JPG + 同名 MP4」两个文件，网页的 file input
+/// 只能拿到 JPG；这里由原生侧查同名视频，前端解析失败时自动调用，用户仍是单选一张。
+#[tauri::command]
+async fn live_photo_pair(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<Option<livephoto::PairedVideo>, String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        // 读视频字节是阻塞操作（几 MB），放到阻塞线程池，别卡住 IPC
+        tauri::async_runtime::spawn_blocking(move || {
+            let lp = app.state::<livephoto::LivePhoto<tauri::Wry>>();
+            lp.find_paired_video(&name)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, name);
+        Ok(None)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -24,6 +51,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(inappbrowser::init())
         .plugin(apkinstaller::init())
+        .plugin(livephoto::init())
         .plugin(connkeep::init())
         .setup(|app| {
             use tauri::Manager;
@@ -160,6 +188,7 @@ pub fn run() {
             bridge::watchface_get_list,
             bridge::watchface_set_current,
             bridge::watchface_uninstall,
+            bridge::quickapp_get_list,
             bridge::quickapp_uninstall,
             cloud::xiaomi_login,
             cloud::xiaomi_2fa_url,
@@ -181,7 +210,9 @@ pub fn run() {
             bridge::watchface_archive_list,
             bridge::watchface_archive_get,
             bridge::watchface_archive_photo_flags,
+            bridge::watchface_archive_previews,
             bridge::open_external,
+            live_photo_pair,
             bridge::app_version,
             bridge::watchface_photos_load,
             bridge::watchface_photos_save,

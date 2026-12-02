@@ -201,6 +201,7 @@ fn main() {
                         }),
                         slot_choices: if choices.is_empty() { None } else { Some(&choices) },
                         color_group,
+                        overlay_only: false,
                     };
                     match wf_installer_lib::watchface_render::render_preview(&data, &m, theme, &opts) {
                         Ok((rgba, w, h)) => {

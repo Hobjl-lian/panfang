@@ -1,6 +1,6 @@
 [package]
 name = "wf_installer"
-version = "0.4.27"
+version = "0.4.37"
 description = "小米 Vela 设备表盘安装工具（个人/私域使用）"
 edition = "2024"
 default-run = "wf_installer"
@@ -52,6 +52,8 @@ vivo-msgpack = { path = "../../repos/AstroBox-NG/src-tauri/modules/vivo_msgpack"
 inappbrowser = { path = "../../repos/AstroBox-NG/src-tauri/plugins/inappbrowser" }
 # App 自更新用：检查未知来源授权 + 调系统安装器（我们自己的插件，源码在本仓 plugins/apkinstaller）
 apkinstaller = { path = "plugins/apkinstaller" }
+# 实况照片：vivo 把照片和视频存成两个文件，按文件名去媒体库找配对视频（源码在本仓 plugins/livephoto）
+livephoto = { path = "plugins/livephoto" }
 # 连接保活：前台服务钉住进程（防后台冻结）+ 常驻静默通知（源码在本仓 plugins/connkeep）
 connkeep = { path = "plugins/connkeep" }
 # 直接依赖，确保 tauri CLI 的安卓插件扫描能发现它（它是 bluetooth 的二级依赖）

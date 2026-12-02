@@ -70,6 +70,16 @@ class MainActivity : TauriActivity() {
     injectStatusBarInset()
   }
 
+  /** 相册视频权限的结果转发给 livephoto 插件（Tauri 的 Plugin 基类不转发） */
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray,
+  ) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    com.wristry.app.livephoto.LivePhotoPermission.onResult(requestCode, grantResults)
+  }
+
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
     if (hasFocus) injectStatusBarInset()

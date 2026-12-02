@@ -15,95 +15,109 @@ use serde::Serialize;
 
 use crate::watchface_bin::{self, BinHeader, BlockRecord, StyleSection};
 
+/// 一条「设备名/代号 → 画布」规则。
+///
+/// - `hit`  任一子串命中即算命中
+/// - `need` 必须同时包含（空 = 不要求）
+/// - `not`  一个都不能包含（空 = 不限制）
+struct ScreenRule {
+    hit: &'static [&'static str],
+    need: &'static [&'static str],
+    not: &'static [&'static str],
+    screen: (u32, u32),
+}
+
+/// 全部机型规则，**从上往下取第一条命中**。
+///
+/// 加机型就在这里加一行；顺序敏感的地方都写在注释里（长代号在短代号前、Pro 在非 Pro 前）。
+const SCREEN_RULES: &[ScreenRule] = &[
+    // ── 厂商内部代号（云端 model 字段里直接带）──
+    // 长代号在前，避免 n65 抢先匹配 n65a/n65b/n65c
+    ScreenRule { hit: &["n62s"], need: &[], not: &[], screen: (464, 464) },
+    ScreenRule { hit: &["n62"], need: &[], not: &[], screen: (464, 464) },
+    ScreenRule { hit: &["o62m"], need: &[], not: &[], screen: (464, 464) },
+    ScreenRule { hit: &["o62"], need: &[], not: &[], screen: (464, 464) },
+    ScreenRule { hit: &["o63"], need: &[], not: &[], screen: (464, 464) },
+    ScreenRule { hit: &["q63"], need: &[], not: &[], screen: (464, 464) },
+    ScreenRule { hit: &["m62"], need: &[], not: &[], screen: (466, 466) },
+    ScreenRule { hit: &["n60"], need: &[], not: &[], screen: (466, 466) },
+    ScreenRule { hit: &["q61"], need: &[], not: &[], screen: (480, 480) },
+    ScreenRule { hit: &["l61"], need: &[], not: &[], screen: (480, 480) },
+    ScreenRule { hit: &["o61"], need: &[], not: &[], screen: (480, 480) },
+    ScreenRule { hit: &["p62"], need: &[], not: &[], screen: (480, 480) },
+    // 红米手表（方）
+    ScreenRule { hit: &["m65s"], need: &[], not: &[], screen: (390, 450) },
+    ScreenRule { hit: &["n65a"], need: &[], not: &[], screen: (320, 385) },
+    ScreenRule { hit: &["n65b"], need: &[], not: &[], screen: (410, 502) },
+    ScreenRule { hit: &["n65c"], need: &[], not: &[], screen: (390, 450) },
+    ScreenRule { hit: &["n65"], need: &[], not: &[], screen: (390, 450) },
+    ScreenRule { hit: &["o65m"], need: &[], not: &[], screen: (432, 514) },
+    ScreenRule { hit: &["o65"], need: &[], not: &[], screen: (432, 514) },
+    ScreenRule { hit: &["p65"], need: &[], not: &[], screen: (432, 514) },
+    ScreenRule { hit: &["l67"], need: &[], not: &[], screen: (280, 456) },
+    ScreenRule { hit: &["m67"], need: &[], not: &[], screen: (336, 480) },
+    ScreenRule { hit: &["n67"], need: &[], not: &[], screen: (336, 480) },
+    ScreenRule { hit: &["p67"], need: &[], not: &[], screen: (336, 480) },
+    // 手环（长条）
+    ScreenRule { hit: &["m66"], need: &[], not: &[], screen: (192, 490) },
+    ScreenRule { hit: &["n66"], need: &[], not: &[], screen: (192, 490) },
+    ScreenRule { hit: &["o66"], need: &[], not: &[], screen: (212, 520) },
+    ScreenRule { hit: &["q66"], need: &[], not: &[], screen: (212, 520) },
+
+    // ── 兼容用户手输/商品名里的 AstroBox 代号 ──
+    ScreenRule { hit: &["xmb8p", "xmb9p", "xmb10p"], need: &[], not: &[], screen: (336, 480) },
+    // 中文商品名：先判 Pro（「手环9 Pro」不能被下面的「手环9」抢走）
+    ScreenRule { hit: &["手环", "band"], need: &["pro"], not: &[], screen: (336, 480) },
+    ScreenRule {
+        hit: &["xmb9", "手环9", "手环 9", "band 9", "band9"],
+        need: &[],
+        not: &["pro"],
+        screen: (192, 490),
+    },
+    // 手环 10 / 11 同族（212×520 跑道屏，用户 2026-10-06 确认）
+    ScreenRule {
+        hit: &[
+            "xmb10", "xmb11", "手环10", "手环 10", "手环11", "手环 11", "band 10", "band10", "band 11",
+            "band11",
+        ],
+        need: &[],
+        not: &[],
+        screen: (212, 520),
+    },
+    ScreenRule { hit: &["xmrw5", "xmrw6"], need: &[], not: &[], screen: (432, 514) },
+    // 中文商品名：红米手表 5 / 6 同屏；「青春版」是另一块屏（410×502），不能并进来
+    ScreenRule {
+        hit: &[
+            "红米手表5",
+            "红米手表 5",
+            "红米手表6",
+            "红米手表 6",
+            "redmi watch 5",
+            "redmi watch 6",
+        ],
+        need: &[],
+        not: &["青春"],
+        screen: (432, 514),
+    },
+    ScreenRule { hit: &["xmrw4"], need: &[], not: &[], screen: (390, 450) },
+    ScreenRule { hit: &["xms5", "xmws5"], need: &[], not: &[], screen: (480, 480) },
+    ScreenRule { hit: &["xmh1", "xmws3", "xmws4"], need: &[], not: &[], screen: (466, 466) },
+];
+
 /// 设备型号/代号 → (宽, 高)。
 ///
 /// 代号表来源：设计流水线的 `xiaomi-watchface-skill/data/devices.json`（28 个型号，2026-10-06 逐条校正）。
 /// 手表 S3/S4 系列实际为 **464×464**（旧表误写 466）。
 pub fn device_screen(model: &str) -> Option<(u32, u32)> {
     let m = model.to_ascii_lowercase();
-    // 长代号在前，避免 n65 抢先匹配 n65a/n65b/n65c
-    const TABLE: &[(&str, u32, u32)] = &[
-        // 手表（圆）
-        ("n62s", 464, 464),
-        ("n62", 464, 464),
-        ("o62m", 464, 464),
-        ("o62", 464, 464),
-        ("o63", 464, 464),
-        ("q63", 464, 464),
-        ("m62", 466, 466),
-        ("n60", 466, 466),
-        ("q61", 480, 480),
-        ("l61", 480, 480),
-        ("o61", 480, 480),
-        ("p62", 480, 480),
-        // 红米手表（方）
-        ("m65s", 390, 450),
-        ("n65a", 320, 385),
-        ("n65b", 410, 502),
-        ("n65c", 390, 450),
-        ("n65", 390, 450),
-        ("o65m", 432, 514),
-        ("o65", 432, 514),
-        ("p65", 432, 514),
-        ("l67", 280, 456),
-        ("m67", 336, 480),
-        ("n67", 336, 480),
-        ("p67", 336, 480),
-        // 手环（长条）
-        ("m66", 192, 490),
-        ("n66", 192, 490),
-        ("o66", 212, 520),
-        ("q66", 212, 520),
-    ];
-    for (code, w, h) in TABLE {
-        if m.contains(code) {
-            return Some((*w, *h));
-        }
-    }
-    // 兼容用户手输的老式名称
-    let alias = |ids: &[&str]| ids.iter().any(|id| m.contains(id));
-    if alias(&["xmb8p", "xmb9p", "xmb10p"]) {
-        return Some((336, 480));
-    }
-    // 中文商品名：先判 Pro（「手环9 Pro」不能被下面的「手环9」抢走）
-    if m.contains("pro") && alias(&["手环", "band"]) {
-        return Some((336, 480));
-    }
-    if alias(&["xmb9", "手环9", "手环 9", "band 9", "band9"]) && !m.contains("pro") {
-        return Some((192, 490));
-    }
-    // 手环 10 / 11 同族（212×520 跑道屏，用户 2026-10-06 确认）
-    if alias(&[
-        "xmb10", "xmb11", "手环10", "手环 10", "手环11", "手环 11", "band 10", "band10", "band 11",
-        "band11",
-    ]) {
-        return Some((212, 520));
-    }
-    if alias(&["xmrw5", "xmrw6"]) {
-        return Some((432, 514));
-    }
-    // 中文商品名：红米手表 5 / 6 同屏；「青春版」是另一块屏（410×502），不能并进来
-    if alias(&[
-        "红米手表5",
-        "红米手表 5",
-        "红米手表6",
-        "红米手表 6",
-        "redmi watch 5",
-        "redmi watch 6",
-    ]) && !m.contains("青春")
-    {
-        return Some((432, 514));
-    }
-    if alias(&["xmrw4"]) {
-        return Some((390, 450));
-    }
-    if alias(&["xms5", "xmws5"]) {
-        return Some((480, 480));
-    }
-    if alias(&["xmh1", "xmws3", "xmws4"]) {
-        return Some((466, 466));
-    }
-    None
+    SCREEN_RULES
+        .iter()
+        .find(|r| {
+            r.hit.iter().any(|id| m.contains(*id))
+                && r.need.iter().all(|id| m.contains(*id))
+                && !r.not.iter().any(|id| m.contains(*id))
+        })
+        .map(|r| r.screen)
 }
 
 /// vivo 蓝河手表型号 → (宽, 高)。
@@ -421,7 +435,7 @@ fn unused(_: &BlockRecord) {}
 
 #[cfg(test)]
 mod tests {
-    use super::vivo_device_screen;
+    use super::{device_screen, vivo_device_screen};
 
     #[test]
     fn vivo_gt2_and_iqoo_gt2_share_the_same_screen() {
@@ -443,5 +457,42 @@ mod tests {
         assert_eq!(vivo_device_screen("iQOO WATCH GT"), Some((390, 450)));
         assert_eq!(vivo_device_screen("vivo WATCH 5"), Some((466, 466)));
         assert_eq!(vivo_device_screen("iQOO WATCH"), Some((466, 466)));
+    }
+
+    /// 画布匹配的回归网：改 `SCREEN_RULES` 时跑一遍。
+    /// 重点盯三处顺序敏感：n65a/n65b/n65c 在 n65 之前、Pro 在非 Pro 之前、青春版被单独排除。
+    #[test]
+    fn device_screen_regression_table() {
+        let cases: &[(&str, Option<(u32, u32)>)] = &[
+            // 厂商内部代号
+            ("miwear.watch.n65bcn", Some((410, 502))),
+            ("miwear.watch.n65cn", Some((390, 450))),
+            ("miwear.watch.o65mcn", Some((432, 514))),
+            ("miwear.watch.o65cn", Some((432, 514))),
+            ("miwear.watch.p65cn", Some((432, 514))),
+            ("miwear.watch.n67cn", Some((336, 480))),
+            ("miwear.watch.p67cn", Some((336, 480))),
+            ("miwear.watch.o66cn", Some((212, 520))),
+            ("miwear.watch.n66cn", Some((192, 490))),
+            ("miwear.watch.q61cn", Some((480, 480))),
+            // AstroBox 代号
+            ("xmb10p", Some((336, 480))),
+            ("xmb11", Some((212, 520))),
+            ("xmrw6", Some((432, 514))),
+            // 商品名：Pro 不能被非 Pro 抢走
+            ("Xiaomi Smart Band 9 Pro", Some((336, 480))),
+            ("小米手环9 Pro", Some((336, 480))),
+            ("小米手环9", Some((192, 490))),
+            ("小米手环10", Some((212, 520))),
+            ("小米手环11", Some((212, 520))),
+            ("红米手表 5", Some((432, 514))),
+            // 青春版是另一块屏，不能并进红米 5
+            ("红米手表 5 青春版", None),
+            // 认不出返回 None（前端让用户手选，不猜）
+            ("某台不认识的设备", None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(device_screen(input), *want, "输入：{input}");
+        }
     }
 }

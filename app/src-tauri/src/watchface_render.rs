@@ -1152,6 +1152,43 @@ fn thumbnail_png(rgba: &[u8], w: u32, h: u32, max: u32) -> Option<String> {
 
 // ---------------------------------------------------------------- 渲染
 
+#[inline]
+fn blend_pixel(canvas: &mut [u8], di: usize, src: &[u8]) {
+    let a = src[3] as u32;
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        canvas[di..di + 4].copy_from_slice(&src[..4]);
+        return;
+    }
+    let da = canvas[di + 3] as u32;
+    if da == 0 {
+        // 透明底（如 overlay_only 模式）：保留原像素与抗锯齿 alpha，不染黑边
+        canvas[di..di + 4].copy_from_slice(&src[..4]);
+    } else if da == 255 {
+        let inv = 255 - a;
+        for c in 0..3 {
+            let dv = canvas[di + c] as u32;
+            let sv = src[c] as u32;
+            canvas[di + c] = ((sv * a + dv * inv) / 255) as u8;
+        }
+        canvas[di + 3] = 255;
+    } else {
+        let inv = 255 - a;
+        let out_a = a + (da * inv + 127) / 255;
+        if out_a > 0 {
+            for c in 0..3 {
+                let sv = src[c] as u32;
+                let dv = canvas[di + c] as u32;
+                let num = sv * a * 255 + dv * da * inv;
+                canvas[di + c] = ((num + out_a * 127) / (out_a * 255)).min(255) as u8;
+            }
+            canvas[di + 3] = out_a.min(255) as u8;
+        }
+    }
+}
+
 fn blit(canvas: &mut [u8], cw: u32, ch: u32, src: &[u8], sw: u32, sh: u32, x: i32, y: i32) {
     for yy in 0..sh as i32 {
         let dy = y + yy;
@@ -1169,16 +1206,7 @@ fn blit(canvas: &mut [u8], cw: u32, ch: u32, src: &[u8], sw: u32, sh: u32, x: i3
                 continue;
             }
             let di = ((dy as u32 * cw + dx as u32) * 4) as usize;
-            if a == 255 {
-                canvas[di..di + 4].copy_from_slice(&src[si..si + 4]);
-            } else {
-                for c in 0..3 {
-                    let dv = canvas[di + c] as u32;
-                    let sv = src[si + c] as u32;
-                    canvas[di + c] = ((sv * a + dv * (255 - a)) / 255) as u8;
-                }
-                canvas[di + 3] = 255;
-            }
+            blend_pixel(canvas, di, &src[si..si + 4]);
         }
     }
 }
@@ -1292,6 +1320,8 @@ pub struct RenderOpts<'a> {
     pub slot_choices: Option<&'a HashMap<u32, u32>>,
     /// 配色序号（多配色表盘；缺省 0）
     pub color_group: Option<u32>,
+    /// 仅渲染透明底前景叠层（跳过背景照片与 AOD 纯黑底，保留时间/日期/组件/前景图）
+    pub overlay_only: bool,
 }
 
 impl<'a> Default for RenderOpts<'a> {
@@ -1301,6 +1331,7 @@ impl<'a> Default for RenderOpts<'a> {
             photo_transform: None,
             slot_choices: None,
             color_group: None,
+            overlay_only: false,
         }
     }
 }
@@ -1488,16 +1519,7 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 let di = ((oy as u32 * self.cw + ox as u32) * 4) as usize;
-                if a == 255 {
-                    self.canvas[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
-                } else {
-                    for c in 0..3 {
-                        let dv = self.canvas[di + c] as u32;
-                        let sv = rgba[si + c] as u32;
-                        self.canvas[di + c] = ((sv * a + dv * (255 - a)) / 255) as u8;
-                    }
-                    self.canvas[di + 3] = 255;
-                }
+                blend_pixel(&mut self.canvas, di, &rgba[si..si + 4]);
             }
         }
     }
@@ -1553,16 +1575,7 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 let di = ((oy as u32 * self.cw + ox as u32) * 4) as usize;
-                if a == 255 {
-                    self.canvas[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
-                } else {
-                    for c in 0..3 {
-                        let dv = self.canvas[di + c] as u32;
-                        let sv = rgba[si + c] as u32;
-                        self.canvas[di + c] = ((sv * a + dv * (255 - a)) / 255) as u8;
-                    }
-                    self.canvas[di + 3] = 255;
-                }
+                blend_pixel(&mut self.canvas, di, &rgba[si..si + 4]);
             }
         }
     }
@@ -1614,16 +1627,7 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 let di = ((dy2 as u32 * self.cw + dx2 as u32) * 4) as usize;
-                if a == 255 {
-                    self.canvas[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
-                } else {
-                    for c in 0..3 {
-                        let dv = self.canvas[di + c] as u32;
-                        let sv = rgba[si + c] as u32;
-                        self.canvas[di + c] = ((sv * a + dv * (255 - a)) / 255) as u8;
-                    }
-                    self.canvas[di + 3] = 255;
-                }
+                blend_pixel(&mut self.canvas, di, &rgba[si..si + 4]);
             }
         }
     }
@@ -1651,24 +1655,26 @@ pub fn render_preview(
     // 画布底色：息屏样式为纯黑，其余先铺背景
     let is_aod = theme.kind == "aod";
     let mut canvas = vec![0u8; (cw as usize) * (ch as usize) * 4];
-    if is_aod {
-        for px in canvas.chunks_mut(4) {
-            px[3] = 255;
-        }
-    } else if let Some(bg_idx) = theme.bg_image {
-        let pos = theme
-            .layers
-            .iter()
-            .find(|l| l.kind == "image" && l.r == bg_idx)
-            .map(|l| (l.x, l.y))
-            .unwrap_or((0, 0));
-        match opts.photo {
-            Some((px, pw, ph)) => {
-                draw_photo(&mut canvas, cw, ch, px, pw, ph, pos.0, pos.1, opts.photo_transform)
+    if !opts.overlay_only {
+        if is_aod {
+            for px in canvas.chunks_mut(4) {
+                px[3] = 255;
             }
-            None => {
-                if let Some((rgba, iw, ih)) = t.image_rgba(d, bg_idx) {
-                    blit(&mut canvas, cw, ch, &rgba, iw, ih, pos.0, pos.1);
+        } else if let Some(bg_idx) = theme.bg_image {
+            let pos = theme
+                .layers
+                .iter()
+                .find(|l| l.kind == "image" && l.r == bg_idx)
+                .map(|l| (l.x, l.y))
+                .unwrap_or((0, 0));
+            match opts.photo {
+                Some((px, pw, ph)) => {
+                    draw_photo(&mut canvas, cw, ch, px, pw, ph, pos.0, pos.1, opts.photo_transform)
+                }
+                None => {
+                    if let Some((rgba, iw, ih)) = t.image_rgba(d, bg_idx) {
+                        blit(&mut canvas, cw, ch, &rgba, iw, ih, pos.0, pos.1);
+                    }
                 }
             }
         }

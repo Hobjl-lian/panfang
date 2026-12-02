@@ -501,6 +501,32 @@ pub struct PreviewInfo {
     pub png_base64: String,
 }
 
+/// 提取表盘内嵌预览图并编码为 PNG base64：
+/// 优先用头部预览记录；没有时退回第一个非 AOD 样式的预览图。
+/// 管理页画廊只需要一张缩略图，调用方不必关心底层样式遍历。
+pub fn extract_preview_png_b64(d: &[u8]) -> Result<String> {
+    extract_preview_png_with_size(d).map(|(png, _, _)| png)
+}
+
+/// 同 [`extract_preview_png_b64`]，但把预览图的真实宽高一并带回。
+/// 管理页画廊要用它按图片真实比例算预览框，避免不同机型混排时被拉伸/裁切。
+pub fn extract_preview_png_with_size(d: &[u8]) -> Result<(String, u32, u32)> {
+    let header = parse_header(d)?;
+    let (rgba, w, h) = decode_preview(d, &header)
+        .map(|im| (im.rgba, im.width, im.height))
+        .or_else(|_| {
+            let styles = walk_styles(d, &header)?;
+            let (_, style) = styles
+                .iter()
+                .find(|(_, s)| !s.name.to_ascii_lowercase().contains("aod"))
+                .or_else(|| styles.first())
+                .ok_or_else(|| anyhow!("没有可用样式"))?;
+            decode_preview_for_style(d, style)
+        })?;
+    let png = encode_png_pub(&rgba, w, h)?;
+    Ok((png, w, h))
+}
+
 pub fn encode_png_pub(rgba: &[u8], width: u32, height: u32) -> Result<String> {
     encode_png(rgba, width, height)
 }
