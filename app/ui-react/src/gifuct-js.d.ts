@@ -9,6 +9,12 @@ declare module "gifuct-js" {
     transparentIndex?: number;
   }
 
+  export interface GifImageFrame {
+    image: {
+      descriptor: { top: number; left: number; width: number; height: number };
+    };
+  }
+
   export interface ParsedGif {
     lsd: {
       width: number;
@@ -20,10 +26,10 @@ declare module "gifuct-js" {
       sortFlag: boolean;
       sizeOfGlobalColorTable: number;
     };
-    frames: unknown[];
+    frames: Partial<GifImageFrame>[];
     gct: number[][];
   }
 
   export function parseGIF(bytes: ArrayBuffer | Uint8Array): ParsedGif;
-  export function decompressFrames(gif: ParsedGif, buildImagePatches: boolean): GifFrameRaw[];
+  export function decompressFrame(frame: GifImageFrame, gct: number[][], buildImagePatches: true): GifFrameRaw;
 }

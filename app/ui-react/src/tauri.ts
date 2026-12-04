@@ -654,6 +654,15 @@ export async function appUpdateInstall(
 
 // ---------------------------------------------------------------- 集市（免费表盘）
 
+export interface MarketPreviewPackage {
+  id: string;
+  name: string;
+  version: string;
+  size: number;
+  watchfaceId: string;
+  sha: string;
+}
+
 /** `market_list` 返回的一个表盘 */
 export interface MarketFace {
   /** 资源 id（一个表盘；列表里一个资源只出现一次） */
@@ -689,6 +698,7 @@ export interface MarketFace {
   buyUrl?: string | null;
   /** kind=paid 时对应的付费资源 id（与 paid_list 的 product_id 对上 = 已购买） */
   paidProductId?: string | null;
+  previewPackages?: MarketPreviewPackage[];
   /** 卡片名称下的价格：免费固定显示「免费」；付费显示 `¥{price}`，没填就显示「付费」。
    *  会员登录时这里是服务端算好的会员价（¥1 / 尊享表盘 ¥0）。 */
   price?: string | null;

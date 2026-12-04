@@ -10,6 +10,7 @@ use corelib::device::xiaomi::SendError as CoreSend;
 use corelib::device::{DeviceConnectionInfo, DeviceKind, create_device};
 use corelib::ecs::{self, Component};
 use corelib::ecs::runtime::Runtime;
+use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -250,6 +251,8 @@ pub async fn device_connect(
         return Ok(info);
     }
 
+    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+
     // 刚出现过「连上又秒断」的话，手环多半正被小米运动健康/另一台手机抢着。
     // 这时手动连接也直接先解除系统配对再连，把占用方顶掉（买家已确认这个代价可以接受）。
     let bond = if crate::conn::get().is_some_and(|sup| sup.in_flap_episode()) {
@@ -295,7 +298,7 @@ pub async fn device_ensure_bt_permissions(app: tauri::AppHandle) -> Result<bool,
     }
 }
 
-/// 小米运动健康/Zepp Life 的安装与「强制停止」状态。
+/// 小米运动健康/Zepp Life/vivo 健康的安装与「强制停止」状态。
 ///
 /// 只能读到 Android 允许公共应用读的东西：是否安装、版本、`FLAG_STOPPED`。
 /// 「是否正在运行/是否连着手环」没有公开 API（见 ConnKeepPlugin.kt 的注释）。
@@ -316,7 +319,7 @@ pub async fn mi_fitness_status(app: tauri::AppHandle) -> Result<serde_json::Valu
     }
 }
 
-/// 打开小米运动健康/Zepp Life 的「应用信息」页（用户去点「强行停止」）。
+/// 打开小米运动健康/Zepp Life/vivo 健康的「应用信息」页（用户去点「强行停止」）。
 #[tauri::command]
 pub async fn open_package_settings(
     app: tauri::AppHandle,
@@ -726,6 +729,53 @@ pub async fn device_open_battery_settings(app: tauri::AppHandle) -> Result<serde
 
 // ---------- 命令：安装 ----------
 
+const MAX_LOCAL_INSTALL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LOCAL_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+
+fn check_local_install_size(size: usize) -> Result<(), String> {
+    if size > MAX_LOCAL_INSTALL_BYTES {
+        Err("本地安装文件不能超过 64 MB".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_local_install_package(bytes: &[u8]) -> Result<(), String> {
+    check_local_install_size(bytes.len())?;
+    if !bytes.starts_with(b"PK") {
+        return Ok(());
+    }
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("读取安装压缩包失败: {e}"))?;
+    let mut remaining = MAX_LOCAL_ZIP_BYTES;
+    for index in 0..zip.len() {
+        let entry = zip.by_index(index).map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+        let size = entry.size();
+        if size > remaining || size > MAX_LOCAL_INSTALL_BYTES as u64 {
+            return Err("安装压缩包解压后太大".into());
+        }
+        if std::io::copy(&mut entry.take(size + 1), &mut std::io::sink())
+            .map_err(|e| format!("校验安装压缩包失败: {e}"))? != size
+        {
+            return Err("安装压缩包条目大小不正确".into());
+        }
+        remaining -= size;
+    }
+    Ok(())
+}
+
+fn decode_local_install_payload(data_b64: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    if data_b64.len() > MAX_LOCAL_INSTALL_BYTES.div_ceil(3) * 4 {
+        return Err("本地安装文件不能超过 64 MB".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|e| format!("安装数据解码失败: {e}"))?;
+    validate_local_install_package(&bytes)?;
+    Ok(bytes)
+}
+
 fn extract_install_watchface_bin(data: &[u8]) -> Option<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).ok()?;
     let mut root_bin = None;
@@ -745,10 +795,14 @@ fn extract_install_watchface_bin(data: &[u8]) -> Option<Vec<u8>> {
         any_bin.get_or_insert(index);
     }
     let index = root_bin.or(any_bin)?;
-    let mut entry = archive.by_index(index).ok()?;
-    let mut out = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut out).ok()?;
-    Some(out)
+    let entry = archive.by_index(index).ok()?;
+    let size = entry.size();
+    if size > MAX_LOCAL_INSTALL_BYTES as u64 {
+        return None;
+    }
+    let mut out = Vec::new();
+    entry.take(size + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 == size).then_some(out)
 }
 
 /// 从快应用 .rpk（zip）里的 manifest.json 读出包名。
@@ -825,7 +879,7 @@ pub(crate) async fn install_file_bytes(
 
 /// 复写表盘 ID 的合法形态：与 AstroBox 的 `is_valid_watchface_id_str` 完全一致
 /// （9 或 12 位 ASCII 字母数字）。在售表盘都是 12 位数字，9 位是更早的机型。
-fn valid_watchface_id(s: &str) -> bool {
+pub(crate) fn valid_watchface_id(s: &str) -> bool {
     let b = s.as_bytes();
     matches!(b.len(), 9 | 12) && b.iter().all(u8::is_ascii_alphanumeric)
 }
@@ -1447,6 +1501,8 @@ async fn uninstall_if_exists(addr: &str, face_id: &str) -> anyhow::Result<bool> 
 }
 
 /// 把安装过的表盘写到本地档案（供后续「编辑已装表盘」使用）
+static ARCHIVE_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 fn archive_watchface(
     app: &tauri::AppHandle,
     addr: &str,
@@ -1467,7 +1523,9 @@ fn archive_watchface(
             return Ok(());
         }
     };
-    std::fs::write(&path, &sealed)?;
+    let _guard = ARCHIVE_WRITE.lock();
+    crate::paid::atomic_write(&path, &sealed)?;
+    crate::binface_cmd::invalidate_bin_source(&format!("archive:{addr}:{id}"));
     // Lua 表盘标记：空文件 `<id>.lua`。管理页据此把编辑入口标成「Lua 表盘」并拦住，
     // 不用为了判断去解密每个留档（列表页要快）。
     let marker = dir.join(format!("{id}.lua"));
@@ -1580,19 +1638,17 @@ pub(crate) fn read_archive_plain(
     face_id: &str,
 ) -> Result<(Vec<u8>, String), String> {
     let dir = archive_dir(app, addr).map_err(|e| e.to_string())?;
-    let mut hit = None;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("lua") {
-                continue;
-            }
-            if p.file_stem().and_then(|s| s.to_str()) == Some(face_id) {
-                hit = Some(p);
-                break;
-            }
+    let _guard = ARCHIVE_WRITE.lock();
+    let hit = std::fs::read_dir(&dir).ok().into_iter().flatten().filter_map(|entry| {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path.file_stem().and_then(|s| s.to_str()) != Some(face_id)
+            || path.extension().and_then(|s| s.to_str()) == Some("lua") {
+            return None;
         }
-    }
+        let meta = entry.metadata().ok()?;
+        meta.is_file().then(|| (meta.modified().ok(), path))
+    }).max().map(|(_, path)| path);
     let path = hit.ok_or_else(|| {
         format!("本地没有 {face_id} 的留档（该表盘不是通过本应用安装的，请用「选择 .bin 文件」打开它）")
     })?;
@@ -1815,10 +1871,11 @@ pub async fn device_install(
     addr: String,
     path: String,
 ) -> Result<String, String> {
-    let mut file = std::fs::File::open(&path).map_err(|e| format!("打开文件失败: {e}"))?;
+    let file = std::fs::File::open(&path).map_err(|e| format!("打开文件失败: {e}"))?;
     let mut file_data = Vec::new();
-    file.read_to_end(&mut file_data)
+    file.take(MAX_LOCAL_INSTALL_BYTES as u64 + 1).read_to_end(&mut file_data)
         .map_err(|e| format!("读取文件失败: {e}"))?;
+    validate_local_install_package(&file_data)?;
     let ext = std::path::Path::new(&path)
         .extension()
         .and_then(|e| e.to_str())
@@ -1843,10 +1900,7 @@ pub async fn device_install_payload(
     ext: String,
     rewrite_watchface_id: Option<String>,
 ) -> Result<String, String> {
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data_b64.as_bytes())
-        .map_err(|e| format!("安装数据解码失败: {e}"))?;
+    let bytes = decode_local_install_payload(&data_b64)?;
     crate::diag::set_context(
         "install",
         serde_json::json!({ "source": "local", "ext": &ext }),
@@ -1873,10 +1927,7 @@ pub struct LocalPayloadProbe {
 
 #[tauri::command]
 pub fn local_payload_probe(data_b64: String, ext: String) -> Result<LocalPayloadProbe, String> {
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data_b64.as_bytes())
-        .map_err(|e| format!("文件数据解码失败: {e}"))?;
+    let bytes = decode_local_install_payload(&data_b64)?;
     let file_type = get_file_type(&bytes);
     // vivo 表盘也是 .rpk：先按内容认（manifest 里有 router.watchfaces），再走小米那套判型
     if ext.eq_ignore_ascii_case("rpk") && crate::vivo::is_dial_rpk(&bytes) {
@@ -2377,6 +2428,8 @@ pub async fn watchface_apply_edit(
     // AstroBox 的做法也是「累积型」列表（样式3 的请求里仍带着样式1 用过的 slot 0）。
     // 组装顺序：设备上报的现值 → 用 .bin 模型默认候选补齐缺的槽位 → 用户覆盖。
     if let Some(defaults) = &slot_defaults {
+        let mut defaults: Vec<_> = defaults.iter().collect();
+        defaults.sort_unstable_by_key(|(slot, _)| *slot);
         for (slot_idx, action_idx) in defaults {
             let sid = fmt_device_id(fmt, 0x08, *slot_idx);
             if !slot_list.iter().any(|it| it.slot_id == sid) {
@@ -2388,6 +2441,8 @@ pub async fn watchface_apply_edit(
         }
     }
     if let Some(choices) = &slot_choices {
+        let mut choices: Vec<_> = choices.iter().collect();
+        choices.sort_unstable_by_key(|(slot, _)| *slot);
         for (slot_idx, action_idx) in choices {
             let sid = fmt_device_id(fmt, 0x08, *slot_idx);
             match slot_list.iter_mut().find(|it| it.slot_id == sid) {
@@ -2631,6 +2686,361 @@ pub async fn watchface_apply_edit(
     })
 }
 
+// ---------------------------------------------------------------- 安装后同步预览组件槽位
+
+/// 预览页里用户选中的一个组件：`slot_index` 是预览卡片序号，`variant_index` 是候选序号。
+/// `slot_key` / `slot_name` 预留给后续按稳定 key 匹配（当前按序号 + 顺序兜底）。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SlotPick {
+    pub slot_index: usize,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub slot_key: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub slot_name: Option<String>,
+    pub variant_index: usize,
+    #[serde(default)]
+    pub variant_name: Option<String>,
+    /// 该槽位全部候选名称（按预览顺序）。视频表盘拆模板后预览槽位编号会与
+    /// 成品 `.bin` 的槽位序号错位，用名称集合匹配可以免疫这类偏移。
+    #[serde(default)]
+    pub variant_names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SlotSyncResult {
+    pub synced: bool,
+    pub skipped: bool,
+    pub verified: bool,
+    pub face_id: String,
+    pub applied_count: usize,
+    pub reason: Option<String>,
+}
+
+fn normalized_variant_name(name: &str) -> &str {
+    match name.trim() {
+        "无" | "隐藏" | "无组件" => "隐藏",
+        name => name,
+    }
+}
+
+fn slot_action_names<'a>(
+    model: &'a crate::watchface_render::LayerModelDoc,
+    slot: &crate::watchface_render::SlotModel,
+) -> Vec<&'a str> {
+    slot.actions.iter().map(|id| {
+        model.actions.iter().find(|a| a.index == *id)
+            .map(|a| normalized_variant_name(&a.name))
+            .unwrap_or_default()
+    }).collect()
+}
+
+fn variant_name_score(names: &[&str], wanted: &[&str], selected: &str) -> usize {
+    if selected.is_empty() || !names.contains(&selected) {
+        return 0;
+    }
+    if names == wanted || names.iter().rev().eq(wanted) {
+        return 2 + names.len() * 4;
+    }
+    1 + names.iter().filter(|n| !n.is_empty() && wanted.contains(n)).count()
+}
+
+/// Match within the active layout. A slot number breaks name ties, while a
+/// unique match by names handles templates whose slot numbers changed on export.
+pub fn resolve_slot_sync_plan(
+    model: &crate::watchface_render::LayerModelDoc,
+    picks: &[SlotPick],
+) -> (HashMap<u32, u32>, HashMap<u32, u32>) {
+    let defaults = model.slots.iter()
+        .filter_map(|s| s.actions.first().map(|first| (s.index, *first)))
+        .collect();
+    let theme = model.themes.iter().find(|t| t.kind == "normal");
+    let mut seen = std::collections::HashSet::new();
+    let mut slots: Vec<_> = theme.into_iter().flat_map(|t| {
+        // 视频预览按布局记录槽位，导出后的槽位序号可能重新编号。
+        t.layers.iter().filter(|layer| layer.kind == "slot").map(|layer| layer.r)
+            .chain(t.slots.iter().copied())
+    })
+        .filter(|idx| seen.insert(*idx))
+        .filter_map(|idx| model.slots.iter().find(|s| s.index == idx))
+        .filter(|s| s.actions.len() > 1)
+        .collect();
+    if slots.is_empty() {
+        slots.extend(model.slots.iter().filter(|s| s.actions.len() > 1));
+    }
+
+    let mut choices = HashMap::new();
+    for (order, pick) in picks.iter().enumerate() {
+        let selected = pick.variant_name.as_deref().map(normalized_variant_name).unwrap_or_default();
+        let wanted: Vec<_> = pick.variant_names.iter().flatten()
+            .map(|n| normalized_variant_name(n)).collect();
+        let mut best = None;
+        let mut tied = false;
+        for (position, slot) in slots.iter().copied().enumerate().filter(|(_, s)| !choices.contains_key(&s.index)) {
+            let same_index = slot.index as usize == pick.slot_index;
+            let names = slot_action_names(model, slot);
+            let score = variant_name_score(&names, &wanted, selected);
+            if score == 0 && !(selected.is_empty() && same_index) {
+                continue;
+            }
+            let rank = (score, same_index, picks.len() == slots.len() && position == order);
+            match best {
+                Some((previous, _, _)) if previous == rank => tied = true,
+                Some((previous, _, _)) if previous > rank => {}
+                _ => {
+                    best = Some((rank, slot, names));
+                    tied = false;
+                }
+            }
+        }
+        if tied {
+            continue;
+        }
+
+        // Old unnamed records can use ordinal matching when the original slot ID is absent.
+        let target = best.map(|(_, slot, names)| (slot, names)).or_else(|| {
+            let slot = slots.get(order)?;
+            (selected.is_empty() && wanted.is_empty() && !choices.contains_key(&slot.index))
+                .then(|| (*slot, Vec::new()))
+        });
+        let Some((slot, names)) = target else { continue };
+
+        let position = if selected.is_empty() || names == wanted {
+            Some(pick.variant_index)
+        } else if names.iter().rev().eq(&wanted) {
+            // Some AWOS exports reverse the whole list, including duplicate names.
+            names.len().checked_sub(1).and_then(|last| last.checked_sub(pick.variant_index))
+        } else {
+            let mut matches = names.iter().enumerate().filter(|(_, name)| **name == selected);
+            matches.next().filter(|_| matches.next().is_none()).map(|(i, _)| i)
+        };
+        if let Some(action) = position.and_then(|index| slot.actions.get(index)) {
+            choices.insert(slot.index, *action);
+        }
+    }
+    (choices, defaults)
+}
+
+async fn verify_synced_slots(addr: &str, face_id: &str, choices: &HashMap<u32, u32>) -> Option<bool> {
+    use corelib::device::xiaomi::components::resource::ResourceSystem;
+
+    let items = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let list = with_device_system::<ResourceSystem, _, _>(addr, |sys| sys.request_watchface_list()).await?;
+        await_oneshot(list, "设备未返回表盘列表").await
+    }).await.ok()?.ok()?;
+    let face = items.iter().find(|it| it.id == face_id)?;
+    let mut reported = 0;
+    for (slot, action) in choices {
+        let Some(widget) = face.slot_item_list.iter().find(|item| parse_device_id(&item.slot_id) == Some(*slot)) else {
+            continue;
+        };
+        let Some(actual) = parse_device_id(&widget.widget_id) else { continue };
+        if actual != *action {
+            return Some(false);
+        }
+        reported += 1;
+    }
+    (reported == choices.len()).then_some(true)
+}
+
+/// 安装完成后，把预览页里用户选好的组件槽位同步到设备。
+///
+/// 设计原则：**零风险降级**。任何读取 / 解析 / 下发失败都返回
+/// `Ok(SlotSyncResult { synced: false, .. })`，绝不把已经成功的安装误判成失败。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn watchface_sync_slots(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    addr: String,
+    slot_picks: Vec<SlotPick>,
+    depth_build_id: Option<String>,
+    depth_project_id: Option<String>,
+    video_project_id: Option<String>,
+    video_job_id: Option<String>,
+    face_id: Option<String>,
+) -> Result<SlotSyncResult, String> {
+    let face_fallback = face_id.clone().unwrap_or_default();
+    if slot_picks.is_empty() {
+        return Ok(SlotSyncResult {
+            synced: false,
+            skipped: true,
+            verified: false,
+            face_id: face_fallback,
+            applied_count: 0,
+            reason: None,
+        });
+    }
+
+    // 1) 读成品明文 .bin：生成缓存优先，其次本地作品 / 视频项目
+    let bytes = if let Some(id) = depth_build_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        crate::depth::read_depth_build_bin(id)
+    } else if let Some(id) = depth_project_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        crate::depth::read_depth_project_bin(state.inner(), id)
+    } else if let Some(id) = video_project_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        crate::video::read_video_job_bin(state.inner(), id, video_job_id.as_deref())
+    } else {
+        Err("缺少成品来源，无法同步组件".to_string())
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::warn!("[sync-slots] 读取成品失败（已忽略）: {err}");
+            return Ok(SlotSyncResult {
+                synced: false,
+                skipped: false,
+                verified: false,
+                face_id: face_fallback,
+                applied_count: 0,
+                reason: Some(err),
+            });
+        }
+    };
+
+    // 2) 解析图层模型（解析是大头，放阻塞线程池）
+    let model = match tauri::async_runtime::spawn_blocking(move || {
+        crate::watchface_render::derive_model(&bytes, None)
+    })
+    .await
+    {
+        Ok(Ok(model)) => model,
+        Ok(Err(err)) => {
+            let reason = format!("成品解析失败: {err:#}");
+            log::warn!("[sync-slots] {reason}（已忽略）");
+            return Ok(SlotSyncResult {
+                synced: false,
+                skipped: false,
+                verified: false,
+                face_id: face_fallback,
+                applied_count: 0,
+                reason: Some(reason),
+            });
+        }
+        Err(err) => {
+            let reason = format!("成品解析任务失败: {err}");
+            log::warn!("[sync-slots] {reason}（已忽略）");
+            return Ok(SlotSyncResult {
+                synced: false,
+                skipped: false,
+                verified: false,
+                face_id: face_fallback,
+                applied_count: 0,
+                reason: Some(reason),
+            });
+        }
+    };
+
+    // 3) 目标表盘：**永远优先成品 `.bin` 解析出的真实 ID**。视频表盘每次打包都会
+    //    生成新的随机 pkgName，前端缓存的 target?.watchface_id 可能还是上一支表盘的旧值；
+    //    用它下发会把组件改到别的表盘上。只有模型里确实没有 ID 时才退回入参。
+    let model_face_id = model.watchface_id.trim();
+    let target_face_id = if model_face_id.is_empty() {
+        face_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        model_face_id.to_string()
+    };
+    if target_face_id.is_empty() {
+        return Ok(SlotSyncResult {
+            synced: false,
+            skipped: false,
+            verified: false,
+            face_id: target_face_id,
+            applied_count: 0,
+            reason: Some("未能识别表盘 ID".into()),
+        });
+    }
+
+    // 4) 把预览选择翻译成槽位表；没有可下发的选择就静默跳过
+    let (slot_choices, slot_defaults) = resolve_slot_sync_plan(&model, &slot_picks);
+    let model_slots: Vec<(u32, usize)> = model
+        .slots
+        .iter()
+        .map(|s| (s.index, s.actions.len()))
+        .collect();
+    log::info!(
+        "[sync-slots] face_id={} model_slots={:?} picks_len={} -> choices={:?}",
+        target_face_id,
+        model_slots,
+        slot_picks.len(),
+        slot_choices
+    );
+    if slot_choices.is_empty() {
+        return Ok(SlotSyncResult {
+            synced: false,
+            skipped: true,
+            verified: false,
+            face_id: target_face_id,
+            applied_count: 0,
+            reason: Some("成品中找不到所选组件".into()),
+        });
+    }
+
+    // 5) 复用现有编辑通道下发；设备未上报 / 刚装完表盘列表还没刷新等失败
+    //    先等 900ms 自动重试一次，仍失败才降级返回，绝不影响已经成功的安装结果。
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match watchface_apply_edit(
+            app.clone(),
+            addr.clone(),
+            target_face_id.clone(),
+            None,
+            None,
+            Some(slot_choices.clone()),
+            Some(slot_defaults.clone()),
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .await
+        {
+            Ok(report) if report.final_code == 0 => {
+                let verified = verify_synced_slots(&addr, &target_face_id, &slot_choices).await;
+                if verified != Some(false) {
+                    let complete = slot_choices.len() == slot_picks.len();
+                    return Ok(SlotSyncResult {
+                        synced: complete,
+                        skipped: false,
+                        verified: verified == Some(true),
+                        face_id: target_face_id,
+                        applied_count: slot_choices.len(),
+                        reason: (!complete).then(|| "成品中找不到部分所选组件".into()),
+                    });
+                }
+                last_err = "手表回读的组件与选择不一致".into();
+            }
+            Ok(report) => last_err = format!("手表拒绝应用组件（{}）", report.final_code),
+            Err(err) => last_err = err,
+        }
+        if attempt == 0 {
+            log::warn!("[sync-slots] 表盘 {target_face_id} 首次下发失败: {last_err}");
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        }
+    }
+
+    log::warn!("[sync-slots] 表盘 {target_face_id} 组件同步失败（已忽略，不影响安装结果）: {last_err}");
+    Ok(SlotSyncResult {
+        synced: false,
+        skipped: false,
+        verified: false,
+        face_id: target_face_id,
+        applied_count: 0,
+        reason: Some(last_err),
+    })
+}
+
 // ---------------------------------------------------------------- 安装前识别（型号防呆）
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2793,7 +3203,7 @@ fn canvas_from_preview_ratio(w: u32, h: u32) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod rpk_tests {
-    use super::rpk_package_name;
+    use super::{extract_install_watchface_bin, rpk_package_name, validate_local_install_package};
     use std::io::Write;
     /// 造一个最小 rpk（zip）：entry_name 写入 manifest 内容
     fn make_rpk(entries: &[(&str, &str)]) -> Vec<u8> {
@@ -2808,6 +3218,17 @@ mod rpk_tests {
             writer.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn local_zip_rejects_oversized_declared_bin_before_reading_it() {
+        let mut archive = make_rpk(&[("dial.bin", "small valid entry")]);
+        validate_local_install_package(&archive).unwrap();
+        assert_eq!(extract_install_watchface_bin(&archive).unwrap(), b"small valid entry");
+        let central = archive.windows(4).position(|word| word == b"PK\x01\x02").unwrap();
+        archive[central + 24..central + 28].copy_from_slice(&(70u32 * 1024 * 1024).to_le_bytes());
+        assert!(validate_local_install_package(&archive).is_err());
+        assert!(extract_install_watchface_bin(&archive).is_none());
     }
 
     #[test]
@@ -2885,5 +3306,242 @@ mod watchface_id_tests {
         let got = corelib::device::xiaomi::resutils::get_watchface_id(&data, &cfg);
         assert_eq!(got.as_deref(), Some("987654321012"));
         assert_eq!(&data[40..52], b"987654321012");
+    }
+}
+
+#[cfg(test)]
+mod sync_slots_tests {
+    use super::{resolve_slot_sync_plan, SlotPick};
+    use std::collections::HashMap;
+    use crate::watchface_render::{
+        ActionModel, LayerModelDoc, SlotModel, ThemeModelV2,
+    };
+
+    fn pick(slot_index: usize, variant_index: usize) -> SlotPick {
+        SlotPick {
+            slot_index,
+            slot_key: None,
+            slot_name: None,
+            variant_index,
+            variant_name: None,
+            variant_names: None,
+        }
+    }
+
+    fn slot(index: u32, actions: Vec<u32>) -> SlotModel {
+        SlotModel { index, actions }
+    }
+
+    fn action(index: u32, name: &str) -> ActionModel {
+        ActionModel {
+            index,
+            name: name.to_string(),
+            width: 100,
+            height: 40,
+            flex_row: false,
+            gap: 0,
+            preview_image: None,
+            items: Vec::new(),
+        }
+    }
+
+    fn normal_theme(slots: Vec<u32>) -> ThemeModelV2 {
+        ThemeModelV2 {
+            index: 0,
+            name: "样式1".to_string(),
+            kind: "normal".to_string(),
+            bg_image: None,
+            bg_color: None,
+            layers: Vec::new(),
+            preview_png_base64: None,
+            slots,
+            color_groups: Vec::new(),
+        }
+    }
+
+    fn model(
+        slots: Vec<SlotModel>,
+        themes: Vec<ThemeModelV2>,
+        actions: Vec<ActionModel>,
+    ) -> LayerModelDoc {
+        LayerModelDoc {
+            watchface_id: "156700567401".to_string(),
+            name: "测试表盘".to_string(),
+            width: 212,
+            height: 520,
+            themes,
+            arrays: Vec::new(),
+            slots,
+            actions,
+            data_items: Vec::new(),
+            color_groups: Vec::new(),
+            photo_album: false,
+            screen: crate::watchface_edit::screen_info_for_size(212, 520),
+            device_screen: None,
+        }
+    }
+
+    /// 直接按 .bin 槽位序号命中，并且默认映射覆盖所有有候选的槽位
+    #[test]
+    fn maps_slot_index_and_fills_all_defaults() {
+        let m = model(
+            vec![
+                slot(0, vec![10, 11, 12]),
+                slot(1, vec![20]),
+                slot(2, Vec::new()),
+            ],
+            vec![normal_theme(vec![0, 1])],
+            Vec::new(),
+        );
+        let (choices, defaults) = resolve_slot_sync_plan(&m, &[pick(0, 2)]);
+
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices.get(&0), Some(&12));
+        // 空候选槽位不产生默认值，其余全量补齐
+        assert_eq!(defaults.len(), 2);
+        assert_eq!(defaults.get(&0), Some(&10));
+        assert_eq!(defaults.get(&1), Some(&20));
+        assert!(!defaults.contains_key(&2));
+    }
+
+    /// 显式选择默认项也要下发，才能覆盖设备之前应用的变体。
+    #[test]
+    fn default_picks_restore_first_variants() {
+        let m = model(
+            vec![slot(0, vec![10, 11]), slot(1, vec![20, 21])],
+            vec![normal_theme(vec![0, 1])],
+            Vec::new(),
+        );
+        let (choices, defaults) = resolve_slot_sync_plan(&m, &[pick(0, 0), pick(1, 0)]);
+
+        assert_eq!(choices, defaults);
+        assert_eq!(defaults.len(), 2);
+    }
+
+    /// 预览卡片序号 ≠ .bin 槽位序号：按亮屏样式多变体槽位顺序兜底；
+    /// 候选序号越界时再用 variant_name 在候选动作里精确匹配。
+    #[test]
+    fn falls_back_by_theme_order_and_variant_name() {
+        let m = model(
+            vec![slot(3, vec![30, 31]), slot(5, vec![50, 52])],
+            vec![normal_theme(vec![3, 5])],
+            vec![action(50, "数字时钟"), action(52, "模拟时钟")],
+        );
+        let mut p = pick(1, 9);
+        p.variant_name = Some("模拟时钟".to_string());
+        let (choices, _) = resolve_slot_sync_plan(&m, &[p]);
+
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices.get(&5), Some(&52));
+    }
+
+    /// 名字不匹配 / 越界且没给名字：宁可不发，也不能乱选一个动作
+    #[test]
+    fn out_of_range_without_name_is_ignored() {
+        let m = model(
+            vec![slot(0, vec![10, 11])],
+            vec![normal_theme(vec![0])],
+            vec![action(10, "数字"), action(11, "指针")],
+        );
+
+        let mut wrong_name = pick(0, 5);
+        wrong_name.variant_name = Some("不存在".to_string());
+        let (choices, _) =
+            resolve_slot_sync_plan(&m, &[wrong_name, pick(0, 5)]);
+
+        assert!(choices.is_empty());
+    }
+
+    #[test]
+    fn same_named_slots_use_the_requested_slot_and_hidden_alias() {
+        let m = model(
+            vec![slot(0, vec![10, 11]), slot(1, vec![20, 21])],
+            vec![normal_theme(vec![0, 1])],
+            vec![action(10, "普通"), action(11, "无"), action(20, "普通"), action(21, "无")],
+        );
+        let mut selection = pick(1, 1);
+        selection.variant_name = Some("隐藏".into());
+        selection.variant_names = Some(vec!["普通".into(), "隐藏".into()]);
+        let (choices, _) = resolve_slot_sync_plan(&m, &[selection]);
+        assert_eq!(choices, HashMap::from([(1, 21)]));
+    }
+
+    #[test]
+    fn reversed_variant_list_keeps_the_identity_of_repeated_names() {
+        let m = model(
+            vec![slot(0, vec![13, 12, 11, 10])],
+            vec![normal_theme(vec![0])],
+            vec![action(10, "细"), action(11, "细"), action(12, "粗"), action(13, "粗")],
+        );
+        let mut selection = pick(0, 1);
+        selection.variant_name = Some("细".into());
+        selection.variant_names = Some(vec!["细".into(), "细".into(), "粗".into(), "粗".into()]);
+        let (choices, _) = resolve_slot_sync_plan(&m, &[selection]);
+        assert_eq!(choices, HashMap::from([(0, 11)]));
+    }
+
+    /// 视频表盘：预览卡片序号是 Slot9(8) / Slot11(10)，成品 `.bin` 槽位只有 0/1。
+    /// 按候选名称集合 + 选中名称精准命中，不依赖任何编号。
+    #[test]
+    fn video_watchface_maps_by_variant_names_despite_index_offset() {
+        let m = model(
+            vec![slot(0, vec![100, 101, 102]), slot(1, vec![200, 201])],
+            vec![normal_theme(vec![0, 1])],
+            vec![
+                action(100, "玻璃-细"),
+                action(101, "普通-细"),
+                action(102, "玻璃-粗"),
+                action(200, "玻璃-日期"),
+                action(201, "普通-日期"),
+            ],
+        );
+
+        let date_pick = SlotPick {
+            slot_index: 8,
+            slot_key: None,
+            slot_name: Some("日期".to_string()),
+            variant_index: 1,
+            variant_name: Some("普通-日期".to_string()),
+            variant_names: Some(vec!["玻璃-日期".into(), "普通-日期".into()]),
+        };
+        let time_pick = SlotPick {
+            slot_index: 10,
+            slot_key: None,
+            slot_name: Some("时间".to_string()),
+            variant_index: 2,
+            variant_name: Some("玻璃-粗".to_string()),
+            variant_names: Some(vec![
+                "玻璃-细".into(),
+                "普通-细".into(),
+                "玻璃-粗".into(),
+            ]),
+        };
+
+        let (choices, defaults) =
+            resolve_slot_sync_plan(&m, &[date_pick, time_pick]);
+
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices.get(&0), Some(&102)); // 时间槽
+        assert_eq!(choices.get(&1), Some(&201)); // 日期槽
+        assert_eq!(defaults.get(&0), Some(&100));
+        assert_eq!(defaults.get(&1), Some(&200));
+    }
+
+    /// 没有候选名字时按相对顺位兜底：slot_index 为 8/10 也不能越界，
+    /// 按 picks 顺序依次落到 `.bin` 的 0/1 槽位。
+    #[test]
+    fn video_watchface_without_names_falls_back_by_order() {
+        let m = model(
+            vec![slot(0, vec![100, 101, 102]), slot(1, vec![200, 201])],
+            vec![normal_theme(vec![0, 1])],
+            Vec::new(),
+        );
+
+        let (choices, _) =
+            resolve_slot_sync_plan(&m, &[pick(8, 1), pick(10, 1)]);
+
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices.get(&0), Some(&101));
+        assert_eq!(choices.get(&1), Some(&201));
     }
 }

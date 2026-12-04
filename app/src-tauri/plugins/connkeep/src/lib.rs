@@ -163,7 +163,7 @@ impl<R: Runtime> ConnKeep<R> {
             .map_err(|e| e.to_string())
     }
 
-    /// 小米运动健康/Zepp Life 的安装/强制停止状态（Android 允许读到的全部信息）。
+    /// 小米运动健康/Zepp Life/vivo 健康的安装/强制停止状态（Android 允许读到的全部信息）。
     pub fn mi_fitness_status(&self) -> Result<MiFitnessStatus, String> {
         self.handle
             .run_mobile_plugin::<MiFitnessStatus>("miFitnessStatus", ())

@@ -88,15 +88,15 @@ async fn fetch_decrypt(
     device_name: &str,
     device_model: Option<&str>,
     variant_id: &str,
+    preview_id: Option<&str>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(Vec<u8>, String)> {
+    let path = if preview_id.is_some() { "market/preview/download" } else { "market/download" };
     let r = http()?
-        .post(format!(
-            "{}/v1/market/download",
-            base.trim_end_matches('/')
-        ))
+        .post(format!("{}/v1/{path}", base.trim_end_matches('/')))
         .json(&json!({
             "variant_id": variant_id,
+            "package_id": preview_id,
             "device_fp": device_fp,
             "device_pubkey": device_pub_b64,
             "device_name": device_name,
@@ -307,6 +307,7 @@ pub async fn market_install(
             device_name.as_deref().unwrap_or("盘坊 App"),
             device_model.as_deref(),
             &variant_id,
+            None,
             |sent, total| {
                 if last_emit.elapsed().as_millis() >= 120 || sent == total {
                     last_emit = std::time::Instant::now();
@@ -404,6 +405,86 @@ pub async fn market_install(
         None,
     );
     Ok(id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewPackage {
+    id: String,
+    watchface_id: String,
+    sha: String,
+}
+
+/// The list of installed IDs comes from the connected watch at the start of the batch.
+/// Trust an ID for resuming only if this app also received confirmation for the same bytes.
+#[tauri::command]
+pub async fn market_preview_install(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    addr: String,
+    variant_id: String,
+    package: PreviewPackage,
+    device_name: Option<String>,
+    device_model: Option<String>,
+    already_on_watch: bool,
+) -> Result<String, String> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = INSTALL.try_lock().map_err(|_| "上一个预览包正在结束，请稍后重试")?;
+    if package.watchface_id.len() != 12
+        || !package.watchface_id.starts_with("997")
+        || !package.watchface_id.bytes().all(|b| b.is_ascii_digit())
+        || package.sha.len() != 64
+        || !package.sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("预览包信息无效，请返回集市刷新".into());
+    }
+    if crate::vivo::is_vivo(&addr).await {
+        return Err("预览版不适配当前设备".into());
+    }
+    let dir = market_dir(&state).join("previews").join(sha256_hex(addr.as_bytes()));
+    let record = dir.join(&package.watchface_id);
+    if already_on_watch
+        && std::fs::read_to_string(&record).ok().as_deref() == Some(package.sha.as_str())
+    {
+        return Ok(package.watchface_id);
+    }
+
+    let base = paid::service_base(&state)?;
+    let (secret, fp, pubkey) = paid::device_identity(&state).map_err(|e| e.to_string())?;
+    paid::emit_progress(&app, "download", "正在下载预览版…", Some(0), None);
+    let mut last_emit = std::time::Instant::now();
+    let (plain, sha) = fetch_decrypt(
+        &base, &secret, &fp, &pubkey, device_name.as_deref().unwrap_or("盘坊 App"),
+        device_model.as_deref(), &variant_id, Some(&package.id),
+        |sent, total| {
+            if last_emit.elapsed().as_millis() >= 120 || sent == total {
+                last_emit = std::time::Instant::now();
+                paid::emit_progress(&app, "download", "正在下载预览版…", Some(sent), Some(total));
+            }
+        },
+    ).await.map_err(|e| e.to_string())?;
+    let header = crate::watchface_bin::parse_header(&plain).map_err(|e| e.to_string())?;
+    if sha != package.sha || header.watchface_id != package.watchface_id {
+        return Err("预览包已更新，请返回集市刷新".into());
+    }
+    crate::diag::set_context("install", json!({
+        "source": "market_preview",
+        "variant_id": variant_id,
+        "file_id": package.id,
+        "watchface_id": package.watchface_id,
+        "bytes": plain.len(),
+    }));
+    paid::emit_progress(&app, "transfer", "正在传输预览版…", None, None);
+    let installed = crate::bridge::install_file_bytes_id(&app, &addr, plain, "bin".into(), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    if installed.as_deref() != Some(&package.watchface_id) {
+        return Err("手表没有确认预览包的安装结果".into());
+    }
+    if let Err(error) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&record, &sha)) {
+        eprintln!("[market] 保存预览包安装记录失败：{error}");
+    }
+    Ok(package.watchface_id)
 }
 
 #[cfg(test)]

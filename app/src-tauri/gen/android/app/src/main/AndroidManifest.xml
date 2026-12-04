@@ -13,13 +13,14 @@
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
-    <!-- Android 11+ 包可见性：只查询小米运动健康 / Zepp Life / 旧版小米穿戴，
+    <!-- Android 11+ 包可见性：只查询小米运动健康 / Zepp Life / 旧版小米穿戴 / vivo 健康，
          用来提示「它可能占着蓝牙」。不申请 QUERY_ALL_PACKAGES。 -->
     <queries>
         <package android:name="com.mi.health" />
         <package android:name="com.xiaomi.wearable" />
         <package android:name="com.xiaomi.hm.health" />
         <package android:name="com.xiaomi.miwear" />
+        <package android:name="com.vivo.health" />
     </queries>
 
     <application

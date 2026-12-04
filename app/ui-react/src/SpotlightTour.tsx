@@ -26,10 +26,11 @@ const VIEW_EDGE = 20;
 const DIM_SPREAD = 2200;
 
 /**
- * 5 步聚光灯全屏引导。
+ * 聚光灯全屏引导（默认 3 步核心闭环）。
  *
  * 打开时只保留当前 DOM 里真实可见的步骤；目标会先滚进视野，再按 180ms 后的
  * 最终位置挖镂空，滚动 / 缩放期间用捕获阶段的 scroll + resize 持续校正。
+ * 镂空只负责高亮，不接收点击：前进退出都交给提示卡片，避免用户以为能直接点进去。
  *
  * 镂空、描边、遮罩共用**同一个圆角矩形**：遮罩由这个元素的超大 box-shadow 画出来，
  * 圆角只按元素自身的 computed radius 取一次，因此不会出现「洞一个圆角、高光另一个圆角」。
@@ -167,10 +168,10 @@ export default function SpotlightTour(props: {
   return (
     <div className="fixed inset-0 z-[90]" role="dialog" aria-modal="true">
       {/* 镂空 + 描边 + 遮罩三合一：超大的 box-shadow 从同一个圆角矩形向外铺开，
-          圆角和位置天然一致，不会出现两套圆角错位。点镂空也能前进。 */}
+          圆角和位置天然一致，不会出现两套圆角错位。镂空不响应点击也不前进，
+          用户点「安装已购表盘」不会被误带到下一步。 */}
       <div
-        className="absolute cursor-pointer"
-        onClick={next}
+        className="absolute"
         style={{
           left: holeX,
           top: holeY,
@@ -209,19 +210,19 @@ export default function SpotlightTour(props: {
           <button
             type="button"
             onClick={onClose}
-            className="-mr-1 -my-1 h-8 px-2 rounded-lg pf-fs-13 font-bold text-[var(--pf-i-40)] cursor-pointer active:opacity-60 transition-opacity"
+            className="-mr-1 -my-1 h-8 px-2 rounded-lg pf-fs-13 font-medium text-[var(--pf-i-40)] cursor-pointer active:opacity-60 transition-opacity"
           >
             跳过
           </button>
         </div>
-        <h3 className="mt-2.5 pf-fs-18 font-bold text-[var(--pf-ink)] leading-snug tracking-tight">
+        <h3 className="mt-2.5 pf-fs-18 font-semibold text-[var(--pf-ink)] leading-snug tracking-tight">
           {step.title}
         </h3>
-        <p className="mt-1.5 pf-fs-13 font-medium text-[var(--pf-i-45)] leading-relaxed">{step.desc}</p>
+        <p className="mt-1.5 pf-fs-13 font-normal text-[var(--pf-i-45)] leading-relaxed">{step.desc}</p>
         <button
           type="button"
           onClick={next}
-          className="mt-4 w-full h-11 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-bold cursor-pointer active:scale-[0.98] transition-all"
+          className="mt-4 w-full h-11 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-semibold cursor-pointer active:scale-[0.98] transition-all"
         >
           {isLast ? "开始使用" : "下一步"}
         </button>

@@ -11,28 +11,51 @@ import {
   ArrowClockwise,
   ArrowCounterClockwise,
   ArrowsOutSimple,
-  CaretLeft,
-  CaretRight,
   CheckCircle,
   DeviceMobile,
-  DotsThree,
   Drop,
   FilmStrip,
   Image as ImageIcon,
-  ListChecks,
   LockSimple,
   Palette,
   Pause,
-  PencilSimple,
   Play,
   Plus,
   Scissors,
   SunDim,
-  Trash,
   VideoCamera,
   WarningCircle,
-  X,
 } from "@phosphor-icons/react";
+import {
+  ActionSheet,
+  BottomBar,
+  BottomSheet,
+  BusyOverlay,
+  ConfirmDialog,
+  CreatorHomePage,
+  FlipToggleRow,
+  MediaPicker,
+  PfButton,
+  PfPillButton,
+  SlotCanvasOverlay,
+  SlotPreviewPanel,
+  SlotPreviewPill,
+  StyleGallery,
+  TOPBAR_H,
+  TopBar,
+  UnlockSheet,
+  WorkDetailPage,
+  WorksGridPage,
+  buildSlotPicks,
+  editableSlotsOf,
+  groupWorksByDevice,
+  hasCustomSlotPick,
+  selectedVariantOf,
+  slotSelectionFromPicks,
+  worksGridColsForCanvas,
+  worksGridLayout,
+} from "./components";
+import type { PreviewSlot, SlotPick } from "./components";
 import {
   b64ToBytes,
   bytesToB64,
@@ -45,6 +68,7 @@ import {
 } from "./tauri";
 import { GenCustomColorPanel, GenSlider } from "./Slider";
 import DialPreviewFrame, { previewCornerRadius, previewImageScale } from "./DialPreviewFrame";
+import { drawClampedBlur } from "./canvasBlur";
 import { resetScroll, resetScrollGroup, useScrollMemory } from "./useScrollMemory";
 import {
   decodeGif,
@@ -57,6 +81,54 @@ import {
 } from "./mediaSource";
 
 const API_BASE = "https://api.hobjl-shop.top";
+/** 预览图/叠层地址：相对路径统一补 API 域名，绝对地址原样返回 */
+const resolveVideoAssetUrl = (u?: string | null) =>
+  !u ? "" : /^https?:\/\//i.test(u) ? u : `${API_BASE}${u}`;
+
+function videoOverlayUrls(style: Style | undefined, selection: Record<number, number>): string[] {
+  if (!style?.slots?.length) return [resolveVideoAssetUrl(style?.overlay_url)].filter(Boolean);
+  return [
+    resolveVideoAssetUrl(style.static_overlay_url),
+    ...style.slots.map((slot) =>
+      resolveVideoAssetUrl(selectedVariantOf(slot, selection)?.overlay_url)),
+  ].filter(Boolean);
+}
+
+function previewImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    const timer = window.setTimeout(() => reject(new Error("预览图加载超时")), 4000);
+    image.crossOrigin = "anonymous";
+    image.onload = () => { window.clearTimeout(timer); resolve(image); };
+    image.onerror = () => { window.clearTimeout(timer); reject(new Error("预览图加载失败")); };
+    image.src = url;
+  });
+}
+
+function composeVideoThumbnail(
+  width: number,
+  height: number,
+  sprite: CanvasImageSource,
+  box: SpriteBox | undefined,
+  layers: HTMLImageElement[],
+  bg: CanvasImageSource | null,
+  fill: string,
+): string | undefined {
+  const canvas = document.createElement("canvas");
+  const scale = Math.min(1, 320 / Math.max(width, height));
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.scale(canvas.width / width, canvas.height / height);
+  ctx.fillStyle = fill || "#000";
+  ctx.fillRect(0, 0, width, height);
+  if (bg) ctx.drawImage(bg, 0, 0, width, height);
+  ctx.drawImage(sprite, box?.x ?? 0, box?.y ?? 0);
+  for (const layer of layers) ctx.drawImage(layer, 0, 0, width, height);
+  return canvas.toDataURL("image/png").split(",", 2)[1];
+}
+
 const MAX_VIDEO_BYTES = 80 * 1024 * 1024;
 /**
  * 流畅度档位：用户选的是「看起来多顺」，帧数由帧率 × 片段时长自动算。
@@ -71,8 +143,6 @@ const QUALITY_LEVELS = [
   { key: "silky", label: "丝滑", fps: 45, maxFrames: 180 },
 ] as const;
 type QualityKey = (typeof QUALITY_LEVELS)[number]["key"] | "custom";
-/** 结果性状态（已完成/失败）的「已看过」标记：进过历史记录页就不再在入口卡上常驻 */
-const JOB_SEEN_KEY = "pf_video_job_seen_v1";
 /** 轨道序列帧格数：放大后按新视野重新取帧，不是把旧图拉大 */
 const THUMB_TILES = 16;
 
@@ -117,6 +187,10 @@ type Style = {
   preview_url: string;
   /** 透明布局叠层（时间/日期等前景层，视频和背景之外） */
   overlay_url?: string;
+  /** 与时间/日期同高的静态叠层（可选，走 slots 的新模板才有） */
+  static_overlay_url?: string | null;
+  /** 可切换组件槽位；老模板没有该字段时继续走 overlay_url 兜底 */
+  slots?: PreviewSlot[];
   has_frame?: boolean;
   frame_colors?: FrameColor[];
   slot_config?: DualSlotConfig | null;
@@ -144,6 +218,9 @@ type Project = {
   preview_url?: string;
   /** 成品 bin 里解出来的真实预览图（首帧 + 布局），有就优先用它 */
   preview_b64?: string;
+  preview_composited?: boolean;
+  draft_changed?: boolean;
+  job_slot_picks?: SlotPick[];
   video_name?: string;
   /** 素材来源：video（视频或实况照片切出来的 MP4）或 gif（动图） */
   source_kind?: "video" | "gif";
@@ -154,7 +231,10 @@ type Project = {
   frame_colors?: FrameColor[];
   slot_config?: DualSlotConfig | null;
   has_slot?: boolean;
+  has_bg?: boolean;
   has_bg_photo?: boolean;
+  /** 上次保存的组件选择（按预览槽位编号），离线/从详情页安装时直接同步用 */
+  slot_picks?: SlotPick[];
   bg_mode?: "photo" | "solid" | "";
   bg_fill?: string;
   bg_scale?: number;
@@ -165,11 +245,14 @@ type Project = {
   bg_darken?: number;
   bg_flip_x?: boolean;
   bg_flip_y?: boolean;
+  flip_x?: boolean;
+  flip_y?: boolean;
   watchface_id?: string;
   watchface_ids?: string[];
   job_id?: string;
   job_status?: string;
   job_error?: string;
+  job_created_at?: number;
   result_size?: number;
   trim_start?: number;
   trim_end?: number;
@@ -198,22 +281,39 @@ type Props = {
   backGuardRef?: { current: (() => boolean) | null };
   /** 页内进/退一级时同步 App 的 navDepth（页内也占历史条目，必须和 App 记的深度一致） */
   onInternalDepthChange?: (delta: number) => void;
-  /** 安装委托给 App 的正式安装流程（复用带进度条的安装页） */
-  onInstallPayload?: (payload: {
-    addr: string;
-    b64?: string;
-    projectId?: string;
-    ext: string;
+  /** 统一安装任务浮层（用于安装完成后紧接着同步预览组件槽位） */
+  onInstallTask?: (task: {
     name: string;
     kind?: "watchface" | "quickapp";
-    rewriteId?: string;
-  }) => void;
+    run: () => Promise<void>;
+    onSuccess?: () => void;
+  }) => Promise<boolean>;
   onInstalled?: () => void;
   onOpenPaid: () => void;
-  showToast: (msg: string, kind?: "success" | "error") => void;
+  /** 是否已绑定爱发电（未绑定也能浏览模板，但解锁要走绑定） */
+  paidBound?: boolean;
+  showToast(msg: string, kind?: "success" | "info" | "error"): void;
 };
 
 type Screen = "home" | "projects" | "templates" | "edit" | "job" | "project";
+
+type VideoJobStatus = {
+  id: string;
+  status: string;
+  error?: string | null;
+  created_at?: number;
+  result_size?: number | null;
+};
+
+type BinDownloadState = "waiting" | "downloading" | "retry";
+type BinDownload = {
+  request?: Promise<void>;
+  failures: number;
+  retryAt: number;
+};
+
+const JOB_POLL_MS = [4000, 10000, 30000];
+const SEEN_VIDEO_JOBS_KEY = "pf_video_job_seen_v1";
 
 /** 页内各屏的滚动记忆 key（每次整页重新打开时按前缀清空，回到首页从顶部开始） */
 const SCREEN_SCROLL_KEYS: Record<Screen, string> = {
@@ -386,7 +486,7 @@ function statusLabel(s?: string): string {
     case "running":
       return "制作中";
     case "done":
-      return "已完成";
+      return "制作完成";
     case "failed":
       return "制作失败";
     case "deleted":
@@ -398,15 +498,79 @@ function statusLabel(s?: string): string {
   }
 }
 
+function jobIsActive(status?: string): boolean {
+  return status === "queued" || status === "running";
+}
+
+function needsVideoBin(p: Project): boolean {
+  return !!p.job_id && p.job_status === "done" && !p.has_bin && !p.draft_changed;
+}
+
+function readyVideoJob(p: Project): string | undefined {
+  return p.has_bin && !p.draft_changed && p.job_status === "done" ? p.job_id : undefined;
+}
+
+function videoWorkStatus(p: Project, download: BinDownloadState | undefined, showCompletion: boolean) {
+  if (jobIsActive(p.job_status)) {
+    return { title: statusLabel(p.job_status), tone: "text-[var(--pf-primary)]" };
+  }
+  if (p.draft_changed && p.job_id) {
+    return { title: "待重新生成", tone: "text-[var(--pf-i-55)]" };
+  }
+  if (p.job_status === "failed") {
+    return { title: "制作失败", tone: "text-[var(--pf-danger)]" };
+  }
+  if (p.has_bin) {
+    return showCompletion && readyVideoJob(p)
+      ? { title: "制作完成", detail: "可安装", tone: "text-[var(--pf-ok)]" }
+      : null;
+  }
+  if (needsVideoBin(p)) {
+    const detail = download === "downloading" ? "下载中" : download === "retry" ? "下载待重试" : "待下载";
+    return { title: "制作完成", detail, tone: "text-[var(--pf-ink)]" };
+  }
+  if (p.job_status === "cleared") {
+    return { title: "成品已清理", tone: "text-[var(--pf-i-55)]" };
+  }
+  return null;
+}
+
+/** 底层异常 → 用户能看懂的下一步；原始报错留在控制台给开发排查 */
+function friendlyErr(e: unknown): string {
+  const original = String(e instanceof Error ? e.message : e);
+  const raw = original.replace(/^Error:\s*/i, "").trim();
+  console.error("[video]", e);
+  const low = raw.toLowerCase();
+
+  if (/timeout|network|fetch|connection|dns|502|503|超时|网络/.test(low)) {
+    return "网络不太稳，请稍后再试";
+  }
+  if (/80\s*mb|too large|size limit|payload|文件.{0,6}(超|上限)/.test(low)) {
+    return "文件太大，请剪短后重试";
+  }
+  const hasCjk = /[\u4e00-\u9fff]/.test(raw);
+  if (!hasCjk || /error\s*:/i.test(original)) return "操作未完成，请重试";
+  return raw;
+}
+
 /** 服务端/worker 的原始错误 → 用户能看懂的下一步 */
 function friendlyJobError(err?: string): string {
-  const s = String(err || "");
-  // 只改写成品超限；帧包超限（80MB）保持原话，别误导成成品问题。
+  const s = String(err || "").trim();
   // 不向用户报具体体积/上限数字：他们看不懂，也反馈不了怎么减。
   if (/成品[^0-9]{0,8}\d+\s*MB/i.test(s) || /成品超过.{0,12}上限/.test(s)) {
     return "成品超出本机型的安装上限，请把流畅度调低一档，或缩短视频后重试。";
   }
-  return s || "这次没有制作成功，请稍后重试。";
+  if (/timeout|network|fetch|connection|dns|502|503|超时|网络/i.test(s)) {
+    return "网络不太稳，请稍后再试";
+  }
+  if (/帧包|frame\s*pack|80\s*mb|too large|payload/i.test(s)) {
+    return "画面体积太大，请缩短时长或调低流畅度";
+  }
+  const hasCjk = /[\u4e00-\u9fff]/.test(s);
+  if (!s || !hasCjk || /error\s*:/i.test(s)) {
+    return "这次没有制作成功，请稍后重试。";
+  }
+  return s;
 }
 
 function roundedRectPath(
@@ -442,7 +606,9 @@ function drawCropped(
   zoom: number,
   panX: number,
   panY: number,
-  slotClip?: { win: SlotWindow; box: SpriteBox }
+  slotClip?: { win: SlotWindow; box: SpriteBox },
+  flipX = false,
+  flipY = false
 ) {
   const vw = srcW || cw;
   const vh = srcH || ch;
@@ -464,7 +630,11 @@ function drawCropped(
     const maxY = Math.max(0, (dh - win.h) / 2);
     const ox = panX * maxX;
     const oy = panY * maxY;
-    ctx.drawImage(src, -dw / 2 + ox, -dh / 2 + oy, dw, dh);
+    ctx.save();
+    ctx.translate(ox, oy);
+    if (flipX || flipY) ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+    ctx.drawImage(src, -dw / 2, -dh / 2, dw, dh);
+    ctx.restore();
     ctx.restore();
     return;
   }
@@ -477,7 +647,11 @@ function drawCropped(
   const dy = (ch - dh) / 2 + panY * maxY;
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, cw, ch);
-  ctx.drawImage(src, dx, dy, dw, dh);
+  ctx.save();
+  ctx.translate(dx + dw / 2, dy + dh / 2);
+  if (flipX || flipY) ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+  ctx.drawImage(src, -dw / 2, -dh / 2, dw, dh);
+  ctx.restore();
 }
 
 function seek(video: HTMLVideoElement, t: number): Promise<void> {
@@ -538,7 +712,9 @@ async function captureByPlaying(
   panY: number,
   onFrame: (b64: string) => void,
   onProgress: (n: number) => void,
-  slotClip?: { win: SlotWindow; box: SpriteBox }
+  slotClip?: { win: SlotWindow; box: SpriteBox },
+  flipX = false,
+  flipY = false
 ): Promise<void> {
   await seek(video, start);
   // 先让首帧真正解出来，避免抓到黑帧
@@ -573,7 +749,9 @@ async function captureByPlaying(
         zoom,
         panX,
         panY,
-        slotClip
+        slotClip,
+        flipX,
+        flipY
       );
       const data = canvas.toDataURL("image/png");
       onFrame(data.slice(data.indexOf(",") + 1));
@@ -635,59 +813,6 @@ async function captureByPlaying(
   });
 }
 
-/** 视频表盘页统一顶栏高度：与 App.tsx 的 SubPageTopBar（状态栏 + 48px）保持完全一致 */
-const TOPBAR_H = "calc(var(--pf-status-bar-h, 38px) + 48px)";
-
-/**
- * 盘坊同款渐进模糊悬浮顶栏：
- * 无遮罩 2 层裁切高度纯渐进模糊底 + 左侧返回 + 屏幕正中 17px 标题。
- * 渲染在滚动容器外面，滚动与回弹都带不走它，内容从模糊底下滑过。
- */
-function BlurTopBar({
-  title,
-  onBackPress,
-  right,
-}: {
-  title: string;
-  onBackPress: () => void;
-  right?: React.ReactNode;
-}) {
-  return (
-    <div
-      className="absolute top-0 left-0 right-0 z-40 pointer-events-none"
-      style={{ height: TOPBAR_H }}
-    >
-      <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
-        <span className="pf-frost pf-frost-1" />
-        <span className="pf-frost pf-frost-2" />
-      </div>
-      <div
-        className="relative z-40 h-full px-6"
-        style={{ paddingTop: "var(--pf-status-bar-h, 38px)" }}
-      >
-        <div className="relative flex h-11 items-center">
-          <button
-            type="button"
-            onClick={onBackPress}
-            aria-label="返回"
-            className="pointer-events-auto w-11 h-11 -ml-2.5 rounded-full flex items-center justify-center text-[var(--pf-i-80)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer shrink-0"
-          >
-            <CaretLeft className="w-6 h-6 stroke-[2]" />
-          </button>
-          <span className="pointer-events-none absolute inset-x-12 text-center pf-fs-17 font-bold text-[var(--pf-ink)] tracking-tight leading-none truncate">
-            {title}
-          </span>
-          {right && (
-            <div className="pointer-events-auto ml-auto flex items-center shrink-0">
-              {right}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export default function VideoWatchface({
   onBack,
   deviceAddr,
@@ -697,26 +822,33 @@ export default function VideoWatchface({
   initialProjectId,
   backGuardRef,
   onInternalDepthChange,
-  onInstallPayload,
+  onInstallTask,
   onInstalled,
   onOpenPaid,
+  paidBound = false,
   showToast,
 }: Props) {
   const [screen, setScreen] = useState<Screen>(initialProjectId ? "project" : "home");
+  /** 页内转场序号：每次前进/返回都换 key，保证缩放淡入动画重新播放 */
+  const [screenSeq, setScreenSeq] = useState(0);
   const [projects, setProjects] = useState<Project[]>([]);
-  /** style_id → 布局叠层 URL（历史/详情预览用） */
-  const [overlayByStyle, setOverlayByStyle] = useState<Record<string, string>>({});
-  /** projectId → jobId:status。进过历史记录页的结果不再在入口卡上提示 */
-  const [seenJobs, setSeenJobs] = useState<Record<string, string>>(() => {
+  const projectListVersion = useRef(0);
+  const appliedProjectVersion = useRef(0);
+  const [seenVideoJobs, setSeenVideoJobs] = useState<Record<string, string>>(() => {
     try {
-      const raw = localStorage.getItem(JOB_SEEN_KEY);
-      const parsed = raw ? JSON.parse(raw) : null;
-      return parsed && typeof parsed === "object" ? parsed : {};
+      const stored = JSON.parse(localStorage.getItem(SEEN_VIDEO_JOBS_KEY) || "{}");
+      return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
     } catch {
       return {};
     }
   });
-  const [loadingProjects, setLoadingProjects] = useState(true);
+  const visibleCompletionsThisVisit = useRef(new Set<string>());
+  const [downloadStates, setDownloadStates] = useState<Record<string, BinDownloadState>>({});
+  const downloads = useRef(new Map<string, BinDownload>());
+  const downloadQueue = useRef(Promise.resolve());
+  /** style_id → 布局叠层 URL（历史/详情预览用） */
+  const [overlayByStyle, setOverlayByStyle] = useState<Record<string, string>>({});
+  const [loadingProjects, setLoadingProjects] = useState(!!invoke);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [templatesError, setTemplatesError] = useState("");
   const [loadingTemplates, setLoadingTemplates] = useState(false);
@@ -744,6 +876,12 @@ export default function VideoWatchface({
   const [bgFlipX, setBgFlipX] = useState(false);
   const [bgFlipY, setBgFlipY] = useState(false);
   const [dragTarget, setDragTarget] = useState<"video" | "bg">("video");
+  /** 组件预览选择按 style.id 记忆，各槽位默认第 0 个变体 */
+  const [slotSelectionByStyle, setSlotSelectionByStyle] = useState<
+    Record<string, Record<number, number>>
+  >({});
+  const [slotEditOpen, setSlotEditOpen] = useState(false);
+  const [activeSlotIndex, setActiveSlotIndex] = useState<number | null>(null);
 
   const [videoUrl, setVideoUrl] = useState("");
   /** 素材来源：视频（含实况照片切出来的那段 MP4）或 GIF 动图 */
@@ -758,6 +896,8 @@ export default function VideoWatchface({
   const [zoom, setZoom] = useState(1);
   const [panX, setPanX] = useState(0);
   const [panY, setPanY] = useState(0);
+  const [videoFlipX, setVideoFlipX] = useState(false);
+  const [videoFlipY, setVideoFlipY] = useState(false);
   const [count, setCount] = useState(120);
   /** 当前流畅度档位；从历史记录恢复时按每帧率反推，认不出就是自定义 */
   const [quality, setQuality] = useState<QualityKey>("standard");
@@ -828,9 +968,13 @@ export default function VideoWatchface({
   const [clearBinAsk, setClearBinAsk] = useState(false);
   /** 本次新选的视频还没保存到历史记录（退出编辑页要问一下） */
   const [draftDirty, setDraftDirty] = useState(false);
+  const [retrySlotSync, setRetrySlotSync] = useState<string | null>(null);
+  const syncingSlotsRef = useRef(false);
   const [exitAsk, setExitAsk] = useState(false);
   /** 模板卡片展开状态：样式超过 6 个时默认折叠，按模板 id 记 */
   const [expandedTemplates, setExpandedTemplates] = useState<Record<string, boolean>>({});
+  /** 未解锁点击「去解锁」/锁定样式时弹确认托盘的模板 */
+  const [unlockTarget, setUnlockTarget] = useState<Template | null>(null);
 
   // —— 页内各屏的滚动位置记忆 ——
   // 整页每次重新打开（组件重新挂载）都先清掉上一次的位置：前进进入从顶部开始。
@@ -873,7 +1017,6 @@ export default function VideoWatchface({
   const frameUrlRef = useRef("");
   const dragRef = useRef<{ x: number; y: number; px: number; py: number; target: "video" | "bg" } | null>(null);
   const bgLiveDragRef = useRef<{ dx: number; dy: number } | null>(null);
-  const fetchedRef = useRef(false);
   const videoUrlRef = useRef("");
   const restoreRef = useRef<{
     start?: number;
@@ -949,6 +1092,7 @@ export default function VideoWatchface({
     screensRef.current = [...screensRef.current, next];
     // 前进进入新屏 = 从顶部开始；返回走 popScreen，不清位置
     resetScroll(SCREEN_SCROLL_KEYS[next]);
+    setScreenSeq((n) => n + 1);
     setScreen(next);
     try {
       window.history.pushState({ panfang: true, route: "video" }, "", "#video");
@@ -962,6 +1106,7 @@ export default function VideoWatchface({
     screensRef.current = [...screensRef.current.slice(0, -1), next];
     // 就地换屏视同前进进入：新屏从顶部开始
     resetScroll(SCREEN_SCROLL_KEYS[next]);
+    setScreenSeq((n) => n + 1);
     setScreen(next);
     try {
       window.history.replaceState({ panfang: true, route: "video" }, "", "#video");
@@ -994,11 +1139,13 @@ export default function VideoWatchface({
     if (screen === "job") {
       const depthBefore = stack.length - 1;
       screensRef.current = ["home", "projects"];
+      setScreenSeq((n) => n + 1);
       setScreen("projects");
       onInternalDepthChange?.(1 - depthBefore);
       return true;
     }
     screensRef.current = stack.slice(0, -1);
+    setScreenSeq((n) => n + 1);
     setScreen(screensRef.current[screensRef.current.length - 1]);
     onInternalDepthChange?.(-1);
     return true;
@@ -1038,6 +1185,35 @@ export default function VideoWatchface({
   // 布局叠层：和视频预览同尺寸的透明前景层（时间/日期等），由 worker 从模板渲染
   const overlayUrl = style?.overlay_url ? `${API_BASE}${style.overlay_url}` : "";
 
+  // 新模板按槽位分层：没有 slots 的老模板继续走 overlay_url 兜底
+  const styleSlots = style?.slots ?? [];
+  const editableSlots = editableSlotsOf(styleSlots);
+  const useSlotLayers = styleSlots.length > 0;
+  const currentSlotSelection =
+    (style?.id ? slotSelectionByStyle[style.id] : null) ?? {};
+  const slotCustomized = hasCustomSlotPick(styleSlots, currentSlotSelection);
+  const slotOverlayUrls = videoOverlayUrls(style ?? undefined, currentSlotSelection);
+  const snapshotSlotPicks = () => styleSlots.length
+    ? buildSlotPicks(styleSlots, currentSlotSelection)
+    : project?.style_id === style?.id ? project?.slot_picks ?? [] : [];
+
+  const selectSlotVariant = (slotIndex: number, variantIndex: number) => {
+    const id = style?.id;
+    if (!id) return;
+    setSlotSelectionByStyle((prev) => ({
+      ...prev,
+      [id]: { ...(prev[id] ?? {}), [slotIndex]: variantIndex },
+    }));
+    setDraftDirty(true);
+  };
+
+  const resetSlotSelection = () => {
+    const id = style?.id;
+    if (!id) return;
+    setSlotSelectionByStyle((prev) => ({ ...prev, [id]: {} }));
+    setDraftDirty(true);
+  };
+
   /** 实时重绘双槽位底层背景到 Canvas（与 Rust `video_compose_bg` 同一套坐标语义） */
   const drawBgPreview = useCallback(() => {
     const cv = bgCanvasRef.current;
@@ -1064,22 +1240,24 @@ export default function VideoWatchface({
     const dy = live ? live.dy : bgDy;
     const cover = Math.max(cw / img.naturalWidth, ch / img.naturalHeight) * 1.15;
     const sc = cover * Math.max(0.2, bgScale);
-    ctx.save();
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.filter = bgBlur > 0.5 ? `blur(${bgBlur.toFixed(1)}px)` : "none";
-    ctx.translate(cw / 2 + dx, ch / 2 + dy);
-    if (bgRot) ctx.rotate((bgRot * Math.PI) / 180);
-    ctx.scale(sc * (bgFlipX ? -1 : 1), sc * (bgFlipY ? -1 : 1));
-    ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
-    if (bgDarken > 0) {
-      ctx.globalAlpha = Math.max(0, Math.min(1, bgDarken));
-      ctx.fillStyle = "#000000";
-      ctx.fillRect(-img.naturalWidth / 2, -img.naturalHeight / 2, img.naturalWidth, img.naturalHeight);
-      ctx.globalAlpha = 1;
-    }
-    ctx.filter = "none";
-    ctx.restore();
+    // 模糊前先把画布外的边缘像素拉伸补齐，避免 Canvas 滤镜在四周压出一圈黑边；
+    // 缩放、旋转、翻转与压暗仍按原来的顺序在同一套变换里完成。
+    drawClampedBlur(ctx, cw, ch, bgBlur, (bctx) => {
+      bctx.save();
+      bctx.imageSmoothingEnabled = true;
+      bctx.imageSmoothingQuality = "high";
+      bctx.translate(cw / 2 + dx, ch / 2 + dy);
+      if (bgRot) bctx.rotate((bgRot * Math.PI) / 180);
+      bctx.scale(sc * (bgFlipX ? -1 : 1), sc * (bgFlipY ? -1 : 1));
+      bctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+      if (bgDarken > 0) {
+        bctx.globalAlpha = Math.max(0, Math.min(1, bgDarken));
+        bctx.fillStyle = "#000000";
+        bctx.fillRect(-img.naturalWidth / 2, -img.naturalHeight / 2, img.naturalWidth, img.naturalHeight);
+        bctx.globalAlpha = 1;
+      }
+      bctx.restore();
+    });
   }, [cw, ch, slotConfig, bgMode, bgFill, bgScale, bgRot, bgDx, bgDy, bgBlur, bgDarken, bgFlipX, bgFlipY]);
 
   useEffect(() => {
@@ -1088,7 +1266,9 @@ export default function VideoWatchface({
   }, [screen, drawBgPreview, bgPhotoUrl]);
   const clipLen = Math.max(0, trimEnd - trimStart);
   const fps = clipLen > 0 ? count / clipLen : 0;
-  const fpsBad = fps > 60.001 || (clipLen > 0 && fps < 0.999);
+  const fpsTooHigh = fps > 60.001;
+  const fpsTooLow = clipLen > 0 && fps < 0.999;
+  const fpsBad = fpsTooHigh || fpsTooLow;
   const durationBad = clipLen > 5.001;
   const maxFrames = clipLen > 0 ? Math.max(1, Math.floor(clipLen * 60)) : 300;
   const isGif = sourceKind === "gif";
@@ -1097,6 +1277,8 @@ export default function VideoWatchface({
     : !!videoDim && duration > 0.01;
   /** 编辑页有没有可用素材（视频或动图）；替代原先只看 videoUrl 的判断 */
   const hasSource = isGif ? videoReady : !!videoUrl;
+  /** 素材卡缩略图：取轨道里第一张已生成的帧，未生成前留空显示占位 */
+  const videoCover = tiles.find((t) => t.src)?.src || "";
 
   /** 某一档在给定时长下对应的总帧数（不超过档位上限，也不超过 60fps） */
   const framesForQuality = (key: Exclude<QualityKey, "custom">, len: number) => {
@@ -1141,48 +1323,197 @@ export default function VideoWatchface({
       setLoadingProjects(false);
       return [];
     }
+    const version = ++projectListVersion.current;
     try {
       const v = (await invoke("video_project_list")) as { items?: Project[] };
       const items = Array.isArray(v?.items) ? v.items : [];
-      setProjects(items);
+      if (version > appliedProjectVersion.current) {
+        appliedProjectVersion.current = version;
+        setProjects(items);
+      }
       return items;
     } catch (e) {
       // 轮询补下载时不弹 toast，避免断网期间每轮都刷一条
-      if (!silent) toastRef.current(String(e), "error");
+      if (!silent) toastRef.current(friendlyErr(e), "error");
       return [];
     } finally {
       setLoadingProjects(false);
     }
   }, []);
 
-  /** 当前连接设备下可见的作品；设备未识别时显示全部 */
-  const visibleProjects = useMemo(
+  const publishJobStatus = useCallback((projectId: string, status: VideoJobStatus) => {
+    const update = (p: Project) => {
+      if (p.id !== projectId || p.job_id !== status.id ||
+          p.job_status === "cleared" || p.job_status === "deleted" ||
+          ((p.job_status === "done" || p.job_status === "failed") && jobIsActive(status.status))) return p;
+      return {
+        ...p,
+        job_status: status.status,
+        job_error: status.error ?? undefined,
+        job_created_at: status.created_at ?? p.job_created_at,
+        result_size: status.result_size ?? p.result_size,
+      };
+    };
+    // 先前已发出的本地列表读取不能盖掉刚收到的任务状态。
+    appliedProjectVersion.current = ++projectListVersion.current;
+    setProjects((items) => items.map(update));
+    setProject((p) => p && update(p));
+  }, []);
+
+  const requestVideoBin = useCallback((p: Project, retryNow = false) => {
+    const inv = invoke;
+    const jobId = p.job_id;
+    if (!inv || !jobId || !needsVideoBin(p)) return;
+    const entry: BinDownload = downloads.current.get(jobId) ?? { failures: 0, retryAt: 0 };
+    if (entry.request) return entry.request;
+    if (!retryNow && entry.retryAt > Date.now()) return;
+    setDownloadStates((states) => ({ ...states, [jobId]: "waiting" }));
+    // 下载依次执行，状态查询始终独立；页面切换时复用当前下载。
+    const request = downloadQueue.current.then(async () => {
+      setDownloadStates((states) => ({ ...states, [jobId]: "downloading" }));
+      try {
+        await inv("video_job_fetch", { projectId: p.id, expectedJobId: jobId });
+        const items = await loadProjects(true);
+        const ready = items.find((item) => item.id === p.id && item.job_id === jobId && item.has_bin);
+        if (ready) {
+          setProject((current) => current?.id === p.id && current.job_id === jobId && needsVideoBin(current) ? ready : current);
+        }
+        downloads.current.delete(jobId);
+        setDownloadStates((states) => {
+          const next = { ...states };
+          delete next[jobId];
+          return next;
+        });
+      } catch (error) {
+        const delay = JOB_POLL_MS[Math.min(entry.failures, JOB_POLL_MS.length - 1)];
+        entry.failures++;
+        entry.retryAt = Date.now() + delay;
+        setDownloadStates((states) => ({ ...states, [jobId]: "retry" }));
+        throw error;
+      } finally {
+        entry.request = undefined;
+      }
+    });
+    entry.request = request;
+    downloads.current.set(jobId, entry);
+    downloadQueue.current = request.catch(() => {});
+    return request;
+  }, [loadProjects]);
+
+  // 旧作品有保存的选项和干净首帧时，补生成一次缩略图，后续离线直接读取。
+  const previewBackfill = useRef(new Set<string>());
+  useEffect(() => {
+    const inv = invoke;
+    if (!inv || (screen !== "projects" && screen !== "project")) return;
+    const p = (screen === "project" ? (project ? [project] : []) : projects).find((item) =>
+      item.has_frames && !item.preview_composited && !item.draft_changed &&
+      item.job_status === "done" && !!item.slot_picks?.length &&
+      !!item.style_id && !!styleMetaById[item.style_id]?.slots?.length &&
+      !previewBackfill.current.has(item.id)
+    );
+    if (!p?.style_id || !p.canvas_w || !p.canvas_h) return;
+    const st = styleMetaById[p.style_id];
+    previewBackfill.current.add(p.id);
+    void (async () => {
+      try {
+        const readMedia = async (kind: "preview_frame" | "bg") => {
+          const media = (await inv("video_project_get", { projectId: p.id, kind })) as { data_b64: string };
+          return previewImage("data:image/png;base64," + media.data_b64);
+        };
+        const config = p.slot_config || st.slot_config;
+        if (p.has_slot && !config) return;
+        const layers = videoOverlayUrls(st, slotSelectionFromPicks(st.slots ?? [], p.slot_picks));
+        const color = p.frame_color || st.frame_colors?.[0]?.i?.toString();
+        const frame = color ? inv("video_frame_asset", { styleId: st.id, color })
+          .then((asset) => previewImage("data:image/png;base64," + (asset as { b64: string }).b64)) : null;
+        const [sprite, bg, frameImage, overlays] = await Promise.all([
+          readMedia("preview_frame"),
+          config && p.has_bg ? readMedia("bg") : Promise.resolve(null),
+          frame,
+          Promise.all(layers.map(previewImage)),
+        ]);
+        if (!p.canvas_w || !p.canvas_h) return;
+        if (frameImage) overlays.unshift(frameImage);
+        const thumbnail = composeVideoThumbnail(p.canvas_w, p.canvas_h, sprite,
+          config?.sprite_box, overlays, bg, p.bg_fill || "");
+        if (!thumbnail) return;
+        const saved = (await inv("video_project_update_meta", {
+          projectId: p.id,
+          patchJson: JSON.stringify({ editor_preview_b64: thumbnail }),
+          previewGuard: { job_id: p.job_id ?? null, slot_picks: p.slot_picks },
+        })) as Project;
+        if (!saved.preview_composited) return;
+        setProjects((items) => items.map((item) => item.id === p.id && item.job_id === p.job_id
+          ? { ...item, preview_b64: saved.preview_b64, preview_composited: true } : item));
+        setProject((item) => item?.id === p.id && item.job_id === p.job_id
+          ? { ...item, preview_b64: saved.preview_b64, preview_composited: true } : item);
+      } catch (err) {
+        console.warn("[video] 补生成作品预览失败", err);
+      }
+    })();
+  }, [screen, projects, project, styleMetaById]);
+
+  /** 全部可见作品：不再按设备丢弃，换设备后旧作品仍能找到 */
+  const allVisibleProjects = useMemo(() => projects, [projects]);
+
+  /** 当前连接设备的画布是否已知 */
+  const hasDeviceScreen =
+    !!deviceScreen && deviceScreen[0] > 0 && deviceScreen[1] > 0;
+
+  /** 当前设备可直接安装的作品 */
+  const compatibleProjects = useMemo(
     () =>
-      deviceScreen
-        ? projects.filter(
+      hasDeviceScreen && deviceScreen
+        ? allVisibleProjects.filter(
             (p) => p.canvas_w === deviceScreen[0] && p.canvas_h === deviceScreen[1]
           )
-        : projects,
-    [projects, deviceScreen]
+        : allVisibleProjects,
+    [allVisibleProjects, deviceScreen, hasDeviceScreen]
   );
+
+  /** 其他设备尺寸的作品：折叠在列表底部，避免用户以为作品丢了 */
+  const unsupportedProjects = useMemo(
+    () =>
+      hasDeviceScreen && deviceScreen
+        ? allVisibleProjects.filter(
+            (p) => p.canvas_w !== deviceScreen[0] || p.canvas_h !== deviceScreen[1]
+          )
+        : [],
+    [allVisibleProjects, deviceScreen, hasDeviceScreen]
+  );
+
+  const unsupportedGroups = useMemo(
+    () =>
+      groupWorksByDevice(
+        unsupportedProjects,
+        (p) => [p.canvas_w || 0, p.canvas_h || 0],
+        (p) => p.device_type
+      ),
+    [unsupportedProjects]
+  );
+
+  /** 是否有任何作品或进行中的任务：「我的作品」空态不可进入 */
+  const hasAnyWork =
+    allVisibleProjects.length > 0 ||
+    projects.some((p) => p.job_status === "queued" || p.job_status === "running");
 
   /** 历史记录里可批量处理的条目：制作中的任务不允许删除，也不可勾选 */
   const selectableIds = useMemo(
     () =>
-      visibleProjects
+      allVisibleProjects
         .filter((p) => !["queued", "running"].includes(p.job_status || ""))
         .map((p) => p.id),
-    [visibleProjects]
+    [allVisibleProjects]
   );
 
   // 离开历史记录页或记录清空时，退出管理模式并清掉选择状态
   useEffect(() => {
-    if (screen !== "projects" || visibleProjects.length === 0) {
+    if (screen !== "projects" || allVisibleProjects.length === 0) {
       setManageMode(false);
       setSelectedIds([]);
       setBatchDeleteAsk(false);
     }
-  }, [screen, visibleProjects.length]);
+  }, [screen, allVisibleProjects.length]);
 
   // 记录变化后只保留仍然可选的勾选，避免把已删/进行中的项目带到下一次批量操作
   useEffect(() => {
@@ -1194,34 +1525,72 @@ export default function VideoWatchface({
 
   /** 服务端已 done 但本地没有 bin（断网/清理过）时手动补下载 */
   const refetchBin = async (p: Project) => {
-    if (!invoke) return;
     try {
-      await invoke("video_job_fetch", { projectId: p.id });
-      const items = await loadProjects();
-      const hit = (items || []).find((x) => x.id === p.id);
-      if (hit) setProject(hit);
-      showToast("成品已重新下载");
+      const request = requestVideoBin(p, true);
+      if (request) {
+        await request;
+        showToast("成品已下载");
+      }
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     }
   };
 
-  const loadTemplates = useCallback(async () => {
-    if (!invoke) return;
+  const loadTemplates = useCallback(async (): Promise<Template[] | null> => {
+    if (!invoke) return null;
     setLoadingTemplates(true);
     setTemplatesError("");
     try {
       const v = (await invoke("video_templates")) as { items?: Template[] };
-      setTemplates(Array.isArray(v?.items) ? v.items : []);
+      const list = Array.isArray(v?.items) ? v.items : [];
+      setTemplates(list);
+      return list;
     } catch (e) {
-      setTemplatesError(String(e));
+      setTemplatesError(friendlyErr(e));
+      return null;
     } finally {
       setLoadingTemplates(false);
     }
   }, []);
 
+  /** 外跳系统浏览器（购买链接）；无原生桥时回退新窗口 */
+  const openExternal = (url: string) => {
+    if (invoke) {
+      void invoke("open_external", { url }).catch(() => {})
+      return
+    }
+    window.open(url, "_blank", "noopener,noreferrer")
+  }
+
+  /** 当前样式所属模板：从作品进入编辑时也能靠它拿到同模板的其他样式 */
+  const activeTemplate = useMemo(
+    () =>
+      style?.id
+        ? templates.find((t) => (t.styles || []).some((s) => s.id === style.id)) || null
+        : null,
+    [templates, style?.id]
+  );
+
+  const editTemplatePullRef = useRef(false);
   useEffect(() => {
-    void loadProjects();
+    if (screen !== "edit") {
+      editTemplatePullRef.current = false;
+      return;
+    }
+    if (activeTemplate || loadingTemplates || editTemplatePullRef.current) return;
+    if (!style?.id) return;
+    // 从「我的作品 → 编辑」进来时模板列表可能还没加载：补拉一次以拿到同模板的其他样式
+    editTemplatePullRef.current = true;
+    void loadTemplates();
+  }, [screen, activeTemplate, loadingTemplates, style?.id, loadTemplates]);
+
+  // 模板列表晚到时同步当前模板，后续保存/生成都能带上正确的 template_id
+  useEffect(() => {
+    if (screen !== "edit" || !activeTemplate) return;
+    setTemplate((prev) => (prev?.id === activeTemplate.id ? prev : activeTemplate));
+  }, [screen, activeTemplate]);
+
+  useEffect(() => {
     void loadTemplates();
     const inv = invoke;
     if (inv) {
@@ -1254,58 +1623,145 @@ export default function VideoWatchface({
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [screen, loadTemplates]);
 
-  // 首页：补问排队/制作中的任务；已完成但本地没 bin 的也继续补下载（4s→10s→30s 退避）。
+  const showJobStatus = screen !== "templates" && screen !== "edit";
+
+  // 入口、网格和详情共用一轮状态查询。收到结果就更新，下载成品在队列中独立执行。
   useEffect(() => {
     const inv = invoke;
-    if (screen !== "home" || !inv) return;
+    if (!showJobStatus || !inv) return;
     let alive = true;
+    let inFlight = false;
+    let refreshOnReturn = false;
     let timer: number | undefined;
     let fails = 0;
-    const nextDelay = () => [4000, 10000, 30000][Math.min(fails, 2)];
-    const tick = async () => {
-      const items = await loadProjects(true);
-      if (!alive) return;
-      let ok = true;
-      for (const p of items) {
-        const active = ["queued", "running"].includes(p.job_status || "");
-        const doneNoBin = p.job_status === "done" && !p.has_bin;
-        if (!p.job_id || (!active && !doneNoBin)) continue;
-        try {
-          const v = (await inv("video_job_status", { projectId: p.id })) as any;
-          const st = v?.job?.status || "";
-          if (st === "done") await inv("video_job_fetch", { projectId: p.id });
-          if (!alive) return;
-        } catch {
-          ok = false;
+    const tick = async (retryDownloads = false) => {
+      if (!alive || inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
+      let needsRefresh = false;
+      try {
+        const items = await loadProjects(true);
+        if (!alive) return;
+        const pending = items.filter((p) => p.job_id && (jobIsActive(p.job_status) || needsVideoBin(p)));
+        let statusFailed = false;
+        const remaining = await Promise.all(pending.map(async (p) => {
+          let current = p;
+          if (jobIsActive(p.job_status)) {
+            try {
+              const { job } = (await inv("video_job_status", {
+                projectId: p.id,
+                expectedJobId: p.job_id,
+              })) as { job?: VideoJobStatus };
+              if (!alive) return false;
+              if (job && job.id === p.job_id && job.status) {
+                publishJobStatus(p.id, job);
+                current = { ...p, job_status: job.status };
+              }
+            } catch {
+              statusFailed = true;
+            }
+          }
+          if (!alive) return false;
+          if (needsVideoBin(current)) {
+            void requestVideoBin(current, retryDownloads)?.catch(() => {});
+          }
+          return jobIsActive(current.job_status) || needsVideoBin(current);
+        }));
+        fails = statusFailed ? fails + 1 : 0;
+        needsRefresh = remaining.some(Boolean);
+      } finally {
+        inFlight = false;
+        if (alive && document.visibilityState === "visible") {
+          if (refreshOnReturn) {
+            refreshOnReturn = false;
+            void tick(true);
+          } else if (needsRefresh) {
+            timer = window.setTimeout(() => void tick(), JOB_POLL_MS[Math.min(fails, JOB_POLL_MS.length - 1)]);
+          }
         }
       }
-      if (!alive) return;
-      fails = ok ? 0 : fails + 1;
-      const fresh = await loadProjects(true);
-      if (!alive) return;
-      const need = fresh.some(
-        (p) =>
-          ["queued", "running"].includes(p.job_status || "") ||
-          (p.job_status === "done" && !p.has_bin)
-      );
-      if (need) timer = window.setTimeout(tick, nextDelay());
     };
     const onVis = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = undefined;
       if (document.visibilityState !== "visible") return;
-      if (timer) {
-        window.clearTimeout(timer);
-        timer = undefined;
-      }
-      void tick();
+      if (inFlight) refreshOnReturn = true;
+      else void tick(true);
     };
     document.addEventListener("visibilitychange", onVis);
     void tick();
     return () => {
       alive = false;
       document.removeEventListener("visibilitychange", onVis);
-      if (timer) window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [screen, loadProjects]);
+  }, [showJobStatus, loadProjects, publishJobStatus, requestVideoBin]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SEEN_VIDEO_JOBS_KEY, JSON.stringify(seenVideoJobs));
+    } catch {
+      // 本次打开 App 时仍保留已读状态。
+    }
+  }, [seenVideoJobs]);
+
+  useEffect(() => {
+    if (screen !== "projects") {
+      visibleCompletionsThisVisit.current.clear();
+      return;
+    }
+    const root = projectsScroll.ref.current;
+    if (!root) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (document.visibilityState !== "visible") return;
+      const completions: Record<string, string> = {};
+      for (const entry of entries) {
+        if (!entry.isIntersecting || entry.intersectionRatio < 0.5) continue;
+        const projectId = (entry.target as HTMLElement).dataset.videoCompletionProject;
+        const jobId = (entry.target as HTMLElement).dataset.videoCompletionJob;
+        if (!projectId || !jobId) continue;
+        visibleCompletionsThisVisit.current.add(jobId);
+        completions[projectId] = `done:${jobId}`;
+        observer.unobserve(entry.target);
+      }
+      if (Object.keys(completions).length) {
+        setSeenVideoJobs((previous) => ({ ...previous, ...completions }));
+      }
+    }, { root, threshold: 0.5 });
+    const observeVisibleGrid = () => {
+      observer.disconnect();
+      if (document.visibilityState !== "visible") return;
+      root.querySelectorAll("[data-video-completion-job]").forEach((badge) => observer.observe(badge));
+    };
+    observeVisibleGrid();
+    const updates = new MutationObserver(observeVisibleGrid);
+    updates.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-video-completion-job"],
+    });
+    document.addEventListener("visibilitychange", observeVisibleGrid);
+    return () => {
+      updates.disconnect();
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", observeVisibleGrid);
+    };
+  }, [screen, projectsScroll.ref]);
+
+  useEffect(() => {
+    if (screen !== "job") return;
+    const p = projects.find((item) => item.id === projectId && item.job_id === job?.id);
+    const jobId = p && readyVideoJob(p);
+    if (!jobId) return;
+    const acknowledge = () => {
+      if (document.visibilityState !== "visible") return;
+      const key = `done:${jobId}`;
+      setSeenVideoJobs((previous) => previous[projectId] === key ? previous : { ...previous, [projectId]: key });
+    };
+    acknowledge();
+    document.addEventListener("visibilitychange", acknowledge);
+    return () => document.removeEventListener("visibilitychange", acknowledge);
+  }, [screen, projects, projectId, job?.id]);
 
   // 历史/详情/首页预览叠层与样式元数据：进页面时建 style_id → overlay_url 映射，
   // 同时补全 slot_config / frame_colors，老作品也能正确播映双槽与固定相框。
@@ -1345,94 +1801,6 @@ export default function VideoWatchface({
       alive = false;
     };
   }, [screen, invoke]);
-
-  // 历史记录页：每 4 秒问一次进行中、以及「已完成但还没下下来」的任务。
-  // 补下载失败按 4s→10s→30s 退避，回到前台立刻再试；成功后 has_bin 会刷新。
-  useEffect(() => {
-    const inv = invoke;
-    if (screen !== "projects" || !inv) return;
-    let alive = true;
-    let timer: number | undefined;
-    let inflight = false;
-    let fails = 0;
-    const nextDelay = () => [4000, 10000, 30000][Math.min(fails, 2)];
-    const tick = async () => {
-      if (inflight) return;
-      inflight = true;
-      let ok = true;
-      let need = false;
-      let fetchedAny = false;
-      try {
-        const items = await loadProjects(true);
-        if (!alive) return;
-        for (const p of items) {
-          const st = p.job_status || "";
-          const active = ["queued", "running"].includes(st);
-          const doneNoBin = st === "done" && !p.has_bin;
-          if (!p.job_id || (!active && !doneNoBin)) continue;
-          need = true;
-          try {
-            const v = (await inv("video_job_status", { projectId: p.id })) as any;
-            if (!alive) return;
-            if (v?.job?.status === "done" && !p.has_bin) {
-              await inv("video_job_fetch", { projectId: p.id });
-              fetchedAny = true;
-              if (!alive) return;
-            }
-          } catch {
-            ok = false;
-          }
-        }
-        if (!alive) return;
-        fails = ok ? 0 : fails + 1;
-        if (fetchedAny) await loadProjects(true);
-      } finally {
-        inflight = false;
-      }
-      if (alive && need) timer = window.setTimeout(tick, nextDelay());
-    };
-    const onVis = () => {
-      if (document.visibilityState !== "visible") return;
-      if (timer) {
-        window.clearTimeout(timer);
-        timer = undefined;
-      }
-      void tick();
-    };
-    document.addEventListener("visibilitychange", onVis);
-    void tick();
-    return () => {
-      alive = false;
-      document.removeEventListener("visibilitychange", onVis);
-      if (timer) window.clearTimeout(timer);
-    };
-  }, [screen, loadProjects]);
-
-  // 进历史记录页就算「用户已经看到结果」：把已完成/失败的标记写下来，
-  // 回到首页时入口卡不再常驻「已完成 / 制作失败」；排队中、制作中不受影响。
-  useEffect(() => {
-    if (screen !== "projects") return;
-    setSeenJobs((prev) => {
-      const next = { ...prev };
-      let changed = false;
-      for (const p of projects) {
-        const st = p.job_status || "";
-        if (!p.job_id || (st !== "done" && st !== "failed")) continue;
-        const key = `${st}:${p.job_id}`;
-        if (next[p.id] !== key) {
-          next[p.id] = key;
-          changed = true;
-        }
-      }
-      if (!changed) return prev;
-      try {
-        localStorage.setItem(JOB_SEEN_KEY, JSON.stringify(next));
-      } catch {
-        /* 写不进去时本次会话内仍然生效 */
-      }
-      return next;
-    });
-  }, [screen, projects]);
 
   const openTemplates = () => {
     pushScreen("templates");
@@ -1490,13 +1858,65 @@ export default function VideoWatchface({
     []
   );
 
+  /**
+   * 编辑页切换同模板的其他样式：只换样式与相框配置，
+   * 已选素材、裁剪、时长和背景参数全部原样保留。
+   */
+  const switchEditStyle = (tpl: Template, st: Style) => {
+    if (st.id === style?.id) return;
+    // 换样式后旧槽位高亮不再有效，先收起组件模式
+    setSlotEditOpen(false);
+    if (frameUrlRef.current) {
+      URL.revokeObjectURL(frameUrlRef.current);
+      frameUrlRef.current = "";
+    }
+    setFramePreviewUrl("");
+    // 单槽与双槽之间切换时预览节点会重新挂载：把当前裁剪先记下来，
+    // 新 <video> 的 loadedmetadata 会按这份参数恢复，素材和取景不丢。
+    if (!isGif && !!slotConfig !== !!st.slot_config) {
+      restoreRef.current = {
+        start: trimStart,
+        end: trimEnd,
+        zoom,
+        px: panX,
+        py: panY,
+      };
+    }
+    setTemplate(tpl);
+    setStyle(st);
+    const colors = st.frame_colors || [];
+    setFrameColors(colors);
+    setFrameColor((prev) => {
+      if (colors.some((c) => String(c.i) === prev)) return prev;
+      return colors.length ? String(colors[0].i) : "";
+    });
+  };
+
+  // 切换样式 / 离开编辑页立刻收起组件模式，避免高亮指向失效槽位
+  useEffect(() => {
+    setSlotEditOpen(false);
+  }, [style?.id]);
+
+  useEffect(() => {
+    if (screen !== "edit") setSlotEditOpen(false);
+  }, [screen]);
+
+  useEffect(() => {
+    if (!slotEditOpen || editableSlots.length === 0) return;
+    const valid =
+      activeSlotIndex != null &&
+      editableSlots.some((slot) => slot.slot_index === activeSlotIndex);
+    if (!valid) setActiveSlotIndex(editableSlots[0].slot_index);
+  }, [slotEditOpen, editableSlots, activeSlotIndex]);
+
   const startNew = (tpl: Template, st: Style) => {
     if (!tpl.unlocked) {
-      if (invoke) void invoke("open_external", { url: tpl.buy_url });
+      setUnlockTarget(tpl);
       return;
     }
     setTemplate(tpl);
     setStyle(st);
+    setSlotSelectionByStyle({});
     setFrameColors(st.frame_colors || []);
     setFrameColor(st.frame_colors?.length ? String(st.frame_colors[0].i) : "");
     // 双槽位：不预设默认照片或纯色，必须由用户主动选
@@ -1528,13 +1948,14 @@ export default function VideoWatchface({
     setZoom(1);
     setPanX(0);
     setPanY(0);
+    setVideoFlipX(false);
+    setVideoFlipY(false);
     setCount(120);
     setQuality("standard");
     setCustomCount("");
     setCustomOpen(false);
     setMode("once");
     setJob(null);
-    fetchedRef.current = false;
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     videoUrlRef.current = "";
     setVideoUrl("");
@@ -1596,10 +2017,14 @@ export default function VideoWatchface({
           if (found?.overlay_url) st.overlay_url = found.overlay_url;
           if (found?.max_bin) st.max_bin = found.max_bin;
           if ("slot_config" in (found || {})) st.slot_config = found.slot_config ?? null;
+          if (Array.isArray(found?.slots)) st.slots = found.slots;
+          if ("static_overlay_url" in (found || {}))
+            st.static_overlay_url = found.static_overlay_url ?? null;
         } catch {
           /* 离线：用本地快照，没有叠层就不显示 */
         }
       }
+      setSlotSelectionByStyle({ [st.id]: slotSelectionFromPicks(st.slots ?? [], p.slot_picks) });
       setFrameColors(colors);
       const savedColor =
         p.frame_color && colors.some((c) => String(c.i) === p.frame_color)
@@ -1645,7 +2070,7 @@ export default function VideoWatchface({
         }
       }
       setStyle(st);
-      setTemplate(null);
+        setTemplate(null);
       setProject(p);
       setProjectId(p.id);
       setVideoName(p.video_name || "");
@@ -1677,8 +2102,9 @@ export default function VideoWatchface({
       setZoom(p.zoom ?? 1);
       setPanX(p.pan_x ?? 0);
       setPanY(p.pan_y ?? 0);
+      setVideoFlipX(!!p.flip_x);
+      setVideoFlipY(!!p.flip_y);
       setJob(p.job_id ? { id: p.job_id, status: p.job_status || "queued" } : null);
-      fetchedRef.current = false;
       if (p.has_video) {
         const v = (await invoke("video_project_get", {
           projectId: p.id,
@@ -1720,7 +2146,7 @@ export default function VideoWatchface({
       if (nav === "replace") replaceScreen("edit");
       else pushScreen("edit");
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
     }
@@ -1738,8 +2164,8 @@ export default function VideoWatchface({
     setDuration(d);
     const start = Math.max(0, Math.min(r?.start ?? 0, Math.max(0, d - 0.3)));
     const end = Math.min(
-      d || 5,
-      Math.max(start + 0.3, Math.min(r?.end ?? Math.min(5, d || 5), start + 5))
+      d || 3,
+      Math.max(start + 0.3, Math.min(r?.end ?? Math.min(3, d || 3), start + 5))
     );
     setTrimStart(start);
     setTrimEnd(end);
@@ -1765,8 +2191,8 @@ export default function VideoWatchface({
   };
 
   /** GIF 的画面参数：播放循环里用 ref 读，避免拖动一下就把播放打断 */
-  const gifViewRef = useRef({ zoom: 1, panX: 0, panY: 0 });
-  gifViewRef.current = { zoom, panX, panY };
+  const gifViewRef = useRef({ zoom: 1, panX: 0, panY: 0, flipX: false, flipY: false });
+  gifViewRef.current = { zoom, panX, panY, flipX: videoFlipX, flipY: videoFlipY };
 
   /** 把指定时刻的 GIF 帧画到预览画布（视频模式不走这里） */
   const drawGifAt = useCallback((t: number) => {
@@ -1788,7 +2214,9 @@ export default function VideoWatchface({
       view.zoom,
       view.panX,
       view.panY,
-      undefined
+      undefined,
+      view.flipX,
+      view.flipY
     );
   }, []);
 
@@ -1817,11 +2245,12 @@ export default function VideoWatchface({
     return () => cancelAnimationFrame(raf);
   }, [isGif, playing, trimStart, trimEnd, drawGifAt]);
 
-  // 拖动画面、改缩放、切素材后都重画一次当前帧
+  // 拖动画面、改缩放、切素材或切样式后都重画一次当前帧
+  // （切样式会改变槽位窗口尺寸，GIF 画布宽高属性也会变，必须补画）
   useEffect(() => {
     if (!isGif) return;
     drawGifAt(playheadRef.current);
-  }, [isGif, gifToken, zoom, panX, panY, drawGifAt]);
+  }, [isGif, gifToken, zoom, panX, panY, videoFlipX, videoFlipY, cw, ch, slotConfig, drawGifAt]);
 
   // 离开编辑页就停掉播放：视频元素会被卸载，动图的 rAF 循环也不能继续空转
   useEffect(() => {
@@ -1832,13 +2261,14 @@ export default function VideoWatchface({
   const buildDraftMeta = (id: string, extra?: Record<string, any>) => ({
     id,
     title: project?.title || videoName || "我的视频表盘",
-    template_id: template?.id || project?.template_id || "",
-    template_name: template?.name || project?.template_name || "",
+    template_id: activeTemplate?.id || template?.id || project?.template_id || "",
+    template_name: activeTemplate?.name || template?.name || project?.template_name || "",
     style_id: style?.id || project?.style_id || "",
     style_name: style?.name || project?.style_name || "",
     device_type: style?.device_type || project?.device_type || "",
     canvas_w: cw,
     canvas_h: ch,
+    max_bin: style?.max_bin,
     sprite_w: frameW,
     sprite_h: frameH,
     has_slot: !!slotConfig,
@@ -1859,6 +2289,8 @@ export default function VideoWatchface({
     bg_darken: bgDarken,
     bg_flip_x: bgFlipX,
     bg_flip_y: bgFlipY,
+    flip_x: videoFlipX,
+    flip_y: videoFlipY,
     source_kind: sourceKind,
     created_at: project?.created_at || Math.floor(Date.now() / 1000),
     watchface_id: project?.watchface_id,
@@ -1871,7 +2303,7 @@ export default function VideoWatchface({
   const saveVideo = async (file: File) => {
     if (!invoke) return;
     if (file.size > MAX_VIDEO_BYTES) {
-      showToast("素材超过 80MB，请先在相册里裁剪到 5 秒以内再试", "error");
+      showToast("文件太大，请剪短后重试", "error");
       return;
     }
     setBusy("正在保存视频…");
@@ -1884,6 +2316,8 @@ export default function VideoWatchface({
         title: project?.title || videoName || file.name.replace(/\.[^.]+$/, "") || "我的视频表盘",
         video_name: file.name,
         source_kind: "video",
+        flip_x: false,
+        flip_y: false,
       });
       await invoke("video_project_create", {
         metaJson: JSON.stringify(meta),
@@ -1904,6 +2338,11 @@ export default function VideoWatchface({
       setSourceKind("video");
       setGifToken((n) => n + 1);
       restoreRef.current = null;
+      setZoom(1);
+      setPanX(0);
+      setPanY(0);
+      setVideoFlipX(false);
+      setVideoFlipY(false);
       if (slotConfig) setDragTarget("video");
       setVideoDim(null);
       setDuration(0);
@@ -1911,7 +2350,7 @@ export default function VideoWatchface({
       setTlZoom(1);
       setViewStart(0);
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
     }
@@ -1921,7 +2360,7 @@ export default function VideoWatchface({
   const saveGif = async (file: File) => {
     if (!invoke) return;
     if (file.size > MAX_VIDEO_BYTES) {
-      showToast("素材超过 80MB，请先在相册里裁剪到 5 秒以内再试", "error");
+      showToast("动图超过 80MB，请换小一点的动图", "error");
       return;
     }
     setBusy("正在读取动图…");
@@ -1939,6 +2378,8 @@ export default function VideoWatchface({
         title: project?.title || videoName || file.name.replace(/\.[^.]+$/, "") || "我的视频表盘",
         video_name: file.name,
         source_kind: "gif",
+        flip_x: false,
+        flip_y: false,
       });
       await invoke("video_project_create", {
         metaJson: JSON.stringify(meta),
@@ -1960,7 +2401,7 @@ export default function VideoWatchface({
       setVideoDim({ w: decoded.width, h: decoded.height });
       const d = decoded.duration;
       const start = 0;
-      const end = Math.min(d, 5);
+      const end = Math.min(3, d);
       setDuration(d);
       restoreRef.current = null;
       setTrimStart(start);
@@ -1971,6 +2412,8 @@ export default function VideoWatchface({
       setZoom(1);
       setPanX(0);
       setPanY(0);
+      setVideoFlipX(false);
+      setVideoFlipY(false);
       setPlaying(false);
       setPlayhead(0);
       setTlZoom(1);
@@ -1979,7 +2422,7 @@ export default function VideoWatchface({
       // 等画布挂载完再画第一帧
       requestAnimationFrame(() => drawGifAt(0));
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
     }
@@ -2115,7 +2558,7 @@ export default function VideoWatchface({
       const durl = cv.toDataURL("image/jpeg", 0.92);
       await commitBgPhotoDataUrl(durl);
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       if (objUrl) URL.revokeObjectURL(objUrl);
       setBusy("");
@@ -2146,8 +2589,10 @@ export default function VideoWatchface({
         if (!ctx) throw new Error("画布不可用");
         ctx.drawImage(f.canvas, 0, 0, cv.width, cv.height);
         await commitBgPhotoDataUrl(cv.toDataURL("image/jpeg", 0.92));
+        setBgFlipX(videoFlipX);
+        setBgFlipY(videoFlipY);
       } catch (e) {
-        showToast(String(e), "error");
+        showToast(friendlyErr(e), "error");
       } finally {
         setBusy("");
       }
@@ -2157,7 +2602,7 @@ export default function VideoWatchface({
       showToast("请先选择视频", "error");
       return;
     }
-    setBusy("正在提取首帧…");
+    setBusy("正在读取视频首帧…");
     const v = document.createElement("video");
     try {
       v.muted = true;
@@ -2197,8 +2642,10 @@ export default function VideoWatchface({
       ctx.drawImage(v, 0, 0, cv.width, cv.height);
       const durl = cv.toDataURL("image/jpeg", 0.92);
       await commitBgPhotoDataUrl(durl);
+      setBgFlipX(videoFlipX);
+      setBgFlipY(videoFlipY);
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       try {
         v.removeAttribute("src");
@@ -2616,6 +3063,8 @@ export default function VideoWatchface({
   };
 
   const onCropDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    // 组件模式：画布交给槽位热区，禁止拖动视频/底图
+    if (slotEditOpen) return;
     // 点播放/选视频按钮不算拖拽，否则 pointer capture 会把 click 吞掉
     if ((e.target as HTMLElement).closest("button")) return;
     const useBg = slotConfig && dragTarget === "bg" && bgMode === "photo" && !!bgPhotoUrl;
@@ -2734,6 +3183,54 @@ export default function VideoWatchface({
 
   // ---------------------------------------------------------------- 生成任务
 
+  const composeProjectPreview = async (frameB64?: string): Promise<string | undefined> => {
+    const sprite = document.createElement("canvas");
+    sprite.width = frameW;
+    sprite.height = frameH;
+    const spriteCtx = sprite.getContext("2d");
+    if (!spriteCtx) return;
+    try {
+      if (frameB64) {
+        spriteCtx.drawImage(await previewImage("data:image/png;base64," + frameB64), 0, 0);
+      } else {
+        const gif = gifDecodedRef.current;
+        const video = videoRef.current;
+        const src = isGif && gif ? frameAt(gif, trimStart).canvas : video;
+        if (!src || !videoDim) return;
+        const draw = () => drawCropped(spriteCtx, src, videoDim.w, videoDim.h, frameW, frameH,
+          zoom, panX, panY, slotConfig ? { win: slotConfig.window, box: slotConfig.sprite_box } : undefined,
+          videoFlipX, videoFlipY);
+        if (src === video && video) {
+          if (video.readyState < 2) return;
+          const at = video.currentTime;
+          const playing = !video.paused;
+          video.pause();
+          try {
+            if (Math.abs(at - trimStart) > 0.03) await seek(video, trimStart);
+            draw();
+          } finally {
+            if (Math.abs(video.currentTime - at) > 0.03) video.currentTime = at;
+            if (playing) void video.play().catch(() => {});
+          }
+        } else {
+          draw();
+        }
+      }
+
+      const frame = frameColor && style?.id && invoke
+        ? invoke("video_frame_asset", { styleId: style.id, color: frameColor })
+          .then((asset) => previewImage("data:image/png;base64," + (asset as { b64: string }).b64))
+        : Promise.resolve(null);
+      const [frameImage, overlays] = await Promise.all([frame, Promise.all(slotOverlayUrls.map(previewImage))]);
+      if (frameImage) overlays.unshift(frameImage);
+      if (slotConfig) drawBgPreview();
+      return composeVideoThumbnail(cw, ch, sprite, slotConfig?.sprite_box, overlays,
+        slotConfig ? bgCanvasRef.current : null, bgFill);
+    } catch (err) {
+      console.warn("[video] 合成作品预览失败", err);
+    }
+  };
+
   const generate = async () => {
     const inv = invoke;
     if (!inv) return;
@@ -2750,8 +3247,12 @@ export default function VideoWatchface({
       showToast("帧数需在 1~300", "error");
       return;
     }
-    if (fpsBad) {
-      showToast(`帧率 ${fps.toFixed(1)} 超过 60，请减少帧数或延长视频`, "error");
+    if (fpsTooHigh) {
+      showToast("帧率超过 60，请减少帧数或拉长片段", "error");
+      return;
+    }
+    if (fpsTooLow) {
+      showToast("帧数太少（每秒至少 1 帧），请增加帧数或缩短片段", "error");
       return;
     }
     if (durationBad) {
@@ -2771,13 +3272,28 @@ export default function VideoWatchface({
       seekTimerRef.current = undefined;
     }
     try {
+      const picks = snapshotSlotPicks();
       await inv("video_project_update_meta", {
         projectId,
         patchJson: JSON.stringify({
+          template_id: activeTemplate?.id || template?.id || project?.template_id || "",
+          template_name: activeTemplate?.name || template?.name || project?.template_name || "",
+          style_id: style.id,
+          style_name: style.name,
+          device_type: style.device_type,
+          canvas_w: cw,
+          canvas_h: ch,
+          max_bin: style.max_bin,
+          preview_url: style.preview_url || project?.preview_url || "",
+          frame_colors: frameColors,
+          draft_changed: !!(project?.job_id || project?.has_bin),
+          frame_color: frameColor || "",
           sprite_w: frameW,
           sprite_h: frameH,
           has_slot: !!slotConfig,
           slot_config: slotConfig,
+          flip_x: videoFlipX,
+          flip_y: videoFlipY,
         }),
       });
       if (slotConfig) {
@@ -2806,6 +3322,7 @@ export default function VideoWatchface({
       await inv("video_frame_reset", { projectId });
       const total = count;
       let sent = 0;
+      let firstFrame: string | undefined;
       let pending: string[] = [];
       let sendError: unknown = null;
       // 最多 2 条并发 IPC 队列，防止 25 批 Base64 同时滞留 WebView/Rust 桥接导致峰值 OOM
@@ -2815,6 +3332,7 @@ export default function VideoWatchface({
         if (!pending.length) return;
         const batch = pending;
         pending = [];
+        firstFrame ??= batch[0];
         const startIndex = sent;
         sent += batch.length;
         const idx = slotIdx;
@@ -2856,7 +3374,9 @@ export default function VideoWatchface({
             zoom,
             panX,
             panY,
-            gifSlotClip
+            gifSlotClip,
+            videoFlipX,
+            videoFlipY
           );
           const durl = canvas.toDataURL("image/png");
           pending.push(durl.slice(durl.indexOf(",") + 1));
@@ -2881,33 +3401,50 @@ export default function VideoWatchface({
             if (pending.length >= 6) flush();
           },
           (n) => setProgress(Math.round((n / total) * 100)),
-          slotConfig ? { win: slotConfig.window, box: slotConfig.sprite_box } : undefined
+          slotConfig ? { win: slotConfig.window, box: slotConfig.sprite_box } : undefined,
+          videoFlipX,
+          videoFlipY
         );
       }
       flush();
       await Promise.all(slots);
       if (sendError) throw sendError;
       setBusy("正在上传帧包…");
-      const jobArgs: any = {
+      const editorPreviewB64 = await composeProjectPreview(firstFrame);
+      const jobArgs = {
         projectId,
         styleId: style.id,
         count,
         fps,
         mode,
         dualSlot: !!slotConfig,
+        frameColor: frameColor || null,
+        slotPicks: picks,
+        editorPreviewB64: editorPreviewB64 ?? null,
       };
-      if (frameColor) jobArgs.frameColor = frameColor;
       const v2 = (await inv("video_job_create", jobArgs)) as any;
       await inv("video_project_update_meta", {
         projectId,
         patchJson: JSON.stringify({
+          template_id: activeTemplate?.id || template?.id || project?.template_id || "",
+          template_name: activeTemplate?.name || template?.name || project?.template_name || "",
+          style_id: style.id,
+          style_name: style.name,
+          device_type: style.device_type,
+          canvas_w: cw,
+          canvas_h: ch,
+          max_bin: style.max_bin,
+          preview_url: style.preview_url || project?.preview_url || "",
           trim_start: trimStart,
           trim_end: trimEnd,
           zoom,
           pan_x: panX,
           pan_y: panY,
+          flip_x: videoFlipX,
+          flip_y: videoFlipY,
           frame_color: frameColor || "",
           frame_colors: frameColors,
+          slot_picks: picks,
           sprite_w: frameW,
           sprite_h: frameH,
           has_slot: !!slotConfig,
@@ -2926,14 +3463,12 @@ export default function VideoWatchface({
       });
       const jobId = v2?.job?.id || "";
       setJob({ id: jobId, status: "queued" });
-      fetchedRef.current = false;
       draftCreatedRef.current = false;
       setDraftDirty(false);
       replaceScreen("job");
-      void loadProjects();
       showToast("已提交，制作期间可以退出 App");
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setKeepScreenOn(false);
       setInstallBackLock(false);
@@ -2941,53 +3476,6 @@ export default function VideoWatchface({
       setProgress(0);
     }
   };
-
-  // 任务页轮询：完成 → 自动下载并保存成品
-  useEffect(() => {
-    const inv = invoke;
-    const jobId = job?.id;
-    if (screen !== "job" || !projectId || !jobId || !inv) return;
-    let alive = true;
-    let timer: number | undefined;
-    const tick = async () => {
-      try {
-        const v = (await inv("video_job_status", { projectId })) as any;
-        const st = v?.job?.status || "running";
-        if (!alive) return;
-        setJob({
-          id: jobId,
-          status: st,
-          error: v?.job?.error || "",
-        });
-        if (st === "done" && !fetchedRef.current) {
-          fetchedRef.current = true;
-          try {
-            await inv("video_job_fetch", { projectId });
-            if (!alive) return;
-            toastRef.current("视频表盘已生成");
-            void loadProjects();
-            return;
-          } catch (e) {
-            // 下载失败（网络抖动/结果刚过期）→ 允许下一轮重试，别把用户卡在「已完成但没文件」
-            fetchedRef.current = false;
-            toastRef.current(`成品下载失败：${String(e)}`, "error");
-          }
-        }
-        if (st === "failed") {
-          toastRef.current(friendlyJobError(v?.job?.error), "error");
-          return;
-        }
-      } catch (e) {
-        if (alive) setJob((j) => (j ? { ...j, status: j.status || "running" } : j));
-      }
-      if (alive) timer = window.setTimeout(tick, 4000);
-    };
-    void tick();
-    return () => {
-      alive = false;
-      if (timer) window.clearTimeout(timer);
-    };
-  }, [screen, projectId, job?.id, invoke, loadProjects]);
 
   /** 生成按钮的双通道触发：click + pointerup。
    *  部分安卓 WebView 在滚动容器/手势区里会把合成 click 吞掉，pointerup 仍然会到。 */
@@ -3010,49 +3498,76 @@ export default function VideoWatchface({
 
   // ---------------------------------------------------------------- 安装/清理
 
-  const installBin = async (pid: string, binB64?: string) => {
-    if (!invoke) return;
+  /**
+   * 安装成功后把手动挑过的组件样式同步到表盘。
+   * 全程兜底：任何失败都只提示手动切换，绝不影响已经成功的安装结果。
+   */
+  const syncVideoSlots = async (addr: string, target: Project, afterInstall = true) => {
+    const picks = target.job_slot_picks ?? target.slot_picks;
+    if (!invoke || !picks?.length || syncingSlotsRef.current) return;
+    syncingSlotsRef.current = true;
+    try {
+      const res = (await invoke("watchface_sync_slots", {
+        addr,
+        slotPicks: picks,
+        videoProjectId: target.id,
+        videoJobId: target.job_id ?? null,
+        faceId: null,
+      })) as { synced?: boolean; verified?: boolean; reason?: string } | null;
+      if (res?.synced) {
+        setRetrySlotSync(null);
+        if (!res.verified) showToast("手表已接收组件设置，暂未返回结果", "info");
+        else if (!afterInstall) showToast("组件已同步");
+        return;
+      }
+      console.warn("[video] 组件同步结果", res?.reason);
+    } catch (e) {
+      console.error("[video] 组件同步失败", e);
+    } finally {
+      syncingSlotsRef.current = false;
+    }
+    setRetrySlotSync(target.id);
+    showToast(afterInstall ? "表盘已安装，组件未同步，可在作品详情重试" : "组件未同步，请重连手表后再试", "error");
+  };
+
+  const installBin = async (pid: string, expectedJob?: string) => {
+    const inv = invoke;
+    if (!inv) return;
     if (!deviceConnected || !deviceAddr) {
       showToast("请先连接手表再安装", "error");
       return;
     }
-    const title =
-      projects.find((x) => x.id === pid)?.title || project?.title || "视频表盘";
-    // 走 App 的正式安装流程：进度条、阶段文案、成功页、失败重试都由那一页负责（仅传 projectId，不经 JS 搬运完整 bin）
-    if (onInstallPayload) {
-      onInstallPayload({
-        addr: deviceAddr,
-        b64: binB64,
-        projectId: binB64 ? undefined : pid,
-        ext: "bin",
-        name: title,
-        kind: "watchface",
-      });
+    const target = (await loadProjects(true)).find((x) => x.id === pid);
+    if (!target?.has_bin || (expectedJob && target.job_id !== expectedJob)) {
+      showToast("当前成品还没准备好，请等待下载完成或重新生成", "error");
       return;
     }
-    // 兜底（浏览器预览/没有宿主回调时）：直接装，不经过正式进度页
+    if (deviceScreen && target.canvas_w && target.canvas_h &&
+        (target.canvas_w !== deviceScreen[0] || target.canvas_h !== deviceScreen[1])) {
+      showToast("该作品不适配当前设备尺寸", "error");
+      return;
+    }
+
+    const run = async () => {
+      await inv("video_project_install", { addr: deviceAddr, projectId: pid, jobId: target.job_id ?? null });
+      await syncVideoSlots(deviceAddr, target);
+    };
+    const onSuccess = () => {
+      onInstalled?.();
+      void loadProjects();
+    };
+    if (onInstallTask) {
+      await onInstallTask({ name: target.title || "视频表盘", kind: "watchface", run, onSuccess });
+      return;
+    }
     setBusy("正在安装…");
     setInstallBackLock(true);
     setKeepScreenOn(true);
     try {
-      if (binB64) {
-        await invoke("device_install_payload", {
-          addr: deviceAddr,
-          dataB64: binB64,
-          ext: "bin",
-          rewriteWatchfaceId: null,
-        });
-      } else {
-        await invoke("video_project_install", {
-          addr: deviceAddr,
-          projectId: pid,
-        });
-      }
-      showToast("已安装到手表");
-      onInstalled?.();
-      void loadProjects();
+      await run();
+      onSuccess();
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setInstallBackLock(false);
       setKeepScreenOn(false);
@@ -3070,7 +3585,7 @@ export default function VideoWatchface({
       const cur = items.find((x) => x.id === pid);
       if (cur) setProject(cur);
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
     }
@@ -3087,19 +3602,13 @@ export default function VideoWatchface({
     }
     setBusy("正在删除…");
     try {
-      // 顺手取消服务端任务；运行中的任务会被服务端拒绝，结果到期自动清理。
-      try {
-        await invoke("video_job_delete", { projectId: pid });
-      } catch {
-        /* 没有任务/任务已结束都不影响本地删除 */
-      }
       await invoke("video_project_delete", { projectId: pid });
       setConfirmDelete(false);
       showToast("项目已删除");
       backFromScreen();
       void loadProjects();
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
     }
@@ -3116,21 +3625,27 @@ export default function VideoWatchface({
           (p) => selectedIds.includes(p.id) && !["queued", "running"].includes(p.job_status || "")
         )
         .map((p) => p.id);
+      const deleted = new Set<string>();
+      const failed: { id: string; message: string }[] = [];
       for (const pid of targets) {
         try {
-          await invoke("video_job_delete", { projectId: pid });
-        } catch {
-          /* 没有任务/任务已结束都不影响本地删除 */
+          await invoke("video_project_delete", { projectId: pid });
+          deleted.add(pid);
+        } catch (e) {
+          failed.push({ id: pid, message: friendlyErr(e) });
         }
-        await invoke("video_project_delete", { projectId: pid });
       }
-      if (project?.id && targets.includes(project.id)) setProject(null);
-      setManageMode(false);
-      setSelectedIds([]);
+      if (project?.id && deleted.has(project.id)) setProject(null);
+      setManageMode(failed.length > 0);
+      setSelectedIds(failed.map(item => item.id));
       await loadProjects();
-      showToast(`已删除 ${targets.length} 个项目`);
+      if (failed.length) {
+        showToast(`已删除 ${deleted.size} 个，${failed.length} 个待重试。 ${failed[0].message}`, "error");
+      } else {
+        showToast(`已删除 ${deleted.size} 个项目`);
+      }
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
     }
@@ -3151,27 +3666,41 @@ export default function VideoWatchface({
       setManageMode(false);
       setSelectedIds([]);
       await loadProjects();
-      showToast("已清理，保留了表盘文件");
+      showToast("已清理，保留了安装包");
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
     }
   };
 
-  /** 保存当前草稿到历史记录（视频选的时候已经落盘，这里补参数） */
+  /** 保存当前草稿的参数和预览。 */
   const saveDraft = async (): Promise<boolean> => {
     const inv = invoke;
     if (!inv || !projectId) {
       showToast("还没有可保存的素材", "error");
       return false;
     }
+    setBusy("正在保存作品…");
     try {
+      const preview = await composeProjectPreview();
+      const changed = !!(draftDirty && (project?.job_id || project?.has_bin)) || !!project?.draft_changed;
       await inv("video_project_update_meta", {
         projectId,
         patchJson: JSON.stringify({
+          editor_preview_b64: preview ?? (draftDirty ? null : undefined),
+          draft_changed: changed,
           title: project?.title || videoName || "我的视频表盘",
           source_kind: sourceKind,
+          template_id: activeTemplate?.id || template?.id || project?.template_id || "",
+          template_name: activeTemplate?.name || template?.name || project?.template_name || "",
+          style_id: style?.id || project?.style_id || "",
+          style_name: style?.name || project?.style_name || "",
+          device_type: style?.device_type || project?.device_type || "",
+          canvas_w: cw,
+          canvas_h: ch,
+          max_bin: style?.max_bin,
+          preview_url: style?.preview_url || project?.preview_url || "",
           frame_count: count,
           fps: clipLen > 0 ? count / clipLen : 0,
           mode,
@@ -3180,8 +3709,11 @@ export default function VideoWatchface({
           zoom,
           pan_x: panX,
           pan_y: panY,
+          flip_x: videoFlipX,
+          flip_y: videoFlipY,
           frame_color: frameColor || "",
           frame_colors: frameColors,
+          slot_picks: snapshotSlotPicks(),
           sprite_w: frameW,
           sprite_h: frameH,
           has_slot: !!slotConfig,
@@ -3200,12 +3732,14 @@ export default function VideoWatchface({
       });
       draftCreatedRef.current = false;
       setDraftDirty(false);
-      showToast("已保存到历史记录");
+      showToast("已保存到我的作品");
       void loadProjects();
       return true;
     } catch (e) {
-      showToast(String(e), "error");
+      showToast(friendlyErr(e), "error");
       return false;
+    } finally {
+      setBusy("");
     }
   };
 
@@ -3277,6 +3811,7 @@ export default function VideoWatchface({
       if (stack.length > 1) {
         const next = stack.slice(0, -1);
         screensRef.current = next;
+        setScreenSeq((n) => n + 1);
         setScreen(next[next.length - 1]);
       }
       return;
@@ -3295,7 +3830,6 @@ export default function VideoWatchface({
     setProject(p);
     setProjectId(p.id);
     setJob({ id: p.job_id, status: p.job_status || "queued", error: p.job_error });
-    fetchedRef.current = false;
     pushScreen("job");
   };
 
@@ -3303,7 +3837,7 @@ export default function VideoWatchface({
 
   const Empty = ({ text }: { text: string }) => (
     <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-6 text-center">
-      <p className="pf-fs-13 font-medium text-[var(--pf-i-40)]">{text}</p>
+      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)]">{text}</p>
     </div>
   );
 
@@ -3350,6 +3884,7 @@ export default function VideoWatchface({
 
     const meta = proj.style_id ? styleMetaRef.current[proj.style_id] : undefined;
     const effSlot = proj.slot_config || meta?.slot_config || null;
+    if (proj.slot_picks?.length && !meta?.slots?.length) return;
     // 双槽作品拿不到槽位配置时宁可停在静态成品图，也不按单槽铺满播错模板
     if (proj.has_slot && !effSlot) return;
     setDetailLoadedFor(proj.id);
@@ -3530,7 +4065,20 @@ export default function VideoWatchface({
     const py = proj.pan_y ?? 0;
     const draw = (t: number) => {
       const f = frameAt(decoded, t);
-      drawCropped(ctx, f.canvas, decoded.width, decoded.height, cv.width, cv.height, z, px, py);
+      drawCropped(
+        ctx,
+        f.canvas,
+        decoded.width,
+        decoded.height,
+        cv.width,
+        cv.height,
+        z,
+        px,
+        py,
+        undefined,
+        !!proj.flip_x,
+        !!proj.flip_y
+      );
     };
     if (detailGifTimeRef.current < start || detailGifTimeRef.current >= clipEnd) {
       detailGifTimeRef.current = start;
@@ -3559,6 +4107,8 @@ export default function VideoWatchface({
     project?.zoom,
     project?.pan_x,
     project?.pan_y,
+    project?.flip_x,
+    project?.flip_y,
   ]);
 
   // 详情页 MP4：合成层全部就绪后才开始播，播放状态与 <video> 元素保持一致
@@ -3574,93 +4124,53 @@ export default function VideoWatchface({
     else v.pause();
   }, [screen, detailPlaying, detailVideoReady, detailLiveReady, detailVideoUrl]);
 
+  const screenAnimClass = screenSeq === 0 ? "" : "page-enter-anim";
+
   if (screen === "home") {
-    // 入口卡上的任务状态：取最近更新的、提交过制作的记录；
-    // 结果性状态（已完成/失败）只在用户还没进作品集看过时提示
-    const latestJob = projects.find((p) => !!p.job_id);
-    const latestStatus = latestJob?.job_status || "";
-    const latestActive = ["queued", "running"].includes(latestStatus);
-    const latestTerminal = latestStatus === "done" || latestStatus === "failed";
-    const latestSeen =
-      !!latestJob && seenJobs[latestJob.id] === `${latestStatus}:${latestJob.job_id || ""}`;
-    const showJobBadge = latestActive || (latestTerminal && !latestSeen);
+    const jobTime = (p: Project) => p.job_created_at ?? p.created_at ?? p.updated_at ?? 0;
+    const latestJob = projects.reduce<Project | undefined>((latest, p) => (
+      p.job_id && (!latest || jobTime(p) > jobTime(latest)) ? p : latest
+    ), undefined);
+    const latestStatus = latestJob && videoWorkStatus(
+      latestJob,
+      downloadStates[latestJob.job_id ?? ""],
+      seenVideoJobs[latestJob.id] !== `done:${latestJob.job_id}`,
+    );
     return (
-      <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] page-enter-anim select-none relative">
-        <BlurTopBar title="视频表盘" onBackPress={onBack} />
-
-        <div className="flex-1 min-h-0 overflow-hidden relative">
-          <div
-            ref={homeScroll.ref}
-            onScroll={homeScroll.onScroll}
-            data-rb="y"
-            data-rb-always="1"
-            className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
-          >
-            <div className="min-h-full flex flex-col justify-center gap-3.5">
-              <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                <div className="w-12 h-12 rounded-2xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center">
-                  <VideoCamera className="w-6 h-6" />
-                </div>
-                <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight mt-4">
-                  制作视频表盘
-                </h2>
-                <button
-                  type="button"
-                  onClick={openTemplates}
-                  className="mt-4 w-full h-12 rounded-2xl bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-bold active:scale-[0.99] transition-all cursor-pointer flex items-center justify-center gap-2"
-                >
-                  <Plus className="w-5 h-5 stroke-[2.4]" />
-                  开始制作
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => pushScreen("projects")}
-                className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex items-center gap-3.5 active:scale-[0.99] transition-all cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
-              >
-                <div className="w-12 h-12 rounded-2xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
-                  <FilmStrip className="w-6 h-6" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <h3 className="pf-fs-17 font-bold text-[var(--pf-ink)] leading-snug tracking-tight">
-                    我的作品
-                  </h3>
-                  <p className="pf-fs-12 font-medium text-[var(--pf-i-40)] mt-0.5 truncate">
-                    {visibleProjects.length > 0 ? `${visibleProjects.length} 个` : "暂无作品"}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {showJobBadge && (
-                    <span
-                      className={`flex items-center gap-1 pf-fs-12 font-bold ${
-                        latestActive
-                          ? "text-[var(--pf-primary)]"
-                          : latestStatus === "done"
-                            ? "text-[var(--pf-ok)]"
-                            : "text-[var(--pf-danger)]"
-                      }`}
-                    >
-                      {latestActive && <ArrowClockwise className="w-3.5 h-3.5 animate-spin" />}
-                      {statusLabel(latestStatus)}
-                    </span>
-                  )}
-                  <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] stroke-[2]" />
-                </div>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {busy && (
-          <div className="fixed inset-0 z-[80] bg-[var(--pf-mask-soft)] flex items-center justify-center px-8">
-            <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl px-5 py-4 flex items-center gap-3 shadow-xl">
-              <ArrowClockwise className="w-5 h-5 text-[var(--pf-primary)] animate-spin" />
-              <span className="pf-fs-14 font-bold text-[var(--pf-ink)]">{busy}</span>
-            </div>
-          </div>
-        )}
-      </div>
+      <CreatorHomePage
+        key={`${screen}-${screenSeq}`}
+        title="视频表盘"
+        heroTitle="制作视频表盘"
+        heroIcon={<VideoCamera className="w-6 h-6" />}
+        worksIcon={<FilmStrip className="w-6 h-6" />}
+        worksCountLabel={allVisibleProjects.length > 0 ? `${allVisibleProjects.length} 个` : "暂无作品"}
+        worksBadge={
+          latestStatus ? (
+            <span
+              aria-live="polite"
+              className="flex flex-col items-end gap-0.5 whitespace-nowrap"
+            >
+              <span className={`pf-fs-12 font-semibold ${latestStatus.tone}`}>{latestStatus.title}</span>
+              {latestStatus.detail && (
+                <span className="pf-fs-11 text-[var(--pf-i-55)]">{latestStatus.detail}</span>
+              )}
+            </span>
+          ) : undefined
+        }
+        onBack={onBack}
+        onStart={openTemplates}
+        onOpenWorks={() => {
+          if (!loadingProjects && !hasAnyWork) {
+            showToast("当前暂无作品", "info");
+            return;
+          }
+          pushScreen("projects");
+        }}
+        scrollRef={homeScroll.ref}
+        onScroll={homeScroll.onScroll}
+        animClass={screenAnimClass}
+        busy={busy || null}
+      />
     );
   }
 
@@ -3669,20 +4179,27 @@ export default function VideoWatchface({
   if (screen === "projects") {
     const allSelected =
       selectableIds.length > 0 && selectableIds.every((id) => selectedIds.includes(id));
-    const selectedBytes = visibleProjects
+    const selectedBytes = allVisibleProjects
       .filter((p) => selectedIds.includes(p.id))
       .reduce(
         (n, p) => n + (p.video_size || 0) + (p.frames_size || 0) + (p.bin_size || 0),
         0
       );
-    // 「我的作品」统一 3 列：所有设备（含胶囊屏）都按 3 列撑满，单格再按作品自身屏幕比例等比缩放
-    const availW = Math.min(typeof window !== "undefined" ? window.innerWidth : 393, 430) - 28;
-    const cellMaxW = Math.max(84, Math.floor((availW - 2 * 12) / 3) - 4);
-    const gridClass = "grid grid-cols-3 items-start gap-x-3 gap-y-4";
+    // 「我的作品」按当前设备列数自适应：212/192 手环 4 列，其余设备 3 列
+    const mainCols = worksGridColsForCanvas(
+      deviceScreen?.[0] ?? compatibleProjects[0]?.canvas_w ?? cw
+    );
+    const mainLayout = worksGridLayout(mainCols);
 
-    const renderProjectCard = (p: Project) => {
-      const active = ["queued", "running"].includes(p.job_status || "");
-      const failed = p.job_status === "failed";
+    const renderProjectCard = (p: Project, cellMaxW: number) => {
+      const active = jobIsActive(p.job_status);
+      const completionJob = readyVideoJob(p);
+      const unreadCompletion = completionJob && seenVideoJobs[p.id] !== `done:${completionJob}`;
+      const status = videoWorkStatus(
+        p,
+        downloadStates[p.job_id ?? ""],
+        !!completionJob && (!!unreadCompletion || visibleCompletionsThisVisit.current.has(completionJob)),
+      );
       const total = (p.video_size || 0) + (p.frames_size || 0) + (p.bin_size || 0);
       const thumbScreen: [number, number] = [p.canvas_w || cw, p.canvas_h || ch];
       const cardFrame = frameSizeFor(
@@ -3710,7 +4227,7 @@ export default function VideoWatchface({
               return;
             }
             if (active) {
-              showToast("制作中的项目暂不支持删除", "error");
+              showToast("任务结束后才能删除", "error");
               return;
             }
             setSelectedIds((prev) =>
@@ -3744,7 +4261,7 @@ export default function VideoWatchface({
                     }
                     className="absolute inset-0 w-full h-full object-cover"
                   />
-                  {p.preview_b64 && p.style_id && overlaySrc && (
+                  {p.preview_b64 && !p.preview_composited && p.style_id && overlaySrc && (
                     <img
                       src={overlaySrc}
                       alt=""
@@ -3766,11 +4283,9 @@ export default function VideoWatchface({
               )}
             </DialPreviewFrame>
 
-            {manageMode && (
+            {manageMode && !active && (
               <span className="absolute top-1 right-1 z-10">
-                {active ? (
-                  <span className="block w-5 h-5 rounded-full border border-white/60 bg-black/25" />
-                ) : isChecked ? (
+                {isChecked ? (
                   <CheckCircle
                     weight="fill"
                     className="w-5 h-5 text-[var(--pf-primary)] drop-shadow-[0_1px_3px_rgba(0,0,0,0.35)]"
@@ -3782,19 +4297,20 @@ export default function VideoWatchface({
             )}
           </div>
 
-          {active && (
+          {status && (
             <div
-              className="mt-1.5 h-[3px] rounded-full bg-[var(--pf-bg-10)] overflow-hidden"
-              style={{ width: cardFrame.w }}
+              data-video-completion-project={unreadCompletion ? p.id : undefined}
+              data-video-completion-job={unreadCompletion ? completionJob : undefined}
+              className="mt-1.5 flex w-full flex-col items-center gap-0.5 text-center"
             >
-              <div className="wf-indeterminate h-full w-1/3 rounded-full bg-[var(--pf-primary)]" />
+              <span className={`pf-fs-11 font-semibold leading-tight ${status.tone}`}>{status.title}</span>
+              {status.detail && (
+                <span className="pf-fs-10 leading-tight text-[var(--pf-i-55)]">{status.detail}</span>
+              )}
             </div>
           )}
-          {failed && !active && (
-            <span className="pf-fs-10 font-bold text-[var(--pf-danger)] mt-1">失败</span>
-          )}
           {manageMode && (
-            <span className="pf-fs-10 font-medium text-[var(--pf-i-40)] mt-1 max-w-full truncate">
+            <span className="pf-fs-10 font-normal text-[var(--pf-i-40)] mt-1 max-w-full truncate">
               {fmtSize(total)}
             </span>
           )}
@@ -3802,152 +4318,105 @@ export default function VideoWatchface({
       );
     };
     return (
-      <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] page-enter-anim select-none relative">
-        <BlurTopBar
-          title="我的作品"
-          onBackPress={backFromScreen}
-          right={
-            !loadingProjects && visibleProjects.length > 0 ? (
-              <button
-                type="button"
-                onClick={() => {
-                  if (manageMode) {
-                    setManageMode(false);
-                    setSelectedIds([]);
-                    return;
-                  }
-                  setSelectedIds(selectableIds);
-                  setManageMode(true);
-                }}
-                className={`-mr-1 h-8 px-3 rounded-full whitespace-nowrap pf-fs-12 font-bold cursor-pointer active:scale-95 transition-all ${
-                  manageMode
-                    ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
-                    : "bg-[var(--pf-bg-5)] text-[var(--pf-i-70)]"
-                }`}
-              >
-                {manageMode ? "完成" : "管理"}
-              </button>
-            ) : undefined
+      <WorksGridPage
+        key={`${screen}-${screenSeq}`}
+        animClass={screenAnimClass}
+        onBack={backFromScreen}
+        manageMode={manageMode}
+        onToggleManage={() => {
+          if (manageMode) {
+            setManageMode(false);
+            setSelectedIds([]);
+            return;
           }
-        />
-
-        <div className="flex-1 min-h-0 overflow-hidden relative">
-          <div
-            ref={projectsScroll.ref}
-            onScroll={projectsScroll.onScroll}
-            data-rb="y"
-            data-rb-always="1"
-            className="h-full overflow-y-auto no-scrollbar subpage-top px-3.5 pb-10"
-          >
-          {loadingProjects ? (
-            <Empty text="读取中…" />
-          ) : visibleProjects.length === 0 ? (
-            <div className="py-20 flex flex-col items-center justify-center gap-4">
-              <button
-                type="button"
-                onClick={openTemplates}
-                aria-label="制作视频表盘"
-                className="w-20 h-28 rounded-3xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-card)] text-[var(--pf-i-40)] flex items-center justify-center active:scale-95 transition-all cursor-pointer"
-              >
-                <Plus className="w-7 h-7 stroke-[2]" />
-              </button>
+          setSelectedIds(selectableIds);
+          setManageMode(true);
+        }}
+        canManage={!loadingProjects && allVisibleProjects.length > 0}
+        scrollRef={projectsScroll.ref}
+        onScroll={projectsScroll.onScroll}
+        allSelected={allSelected}
+        onToggleSelectAll={() => setSelectedIds(allSelected ? [] : selectableIds)}
+        selectedCount={selectedIds.length}
+        selectedSizeText={selectedBytes > 0 ? fmtSize(selectedBytes) : undefined}
+        onRequestDelete={() => setBatchDeleteAsk(true)}
+        emptyCurrentLabel={
+          compatibleProjects.length === 0 && unsupportedProjects.length > 0
+            ? "当前设备暂无作品"
+            : undefined
+        }
+        unsupportedCount={unsupportedProjects.length}
+        unsupportedContent={
+          unsupportedProjects.length > 0 ? (
+            <div className="flex flex-col gap-5">
+              {unsupportedGroups.map((group) => {
+                const layout = worksGridLayout(group.cols);
+                return (
+                  <div key={group.key}>
+                    <div className="flex items-center justify-between px-0.5 mb-2.5">
+                      <span className="pf-fs-12 font-semibold text-[var(--pf-i-55)]">
+                        {group.label}
+                      </span>
+                      <span className="pf-fs-11 font-normal text-[var(--pf-i-35)] tabular-nums">
+                        {group.items.length}
+                      </span>
+                    </div>
+                    <div className={layout.gridClass}>
+                      {group.items.map((p) =>
+                        renderProjectCard(p, layout.cellMaxW)
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-          ) : (
-            <div className={gridClass}>
-              {visibleProjects.map(renderProjectCard)}
-            </div>
-          )}
-          </div>
-        </div>
-
-        {manageMode && !loadingProjects && visibleProjects.length > 0 && (
-          <div
-            data-pf-bottombar
-            className="px-6 pt-2.5 safe-bottom-panel bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] shrink-0 z-30 flex flex-col gap-2.5"
-          >
-            <div className="flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() => setSelectedIds(allSelected ? [] : selectableIds)}
-                className="h-8 px-3 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-bold text-[var(--pf-ink)] cursor-pointer active:scale-95"
-              >
-                {allSelected ? "取消全选" : "全选"}
-              </button>
-              <span className="pf-fs-12 font-medium text-[var(--pf-i-45)]">
-                {`已选 ${selectedIds.length} 项${
-                  selectedBytes > 0 ? `，${fmtSize(selectedBytes)}` : ""
-                }`}
-              </span>
-            </div>
+          ) : undefined
+        }
+        busy={busy || null}
+        extraOverlay={
+          <ActionSheet
+            open={batchDeleteAsk && selectedIds.length > 0}
+            title={`删除 ${selectedIds.length} 个作品`}
+            onClose={() => setBatchDeleteAsk(false)}
+            actions={[
+              {
+                key: "delete",
+                label: "删除作品",
+                tone: "danger",
+                onClick: () => void batchDeleteAll(),
+              },
+              {
+                key: "keep-bin",
+                label: "仅保留安装包",
+                tone: "primary",
+                onClick: () => void batchKeepBin(),
+              },
+            ]}
+            cancelLabel="取消"
+          />
+        }
+      >
+        {loadingProjects ? (
+          <Empty text="读取中…" />
+        ) : allVisibleProjects.length === 0 ? (
+          <div className="py-20 flex flex-col items-center justify-center gap-4">
             <button
               type="button"
-              disabled={selectedIds.length === 0}
-              onClick={() => setBatchDeleteAsk(true)}
-              className={`w-full h-12 rounded-2xl pf-fs-16 font-bold transition-all ${
-                selectedIds.length === 0
-                  ? "bg-[var(--pf-bg-10)] text-[var(--pf-i-25)]"
-                  : "bg-[var(--pf-danger-solid)] text-white cursor-pointer active:scale-[0.99]"
-              }`}
+              onClick={openTemplates}
+              aria-label="制作视频表盘"
+              className="w-20 h-28 rounded-3xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-card)] text-[var(--pf-i-40)] flex items-center justify-center active:scale-95 transition-all cursor-pointer"
             >
-              {selectedIds.length > 0 ? `删除（${selectedIds.length}）` : "删除"}
+              <Plus className="w-7 h-7 stroke-[2]" />
             </button>
           </div>
-        )}
-
-        {batchDeleteAsk && selectedIds.length > 0 && (
-          <div
-            className="fixed inset-0 z-[90] bg-[var(--pf-mask)] flex items-end justify-center px-4 pb-6"
-            onClick={() => setBatchDeleteAsk(false)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <h3 className="pf-fs-18 font-bold text-[var(--pf-ink)]">
-                删除 {selectedIds.length} 个项目
-              </h3>
-              <div className="flex flex-col gap-2.5 mt-4">
-                <button
-                  type="button"
-                  onClick={() => void batchDeleteAll()}
-                  className="rounded-2xl py-3 px-4 bg-[var(--pf-danger-solid)] text-white cursor-pointer active:scale-[0.99]"
-                >
-                  <div className="pf-fs-15 font-bold">完全删除</div>
-                  <div className="pf-fs-11 opacity-85 mt-0.5">
-                    删除视频、序列帧包与表盘文件
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void batchKeepBin()}
-                  className="rounded-2xl py-3 px-4 bg-[var(--pf-primary-10)] text-[var(--pf-primary)] cursor-pointer active:scale-[0.99]"
-                >
-                  <div className="pf-fs-15 font-bold">仅保留表盘文件</div>
-                  <div className="pf-fs-11 opacity-80 mt-0.5">
-                    删除视频与序列帧包，保留表盘文件以便安装
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBatchDeleteAsk(false)}
-                  className="h-11 rounded-2xl bg-[var(--pf-bg-5)] pf-fs-14 font-bold text-[var(--pf-i-65)] cursor-pointer"
-                >
-                  取消
-                </button>
-              </div>
-            </div>
+        ) : compatibleProjects.length > 0 ? (
+          <div className={mainLayout.gridClass}>
+            {compatibleProjects.map((p) =>
+              renderProjectCard(p, mainLayout.cellMaxW)
+            )}
           </div>
-        )}
-
-        {busy && (
-          <div className="fixed inset-0 z-[80] bg-[var(--pf-mask-soft)] flex items-center justify-center px-8">
-            <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl px-5 py-4 flex items-center gap-3 shadow-xl">
-              <ArrowClockwise className="w-5 h-5 text-[var(--pf-primary)] animate-spin" />
-              <span className="pf-fs-14 font-bold text-[var(--pf-ink)]">{busy}</span>
-            </div>
-          </div>
-        )}
-      </div>
+        ) : null}
+      </WorksGridPage>
     );
   }
 
@@ -3969,8 +4438,11 @@ export default function VideoWatchface({
     const allLocked = shownTemplates.length > 0 && shownTemplates.every((t) => !t.unlocked);
     const buyUrl = shownTemplates.find((t) => !t.unlocked)?.buy_url || "https://afdian.com/a/Hobjl";
     return (
-      <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] page-enter-anim select-none relative">
-        <BlurTopBar title="选择模板" onBackPress={backFromScreen} />
+      <div
+        key={`${screen}-${screenSeq}`}
+        className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+      >
+        <TopBar title="选择模板" onBack={backFromScreen} />
         <div className="flex-1 min-h-0 overflow-hidden relative">
           <div
             ref={templatesScroll.ref}
@@ -3990,7 +4462,7 @@ export default function VideoWatchface({
                 if (templatesError.includes("绑定")) onOpenPaid();
                 else void loadTemplates();
               }}
-              className="mt-3 h-11 px-5 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-14 font-bold cursor-pointer"
+              className="mt-3 h-11 px-5 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-14 font-semibold cursor-pointer"
             >
               {templatesError.includes("绑定") ? "去绑定爱发电" : "重试"}
             </button>
@@ -4006,18 +4478,54 @@ export default function VideoWatchface({
         ) : (
           <div className="flex flex-col gap-4">
             {allLocked && (
-              <div className="flex items-center justify-between gap-3 bg-[var(--pf-card)] pf-card-border rounded-2xl px-4 py-3">
+              <div className="flex flex-col gap-3 bg-[var(--pf-card)] pf-card-border rounded-2xl px-4 py-3">
                 <div className="flex items-center gap-2 min-w-0">
                   <LockSimple className="w-4 h-4 shrink-0 text-[var(--pf-amber)]" />
-                  <span className="pf-fs-14 font-bold text-[var(--pf-ink)] truncate">未解锁</span>
+                  <div className="min-w-0">
+                    <p className="pf-fs-14 font-semibold text-[var(--pf-ink)] truncate">未解锁</p>
+                    <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                      {!paidBound ? "已购买的账号，绑定后即可解锁" : "购买后点刷新即可解锁"}
+                    </p>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => invoke && void invoke("open_external", { url: buyUrl })}
-                  className="h-9 px-4 shrink-0 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-13 font-bold active:scale-95 transition-all cursor-pointer"
-                >
-                  去爱发电购买
-                </button>
+                <div className="flex items-center gap-2">
+                  {!paidBound ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={onOpenPaid}
+                        className="flex-1 h-9 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-13 font-semibold active:scale-95 transition-all cursor-pointer"
+                      >
+                        绑定爱发电解锁
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openExternal(buyUrl)}
+                        className="h-9 px-4 shrink-0 rounded-full bg-[var(--pf-bg-8)] text-[var(--pf-ink)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
+                      >
+                        去爱发电购买
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => openExternal(buyUrl)}
+                        className="flex-1 h-9 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-13 font-semibold active:scale-95 transition-all cursor-pointer"
+                      >
+                        去爱发电购买
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingTemplates}
+                        onClick={() => void loadTemplates()}
+                        className="h-9 px-4 shrink-0 rounded-full bg-[var(--pf-bg-8)] text-[var(--pf-ink)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-default"
+                      >
+                        {loadingTemplates ? "刷新中…" : "刷新"}
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             )}
             {shownTemplates.map((tpl) => {
@@ -4031,10 +4539,10 @@ export default function VideoWatchface({
                 >
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <h3 className="pf-fs-17 font-bold text-[var(--pf-ink)] truncate">
+                      <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] truncate">
                         {tpl.name}
                       </h3>
-                      <p className="pf-fs-12 font-medium text-[var(--pf-i-40)] mt-0.5 truncate">
+                      <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
                         {tpl.styles.length} 种样式
                       </p>
                     </div>
@@ -4043,11 +4551,8 @@ export default function VideoWatchface({
                     ) : (
                       <button
                         type="button"
-                        onClick={() =>
-                          invoke &&
-                          void invoke("open_external", { url: tpl.buy_url || buyUrl })
-                        }
-                        className="h-8 px-3.5 shrink-0 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-bold active:scale-95 transition-all cursor-pointer"
+                        onClick={() => setUnlockTarget(tpl)}
+                        className="h-8 px-3.5 shrink-0 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-semibold active:scale-95 transition-all cursor-pointer"
                       >
                         去解锁
                       </button>
@@ -4064,8 +4569,8 @@ export default function VideoWatchface({
                           onClick={() => {
                             if (tpl.unlocked) {
                               startNew(tpl, st);
-                            } else if (invoke) {
-                              void invoke("open_external", { url: tpl.buy_url || buyUrl });
+                            } else {
+                              setUnlockTarget(tpl);
                             }
                           }}
                           className="min-w-0 flex flex-col items-center gap-1.5 active:scale-[0.97] transition-transform cursor-pointer"
@@ -4119,7 +4624,7 @@ export default function VideoWatchface({
                           [tpl.id]: !prev[tpl.id],
                         }))
                       }
-                      className="self-center h-8 px-3 rounded-full text-[var(--pf-primary)] pf-fs-12 font-semibold active:opacity-60 transition-opacity cursor-pointer"
+                      className="self-center h-8 px-3 rounded-full text-[var(--pf-primary)] pf-fs-12 font-medium active:opacity-60 transition-opacity cursor-pointer"
                     >
                       {expanded ? "收起" : `展开其余 ${hiddenCount} 个样式`}
                     </button>
@@ -4131,6 +4636,26 @@ export default function VideoWatchface({
         )}
           </div>
         </div>
+
+        <UnlockSheet
+          open={!!unlockTarget}
+          title={unlockTarget?.name || ""}
+          paidBound={paidBound}
+          onClose={() => setUnlockTarget(null)}
+          onOpenPaid={onOpenPaid}
+          onBuy={() => {
+            const url = unlockTarget?.buy_url || buyUrl
+            setUnlockTarget(null)
+            openExternal(url)
+          }}
+          onRefresh={async () => {
+            const list = await loadTemplates()
+            if (!list) return false
+            const hit = list.find((t) => t.id === unlockTarget?.id)
+            return !!hit?.unlocked
+          }}
+          showToast={showToast}
+        />
       </div>
     );
   }
@@ -4138,29 +4663,36 @@ export default function VideoWatchface({
   // ---------------------------------------------------------------- 制作页
 
   if (screen === "edit") {
+    const galleryCanvas: [number, number] | null =
+      deviceScreen ?? (style ? [style.canvas_w, style.canvas_h] : null);
+    const canDragBg = bgMode === "photo" && !!bgPhotoUrl;
+    const activePreviewMode = slotEditOpen && editableSlots.length > 0
+      ? "slots" : canDragBg ? dragTarget : "video";
     return (
-      <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] page-enter-anim select-none relative">
-        <BlurTopBar
+      <div
+        key={`${screen}-${screenSeq}`}
+        className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+      >
+        <TopBar
           title={project ? "继续制作" : "制作视频表盘"}
-          onBackPress={requestLeaveEdit}
+          onBack={requestLeaveEdit}
           right={
-            <button
-              type="button"
+            <PfPillButton
+              variant="primary"
               disabled={!hasSource || !projectId || !!busy}
               onClick={() => void saveDraft()}
-              className={`h-8 px-3 rounded-full pf-fs-12 font-bold whitespace-nowrap transition-all ${
-                !hasSource || !projectId || busy
-                  ? "bg-[var(--pf-bg-5)] text-[var(--pf-i-25)]"
-                  : "bg-[var(--pf-primary-solid)] text-white cursor-pointer active:scale-95"
-              }`}
             >
               保存
-            </button>
+            </PfPillButton>
           }
         />
 
         {/* 顶部固定：设备预览（往下滚不会把画布带走）；顶部留出顶栏高度，避免被模糊层盖住 */}
-        <div className="shrink-0 subpage-top px-4 pb-1 relative z-10">
+        <div
+          data-no-rb="1"
+          className="shrink-0 px-4 pb-1 relative z-10 touch-none"
+          style={{ paddingTop: TOPBAR_H }}
+        >
           <DialPreviewFrame
             frameRef={cropRef}
             screen={[cw, ch]}
@@ -4235,6 +4767,10 @@ export default function VideoWatchface({
                       width: `${videoBox.width}%`,
                       height: `${videoBox.height}%`,
                       objectFit: "fill",
+                      transform:
+                        videoFlipX || videoFlipY
+                          ? `scale(${videoFlipX ? -1 : 1}, ${videoFlipY ? -1 : 1})`
+                          : undefined,
                     }}
                   />
                 ) : (
@@ -4244,8 +4780,7 @@ export default function VideoWatchface({
                     className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1.5 text-white/80 bg-black/35 cursor-pointer"
                   >
                     <VideoCamera className="w-7 h-7" />
-                    <span className="pf-fs-13 font-bold">选择框内素材</span>
-                    <span className="pf-fs-10 font-medium text-white/60">5 秒以内</span>
+                    <span className="pf-fs-13 font-medium">选择视频</span>
                   </button>
                 )}
               </div>
@@ -4276,6 +4811,10 @@ export default function VideoWatchface({
                   width: `${videoBox.width}%`,
                   height: `${videoBox.height}%`,
                   objectFit: "fill",
+                  transform:
+                    videoFlipX || videoFlipY
+                      ? `scale(${videoFlipX ? -1 : 1}, ${videoFlipY ? -1 : 1})`
+                      : undefined,
                 }}
               />
             ) : (
@@ -4285,10 +4824,7 @@ export default function VideoWatchface({
                 className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-white/70 cursor-pointer"
               >
                 <VideoCamera className="w-8 h-8" />
-                <span className="pf-fs-14 font-bold">选择素材</span>
-                <span className="pf-fs-11 font-medium text-white/40">
-                  视频、动图或实况照片，5 秒以内
-                </span>
+                <span className="pf-fs-14 font-medium">选择视频</span>
               </button>
             )}
             {(hasSource || slotConfig) && framePreviewUrl && (
@@ -4299,56 +4835,89 @@ export default function VideoWatchface({
                 className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
               />
             )}
-            {(hasSource || slotConfig) && overlayUrl && (
-              <img
-                src={overlayUrl}
-                alt=""
-                draggable={false}
-                onError={(e) => {
-                  e.currentTarget.style.display = "none";
-                }}
-                className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+            {(hasSource || slotConfig || slotEditOpen) &&
+              (useSlotLayers
+                ? slotOverlayUrls.map((url) => (
+                    <img
+                      key={url}
+                      src={url}
+                      alt=""
+                      draggable={false}
+                      onError={(e) => {
+                        e.currentTarget.style.display = "none";
+                      }}
+                      className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+                    />
+                  ))
+                : overlayUrl && (
+                    <img
+                      key={overlayUrl}
+                      src={overlayUrl}
+                      alt=""
+                      draggable={false}
+                      onError={(e) => {
+                        e.currentTarget.style.display = "none";
+                      }}
+                      className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+                    />
+                  ))}
+            {slotEditOpen && editableSlots.length > 0 && (
+              <SlotCanvasOverlay
+                slots={editableSlots}
+                activeSlotIndex={activeSlotIndex ?? editableSlots[0].slot_index}
+                canvasW={cw}
+                canvasH={ch}
+                onSelectSlot={setActiveSlotIndex}
               />
             )}
           </DialPreviewFrame>
 
           {slotConfig ? (
-            <div className="mt-1.5 flex items-center justify-center gap-2">
-              <div className="inline-flex rounded-full bg-[var(--pf-bg-5)] p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setDragTarget("video")}
-                  className={`h-6 px-3 rounded-full pf-fs-11 font-semibold transition-all cursor-pointer ${
-                    dragTarget === "video"
-                      ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm"
-                      : "text-[var(--pf-i-50)]"
-                  }`}
-                >
-                  拖动视频
-                </button>
-                <button
-                  type="button"
-                  disabled={bgMode !== "photo" || !bgPhotoUrl}
-                  onClick={() => setDragTarget("bg")}
-                  className={`h-6 px-3 rounded-full pf-fs-11 font-semibold transition-all ${
-                    bgMode !== "photo" || !bgPhotoUrl
-                      ? "text-[var(--pf-i-25)]"
-                      : dragTarget === "bg"
-                      ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm cursor-pointer"
-                      : "text-[var(--pf-i-50)] cursor-pointer"
-                  }`}
-                >
-                  拖动底图
-                </button>
+            <div className="mt-1.5 flex items-center justify-center">
+              <div role="group" aria-label="预览编辑模式" className="inline-flex rounded-full bg-[var(--pf-bg-5)] p-0.5">
+                {([
+                  { id: "video", label: "拖动视频" },
+                  { id: "bg", label: "拖动底图" },
+                  { id: "slots", label: "组件" },
+                ] as const).map(({ id, label }) => {
+                  if (id === "slots" && editableSlots.length === 0) return null;
+                  const active = id === activePreviewMode;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      disabled={id === "bg" && !canDragBg}
+                      aria-pressed={active}
+                      onClick={() => {
+                        if (id === "slots") {
+                          setSlotEditOpen((open) => !open);
+                        } else {
+                          setSlotEditOpen(false);
+                          setDragTarget(id);
+                        }
+                      }}
+                      className={`h-6 cursor-pointer whitespace-nowrap rounded-full px-3 pf-fs-11 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)] disabled:cursor-default disabled:text-[var(--pf-i-25)] ${
+                        active
+                          ? "bg-[var(--pf-card)] font-semibold text-[var(--pf-ink)] shadow-sm"
+                          : "font-medium text-[var(--pf-i-50)]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
-          ) : (
-            <p className="mt-1.5 text-center pf-fs-11 font-medium text-[var(--pf-i-35)]">
-              {frameColors.length > 0
-                ? "拖动画面调整位置（相框外的画面会被遮住）"
-                : "拖动画面调整位置"}
-            </p>
-          )}
+          ) : editableSlots.length > 0 ? (
+            <div className="mt-1.5 flex items-center justify-center">
+              <SlotPreviewPill
+                active={slotEditOpen}
+                customized={slotCustomized}
+                count={editableSlots.length}
+                onToggle={() => setSlotEditOpen((v) => !v)}
+              />
+            </div>
+          ) : null}
         </div>
 
         <input
@@ -4370,34 +4939,58 @@ export default function VideoWatchface({
           <div
             data-rb="y"
             data-rb-always="1"
-            className="h-full overflow-y-auto overflow-x-hidden no-scrollbar px-4 pt-1 pb-4"
+            className="h-full overflow-y-auto overflow-x-hidden no-scrollbar px-3.5 pt-1 pb-28"
             style={{ touchAction: "pan-y" }}
           >
-            <div className="flex flex-col gap-3">
-              {(slotConfig || hasSource) && (
-                <button
-                  type="button"
-                  onClick={() => fileRef.current?.click()}
-                  className="w-full bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex items-center justify-between active:scale-[0.99] transition-all cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
+            {slotEditOpen && editableSlots.length > 0 && (
+              <SlotPreviewPanel
+                slots={editableSlots}
+                activeSlotIndex={activeSlotIndex ?? editableSlots[0].slot_index}
+                selection={currentSlotSelection}
+                canvasW={cw}
+                canvasH={ch}
+                resolveUrl={resolveVideoAssetUrl}
+                onSelectSlot={setActiveSlotIndex}
+                onSelectVariant={selectSlotVariant}
+                onResetAll={resetSlotSelection}
+                onDone={() => setSlotEditOpen(false)}
+              />
+            )}
+            <div
+              className={`flex flex-col gap-3 ${
+                slotEditOpen && editableSlots.length > 0 ? "hidden" : ""
+              }`}
+            >
+              <StyleGallery
+                items={(activeTemplate?.styles ?? []).map((st) => ({
+                  id: st.id,
+                  name: st.name,
+                  thumbUrl: st.preview_url ? `${API_BASE}${st.preview_url}` : undefined,
+                  screen: [st.canvas_w || cw, st.canvas_h || ch] as [number, number],
+                }))}
+                activeId={style?.id || ""}
+                onSelect={(id) => {
+                  const next = activeTemplate?.styles.find((s) => s.id === id);
+                  if (next && activeTemplate) switchEditStyle(activeTemplate, next);
+                }}
+                filterScreen={galleryCanvas}
+                fallbackIcon={<FilmStrip className="w-4 h-4" />}
+              />
+
+              <MediaPicker
+                hasMedia={hasSource}
+                emptyLabel="选择视频"
+                replaceLabel="更换视频"
+                previewUrl={videoCover || undefined}
+                previewNode={
+                  videoCover ? undefined : (
+                    <div className="w-full h-full flex items-center justify-center text-[var(--pf-i-30)]">
                       <VideoCamera className="w-5 h-5" />
                     </div>
-                    {hasSource ? (
-                      <div className="min-w-0 text-left">
-                        <p className="pf-fs-15 font-bold text-[var(--pf-ink)]">更换素材</p>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-i-40)] mt-0.5 truncate">
-                          {videoName || "已选素材"}
-                        </p>
-                      </div>
-                    ) : (
-                      <p className="pf-fs-15 font-bold text-[var(--pf-ink)]">选择框内素材</p>
-                    )}
-                  </div>
-                  <CaretRight className="w-5 h-5 text-[var(--pf-i-20)] shrink-0" />
-                </button>
-              )}
+                  )
+                }
+                onPick={() => fileRef.current?.click()}
+              />
 
               {slotConfig && (
                 <section
@@ -4405,12 +4998,12 @@ export default function VideoWatchface({
                   className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3"
                 >
                   <div className="flex items-center justify-between">
-                    <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)] flex items-center gap-2">
+                    <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] flex items-center gap-2">
                       <ImageIcon className="w-4 h-4 text-[var(--pf-primary)]" />
                       底部背景
                     </h3>
                     <span
-                      className={`px-2.5 py-0.5 rounded-full pf-fs-11 font-bold ${
+                      className={`px-2.5 py-0.5 rounded-full pf-fs-11 font-medium ${
                         bgReady
                           ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
                           : "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]"
@@ -4427,10 +5020,10 @@ export default function VideoWatchface({
                         setBgMode("photo");
                         if (bgPhotoUrl) setDragTarget("bg");
                       }}
-                      className={`flex-1 h-9 rounded-full pf-fs-13 font-semibold transition-all cursor-pointer ${
+                      className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
                         bgMode === "photo"
-                          ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm"
-                          : "text-[var(--pf-i-50)]"
+                          ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold"
+                          : "text-[var(--pf-i-50)] font-medium"
                       }`}
                     >
                       选照片
@@ -4441,149 +5034,109 @@ export default function VideoWatchface({
                         setBgMode("solid");
                         setDragTarget("video");
                       }}
-                      className={`flex-1 h-9 rounded-full pf-fs-13 font-semibold transition-all cursor-pointer ${
+                      className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
                         bgMode === "solid"
-                          ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm"
-                          : "text-[var(--pf-i-50)]"
+                          ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold"
+                          : "text-[var(--pf-i-50)] font-medium"
                       }`}
                     >
                       纯色背景
                     </button>
                   </div>
 
-                  {bgMode === "photo" &&
-                    (bgPhotoUrl ? (
-                      <div className="flex flex-col gap-2">
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void extractVideoFirstFrameAsBg()}
-                            className={`flex-1 h-11 rounded-xl pf-fs-13 font-bold transition-all cursor-pointer ${
-                              videoReady
-                                ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] active:scale-[0.98]"
-                                : "bg-[var(--pf-bg-4)] text-[var(--pf-i-30)]"
-                            }`}
-                          >
-                            提取首帧
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => bgFileRef.current?.click()}
-                            className="flex-1 h-11 rounded-xl bg-[var(--pf-bg-4)] hover:bg-[var(--pf-bg-8)] pf-fs-13 font-bold text-[var(--pf-ink)] active:scale-[0.98] transition-all cursor-pointer"
-                          >
-                            更换底图
-                          </button>
-                        </div>
-                        <GenSlider
-                          icon={<ArrowsOutSimple className="w-4 h-4" />}
-                          label="缩放"
-                          value={bgScale}
-                          ctl={{ default: 1, min: 0.2, max: 3, step: 0.01, adjustable: true }}
-                          text={`${bgScale.toFixed(2)}x`}
-                          onChange={setBgScale}
-                        />
-                        <GenSlider
-                          icon={<ArrowClockwise className="w-4 h-4" />}
-                          label="旋转"
-                          value={bgRot}
-                          ctl={{ default: 0, min: -180, max: 180, step: 1, adjustable: true }}
-                          text={`${bgRot > 0 ? "+" : ""}${Math.round(bgRot)}°`}
-                          onChange={setBgRot}
-                        />
-                        <GenSlider
-                          icon={<SunDim className="w-4 h-4" />}
-                          label="压暗"
-                          value={bgDarken}
-                          ctl={{
-                            default: slotConfig.bg_defaults?.darken ?? 0.3,
-                            min: 0,
-                            max: 1,
-                            step: 0.01,
-                            adjustable: true,
-                          }}
-                          text={`${Math.round(bgDarken * 100)}%`}
-                          onChange={setBgDarken}
-                        />
-                        <GenSlider
-                          icon={<Drop className="w-4 h-4" />}
-                          label="模糊"
-                          value={bgBlur}
-                          ctl={{
-                            default: slotConfig.bg_defaults?.blur ?? 8,
-                            min: 0,
-                            max: 40,
-                            step: 1,
-                            adjustable: true,
-                          }}
-                          text={`${Math.round(bgBlur)}`}
-                          onChange={setBgBlur}
-                        />
-                        <div className="flex items-center gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => setBgFlipX((v) => !v)}
-                            className={`flex-1 h-9 rounded-xl pf-fs-12 font-semibold transition-all cursor-pointer ${
-                              bgFlipX
-                                ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
-                                : "bg-[var(--pf-bg-4)] text-[var(--pf-i-55)]"
-                            }`}
-                          >
-                            水平翻转
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setBgFlipY((v) => !v)}
-                            className={`flex-1 h-9 rounded-xl pf-fs-12 font-semibold transition-all cursor-pointer ${
-                              bgFlipY
-                                ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
-                                : "bg-[var(--pf-bg-4)] text-[var(--pf-i-55)]"
-                            }`}
-                          >
-                            垂直翻转
-                          </button>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setBgScale(1);
-                            setBgRot(0);
-                            setBgDx(0);
-                            setBgDy(0);
-                            setBgBlur(slotConfig.bg_defaults?.blur ?? 8);
-                            setBgDarken(slotConfig.bg_defaults?.darken ?? 0.3);
-                            setBgFlipX(false);
-                            setBgFlipY(false);
-                          }}
-                          className="w-full h-10 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all pf-fs-13 font-semibold text-[var(--pf-i-55)] cursor-pointer flex items-center justify-center gap-1.5"
-                        >
-                          <ArrowCounterClockwise className="w-4 h-4" />
-                          恢复默认
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-2 gap-2.5">
+                  {bgMode === "photo" && (
+                    <div className="flex flex-col gap-2">
+                      <MediaPicker
+                        hasMedia={!!bgPhotoUrl}
+                        emptyLabel="选择照片"
+                        replaceLabel="更换照片"
+                        previewUrl={bgPhotoUrl || undefined}
+                        onPick={() => bgFileRef.current?.click()}
+                      />
+                      {videoReady && (
                         <button
                           type="button"
                           onClick={() => void extractVideoFirstFrameAsBg()}
-                          className={`h-24 rounded-2xl flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                            videoReady
-                              ? "border border-[var(--pf-primary-25)] bg-[var(--pf-primary-10)] text-[var(--pf-primary)] active:scale-[0.98]"
-                              : "border border-[var(--pf-bd-10)] bg-[var(--pf-bg-3)] text-[var(--pf-i-30)]"
-                          }`}
+                          className="w-full h-9 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] active:scale-[0.99] transition-all pf-fs-12 font-medium cursor-pointer flex items-center justify-center gap-1.5"
                         >
-                          <FilmStrip className="w-6 h-6" />
-                          <span className="pf-fs-13 font-semibold">提取首帧</span>
+                          <FilmStrip className="w-4 h-4" />
+                          用视频首帧
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => bgFileRef.current?.click()}
-                          className="h-24 rounded-2xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-bg-2)] flex flex-col items-center justify-center gap-1.5 text-[var(--pf-i-45)] active:scale-[0.98] transition-transform cursor-pointer"
-                        >
-                          <Plus className="w-6 h-6" />
-                          <span className="pf-fs-13 font-semibold">选择照片</span>
-                        </button>
-                      </div>
-                    ))}
+                      )}
+                      {bgPhotoUrl && (
+                        <>
+                          <GenSlider
+                            icon={<ArrowsOutSimple className="w-4 h-4" />}
+                            label="缩放"
+                            value={bgScale}
+                            ctl={{ default: 1, min: 0.2, max: 3, step: 0.01, adjustable: true }}
+                            text={`${bgScale.toFixed(2)}x`}
+                            onChange={setBgScale}
+                          />
+                          <GenSlider
+                            icon={<ArrowClockwise className="w-4 h-4" />}
+                            label="旋转"
+                            value={bgRot}
+                            ctl={{ default: 0, min: -180, max: 180, step: 1, adjustable: true }}
+                            text={`${bgRot > 0 ? "+" : ""}${Math.round(bgRot)}°`}
+                            onChange={setBgRot}
+                          />
+                          <GenSlider
+                            icon={<SunDim className="w-4 h-4" />}
+                            label="压暗"
+                            value={bgDarken}
+                            ctl={{
+                              default: slotConfig.bg_defaults?.darken ?? 0.3,
+                              min: 0,
+                              max: 1,
+                              step: 0.01,
+                              adjustable: true,
+                            }}
+                            text={`${Math.round(bgDarken * 100)}%`}
+                            onChange={setBgDarken}
+                          />
+                          <GenSlider
+                            icon={<Drop className="w-4 h-4" />}
+                            label="模糊"
+                            value={bgBlur}
+                            ctl={{
+                              default: slotConfig.bg_defaults?.blur ?? 8,
+                              min: 0,
+                              max: 40,
+                              step: 1,
+                              adjustable: true,
+                            }}
+                            text={`${Math.round(bgBlur)}`}
+                            onChange={setBgBlur}
+                          />
+                          <FlipToggleRow
+                            flipX={bgFlipX}
+                            flipY={bgFlipY}
+                            onToggleX={() => setBgFlipX((v) => !v)}
+                            onToggleY={() => setBgFlipY((v) => !v)}
+                            className="pt-1"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBgScale(1);
+                              setBgRot(0);
+                              setBgDx(0);
+                              setBgDy(0);
+                              setBgBlur(slotConfig.bg_defaults?.blur ?? 8);
+                              setBgDarken(slotConfig.bg_defaults?.darken ?? 0.3);
+                              setBgFlipX(false);
+                              setBgFlipY(false);
+                            }}
+                            className="w-full h-10 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all pf-fs-13 font-medium text-[var(--pf-i-55)] cursor-pointer flex items-center justify-center gap-1.5"
+                          >
+                            <ArrowCounterClockwise className="w-4 h-4" />
+                            恢复默认
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
 
                   {bgMode === "solid" && (
                     <div className="flex flex-col gap-3">
@@ -4622,11 +5175,11 @@ export default function VideoWatchface({
 
               <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3 overflow-hidden">
                 <div className="flex items-center justify-between">
-                  <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)] flex items-center gap-2">
+                  <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] flex items-center gap-2">
                     <Scissors className="w-4 h-4 text-[var(--pf-primary)]" />
                     截取片段
                   </h3>
-                  <span className="pf-fs-12 font-bold text-[var(--pf-i-40)]">
+                  <span className="pf-fs-12 font-medium text-[var(--pf-i-40)]">
                     {duration > 0
                       ? tlZoom > 1.01
                         ? `${tlZoom.toFixed(1)}x，已选 ${fmtTime(clipLen)}`
@@ -4652,7 +5205,18 @@ export default function VideoWatchface({
                       {Array.from({ length: THUMB_TILES }).map((_, i) => {
                         const src = tiles[i]?.src;
                         return src ? (
-                          <img key={i} src={src} alt="" className="h-full flex-1 object-cover" />
+                          <img
+                            key={i}
+                            src={src}
+                            alt=""
+                            className="h-full flex-1 object-cover"
+                            style={{
+                              transform:
+                                videoFlipX || videoFlipY
+                                  ? `scale(${videoFlipX ? -1 : 1}, ${videoFlipY ? -1 : 1})`
+                                  : undefined,
+                            }}
+                          />
                         ) : (
                           <div key={i} className="h-full flex-1 bg-[var(--pf-bg-5)]" />
                         );
@@ -4758,7 +5322,7 @@ export default function VideoWatchface({
                 </div>
               </section>
 
-              <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4">
+              <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
                 <GenSlider
                   icon={<ArrowsOutSimple className="w-4 h-4" />}
                   label="缩放"
@@ -4768,11 +5332,24 @@ export default function VideoWatchface({
                   onChange={(v) => setZoom(v)}
                   disabled={!videoDim}
                 />
+                <FlipToggleRow
+                  flipX={videoFlipX}
+                  flipY={videoFlipY}
+                  onToggleX={() => {
+                    setVideoFlipX((v) => !v);
+                    setDraftDirty(true);
+                  }}
+                  onToggleY={() => {
+                    setVideoFlipY((v) => !v);
+                    setDraftDirty(true);
+                  }}
+                  disabled={!videoDim}
+                />
               </section>
 
               {frameColors.length > 1 && (
                 <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
-                  <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)] flex items-center gap-2">
+                  <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] flex items-center gap-2">
                     <Palette className="w-4 h-4 text-[var(--pf-primary)]" />
                     相框颜色
                   </h3>
@@ -4801,14 +5378,14 @@ export default function VideoWatchface({
 
           <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
             <div className="flex items-center justify-between">
-              <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)]">流畅度</h3>
+              <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">流畅度</h3>
               <button
                 type="button"
                 onClick={() => {
                   if (!customOpen) setCustomCount(String(count));
                   setCustomOpen(!customOpen);
                 }}
-                className={`h-7 px-3 rounded-full pf-fs-12 font-bold active:scale-95 transition-all cursor-pointer ${
+                className={`h-7 px-3 rounded-full pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer ${
                   customOpen || quality === "custom"
                     ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
                     : "bg-[var(--pf-bg-4)] text-[var(--pf-i-45)]"
@@ -4829,19 +5406,30 @@ export default function VideoWatchface({
                     setCustomCount(String(n));
                     setCustomOpen(false);
                   }}
-                  className={`h-10 rounded-xl pf-fs-13 font-bold active:scale-[0.98] transition-all cursor-pointer ${
+                  className={`relative h-10 rounded-xl pf-fs-13 active:scale-[0.98] transition-all cursor-pointer ${
                     quality === level.key
-                      ? "bg-[var(--pf-primary-solid)] text-white"
-                      : "bg-[var(--pf-bg-4)] text-[var(--pf-i-60)]"
+                      ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
+                      : "bg-[var(--pf-bg-4)] text-[var(--pf-i-60)] font-medium"
                   }`}
                 >
                   {level.label}
+                  {level.key === "standard" && (
+                    <span
+                      className={`absolute -top-1.5 right-1 h-4 px-1.5 rounded-full pf-fs-10 font-medium leading-none flex items-center pointer-events-none ${
+                        quality === level.key
+                          ? "bg-white text-[var(--pf-primary-solid)]"
+                          : "bg-[var(--pf-ok-solid)] text-white"
+                      }`}
+                    >
+                      推荐
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
             {customOpen && (
               <div className="flex flex-col gap-1.5">
-                <span className="pf-fs-12 font-semibold text-[var(--pf-i-50)]">自定义帧数</span>
+                <span className="pf-fs-12 font-medium text-[var(--pf-i-50)]">自定义帧数</span>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -4870,12 +5458,12 @@ export default function VideoWatchface({
                         setQuality("custom");
                       }
                     }}
-                    className="w-full h-10 rounded-xl bg-[var(--pf-bg-4)] px-3 pf-fs-14 font-semibold text-[var(--pf-ink)] outline-none"
+                    className="w-full h-10 rounded-xl bg-[var(--pf-bg-4)] px-3 pf-fs-14 font-medium text-[var(--pf-ink)] outline-none"
                     placeholder="1~300"
                   />
-                  <span className="pf-fs-12 font-medium text-[var(--pf-i-35)] shrink-0">帧</span>
+                  <span className="pf-fs-12 font-normal text-[var(--pf-i-35)] shrink-0">帧</span>
                 </div>
-                <p className="pf-fs-12 font-medium text-[var(--pf-i-35)]">
+                <p className="pf-fs-12 font-normal text-[var(--pf-i-35)]">
                   {clipLen > 0
                     ? `每秒约 ${(count / clipLen).toFixed(1)} 帧，最多 ${maxFrames} 帧`
                     : "选择素材后可自定义帧数"}
@@ -4884,20 +5472,22 @@ export default function VideoWatchface({
             )}
             {fpsBad && (
               <p className="pf-fs-11 font-medium text-[var(--pf-danger)]">
-                帧率超过 60，请减少帧数或延长片段。
+                {fpsTooHigh
+                  ? "帧率超过 60，请减少帧数或拉长片段。"
+                  : "帧数太少（每秒至少 1 帧），请增加帧数或缩短片段。"}
               </p>
             )}
 
           </section>
 
           <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
-            <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)]">播放方式</h3>
+            <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">播放方式</h3>
             <div className="flex rounded-full bg-[var(--pf-bg-5)] p-1">
               <button
                 type="button"
                 onClick={() => setMode("loop")}
-                className={`flex-1 h-9 rounded-full pf-fs-13 font-semibold transition-all cursor-pointer ${
-                  mode === "loop" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm" : "text-[var(--pf-i-50)]"
+                className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
+                  mode === "loop" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold" : "text-[var(--pf-i-50)] font-medium"
                 }`}
               >
                 循环播放
@@ -4905,8 +5495,8 @@ export default function VideoWatchface({
               <button
                 type="button"
                 onClick={() => setMode("once")}
-                className={`flex-1 h-9 rounded-full pf-fs-13 font-semibold transition-all cursor-pointer ${
-                  mode === "once" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm" : "text-[var(--pf-i-50)]"
+                className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
+                  mode === "once" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold" : "text-[var(--pf-i-50)] font-medium"
                 }`}
               >
                 播放一次
@@ -4917,86 +5507,73 @@ export default function VideoWatchface({
           </div>
         </div>
 
-        <div
-          data-pf-bottombar
-          className="px-4 pt-2 safe-bottom-panel bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] shrink-0 z-30"
-        >
-          {slotConfig && videoReady && !bgReady && !busy && (
-            <p className="mb-1.5 text-center pf-fs-11 font-medium text-[var(--pf-amber)]">
-              请先在上方「底部背景」选择照片或纯色
-            </p>
-          )}
-          <button
-            type="button"
-            disabled={!videoReady || !projectId || fpsBad || durationBad || (!!slotConfig && !bgReady) || !!busy}
-            onClick={triggerGenerate}
-            onPointerDown={onGenDown}
-            onPointerUp={onGenUp}
-            className={`w-full h-12 rounded-2xl pf-fs-16 font-bold active:scale-[0.99] transition-all ${
-              !videoReady || !projectId || fpsBad || durationBad || (!!slotConfig && !bgReady) || busy
-                ? "bg-[var(--pf-bg-6)] text-[var(--pf-i-25)]"
-                : "bg-[var(--pf-primary-solid)] text-white cursor-pointer"
-            }`}
-          >
-            {busy
+        <BottomBar>
+          <div className="w-full">
+            {slotConfig && videoReady && !bgReady && !busy && (
+              <p className="mb-1.5 text-center pf-fs-11 font-medium text-[var(--pf-amber)]">
+                请先在上方「底部背景」选择照片或纯色
+              </p>
+            )}
+            <PfButton
+              size="lg"
+              fullWidth
+              disabled={
+                !videoReady ||
+                !projectId ||
+                fpsBad ||
+                durationBad ||
+                (!!slotConfig && !bgReady) ||
+                !!busy
+              }
+              onClick={triggerGenerate}
+              onPointerDown={onGenDown}
+              onPointerUp={onGenUp}
+            >
+              {busy
+                ? busy.startsWith("正在抽帧") && progress > 0
+                  ? `正在抽帧 ${progress}%`
+                  : busy
+                : "生成视频表盘"}
+            </PfButton>
+          </div>
+        </BottomBar>
+
+        <BusyOverlay
+          text={
+            busy
               ? busy.startsWith("正在抽帧") && progress > 0
                 ? `正在抽帧 ${progress}%`
                 : busy
-              : "生成视频表盘"}
-          </button>
-        </div>
+              : null
+          }
+        />
 
-        {busy && progress > 0 && (
-          <div className="fixed inset-0 z-[80] bg-[var(--pf-mask-soft)] flex items-center justify-center px-8">
-            <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl px-5 py-4 w-full max-w-xs text-center">
-              <p className="pf-fs-14 font-bold text-[var(--pf-ink)]">{busy}</p>
-              <div className="h-2 rounded-full bg-[var(--pf-bg-10)] mt-3 overflow-hidden relative">
-                <div
-                  className="h-full bg-[var(--pf-primary-solid)] transition-[width] duration-200"
-                  style={{ width: `${progress}%` }}
-                />
-                <div className="wf-shimmer absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/50 to-transparent" />
-              </div>
+        <BottomSheet open={exitAsk} onClose={cancelExitAsk}>
+          <div className="p-5 text-center">
+            <h3 className="pf-fs-18 font-semibold text-[var(--pf-ink)]">
+              当前表盘还未保存
+            </h3>
+            <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal mt-1.5">
+              是否保存到我的作品？
+            </p>
+            <div className="grid grid-cols-2 gap-3 mt-5">
+              <PfButton
+                size="sm"
+                variant="danger"
+                onClick={() => void confirmExit("discard")}
+              >
+                不保存
+              </PfButton>
+              <PfButton
+                size="sm"
+                variant="primary"
+                onClick={() => void confirmExit("save")}
+              >
+                保存
+              </PfButton>
             </div>
           </div>
-        )}
-
-        {exitAsk && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] flex items-center justify-center p-6"
-            onClick={cancelExitAsk}
-          >
-            <div
-              className="bg-[var(--pf-card)] pf-card-border w-full max-w-[280px] rounded-3xl overflow-hidden shadow-[0_8px_24px_rgba(0,0,0,0.10)] text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-bold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  当前表盘还未保存
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-medium mt-1.5 leading-relaxed">
-                  是否保存到历史记录？
-                </p>
-              </div>
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => void confirmExit("discard")}
-                  className="py-3.5 pf-fs-16 font-bold text-[#C7332B] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  不保存
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void confirmExit("save")}
-                  className="py-3.5 pf-fs-16 font-bold text-[var(--pf-primary)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  保存
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        </BottomSheet>
       </div>
     );
   }
@@ -5004,14 +5581,33 @@ export default function VideoWatchface({
   // ---------------------------------------------------------------- 任务进度
 
   if (screen === "job") {
-    const st = job?.status || "queued";
+    const current = projects.find((p) => p.id === projectId && p.job_id === job?.id);
+    const st = current?.job_status || job?.status || "queued";
     const done = st === "done";
+    const ready = current?.has_bin === true;
     const failed = st === "failed";
+    const download = downloadStates[job?.id ?? ""];
+    let taskDescription = "制作期间可以退出 App。";
+    if (done) {
+      if (current?.draft_changed) taskDescription = "作品已修改，请重新生成。";
+      else if (ready) taskDescription = "成品已下载，可以安装到手表。";
+      else if (download === "retry") taskDescription = "成品已生成。下载失败，请重试。";
+      else if (download === "downloading") taskDescription = "正在下载成品…";
+      else taskDescription = "成品已生成，等待下载。";
+    } else if (failed) {
+      taskDescription = friendlyJobError(current ? current.job_error : job?.error);
+    }
     return (
-      <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] page-enter-anim select-none relative">
-        <BlurTopBar title="制作进度" onBackPress={backFromScreen} />
+      <div
+        key={`${screen}-${screenSeq}`}
+        className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+      >
+        <TopBar title="制作进度" onBack={backFromScreen} />
         <div className="flex-1 min-h-0 overflow-hidden relative">
-          <div className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-[116px] flex flex-col items-center justify-center">
+          <div
+            className="h-full overflow-y-auto no-scrollbar px-6 pb-[116px] flex flex-col items-center justify-center"
+            style={{ paddingTop: TOPBAR_H }}
+          >
           <div className="w-full flex flex-col items-center">
             <div
               className={`w-16 h-16 rounded-full flex items-center justify-center ${
@@ -5026,29 +5622,32 @@ export default function VideoWatchface({
                 <ArrowClockwise className="w-8 h-8 animate-spin" />
               )}
             </div>
-            <h2 className="pf-fs-20 font-bold text-[var(--pf-ink)] mt-4">
-              {done ? "视频表盘已生成" : failed ? "制作失败" : statusLabel(st)}
+            <h2 className="pf-fs-20 font-semibold text-[var(--pf-ink)] mt-4 text-center">
+              {statusLabel(st)}
             </h2>
-            <p className="pf-fs-13 font-medium text-[var(--pf-i-45)] mt-2 text-center leading-relaxed">
-              {done
-                ? "成品已保存，可以安装到手表了。"
-                : failed
-                  ? friendlyJobError(job?.error)
-                  : "预计 5~6 分钟，制作期间可以退出 App"}
+            <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-2 text-center leading-relaxed">
+              {taskDescription}
             </p>
-            {done && (
-              <button
-                type="button"
-                onClick={() => projectId && void installBin(projectId)}
-                className="mt-6 w-full max-w-xs h-12 rounded-2xl bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-bold active:scale-[0.99] transition-all cursor-pointer flex items-center justify-center gap-2"
+            {done && download === "retry" && current && needsVideoBin(current) ? (
+              <PfButton size="md" className="mt-6 w-full max-w-xs" onClick={() => void refetchBin(current)}>
+                重试下载
+              </PfButton>
+            ) : done && (
+              <PfButton
+                size="md"
+                className="mt-6 w-full max-w-xs"
+                disabled={!ready}
+                onClick={() => projectId && void installBin(projectId, job?.id)}
               >
                 <DeviceMobile className="w-5 h-5" />
                 安装到手表
-              </button>
+              </PfButton>
             )}
             {(failed || done) && (
-              <button
-                type="button"
+              <PfButton
+                size="md"
+                variant="secondary"
+                className={`${done ? "mt-3" : "mt-6"} w-full max-w-xs`}
                 onClick={() => {
                   if (done) {
                     openTemplates();
@@ -5058,34 +5657,27 @@ export default function VideoWatchface({
                   if (p) void editExisting(p, "replace");
                   else backFromScreen();
                 }}
-                className={`${done ? "mt-3" : "mt-6"} w-full max-w-xs h-12 rounded-2xl bg-[var(--pf-card)] pf-card-border pf-fs-16 font-bold text-[var(--pf-i-70)] active:scale-[0.99] transition-all cursor-pointer flex items-center justify-center`}
               >
-                {failed ? "调整后重试" : "继续制作"}
-              </button>
+                {failed ? "调整后重试" : "再做一个"}
+              </PfButton>
             )}
           </div>
         </div>
         </div>
-        {busy && (
-          <div className="fixed inset-0 z-[80] bg-[var(--pf-mask-soft)] flex items-center justify-center px-8">
-            <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl px-5 py-4 flex items-center gap-3 shadow-xl">
-              <ArrowClockwise className="w-5 h-5 text-[var(--pf-primary)] animate-spin" />
-              <span className="pf-fs-14 font-bold text-[var(--pf-ink)]">{busy}</span>
-            </div>
-          </div>
-        )}
+        <BusyOverlay text={busy || null} />
       </div>
     );
   }
 
   // ---------------------------------------------------------------- 作品详情
 
-  const p = project;
+  const p = projects.find((item) => item.id === project?.id) ?? project;
   const total = (p?.video_size || 0) + (p?.frames_size || 0) + (p?.bin_size || 0);
-  const jobActive = ["queued", "running"].includes(p?.job_status || "");
+  const jobActive = jobIsActive(p?.job_status);
   const detailMeta = p?.style_id ? styleMetaById[p.style_id] : undefined;
   const detailSlot = p ? p.slot_config || detailMeta?.slot_config || null : null;
   const detailOverlaySrc = p?.style_id ? overlayByStyle[p.style_id] || "" : "";
+  const detailLayers = videoOverlayUrls(detailMeta, slotSelectionFromPicks(detailMeta?.slots ?? [], p?.slot_picks));
   const detailScreen: [number, number] = [p?.canvas_w || cw, p?.canvas_h || ch];
   // 这里只取等比后的 w/h；屏面圆角由 DialPreviewFrame 按真实画布重算
   const detailStageFrame = frameSizeFor(
@@ -5192,394 +5784,294 @@ export default function VideoWatchface({
           void v.play().catch(() => {});
         }}
         className="absolute max-w-none select-none object-fill"
-        style={detailVideoBox}
+        style={{
+          ...detailVideoBox,
+          transform:
+            p.flip_x || p.flip_y
+              ? `scale(${p.flip_x ? -1 : 1}, ${p.flip_y ? -1 : 1})`
+              : undefined,
+        }}
       />
     ) : null;
-  return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] page-enter-anim select-none relative">
-      <BlurTopBar
-        title={p?.title || "视频表盘"}
-        onBackPress={backFromScreen}
-        right={
-          p ? (
-            <button
-              type="button"
-              aria-label="更多"
-              onClick={() => setDetailMoreOpen(true)}
-              className="-mr-1 w-11 h-11 rounded-full flex items-center justify-center text-[var(--pf-i-80)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer"
-            >
-              <DotsThree weight="bold" className="w-6 h-6" />
-            </button>
-          ) : undefined
-        }
-      />
-
-      <div className="flex-1 min-h-0 overflow-hidden relative">
-        <div
-          ref={projectScroll.ref}
-          onScroll={projectScroll.onScroll}
-          data-rb="y"
-          data-rb-always="1"
-          className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-28 flex flex-col"
-        >
-          {!p ? (
+  if (!p) {
+    return (
+      <div
+        key={`${screen}-${screenSeq}`}
+        className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+      >
+        <TopBar title="视频表盘" onBack={backFromScreen} />
+        <div className="flex-1 min-h-0 overflow-hidden relative">
+          <div
+            ref={projectScroll.ref}
+            onScroll={projectScroll.onScroll}
+            data-rb="y"
+            data-rb-always="1"
+            className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10 flex flex-col"
+          >
             <Empty text={loadingProjects ? "读取中…" : "作品不存在"} />
-          ) : (
-            <div className="flex-1 flex flex-col items-center justify-center gap-5 py-4">
-              {/* 居中大表盘舞台：随时可截屏与录屏，有本地原素材时自动循环播放 */}
-              <DialPreviewFrame
-                screen={detailScreen}
-                width={detailStageFrame.w}
-                height={detailStageFrame.h}
-                className="select-none cursor-pointer"
-                onClick={toggleDetailPlay}
-              >
-                {/* 静态成品图：未起播时唯一可见层，绝不再叠布局层 */}
-                {previewSrc(p) ? (
-                  <>
-                    <img
-                      src={previewSrc(p)}
-                      alt=""
-                      draggable={false}
-                      style={
-                        detailScale > 1 ? { transform: `scale(${detailScale})` } : undefined
-                      }
-                      className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
-                        detailLiveReady ? "opacity-0" : "opacity-100"
-                      }`}
-                    />
-                    {detailOverlaySrc && (
-                      <img
-                        src={`${API_BASE}${detailOverlaySrc}`}
-                        alt=""
-                        draggable={false}
-                        onError={(e) => {
-                          e.currentTarget.style.display = "none";
-                        }}
-                        style={
-                          detailScale > 1 ? { transform: `scale(${detailScale})` } : undefined
-                        }
-                        className={`absolute inset-0 w-full h-full object-cover pointer-events-none select-none transition-opacity duration-300 ${
-                          detailLiveReady ? "opacity-0" : "opacity-100"
-                        }`}
-                      />
-                    )}
-                  </>
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center text-[var(--pf-i-20)]">
-                    <FilmStrip className="w-8 h-8" />
-                  </div>
-                )}
+          </div>
+        </div>
+        <BusyOverlay text={busy || null} />
+      </div>
+    );
+  }
 
-                {/* 动态合成层：素材、相框、双槽底图、布局层全部到位后整体淡入 */}
-                <div
-                  className={`absolute inset-0 transition-opacity duration-300 ${
-                    detailLiveReady ? "opacity-100" : "opacity-0 pointer-events-none"
+  return (
+    <WorkDetailPage
+      key={`${screen}-${screenSeq}`}
+      title={p.title || "视频表盘"}
+      animClass={screenAnimClass}
+      onBack={backFromScreen}
+      scrollRef={projectScroll.ref}
+      onScroll={projectScroll.onScroll}
+      preview={
+        /* 居中大表盘舞台：随时可截屏与录屏，有本地原素材时自动循环播放 */
+        <DialPreviewFrame
+          screen={detailScreen}
+          width={detailStageFrame.w}
+          height={detailStageFrame.h}
+          className="select-none cursor-pointer"
+          onClick={toggleDetailPlay}
+        >
+          {/* 静态成品图：未起播时唯一可见层，绝不再叠布局层 */}
+          {previewSrc(p) ? (
+            <>
+              <img
+                src={previewSrc(p)}
+                alt=""
+                draggable={false}
+                style={detailScale > 1 ? { transform: `scale(${detailScale})` } : undefined}
+                className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
+                  detailLiveReady ? "opacity-0" : "opacity-100"
+                }`}
+              />
+              {!p.preview_composited && detailOverlaySrc && (
+                <img
+                  src={`${API_BASE}${detailOverlaySrc}`}
+                  alt=""
+                  draggable={false}
+                  onError={(e) => {
+                    e.currentTarget.style.display = "none";
+                  }}
+                  style={detailScale > 1 ? { transform: `scale(${detailScale})` } : undefined}
+                  className={`absolute inset-0 w-full h-full object-cover pointer-events-none select-none transition-opacity duration-300 ${
+                    detailLiveReady ? "opacity-0" : "opacity-100"
                   }`}
+                />
+              )}
+            </>
+          ) : (
+            <div className="w-full h-full flex items-center justify-center text-[var(--pf-i-20)]">
+              <FilmStrip className="w-8 h-8" />
+            </div>
+          )}
+
+          {/* 动态合成层：素材、相框、双槽底图、布局层全部到位后整体淡入 */}
+          <div
+            className={`absolute inset-0 transition-opacity duration-300 ${
+              detailLiveReady ? "opacity-100" : "opacity-0 pointer-events-none"
+            }`}
+          >
+            {detailSlot ? (
+              <>
+                <div
+                  className="absolute inset-0"
+                  style={{ backgroundColor: p.bg_fill || "#111111" }}
+                />
+                {detailBgUrl && (
+                  <img
+                    src={detailBgUrl}
+                    alt=""
+                    draggable={false}
+                    className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+                  />
+                )}
+                <div
+                  className="absolute overflow-hidden"
+                  style={{
+                    left: `${(detailSlot.window.x / detailScreen[0]) * 100}%`,
+                    top: `${(detailSlot.window.y / detailScreen[1]) * 100}%`,
+                    width: `${(detailSlot.window.w / detailScreen[0]) * 100}%`,
+                    height: `${(detailSlot.window.h / detailScreen[1]) * 100}%`,
+                    borderRadius: `${
+                      ((detailSlot.window.radius || 0) / detailScreen[0]) *
+                      detailStageFrame.w
+                    }px`,
+                    transform: detailSlot.window.rot
+                      ? `rotate(${detailSlot.window.rot}deg)`
+                      : undefined,
+                    transformOrigin: "center center",
+                  }}
                 >
-                  {detailSlot ? (
-                    <>
-                      <div
-                        className="absolute inset-0"
-                        style={{ backgroundColor: p.bg_fill || "#111111" }}
-                      />
-                      {detailBgUrl && (
-                        <img
-                          src={detailBgUrl}
-                          alt=""
-                          draggable={false}
-                          className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
-                        />
-                      )}
-                      <div
-                        className="absolute overflow-hidden"
-                        style={{
-                          left: `${(detailSlot.window.x / detailScreen[0]) * 100}%`,
-                          top: `${(detailSlot.window.y / detailScreen[1]) * 100}%`,
-                          width: `${(detailSlot.window.w / detailScreen[0]) * 100}%`,
-                          height: `${(detailSlot.window.h / detailScreen[1]) * 100}%`,
-                          borderRadius: `${
-                            ((detailSlot.window.radius || 0) / detailScreen[0]) *
-                            detailStageFrame.w
-                          }px`,
-                          transform: detailSlot.window.rot
-                            ? `rotate(${detailSlot.window.rot}deg)`
-                            : undefined,
-                          transformOrigin: "center center",
-                        }}
-                      >
-                        {isDetailGif ? (
-                          <canvas
-                            ref={detailGifCanvasRef}
-                            width={detailSlot.window.w}
-                            height={detailSlot.window.h}
-                            className="absolute inset-0 w-full h-full pointer-events-none select-none"
-                          />
-                        ) : (
-                          detailVideoNode
-                        )}
-                      </div>
-                    </>
-                  ) : isDetailGif ? (
+                  {isDetailGif ? (
                     <canvas
                       ref={detailGifCanvasRef}
-                      width={detailScreen[0]}
-                      height={detailScreen[1]}
+                      width={detailSlot.window.w}
+                      height={detailSlot.window.h}
                       className="absolute inset-0 w-full h-full pointer-events-none select-none"
                     />
                   ) : (
                     detailVideoNode
                   )}
-
-                  {detailFrameUrl && (
-                    <img
-                      src={detailFrameUrl}
-                      alt=""
-                      draggable={false}
-                      className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
-                    />
-                  )}
-
-                  {detailOverlaySrc && (
-                    <img
-                      src={`${API_BASE}${detailOverlaySrc}`}
-                      alt=""
-                      draggable={false}
-                      onError={(e) => {
-                        e.currentTarget.style.display = "none";
-                      }}
-                      className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
-                    />
-                  )}
                 </div>
+              </>
+            ) : isDetailGif ? (
+              <canvas
+                ref={detailGifCanvasRef}
+                width={detailScreen[0]}
+                height={detailScreen[1]}
+                className="absolute inset-0 w-full h-full pointer-events-none select-none"
+              />
+            ) : (
+              detailVideoNode
+            )}
 
-                {detailLiveReady && !detailPlaying && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-0 flex items-center justify-center bg-black/10 pointer-events-none"
-                  >
-                    <span className="w-9 h-9 rounded-full bg-black/35 backdrop-blur-sm text-white/95 flex items-center justify-center">
-                      <Play weight="fill" className="w-3.5 h-3.5 ml-0.5" />
-                    </span>
-                  </span>
-                )}
-              </DialPreviewFrame>
+            {detailFrameUrl && (
+              <img
+                src={detailFrameUrl}
+                alt=""
+                draggable={false}
+                className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+              />
+            )}
 
-              {/* 仅在异常/进行中状态露出状态条，正常成品保持零文字干扰 */}
-              {p.job_status === "failed" && (
-                <div className="w-full max-w-xs bg-[var(--pf-danger-8)] rounded-2xl px-4 py-3 text-center">
-                  <p className="pf-fs-12 font-bold text-[var(--pf-danger)]">制作失败</p>
-                  <p className="pf-fs-12 font-medium text-[var(--pf-i-55)] mt-0.5">
-                    {friendlyJobError(p.job_error)}
-                  </p>
-                </div>
-              )}
+            {detailLayers.map((url, index) => (
+              <img
+                key={index + "-" + url}
+                src={url}
+                alt=""
+                draggable={false}
+                onError={(e) => {
+                  e.currentTarget.style.display = "none";
+                }}
+                className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+              />
+            ))}
+          </div>
 
-              {jobActive && (
-                <button
-                  type="button"
-                  onClick={() => openJob(p)}
-                  className="h-10 px-5 rounded-full bg-[var(--pf-amber-10)] text-[var(--pf-amber)] pf-fs-13 font-bold cursor-pointer flex items-center justify-center gap-2"
-                >
-                  <ArrowClockwise className="w-4 h-4 animate-spin" />
-                  {statusLabel(p.job_status)}
-                </button>
-              )}
-
-              {p.job_status === "done" && !p.has_bin && (
-                <button
-                  type="button"
-                  onClick={() => void refetchBin(p)}
-                  className="h-10 px-5 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-13 font-bold cursor-pointer active:scale-95 transition-all"
-                >
-                  重新下载成品
-                </button>
-              )}
+          {detailLiveReady && !detailPlaying && (
+            <span
+              aria-hidden="true"
+              className="absolute inset-0 flex items-center justify-center bg-black/10 pointer-events-none"
+            >
+              <span className="w-9 h-9 rounded-full bg-black/35 backdrop-blur-sm text-white/95 flex items-center justify-center">
+                <Play weight="fill" className="w-3.5 h-3.5 ml-0.5" />
+              </span>
+            </span>
+          )}
+        </DialPreviewFrame>
+      }
+      statusBanner={
+        <>
+          {/* 仅在异常/进行中状态露出状态条，正常成品保持零文字干扰 */}
+          {retrySlotSync === p.id && deviceConnected && deviceAddr && p.has_bin && (
+            <PfButton size="sm" variant="secondary" onClick={() => void syncVideoSlots(deviceAddr, p, false)}>
+              重试同步组件
+            </PfButton>
+          )}
+          {p.draft_changed && <p className="pf-fs-13 text-[var(--pf-i-55)]">作品已修改，请编辑并重新生成</p>}
+          {p.job_status === "failed" && (
+            <div className="w-full max-w-xs bg-[var(--pf-danger-8)] rounded-2xl px-4 py-3 text-center">
+              <p className="pf-fs-12 font-medium text-[var(--pf-danger)]">制作失败</p>
+              <p className="pf-fs-12 font-normal text-[var(--pf-i-55)] mt-0.5">
+                {friendlyJobError(p.job_error)}
+              </p>
             </div>
           )}
-        </div>
-      </div>
-
-      {/* 底部固定操作栏：安装为主，编辑紧凑并排 */}
-      {p && (
-        <div
-          data-pf-bottombar
-          className="absolute bottom-0 left-0 right-0 px-5 pt-3 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] z-30 flex items-center gap-2.5"
-        >
-          <button
-            type="button"
-            disabled={!p.has_bin}
-            onClick={() => void installBin(p.id)}
-            className={`flex-1 h-[52px] rounded-full pf-fs-16 font-bold active:scale-[0.98] transition-all flex items-center justify-center gap-2 ${
-              p.has_bin
-                ? "bg-[var(--pf-primary-solid)] text-white cursor-pointer shadow-[0_8px_24px_rgba(0,0,0,0.10)]"
-                : "bg-[var(--pf-bg-5)] text-[var(--pf-i-25)]"
-            }`}
-          >
-            <DeviceMobile className="w-5 h-5" />
-            安装到手表
-          </button>
-          <button
-            type="button"
-            onClick={() => void editExisting(p)}
-            aria-label="继续制作"
-            className="h-[52px] px-5 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-75)] pf-fs-15 font-bold cursor-pointer active:scale-[0.98] transition-all flex items-center justify-center gap-1.5 shrink-0"
-          >
-            <PencilSimple className="w-4 h-4 stroke-[2]" />
-            编辑
-          </button>
-        </div>
-      )}
-
-      {/* 右上角「更多」收纳抽屉：完整保留本地占用清理与删除，不污染第一屏 */}
-      {detailMoreOpen && p && (
-        <div
-          className="fixed inset-0 z-[85] bg-[var(--pf-mask)] flex items-end justify-center px-4 pb-6"
-          onClick={() => setDetailMoreOpen(false)}
-        >
-          <div
-            className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 flex flex-col gap-3 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)]">本地占用</h3>
-              <span className="pf-fs-12 font-bold text-[var(--pf-i-40)]">{fmtSize(total)}</span>
-            </div>
-            <div className="flex flex-col divide-y divide-[var(--pf-bd-5)]">
-              {[
-                {
-                  key: "video",
-                  label: p.source_kind === "gif" ? "动图" : "视频",
-                  size: p.video_size,
-                  has: p.has_video,
-                },
-                { key: "frames", label: "序列帧包", size: p.frames_size, has: p.has_frames },
-                { key: "bin", label: "表盘文件", size: p.bin_size, has: p.has_bin },
-              ].map((it) => (
-                <div key={it.key} className="flex items-center justify-between h-11">
-                  <div className="flex items-center gap-2">
-                    <span className="pf-fs-13 font-semibold text-[var(--pf-i-70)]">{it.label}</span>
-                    <span className="pf-fs-12 font-medium text-[var(--pf-i-35)]">
-                      {fmtSize(it.size)}
-                    </span>
-                  </div>
-                  {it.has ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (it.key === "bin") {
-                          setDetailMoreOpen(false);
-                          setClearBinAsk(true);
-                        } else {
-                          void clearKinds(p.id, [it.key]);
-                        }
-                      }}
-                      className="h-8 px-3 rounded-full bg-[var(--pf-bg-4)] pf-fs-12 font-bold text-[var(--pf-i-55)] cursor-pointer active:scale-95 transition-all"
-                    >
-                      清理
-                    </button>
-                  ) : (
-                    <span className="pf-fs-12 font-medium text-[var(--pf-i-20)]">无</span>
-                  )}
-                </div>
-              ))}
-            </div>
-
-            <div className="flex flex-col gap-2 pt-1">
+          {jobActive && (
+            <button
+              type="button"
+              onClick={() => openJob(p)}
+              className="h-10 px-5 rounded-full bg-[var(--pf-amber-10)] text-[var(--pf-amber)] pf-fs-13 font-semibold cursor-pointer flex items-center justify-center gap-2"
+            >
+              <ArrowClockwise className="w-4 h-4 animate-spin" />
+              {statusLabel(p.job_status)}
+            </button>
+          )}
+          {needsVideoBin(p) && (
+            downloadStates[p.job_id ?? ""] === "retry" ? (
               <button
                 type="button"
-                aria-disabled={jobActive || undefined}
-                onClick={() => {
-                  if (jobActive) {
-                    showToast("任务还在制作中，暂时不能删除", "error");
-                    return;
-                  }
-                  setDetailMoreOpen(false);
-                  setConfirmDelete(true);
-                }}
-                className={`h-11 rounded-2xl bg-[var(--pf-danger-8)] pf-fs-14 font-bold text-[var(--pf-danger)] cursor-pointer active:scale-[0.99] transition-all ${
-                  jobActive ? "opacity-40" : ""
-                }`}
+                onClick={() => void refetchBin(p)}
+                className="h-10 px-5 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-13 font-semibold cursor-pointer active:scale-95 transition-all"
               >
-                删除作品
+                重试下载
               </button>
-              <button
-                type="button"
-                onClick={() => setDetailMoreOpen(false)}
-                className="h-11 rounded-2xl bg-[var(--pf-bg-5)] pf-fs-14 font-bold text-[var(--pf-i-65)] cursor-pointer active:scale-[0.99] transition-all"
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {confirmDelete && p && (
-        <div className="fixed inset-0 z-[90] bg-[var(--pf-mask)] flex items-end justify-center px-4 pb-6">
-          <div className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 text-center">
-            <h3 className="pf-fs-18 font-bold text-[var(--pf-ink)]">删除这个作品？</h3>
-            <p className="pf-fs-13 font-medium text-[var(--pf-i-45)] mt-2 leading-relaxed">
-              会删除本机的视频、帧包和表盘文件；已经装在手表上的表盘不会自动卸载。
-            </p>
-            <div className="grid grid-cols-2 gap-3 mt-5">
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(false)}
-                className="h-11 rounded-2xl bg-[var(--pf-bg-5)] pf-fs-14 font-bold text-[var(--pf-i-65)] cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => void deleteProject(p.id)}
-                className="h-11 rounded-2xl bg-[var(--pf-danger-solid)] text-white pf-fs-14 font-bold cursor-pointer"
-              >
-                删除
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {clearBinAsk && p && (
-        <div className="fixed inset-0 z-[90] bg-[var(--pf-mask)] flex items-end justify-center px-4 pb-6">
-          <div className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 text-center">
-            <h3 className="pf-fs-18 font-bold text-[var(--pf-ink)]">清理表盘文件？</h3>
-            <p className="pf-fs-13 font-medium text-[var(--pf-i-45)] mt-2 leading-relaxed">
-              清理后这个作品将无法在 App 里继续编辑，需要重新生成才能恢复。已装在手表上的表盘不受影响。
-            </p>
-            <div className="grid grid-cols-2 gap-3 mt-5">
-              <button
-                type="button"
-                onClick={() => setClearBinAsk(false)}
-                className="h-11 rounded-2xl bg-[var(--pf-bg-5)] pf-fs-14 font-bold text-[var(--pf-i-65)] cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setClearBinAsk(false);
-                  void clearKinds(p.id, ["bin"]);
-                }}
-                className="h-11 rounded-2xl bg-[var(--pf-danger-solid)] text-white pf-fs-14 font-bold cursor-pointer"
-              >
-                清理
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {busy && (
-        <div className="fixed inset-0 z-[80] bg-[var(--pf-mask-soft)] flex items-center justify-center px-8">
-          <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl px-5 py-4 flex items-center gap-3 shadow-xl">
-            <ArrowClockwise className="w-5 h-5 text-[var(--pf-primary)] animate-spin" />
-            <span className="pf-fs-14 font-bold text-[var(--pf-ink)]">{busy}</span>
-          </div>
-        </div>
-      )}
-    </div>
+            ) : (
+              <p className="pf-fs-13 text-[var(--pf-i-55)]">
+                {downloadStates[p.job_id ?? ""] === "downloading" ? "制作完成，正在下载成品…" : "制作完成，等待下载成品。"}
+              </p>
+            )
+          )}
+        </>
+      }
+      primaryLabel="安装到手表"
+      primaryIcon={<DeviceMobile className="w-5 h-5" />}
+      primaryDisabled={!p.has_bin}
+      onPrimaryClick={() => void installBin(p.id)}
+      secondaryLabel="编辑"
+      onSecondaryClick={() => void editExisting(p)}
+      storageTotalText={fmtSize(total)}
+      storageRows={[
+        {
+          key: "video",
+          label: p.source_kind === "gif" ? "动图" : "视频",
+          sizeText: fmtSize(p.video_size),
+          has: !!p.has_video,
+          onClear: () => void clearKinds(p.id, ["video"]),
+        },
+        {
+          key: "frames",
+          label: "制作缓存",
+          sizeText: fmtSize(p.frames_size),
+          has: !!p.has_frames,
+          onClear: () => void clearKinds(p.id, ["frames"]),
+        },
+        {
+          key: "bin",
+          label: "安装包",
+          sizeText: fmtSize(p.bin_size),
+          has: !!p.has_bin,
+          onClear: () => {
+            setDetailMoreOpen(false);
+            setClearBinAsk(true);
+          },
+        },
+      ]}
+      onRequestDelete={() => {
+        if (jobActive) {
+          showToast("任务还在制作中，暂时不能删除", "error");
+          return;
+        }
+        setConfirmDelete(true);
+      }}
+      deleteDisabled={jobActive}
+      moreOpen={detailMoreOpen}
+      setMoreOpen={setDetailMoreOpen}
+      busy={busy || null}
+      extraOverlay={
+        <>
+          <ConfirmDialog
+            open={confirmDelete}
+            title="删除作品"
+            confirmLabel="删除"
+            danger
+            onConfirm={() => void deleteProject(p.id)}
+            onCancel={() => setConfirmDelete(false)}
+          />
+          <ConfirmDialog
+            open={clearBinAsk}
+            title="清理安装包"
+            confirmLabel="清理"
+            danger
+            onConfirm={() => {
+              setClearBinAsk(false);
+              void clearKinds(p.id, ["bin"]);
+            }}
+            onCancel={() => setClearBinAsk(false)}
+          />
+        </>
+      }
+    />
   );
 }

@@ -549,6 +549,7 @@ pub async fn xiaomi_complete_2fa(
     app: tauri::AppHandle,
     state: State<'_, crate::bridge::AppState>,
 ) -> Result<Vec<CloudDevice>, String> {
+    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
     let Some(twofa) = state.mi_2fa.lock().clone() else {
         return Err("没有进行中的二次验证".to_string());
     };
@@ -734,6 +735,7 @@ pub async fn xiaomi_complete_2fa_sts(
     state: State<'_, crate::bridge::AppState>,
     sts_url: String,
 ) -> Result<Vec<CloudDevice>, String> {
+    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
     let Some(twofa) = state.mi_2fa.lock().clone() else {
         return Err("没有进行中的二次验证".to_string());
     };
@@ -839,6 +841,7 @@ pub async fn xiaomi_login(
     username: String,
     password: String,
 ) -> Result<serde_json::Value, String> {
+    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
     match login(&state, username, password).await {
         Ok(Some(devices)) => Ok(serde_json::json!({ "requires2fa": false, "devices": devices })),
         Ok(None) => {
@@ -868,6 +871,7 @@ pub fn xiaomi_2fa_url(state: State<'_, crate::bridge::AppState>) -> Result<Strin
 pub async fn xiaomi_restore(
     state: State<'_, crate::bridge::AppState>,
 ) -> Result<Vec<CloudDevice>, String> {
+    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
     let Some(token) = load_token_file(&state) else {
         return Err("无本地凭证".to_string());
     };
@@ -881,10 +885,24 @@ pub async fn xiaomi_restore(
 }
 
 #[tauri::command]
-pub fn xiaomi_logout(state: State<'_, crate::bridge::AppState>) -> () {
+pub async fn xiaomi_logout(state: State<'_, crate::bridge::AppState>) -> Result<bool, String> {
+    use crate::conn::DevBrand;
+    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    let supervisor = crate::conn::get();
+    if let Some(sup) = &supervisor {
+        if let Some(addr) = sup.desired_addr(DevBrand::Xiaomi) {
+            sup.disarm(&addr);
+            crate::bridge::teardown_device(&addr).await;
+        }
+    }
     *state.mi_token.lock() = None;
     *state.mi_2fa.lock() = None;
     if let Some(path) = token_file_path(&state) {
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("清除小米登录凭证失败: {e}")),
+        }
     }
+    Ok(supervisor.is_some_and(|sup| sup.desired_addr(DevBrand::Vivo).is_some()))
 }

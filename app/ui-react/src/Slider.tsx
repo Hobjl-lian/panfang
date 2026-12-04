@@ -263,7 +263,7 @@ export function GenCustomColorPanel(props: {
       {hasVal ? (
         <div className="h-12 rounded-2xl border border-[var(--pf-bd-5)] mb-3" style={{ background: value }} />
       ) : (
-        <div className="h-12 rounded-2xl border border-dashed border-[var(--pf-bd-15)] mb-3 flex items-center justify-center pf-fs-12 font-medium text-[var(--pf-i-40)]">
+        <div className="h-12 rounded-2xl border border-dashed border-[var(--pf-bd-15)] mb-3 flex items-center justify-center pf-fs-12 font-normal text-[var(--pf-i-40)]">
           {placeholder || "拖动下方滑杆选择颜色"}
         </div>
       )}
@@ -295,7 +295,7 @@ export function GenCustomColorPanel(props: {
           trackStyle={{ background: shadeTrack }}
         />
       </div>
-      <div className="flex justify-between pf-fs-10 font-medium text-[var(--pf-i-35)] px-1 -mt-1">
+      <div className="flex justify-between pf-fs-10 font-normal text-[var(--pf-i-35)] px-1 -mt-1">
         <span className="w-[52px]">黑</span>
         <span>白</span>
       </div>

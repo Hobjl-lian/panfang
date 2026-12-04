@@ -11,10 +11,55 @@ use std::sync::{Arc, OnceLock};
 
 use crate::watchface_bin;
 
-static BIN_CACHE: OnceLock<Mutex<VecDeque<(String, Arc<Vec<u8>>)>>> = OnceLock::new();
+#[derive(Default)]
+struct BinCache {
+    generation: u64,
+    entries: VecDeque<(String, Arc<Vec<u8>>)>,
+}
 
-fn bin_cache() -> &'static Mutex<VecDeque<(String, Arc<Vec<u8>>)>> {
-    BIN_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(2)))
+fn bin_cache() -> &'static Mutex<BinCache> {
+    static CACHE: OnceLock<Mutex<BinCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BinCache::default()))
+}
+
+pub(crate) fn invalidate_bin_source(key: &str) {
+    let mut cache = bin_cache().lock();
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.entries.retain(|(cached, _)| cached != key);
+}
+
+fn cached_bin(key: String, load: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Arc<Vec<u8>>, String> {
+    let generation = {
+        let cache = bin_cache().lock();
+        if let Some((_, hit)) = cache.entries.iter().find(|(cached, _)| cached == &key) {
+            return Ok(hit.clone());
+        }
+        cache.generation
+    };
+    let bytes = Arc::new(load()?);
+    let mut cache = bin_cache().lock();
+    if cache.generation == generation {
+        cache.entries.retain(|(cached, _)| cached != &key);
+        if cache.entries.len() >= 2 {
+            cache.entries.pop_front();
+        }
+        cache.entries.push_back((key, bytes.clone()));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn invalidated_in_flight_read_does_not_refill_bin_cache() {
+    let key = "test:concurrent-reinstall".to_string();
+    let old = cached_bin(key.clone(), || {
+        invalidate_bin_source(&key);
+        Ok(vec![1])
+    }).unwrap();
+    assert_eq!(old.as_slice(), &[1]);
+    let current = cached_bin(key.clone(), || Ok(vec![2])).unwrap();
+    assert_eq!(current.as_slice(), &[2]);
+    invalidate_bin_source(&key);
 }
 
 fn decode_b64(data_b64: &str) -> Result<Vec<u8>, String> {
@@ -39,44 +84,16 @@ fn resolve_bin_bytes(
         archive_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         archive_face_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
     ) {
-        let key = format!("archive:{addr}:{fid}");
-        {
-            let cache = bin_cache().lock();
-            if let Some((_, hit)) = cache.iter().find(|(k, _)| k == &key) {
-                return Ok(hit.clone());
-            }
-        }
-        let (bytes, _) = crate::bridge::read_archive_plain(app, addr, fid)?;
-        let arc = Arc::new(bytes);
-        let mut cache = bin_cache().lock();
-        cache.retain(|(k, _)| k != &key);
-        if cache.len() >= 2 {
-            cache.pop_front();
-        }
-        cache.push_back((key, arc.clone()));
-        return Ok(arc);
+        return cached_bin(format!("archive:{addr}:{fid}"), || {
+            crate::bridge::read_archive_plain(app, addr, fid).map(|(bytes, _)| bytes)
+        });
     }
     if let Some(pid) = video_project_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let key = format!("video:{pid}");
-        {
-            let cache = bin_cache().lock();
-            if let Some((_, hit)) = cache.iter().find(|(k, _)| k == &key) {
-                return Ok(hit.clone());
-            }
-        }
-        let bytes = crate::video::read_video_project_bin(state, pid)?;
-        let arc = Arc::new(bytes);
-        let mut cache = bin_cache().lock();
-        cache.retain(|(k, _)| k != &key);
-        if cache.len() >= 2 {
-            cache.pop_front();
-        }
-        cache.push_back((key, arc.clone()));
-        return Ok(arc);
+        return cached_bin(format!("video:{pid}"), || crate::video::read_video_project_bin(state, pid));
     }
     let b64 = data_b64
         .filter(|s| !s.trim().is_empty())

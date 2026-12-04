@@ -1,5 +1,6 @@
 /* 离线：不加载 Google Fonts（App 不联网），字体走系统字体栈 */
 @import 'tailwindcss';
+@source not './ab';
 
 /* 首屏两张大卡的标题：思源宋体（Noto Serif SC）子集，只含标题用字，SIL OFL 1.1 */
 @font-face {
@@ -92,27 +93,165 @@ body {
   animation: pageEnter 0.28s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* —— 底部托盘：滑出 + 卡片依次跟上 ——
-   托盘本身「快速从底部滑上来」（ease-out 收尾，像被推上来停住）；
-   卡片跟在后面错开一点点。
-   ⚠️ 这里只动 transform/opacity，并提前 will-change 提层：
-   早期版本给每张卡加了 26px 位移 + scale + 最长 190ms 的延迟，安卓 WebView 上会出现
-   「一张一张顿着弹出来」的抽动（每张卡都要重新光栅化）。现在位移收到 18px、不缩放、
-   延迟 40ms 起、每张只错开 22ms，整段动画更像一坨被甩出来而不是一串。
-   fill-mode 用 backwards 而不是 forwards：动画结束后必须回到「无 transform」，
-   否则会盖掉后面拖动托盘时写在 style 上的 transform（拖不动）。 */
-@keyframes sheetUp {
+/* 景深抠图扫描光带：柔和光带在预览画布内上下往复 */
+@keyframes wfScanBeam {
   0% {
-    transform: translateY(100%);
+    opacity: 0.12;
+    transform: translateY(0) scaleY(0.9);
+  }
+  22% {
+    opacity: 0.78;
+  }
+  50% {
+    opacity: 0.42;
+  }
+  78% {
+    opacity: 0.78;
   }
   100% {
+    opacity: 0.12;
+    transform: translateY(260%) scaleY(1.08);
+  }
+}
+
+.wf-scan-beam {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.wf-scan-beam::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -60%;
+  height: 60%;
+  background: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.3) 48%,
+    rgba(255, 255, 255, 0.5) 50%,
+    rgba(255, 255, 255, 0.3) 52%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  animation: wfScanBeam 2.6s cubic-bezier(0.45, 0, 0.55, 1) infinite alternate;
+  will-change: transform, opacity;
+}
+
+/* —— 全站浮层动效：遮罩淡入淡出 + 底部卡片阻尼升降 ——
+   入场用带轻微缩放与上浮的「落定」曲线（先快后慢，尾部有回弹感），
+   退场更短更快（170ms）避免拖泥带水。所有动画只动 transform / opacity，
+   提前 will-change 提层，避免安卓 WebView 每帧重新光栅化。
+   fill-mode 说明：
+   - 入场用 backwards：动画结束后回到「无 transform」，不会盖掉后续写在
+     style 上的拖动位移；
+   - 退场用 forwards：保持末帧直到 React 卸载 DOM，避免闪回原位。 */
+@keyframes pfMaskIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes pfMaskOut {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes pfSheetIn {
+  0% {
+    opacity: 0;
+    transform: translateY(32px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes pfSheetOut {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(22px) scale(0.98);
+  }
+}
+
+/* 轻加载胶囊（BusyOverlay）的轻微缩放淡入，不抢主流程注意力 */
+@keyframes pfToastPopIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.pf-mask-in {
+  animation: pfMaskIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: opacity;
+}
+
+.pf-mask-out {
+  animation: pfMaskOut 170ms ease-in forwards;
+  will-change: opacity;
+}
+
+.pf-sheet-in {
+  animation: pfSheetIn 280ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+  will-change: transform, opacity;
+}
+
+.pf-sheet-out {
+  animation: pfSheetOut 170ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.pf-pop-in {
+  animation: pfToastPopIn 200ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+  will-change: transform, opacity;
+}
+
+/* 旧类名兼容：仍按「从底部丝滑弹入」表现，新代码优先用 .pf-sheet-in */
+@keyframes sheetUp {
+  0% {
+    opacity: 0;
+    transform: translateY(40px);
+  }
+  100% {
+    opacity: 1;
     transform: translateY(0);
   }
 }
 
 .sheet-up {
-  animation: sheetUp 0.3s cubic-bezier(0.16, 1, 0.3, 1) backwards;
-  will-change: transform;
+  animation: sheetUp 280ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-mask-in,
+  .pf-mask-out,
+  .pf-sheet-in,
+  .pf-sheet-out,
+  .pf-pop-in,
+  .sheet-up {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+  }
 }
 
 @keyframes cardIn {
@@ -286,6 +425,12 @@ body {
 /* 裁剪页底部控制面板（第三轮：14px + 手势条安全区） */
 .safe-bottom-panel {
   padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+}
+
+/* 底部弹层外层：safe-bottom 只给 Tab 栏留 4px 贴底缝，
+   弹层需要 20px 起步的悬浮底距，再叠加手势条安全区（必须写在 .safe-bottom 之后覆盖它）。 */
+.pf-sheet-layer {
+  padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
 }
 
 /* 顶栏 = 半透明 + 渐进模糊（.pf-topbar-blur）；底部 Tab 栏 = 半透明底 + 均匀模糊 + 0.5px 发丝线 */

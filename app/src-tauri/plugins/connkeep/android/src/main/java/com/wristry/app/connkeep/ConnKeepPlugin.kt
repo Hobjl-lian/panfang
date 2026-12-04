@@ -198,7 +198,7 @@ class ConnKeepPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
-     * 小米运动健康 / Zepp Life 的安装与「强制停止」状态。
+     * 小米运动健康 / Zepp Life / vivo 健康的安装与「强制停止」状态。
      *
      * 为什么只能查到这些：Android 10+ 普通应用拿不到别的 App 是否正在运行/是否连着手环。
      * `FLAG_STOPPED` 是唯一可靠的公共信号（用户去「应用信息 → 强行停止」后置位）；
@@ -238,13 +238,13 @@ class ConnKeepPlugin(private val activity: Activity) : Plugin(activity) {
 
     /**
      * 打开指定 App 的「应用信息」页（用户在那里点「强行停止」）。
-     * 只允许已知的健身类包名，避免这个命令变成任意 Intent 跳转。
+     * 只允许已知的健身类包名（含 vivo 健康），避免这个命令变成任意 Intent 跳转。
      */
     @Command
     fun openPackageSettings(invoke: Invoke) {
         val args = invoke.parseArgs(PackageArg::class.java)
         if (args.packageName !in FITNESS_PACKAGES) {
-            invoke.reject("PACKAGE_NOT_ALLOWED", "只支持打开小米运动健康/Zepp Life 的应用信息页")
+            invoke.reject("PACKAGE_NOT_ALLOWED", "只支持打开小米运动健康/Zepp Life/vivo 健康的应用信息页")
             return
         }
         val launch = {
@@ -353,12 +353,13 @@ class ConnKeepPlugin(private val activity: Activity) : Plugin(activity) {
         /** 「电池优化对话框已经弹过」的本地标记（见 batteryHelp 的判定顺序第 3 步） */
         const val ASKED_DIALOG_KEY = "asked_battery_dialog"
 
-        /** 中国版小米运动健康（com.mi.health）、国际版 Mi Fitness、Zepp Life、旧版小米穿戴 */
+        /** 中国版小米运动健康（com.mi.health）、国际版 Mi Fitness、Zepp Life、旧版小米穿戴、vivo 健康 */
         val FITNESS_PACKAGES = listOf(
             "com.mi.health",
             "com.xiaomi.wearable",
             "com.xiaomi.hm.health",
-            "com.xiaomi.miwear"
+            "com.xiaomi.miwear",
+            "com.vivo.health"
         )
     }
 }

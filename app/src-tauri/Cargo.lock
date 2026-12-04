@@ -3213,6 +3213,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "matting"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+]
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6601,7 +6611,7 @@ dependencies = [
 
 [[package]]
 name = "wf_installer"
-version = "0.4.37"
+version = "0.4.38"
 dependencies = [
  "account",
  "aes-gcm",
@@ -6621,6 +6631,7 @@ dependencies = [
  "inappbrowser",
  "livephoto",
  "log",
+ "matting",
  "md-5",
  "parking_lot",
  "pb",

@@ -46,6 +46,8 @@ const FLAP_LIMIT: u32 = 3;
 
 static SUPERVISOR: OnceLock<Arc<Supervisor>> = OnceLock::new();
 
+pub(crate) static XIAOMI_CONNECTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 设备品牌：决定重连走哪条握手路径
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevBrand {
@@ -197,7 +199,7 @@ impl Supervisor {
         }
     }
 
-    /// 改保活通知的副标题（「<设备名> · <状态>」）：通知必须跟着真实链路走。
+    /// 改保活通知的副标题（「<设备名>（<状态>）」）：通知必须跟着真实链路走。
     ///
     /// 以前通知只在 start 时写死「已连接」，之后再也不改 —— 手环断了、正在重连、
     /// 甚至已经放弃自动重连，通知栏还挂着「已连接」，买家据此以为链路好好的，
@@ -207,7 +209,7 @@ impl Supervisor {
             .desired
             .lock()
             .as_ref()
-            .map(|d| format!("{} · {}", d.name, state));
+            .map(|d| format!("{}（{}）", d.name, state));
         let Some(text) = text else { return };
         #[cfg(target_os = "android")]
         {
@@ -281,6 +283,12 @@ impl Supervisor {
         self.probe_failures.store(0, Ordering::SeqCst);
         self.stop_keepalive();
         log::info!("[conn] 已撤销期望连接 {addr}，保活服务停止");
+    }
+
+    pub(crate) fn desired_addr(&self, brand: DevBrand) -> Option<String> {
+        self.desired.lock().as_ref()
+            .filter(|device| device.brand == brand)
+            .map(|device| device.addr.clone())
     }
 
     /// 掉线上报（三条检测线都汇到这里）
@@ -410,6 +418,14 @@ impl Supervisor {
                     Ok(Ok(_))
                 );
                 if verified {
+                    let _connection = if d.brand == DevBrand::Xiaomi {
+                        Some(XIAOMI_CONNECTION.lock().await)
+                    } else {
+                        None
+                    };
+                    if self.generation.load(Ordering::SeqCst) != gen_id {
+                        return;
+                    }
                     log::info!("[conn] 复核探测成功，链路仍在 → 不重连");
                     self.connected.store(true, Ordering::SeqCst);
                     self.probe_failures.store(0, Ordering::SeqCst);
@@ -460,6 +476,11 @@ impl Supervisor {
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
+            let _connection = if d.brand == DevBrand::Xiaomi {
+                Some(XIAOMI_CONNECTION.lock().await)
+            } else {
+                None
+            };
             if self.generation.load(Ordering::SeqCst) != gen_id {
                 self.retrying.store(false, Ordering::SeqCst);
                 return;

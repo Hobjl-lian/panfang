@@ -3,6 +3,7 @@ pub mod binface_cmd;
 pub mod bridge;
 pub mod cloud;
 pub mod conn;
+pub mod depth;
 pub mod diag;
 pub mod generator_cmd;
 pub mod market;
@@ -52,6 +53,7 @@ pub fn run() {
         .plugin(inappbrowser::init())
         .plugin(apkinstaller::init())
         .plugin(livephoto::init())
+        .plugin(matting::init())
         .plugin(connkeep::init())
         .setup(|app| {
             use tauri::Manager;
@@ -181,6 +183,7 @@ pub fn run() {
             paid::paid_install_stop_after_current,
             market::market_list,
             market::market_install,
+            market::market_preview_install,
             market::market_uninstall,
             bridge::device_install_payload,
             bridge::local_payload_probe,
@@ -206,6 +209,7 @@ pub fn run() {
             binface_cmd::watchface_compose_photo,
             binface_cmd::watchface_default_wallpaper,
             bridge::watchface_apply_edit,
+            bridge::watchface_sync_slots,
             bridge::watchface_album_get,
             bridge::watchface_archive_list,
             bridge::watchface_archive_get,
@@ -249,6 +253,18 @@ pub fn run() {
             video::video_job_status,
             video::video_job_fetch,
             video::video_job_delete,
+            depth::depth_model_status,
+            depth::depth_model_download,
+            depth::depth_templates,
+            depth::depth_segment_photo,
+            depth::depth_matting_release,
+            depth::depth_build_bin,
+            depth::depth_install_bin,
+            depth::depth_projects_list,
+            depth::depth_project_save,
+            depth::depth_project_load,
+            depth::depth_project_install,
+            depth::depth_project_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

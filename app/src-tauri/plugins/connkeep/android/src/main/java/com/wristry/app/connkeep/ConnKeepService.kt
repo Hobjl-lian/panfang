@@ -40,7 +40,7 @@ class ConnKeepService : Service() {
         /**
          * 改写通知正文（连接状态变了由 Rust 侧调，见 conn.rs 的 set_keepalive_text）。
          *
-         * 为什么要有：通知以前只在 start 时写死「<设备名> · 已连接」，之后**再不改**。
+         * 为什么要有：通知以前只在 start 时写死「<设备名>（已连接）」，之后**再不改**。
          * 手环断了、正在重连、放弃了，通知还挂着「已连接」——买家据此以为链路好好的，
          * 装表盘失败时也想不到是连接没了。现在让通知跟着连接总管的状态走。
          *
@@ -91,7 +91,7 @@ class ConnKeepService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val name = intent?.getStringExtra(EXTRA_NAME)?.trim().orEmpty().ifEmpty { "手环" }
-        val notification = build(this, "$name · 已连接")
+        val notification = build(this, "$name（已连接）")
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)

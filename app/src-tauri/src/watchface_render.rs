@@ -385,6 +385,39 @@ fn parse_array_frames(
     Some((w, h, frames))
 }
 
+/// 块 6 的翻译记录先存语言位图，再存每种语言的字节长度和 UTF-8 文本。
+fn translation_label(data: &[u8]) -> Option<&str> {
+    let count = (read_u32le(data, 0)?.count_ones() + read_u32le(data, 4)?.count_ones()) as usize;
+    let mut start = 8 + count * 4;
+    for i in 0..count {
+        let len = read_u32le(data, 8 + i * 4)? as usize;
+        let end = start.checked_add(len)?;
+        let bytes = data.get(start..end)?;
+        start = end;
+        if let Ok(name) = std::str::from_utf8(bytes) {
+            let name = name.trim_matches('\0').trim();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn action_name(field: &[u8], translations: &HashMap<u32, &str>) -> String {
+    if field.starts_with(&[0xff; 4]) {
+        return read_u32le(field, 4)
+            .filter(|reference| reference >> 24 == 6)
+            .and_then(|reference| translations.get(&(reference & 0x00ff_ffff)))
+            .copied()
+            .unwrap_or_default()
+            .to_string();
+    }
+    field.split(|b| *b == 0).next()
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .unwrap_or_default()
+}
+
 impl Tables {
     fn build(d: &[u8]) -> Result<Self> {
         let header = watchface_bin::parse_header(d)?;
@@ -400,6 +433,18 @@ impl Tables {
             color_groups: 1,
             cg: std::cell::Cell::new(0),
         };
+        let mut translations = HashMap::new();
+        for (_, style) in &styles {
+            if let Some(block) = style.blocks.iter().find(|b| b.index == 6 && b.count > 0) {
+                for record in watchface_bin::block_records(d, block.count, block.offset) {
+                    let start = record.data_offset as usize;
+                    let Some(end) = start.checked_add(record.data_len as usize) else { continue };
+                    if let Some(label) = d.get(start..end).and_then(translation_label) {
+                        translations.entry(record.idx as u32).or_insert(label);
+                    }
+                }
+            }
+        }
         for (_, st) in styles.iter() {
             let block = |i: usize| st.blocks.iter().find(|b| b.index == i && b.count > 0);
             if let Some(b) = block(2) {
@@ -560,11 +605,7 @@ impl Tables {
                     }
                     let rec_end = o.saturating_add(len).min(d.len());
                     let avail_len = rec_end - o;
-                    let name = d[o..o + 32]
-                        .split(|b| *b == 0)
-                        .next()
-                        .map(|s| String::from_utf8_lossy(s).to_string())
-                        .unwrap_or_default();
+                    let name = action_name(&d[o..o + 32], &translations);
                     let preview_ref = u32le(d, o + 0x24);
                     let flags = u32le(d, o + 0x28);
                     let n = (flags & 0xFF) as usize;
@@ -1882,4 +1923,25 @@ pub fn compose_photo_canvas(
         .unwrap_or((0, 0));
     draw_photo(&mut canvas, cw, ch, photo.0, photo.1, photo.2, bx, by, tr);
     Ok((canvas, cw, ch))
+}
+
+#[cfg(test)]
+mod action_name_tests {
+    use super::*;
+
+    #[test]
+    fn action_uses_its_translation_reference_instead_of_displaying_binary_bytes() {
+        let mut record = Vec::new();
+        record.extend(0b11u32.to_le_bytes());
+        record.extend(0u32.to_le_bytes());
+        record.extend(6u32.to_le_bytes());
+        record.extend(5u32.to_le_bytes());
+        record.extend("心率".as_bytes());
+        record.extend(b"Pulse");
+        let name = translation_label(&record).unwrap();
+        assert_eq!(name, "心率");
+        let field = [0xff, 0xff, 0xff, 0xff, 4, 0, 0, 6];
+        assert_eq!(action_name(&field, &HashMap::from([(4, name)])), "心率");
+        assert!(translation_label(&record[..18]).is_none());
+    }
 }

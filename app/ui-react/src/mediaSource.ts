@@ -5,7 +5,7 @@
  * 所以这里只负责两件事：GIF 原始文件 → 逐帧完整画面；实况照片 → 内嵌的那段 MP4。
  */
 
-import { parseGIF, decompressFrames } from "gifuct-js";
+import { parseGIF, decompressFrame, type GifImageFrame } from "gifuct-js";
 import { sniffImageMime } from "./tauri";
 
 export interface GifFrame {
@@ -86,9 +86,13 @@ export function decodeGif(bytes: Uint8Array): GifDecoded {
   const height = Number(gif?.lsd?.height) || 0;
   if (!width || !height) throw new Error("这张动图读不出尺寸");
 
-  const raw = decompressFrames(gif, true);
+  const raw = gif.frames.filter((frame): frame is GifImageFrame => !!frame.image);
   if (!raw.length) throw new Error("这张动图没有可用帧");
-  if (width * height * raw.length > MAX_TOTAL_PIXELS) {
+  if (width * height * raw.length > MAX_TOTAL_PIXELS || raw.some(({ image }) => {
+    const patch = image.descriptor;
+    return patch.width <= 0 || patch.height <= 0 ||
+      patch.left + patch.width > width || patch.top + patch.height > height;
+  })) {
     throw new Error("这张动图太大，请先在相册里裁剪或缩小再试");
   }
 
@@ -108,7 +112,8 @@ export function decodeGif(bytes: Uint8Array): GifDecoded {
   let prevDisposal = 0;
   let saved: ImageData | null = null;
 
-  for (const f of raw) {
+  for (const frame of raw) {
+    const f = decompressFrame(frame, gif.gct, true);
     // 上一帧的 disposal：2 = 显示完清掉它占的矩形，3 = 恢复成更早的画面
     if (prevDims) {
       if (prevDisposal === 2) {
@@ -119,6 +124,8 @@ export function decodeGif(bytes: Uint8Array): GifDecoded {
     }
     if (Number(f.disposalType) === 3) {
       saved = bctx.getImageData(0, 0, width, height);
+    } else {
+      saved = null;
     }
 
     const dw = Number(f.dims?.width) || 0;
