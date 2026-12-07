@@ -1,6 +1,5 @@
 import {
   ClipboardTextIcon,
-  ImageSquareIcon,
   PaintBrushIcon,
 } from "@phosphor-icons/react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -31,7 +30,6 @@ import {
   photoCanvas,
   photoGeom,
   releaseCanvas,
-  type Pose,
 } from "./canvas"
 import {
   FileButton,

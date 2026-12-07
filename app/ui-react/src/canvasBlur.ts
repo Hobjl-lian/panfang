@@ -200,22 +200,23 @@ export function drawExtendedPhotoBackground(
     [0, height],
     [width, height],
   ]
+  const EDGE_EPS = 0.5
   for (const [px, py] of corners) {
     const dx = px - geom.cx
     const dy = py - geom.cy
     const localX = dx * cos + dy * sin
     const localY = -dx * sin + dy * cos
-    if (localX < -halfW) {
+    if (localX < -halfW - EDGE_EPS) {
       edgeLeft = true
       beyondX = Math.max(beyondX, -halfW - localX)
-    } else if (localX > halfW) {
+    } else if (localX > halfW + EDGE_EPS) {
       edgeRight = true
       beyondX = Math.max(beyondX, localX - halfW)
     }
-    if (localY < -halfH) {
+    if (localY < -halfH - EDGE_EPS) {
       edgeTop = true
       beyondY = Math.max(beyondY, -halfH - localY)
-    } else if (localY > halfH) {
+    } else if (localY > halfH + EDGE_EPS) {
       edgeBottom = true
       beyondY = Math.max(beyondY, localY - halfH)
     }
@@ -269,17 +270,28 @@ export function drawExtendedPhotoBackground(
           extCtx.save()
           extCtx.translate(geom.cx, geom.cy)
           extCtx.rotate(geom.rad)
+
+          // 原图按翻转绘制；边缘延展在未翻转的局部坐标里补，色块才能对齐接缝
+          extCtx.save()
           if (geom.flipX || geom.flipY) {
             extCtx.scale(geom.flipX ? -1 : 1, geom.flipY ? -1 : 1)
           }
           extCtx.imageSmoothingEnabled = true
           extCtx.imageSmoothingQuality = "high"
           extCtx.drawImage(img, -halfW, -halfH, dw, dh)
+          extCtx.restore()
 
+          const topEdgeY = geom.flipY ? srcSize.height - edge : 0
+          const bottomEdgeY = geom.flipY ? 0 : srcSize.height - edge
+          const leftEdgeX = geom.flipX ? srcSize.width - edge : 0
+          const rightEdgeX = geom.flipX ? 0 : srcSize.width - edge
+
+          extCtx.save()
+          if (geom.flipX) extCtx.scale(-1, 1)
           extCtx.drawImage(
             img,
             0,
-            0,
+            topEdgeY,
             srcSize.width,
             edge,
             -halfW,
@@ -287,10 +299,14 @@ export function drawExtendedPhotoBackground(
             dw,
             extSide,
           )
+          extCtx.restore()
+
+          extCtx.save()
+          if (geom.flipX) extCtx.scale(-1, 1)
           extCtx.drawImage(
             img,
             0,
-            srcSize.height - edge,
+            bottomEdgeY,
             srcSize.width,
             edge,
             -halfW,
@@ -298,9 +314,13 @@ export function drawExtendedPhotoBackground(
             dw,
             extSide,
           )
+          extCtx.restore()
+
+          extCtx.save()
+          if (geom.flipY) extCtx.scale(1, -1)
           extCtx.drawImage(
             img,
-            0,
+            leftEdgeX,
             0,
             edge,
             srcSize.height,
@@ -309,9 +329,13 @@ export function drawExtendedPhotoBackground(
             extSide,
             dh,
           )
+          extCtx.restore()
+
+          extCtx.save()
+          if (geom.flipY) extCtx.scale(1, -1)
           extCtx.drawImage(
             img,
-            srcSize.width - edge,
+            rightEdgeX,
             0,
             edge,
             srcSize.height,
@@ -320,11 +344,17 @@ export function drawExtendedPhotoBackground(
             extSide,
             dh,
           )
+          extCtx.restore()
+
+          const topLeftX = geom.flipX ? srcSize.width - 1 : 0
+          const topRightX = geom.flipX ? 0 : srcSize.width - 1
+          const topY = geom.flipY ? srcSize.height - 1 : 0
+          const bottomY = geom.flipY ? 0 : srcSize.height - 1
 
           extCtx.drawImage(
             img,
-            0,
-            0,
+            topLeftX,
+            topY,
             1,
             1,
             -halfW - extSide,
@@ -334,8 +364,8 @@ export function drawExtendedPhotoBackground(
           )
           extCtx.drawImage(
             img,
-            srcSize.width - 1,
-            0,
+            topRightX,
+            topY,
             1,
             1,
             halfW,
@@ -345,8 +375,8 @@ export function drawExtendedPhotoBackground(
           )
           extCtx.drawImage(
             img,
-            0,
-            srcSize.height - 1,
+            topLeftX,
+            bottomY,
             1,
             1,
             -halfW - extSide,
@@ -356,8 +386,8 @@ export function drawExtendedPhotoBackground(
           )
           extCtx.drawImage(
             img,
-            srcSize.width - 1,
-            srcSize.height - 1,
+            topRightX,
+            bottomY,
             1,
             1,
             halfW,
@@ -392,6 +422,7 @@ export function drawExtendedPhotoBackground(
           clearCtx.translate(geom.cx, geom.cy)
           clearCtx.rotate(geom.rad)
 
+          const bleed = 2
           if (edgeLeft) {
             const g = clearCtx.createLinearGradient(
               -halfW,
@@ -402,7 +433,12 @@ export function drawExtendedPhotoBackground(
             g.addColorStop(0, "rgba(0,0,0,1)")
             g.addColorStop(1, "rgba(0,0,0,0)")
             clearCtx.fillStyle = g
-            clearCtx.fillRect(-halfW, -halfH, featherX, dh)
+            clearCtx.fillRect(
+              -halfW - bleed,
+              -halfH - bleed,
+              featherX + bleed,
+              dh + bleed * 2,
+            )
           }
           if (edgeRight) {
             const g = clearCtx.createLinearGradient(
@@ -414,7 +450,12 @@ export function drawExtendedPhotoBackground(
             g.addColorStop(0, "rgba(0,0,0,0)")
             g.addColorStop(1, "rgba(0,0,0,1)")
             clearCtx.fillStyle = g
-            clearCtx.fillRect(halfW - featherX, -halfH, featherX, dh)
+            clearCtx.fillRect(
+              halfW - featherX,
+              -halfH - bleed,
+              featherX + bleed,
+              dh + bleed * 2,
+            )
           }
           if (edgeTop) {
             const g = clearCtx.createLinearGradient(
@@ -426,7 +467,12 @@ export function drawExtendedPhotoBackground(
             g.addColorStop(0, "rgba(0,0,0,1)")
             g.addColorStop(1, "rgba(0,0,0,0)")
             clearCtx.fillStyle = g
-            clearCtx.fillRect(-halfW, -halfH, dw, featherY)
+            clearCtx.fillRect(
+              -halfW - bleed,
+              -halfH - bleed,
+              dw + bleed * 2,
+              featherY + bleed,
+            )
           }
           if (edgeBottom) {
             const g = clearCtx.createLinearGradient(
@@ -438,7 +484,12 @@ export function drawExtendedPhotoBackground(
             g.addColorStop(0, "rgba(0,0,0,0)")
             g.addColorStop(1, "rgba(0,0,0,1)")
             clearCtx.fillStyle = g
-            clearCtx.fillRect(-halfW, halfH - featherY, dw, featherY)
+            clearCtx.fillRect(
+              -halfW - bleed,
+              halfH - featherY,
+              dw + bleed * 2,
+              featherY + bleed,
+            )
           }
 
           clearCtx.restore()

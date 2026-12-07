@@ -26,6 +26,7 @@ import {
   Drop,
   Eraser,
   Eye,
+  FileX,
   ImageSquare,
   Images,
   LockSimple,
@@ -193,6 +194,8 @@ type Props = {
   deviceModel?: string
   deviceConnected: boolean
   deviceScreen?: [number, number] | null
+  /** 从表盘管理页点某个已装的景深作品进来时，直接打开这个作品 */
+  initialProjectId?: string
   paidBound?: boolean
   onOpenPaid?: () => void
   onInstalled?: () => void
@@ -563,6 +566,7 @@ export default function DepthWatchface({
   deviceModel,
   deviceConnected,
   deviceScreen,
+  initialProjectId,
   paidBound,
   onOpenPaid,
   onInstalled,
@@ -578,9 +582,12 @@ export default function DepthWatchface({
         : null,
   )
   const [resolvingScreen, setResolvingScreen] = useState(false)
-  const [screen, setScreen] = useState<Screen>("home")
+  const [screen, setScreen] = useState<Screen>(
+    initialProjectId ? "project" : "home",
+  )
   const [screenSeq, setScreenSeq] = useState(0)
-  const screensRef = useRef<Screen[]>(["home"])
+  const screensRef = useRef<Screen[]>([initialProjectId ? "project" : "home"])
+  const openedFromDialRef = useRef("")
 
   const [booting, setBooting] = useState(true)
   const [loadError, setLoadError] = useState("")
@@ -642,6 +649,8 @@ export default function DepthWatchface({
   const [saving, setSaving] = useState(false)
   const [building, setBuilding] = useState(false)
   const [installing, setInstalling] = useState(false)
+  const [installPct, setInstallPct] = useState(0)
+  const [installed, setInstalled] = useState(false)
   const [busy, setBusy] = useState("")
 
   const frameRef = useRef<HTMLDivElement | null>(null)
@@ -785,7 +794,10 @@ export default function DepthWatchface({
   }, [styleId])
 
   useEffect(() => {
-    if (screen !== "edit") setSlotEditOpen(false)
+    if (screen !== "edit") {
+      setSlotEditOpen(false)
+      setInstalled(false)
+    }
   }, [screen])
 
   useEffect(() => {
@@ -973,7 +985,7 @@ export default function DepthWatchface({
     setScreenSeq((n) => n + 1)
     setScreen(next)
     try {
-      window.history.pushState({ panfang: true, route: "depth" }, "", "#depth")
+      window.history.pushState({ panfang: true, route: "depth-watchface" }, "", "#depth-watchface")
     } catch {
       /* 没有 history 时至少页内状态正确 */
     }
@@ -1040,7 +1052,7 @@ export default function DepthWatchface({
     if (!exitPoppedHistoryRef.current) return
     exitPoppedHistoryRef.current = false
     try {
-      window.history.pushState({ panfang: true, route: "depth" }, "", "#depth")
+      window.history.pushState({ panfang: true, route: "depth-watchface" }, "", "#depth-watchface")
       onInternalDepthChange?.(1)
     } catch {
       /* 无 history 时至少页内状态正确 */
@@ -1148,6 +1160,26 @@ export default function DepthWatchface({
         pct = (Number(p.downloaded) / Number(p.total)) * 100
       }
       if (Number.isFinite(pct)) setDownloadPct(clamp(Math.round(pct), 0, 100))
+    }).then((fn) => {
+      if (alive) off = fn
+      else fn()
+    })
+    return () => {
+      alive = false
+      off?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!listen) return
+    let off: (() => void) | undefined
+    let alive = true
+    void listen("wf-install-progress", (ev) => {
+      const p = (ev.payload || {}) as { progress?: number }
+      const ratio = Number(p.progress)
+      if (Number.isFinite(ratio)) {
+        setInstallPct(clamp(Math.round(ratio * 100), 0, 100))
+      }
     }).then((fn) => {
       if (alive) off = fn
       else fn()
@@ -1296,6 +1328,7 @@ export default function DepthWatchface({
   }
 
   const resetEditorState = () => {
+    setInstalled(false)
     segmentTokenRef.current += 1
     replacedPhotoRef.current = false
     setSlotSelectionByStyle({})
@@ -1359,6 +1392,23 @@ export default function DepthWatchface({
     setCurrentProject(p)
     pushScreen("project")
   }
+
+  useEffect(() => {
+    if (!initialProjectId || openedFromDialRef.current === initialProjectId) return
+    if (loadingProjects) return
+    const hit = projects.find((p) => p.id === initialProjectId)
+    openedFromDialRef.current = initialProjectId
+    if (hit) {
+      setDetailMoreOpen(false)
+      setCurrentProject(hit)
+      if (screensRef.current[screensRef.current.length - 1] !== "project") {
+        pushScreen("project")
+      }
+    } else if (screensRef.current.length === 1 && screensRef.current[0] === "project") {
+      screensRef.current = ["home"]
+      setScreen("home")
+    }
+  }, [initialProjectId, loadingProjects, projects])
 
   const openTemplates = () => {
     setManageMode(false)
@@ -1528,6 +1578,7 @@ export default function DepthWatchface({
 
   const pickPhoto = async (file?: File) => {
     if (!file) return
+    setInstalled(false)
     const token = segmentTokenRef.current + 1
     segmentTokenRef.current = token
     setSegmenting(true)
@@ -1963,6 +2014,7 @@ export default function DepthWatchface({
   }
 
   const resetAdjust = () => {
+    setInstalled(false)
     setScale(1)
     setRotation(0)
     setBlur(0)
@@ -2177,6 +2229,8 @@ export default function DepthWatchface({
     }
 
     setBuilding(true)
+    setInstalled(false)
+    setInstallPct(0)
     try {
       // 没连设备时只保留作品，安装入口仍然可用
       if (!deviceConnected || !deviceAddr) {
@@ -2193,11 +2247,12 @@ export default function DepthWatchface({
           name: displayName,
           kind: "watchface",
           run: async () => {
-            const p = await renderAndBuild()
-            await inv("depth_project_install", { addr: deviceAddr, projectId: p.id, name: displayName })
+            const project = await renderAndBuild()
+            await inv("depth_project_install", { addr: deviceAddr, projectId: project.id, name: displayName })
           },
           onSuccess: () => {
             setEditDirty(false)
+            setInstalled(true)
             void loadProjects()
             onInstalled?.()
           },
@@ -2205,11 +2260,12 @@ export default function DepthWatchface({
         return
       }
 
-      const p = await renderAndBuild()
+      const project = await renderAndBuild()
       setBuilding(false)
       setInstalling(true)
-      await inv("depth_project_install", { addr: deviceAddr, projectId: p.id, name: displayName })
+      await inv("depth_project_install", { addr: deviceAddr, projectId: project.id, name: displayName })
       setEditDirty(false)
+      setInstalled(true)
       showToast("安装完成", "success")
       onInstalled?.()
     } catch (e) {
@@ -2671,6 +2727,14 @@ export default function DepthWatchface({
         <span className="mt-1.5 w-full text-center pf-fs-12 font-semibold text-[var(--pf-ink)] truncate">
           {p.title?.trim() || "景深表盘"}
         </span>
+        {!p.has_bin && (
+          <span
+            aria-label="无表盘文件"
+            className="mt-1 h-5 px-2 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-35)] flex items-center justify-center"
+          >
+            <FileX className="w-3 h-3" />
+          </span>
+        )}
       </button>
     )
   }
@@ -2834,6 +2898,7 @@ export default function DepthWatchface({
           primaryIcon={<DeviceMobile className="w-5 h-5" />}
           primaryDisabled={!currentProject || installing}
           onPrimaryClick={() => void installSavedProject()}
+          secondaryLabel="继续编辑"
           onSecondaryClick={() => {
             if (currentProject) void openEditorForProject(currentProject)
           }}
@@ -3068,7 +3133,11 @@ export default function DepthWatchface({
             }}
           />
 
-          {!modelReady ? (
+          {booting || resolvingScreen ? (
+            <div className="flex-1 min-h-0 flex items-center justify-center">
+              <CircleNotch className="w-7 h-7 text-[var(--pf-primary)] animate-spin" />
+            </div>
+          ) : !modelReady ? (
             <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar subpage-top px-6 pb-10">
               {downloadCard}
             </div>
@@ -3078,13 +3147,18 @@ export default function DepthWatchface({
                 className="w-12 h-12 text-[var(--pf-i-25)]"
                 weight="duotone"
               />
-              <button
-                type="button"
-                onClick={() => void retryBoot()}
-                className="h-9 px-4 rounded-full bg-[var(--pf-bg-8)] pf-fs-13 font-medium text-[var(--pf-ink)] active:scale-95 transition-transform cursor-pointer"
-              >
-                重试
-              </button>
+              <p className="pf-fs-14 font-normal text-[var(--pf-i-45)]">
+                {resolvedScreen ? "当前机型暂未适配" : "请先连接设备"}
+              </p>
+              {loadError && (
+                <button
+                  type="button"
+                  onClick={() => void retryBoot()}
+                  className="h-9 px-4 rounded-full bg-[var(--pf-bg-8)] pf-fs-13 font-medium text-[var(--pf-ink)] active:scale-95 transition-transform cursor-pointer"
+                >
+                  重试
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -3095,116 +3169,122 @@ export default function DepthWatchface({
                 onTouchMove={(e) => e.stopPropagation()}
                 className="shrink-0 relative flex flex-col items-center justify-center touch-none overscroll-none px-6 subpage-top pb-3 bg-[var(--pf-page)] z-10"
               >
-                <DialPreviewFrame
-                  screen={[cw, ch]}
-                  width={frame.w}
-                  height={frame.h}
-                  frameRef={frameRef}
-                  innerClassName=""
-                  innerStyle={{ background: "#000000", touchAction: "none" }}
-                  style={{ touchAction: "none" }}
-                  onPointerDown={onStagePointerDown}
-                  onPointerMove={onStagePointerMove}
-                  onPointerUp={endStagePointer}
-                  onPointerCancel={endStagePointer}
-                >
-                  <div className="absolute inset-0 overflow-hidden">
-                    <div
-                      className="absolute top-0 left-0"
-                      style={{
-                        width: cw,
-                        height: ch,
-                        transform: `scale(${stageK})`,
-                        transformOrigin: "0 0",
-                      }}
-                    >
-                      <canvas
-                        ref={bgCanvasRef}
-                        width={cw}
-                        height={ch}
-                        className="absolute inset-0 w-full h-full"
-                      />
-                      {useSlotLayers
-                        ? behindFgUrls.map((url, i) => (
-                            <img
-                              key={`behind-${i}-${url}`}
-                              src={url}
-                              alt=""
-                              crossOrigin="anonymous"
-                              draggable={false}
-                              className="absolute inset-0 w-full h-full pointer-events-none"
-                            />
-                          ))
-                        : timeUrl && (
-                            <img
-                              src={timeUrl}
-                              alt=""
-                              crossOrigin="anonymous"
-                              draggable={false}
-                              className="absolute inset-0 w-full h-full pointer-events-none"
-                            />
-                          )}
-                      <canvas
-                        ref={fgCanvasRef}
-                        width={cw}
-                        height={ch}
-                        className="absolute inset-0 w-full h-full pointer-events-none"
-                      />
-                      {useSlotLayers
-                        ? aboveFgUrls.map((url, i) => (
-                            <img
-                              key={`above-${i}-${url}`}
-                              src={url}
-                              alt=""
-                              crossOrigin="anonymous"
-                              draggable={false}
-                              className="absolute inset-0 w-full h-full pointer-events-none"
-                            />
-                          ))
-                        : widgetsUrl && (
-                            <img
-                              src={widgetsUrl}
-                              alt=""
-                              crossOrigin="anonymous"
-                              draggable={false}
-                              className="absolute inset-0 w-full h-full pointer-events-none"
-                            />
-                          )}
-                    </div>
-                  </div>
-                  {!photo && !segmenting && (
-                    <button
-                      type="button"
-                      onClick={openPicker}
-                      className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 text-white/85 active:bg-white/5 transition-colors cursor-pointer"
-                    >
-                      <span className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center">
-                        <Plus className="w-5 h-5" weight="bold" />
-                      </span>
-                      <span className="pf-fs-13 font-medium">选择照片</span>
-                    </button>
-                  )}
-                  {segmenting && (
-                    <>
-                      <div className="wf-scan-beam" aria-hidden="true" />
-                      <div className="absolute left-1/2 top-[60%] -translate-x-1/2 -translate-y-1/2 z-20 bg-black/55 backdrop-blur-md text-white rounded-full px-3.5 py-1.5 flex items-center gap-1.5 pf-fs-12 font-medium pointer-events-none">
-                        <CircleNotch className="w-3.5 h-3.5 animate-spin" />
-                        抠图中
+                <div className="relative">
+                  <DialPreviewFrame
+                    screen={[cw, ch]}
+                    width={frame.w}
+                    height={frame.h}
+                    frameRef={frameRef}
+                    innerClassName=""
+                    innerStyle={{ background: "#000000", touchAction: "none" }}
+                    style={{ touchAction: "none" }}
+                    onPointerDown={onStagePointerDown}
+                    onPointerMove={onStagePointerMove}
+                    onPointerUp={endStagePointer}
+                    onPointerCancel={endStagePointer}
+                  >
+                    <div className="absolute inset-0 overflow-hidden">
+                      <div
+                        className="absolute top-0 left-0"
+                        style={{
+                          width: cw,
+                          height: ch,
+                          transform: `scale(${stageK})`,
+                          transformOrigin: "0 0",
+                        }}
+                      >
+                        <canvas
+                          ref={bgCanvasRef}
+                          width={cw}
+                          height={ch}
+                          className="absolute inset-0 w-full h-full"
+                        />
+                        {useSlotLayers
+                          ? behindFgUrls.map((url, i) => (
+                              <img
+                                key={`behind-${i}-${url}`}
+                                src={url}
+                                alt=""
+                                crossOrigin="anonymous"
+                                draggable={false}
+                                className="absolute inset-0 w-full h-full pointer-events-none"
+                              />
+                            ))
+                          : timeUrl && (
+                              <img
+                                src={timeUrl}
+                                alt=""
+                                crossOrigin="anonymous"
+                                draggable={false}
+                                className="absolute inset-0 w-full h-full pointer-events-none"
+                              />
+                            )}
+                        <canvas
+                          ref={fgCanvasRef}
+                          width={cw}
+                          height={ch}
+                          className="absolute inset-0 w-full h-full pointer-events-none"
+                        />
+                        {useSlotLayers
+                          ? aboveFgUrls.map((url, i) => (
+                              <img
+                                key={`above-${i}-${url}`}
+                                src={url}
+                                alt=""
+                                crossOrigin="anonymous"
+                                draggable={false}
+                                className="absolute inset-0 w-full h-full pointer-events-none"
+                              />
+                            ))
+                          : widgetsUrl && (
+                              <img
+                                src={widgetsUrl}
+                                alt=""
+                                crossOrigin="anonymous"
+                                draggable={false}
+                                className="absolute inset-0 w-full h-full pointer-events-none"
+                              />
+                            )}
                       </div>
-                    </>
-                  )}
-                  {slotEditOpen && editableSlots.length > 0 && (
-                    <SlotCanvasOverlay
-                      slots={editableSlots}
-                      activeSlotIndex={
-                        activeSlotIndex ?? editableSlots[0].slot_index
-                      }
-                      canvasW={cw}
-                      canvasH={ch}
-                      onSelectSlot={setActiveSlotIndex}
-                    />
-                  )}
-                </DialPreviewFrame>
+                    </div>
+                    {!photo && !segmenting && (
+                      <button
+                        type="button"
+                        onClick={openPicker}
+                        className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 text-white/85 active:bg-white/5 transition-colors cursor-pointer"
+                      >
+                        <span className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center">
+                          <Plus className="w-5 h-5" weight="bold" />
+                        </span>
+                        <span className="pf-fs-13 font-medium">选择照片</span>
+                      </button>
+                    )}
+                    {segmenting && (
+                      <>
+                        <div className="absolute inset-0 bg-black/25 pointer-events-none z-10" aria-hidden="true" />
+                        <div className="wf-scan-beam" aria-hidden="true" />
+                        <div className="absolute inset-x-0 top-[60%] -translate-y-1/2 z-20 flex justify-center pointer-events-none px-1.5">
+                          <div className="bg-black/55 backdrop-blur-md text-white rounded-full px-3 py-1.5 flex items-center gap-1.5 pf-fs-12 font-medium whitespace-nowrap shrink-0">
+                            <CircleNotch className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>抠图中</span>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                    {slotEditOpen && editableSlots.length > 0 && (
+                      <SlotCanvasOverlay
+                        slots={editableSlots}
+                        activeSlotIndex={
+                          activeSlotIndex ?? editableSlots[0].slot_index
+                        }
+                        canvasW={cw}
+                        canvasH={ch}
+                        onSelectSlot={setActiveSlotIndex}
+                      />
+                    )}
+                  </DialPreviewFrame>
+
+                </div>
                 {editableSlots.length > 0 && (
                   <div className="mt-2 flex items-center justify-center">
                     <SlotPreviewPill
@@ -3217,6 +3297,21 @@ export default function DepthWatchface({
                 )}
               </div>
 
+              {segmentError && !segmenting && (
+                <div className="shrink-0 px-6 pb-2 flex items-center gap-2">
+                  <span className="flex-1 min-w-0 pf-fs-12 font-medium text-[var(--pf-danger)] truncate">
+                    {segmentError}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void retrySegment()}
+                    className="h-8 px-3 shrink-0 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-ink)] active:scale-95 transition-all cursor-pointer"
+                  >
+                    重试
+                  </button>
+                </div>
+              )}
+
               <div className="flex-1 min-h-0 overflow-hidden relative">
                 <div
                   ref={editScroll.ref}
@@ -3224,7 +3319,7 @@ export default function DepthWatchface({
                   data-rb="y"
                   data-rb-always="1"
                   style={{ touchAction: "pan-y" }}
-                  className="h-full overflow-y-auto no-scrollbar px-3.5 pt-1 pb-28"
+                  className="h-full overflow-y-auto no-scrollbar px-3.5 pt-1 pb-28 flex flex-col gap-3"
                 >
                   {slotEditOpen && editableSlots.length > 0 && (
                     <SlotPreviewPanel
@@ -3272,153 +3367,143 @@ export default function DepthWatchface({
                     />
 
                     <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-2">
-                      <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-                        照片
-                      </h3>
-                      <MediaPicker
-                        hasMedia={!!photo}
-                        emptyLabel="选择照片"
-                        replaceLabel="更换照片"
-                        previewUrl={photo?.url}
-                        onPick={openPicker}
-                        disabled={segmenting}
-                      />
-                      {photo && (
-                        <>
-                          <GenSlider
-                            icon={<ArrowsOutSimple className="w-4 h-4" />}
-                            label="缩放"
-                            value={scale}
-                            ctl={{
-                              default: 1,
-                              min: 0.5,
-                              max: 3,
-                              step: 0.01,
-                              adjustable: true,
-                            }}
-                            text={`${scale.toFixed(2)}x`}
-                            onChange={(v) => {
-                              setScale(v)
-                              setEditDirty(true)
-                            }}
-                          />
-                          <GenSlider
-                            icon={<ArrowCounterClockwise className="w-4 h-4" />}
-                            label="旋转"
-                            value={rotation}
-                            ctl={{
-                              default: 0,
-                              min: -180,
-                              max: 180,
-                              step: 1,
-                              adjustable: true,
-                            }}
-                            text={`${
-                              rotation > 0 ? "+" : ""
-                            }${Math.round(rotation)}°`}
-                            onChange={(v) => {
-                              setRotation(v)
-                              setEditDirty(true)
-                            }}
-                          />
-                          <GenSlider
-                            icon={<SunDim className="w-4 h-4" />}
-                            label="压暗"
-                            value={darken}
-                            ctl={{
-                              default: 0,
-                              min: 0,
-                              max: 0.8,
-                              step: 0.01,
-                              adjustable: true,
-                            }}
-                            text={`${Math.round(darken * 100)}%`}
-                            onChange={(v) => {
-                              setDarken(v)
-                              setEditDirty(true)
-                            }}
-                          />
-                          <GenSlider
-                            icon={<Drop className="w-4 h-4" />}
-                            label="模糊"
-                            value={blur}
-                            ctl={{
-                              default: 0,
-                              min: 0,
-                              max: 24,
-                              step: 1,
-                              adjustable: true,
-                            }}
-                            text={`${Math.round(blur)}`}
-                            onChange={(v) => {
-                              setBlur(v)
-                              setEditDirty(true)
-                            }}
-                          />
-                          <FlipToggleRow
-                            flipX={flipX}
-                            flipY={flipY}
-                            onToggleX={() => {
-                              setFlipX((v) => !v)
-                              setEditDirty(true)
-                            }}
-                            onToggleY={() => {
-                              setFlipY((v) => !v)
-                              setEditDirty(true)
-                            }}
-                          />
-                          <button
-                            type="button"
-                            onClick={resetAdjust}
-                            className="w-full h-11 rounded-xl bg-[var(--pf-bg-5)] pf-fs-13 font-medium text-[var(--pf-i-55)] flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all"
-                          >
-                            <ArrowCounterClockwise className="w-4 h-4" />
-                            恢复默认
-                          </button>
-                        </>
-                      )}
-                    </section>
+                        <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)]">
+                          照片
+                        </h3>
+                        <MediaPicker
+                          hasMedia={!!photo}
+                          emptyLabel="选择照片"
+                          replaceLabel="更换照片"
+                          previewUrl={photo?.url}
+                          onPick={openPicker}
+                          disabled={segmenting}
+                        />
+                        {photo && (
+                          <>
+                        <GenSlider
+                          icon={<ArrowsOutSimple className="w-4 h-4" />}
+                          label="缩放"
+                          value={scale}
+                          ctl={{
+                            default: 1,
+                            min: 0.5,
+                            max: 3,
+                            step: 0.01,
+                            adjustable: true,
+                          }}
+                          text={`${scale.toFixed(2)}x`}
+                          onChange={(v) => {
+                            setScale(v)
+                            setEditDirty(true)
+                          }}
+                        />
+                        <GenSlider
+                          icon={<ArrowCounterClockwise className="w-4 h-4" />}
+                          label="旋转"
+                          value={rotation}
+                          ctl={{
+                            default: 0,
+                            min: -180,
+                            max: 180,
+                            step: 1,
+                            adjustable: true,
+                          }}
+                          text={`${rotation > 0 ? "+" : ""}${Math.round(rotation)}°`}
+                          onChange={(v) => {
+                            setRotation(v)
+                            setEditDirty(true)
+                          }}
+                        />
+                        <GenSlider
+                          icon={<SunDim className="w-4 h-4" />}
+                          label="压暗"
+                          value={darken}
+                          ctl={{
+                            default: 0,
+                            min: 0,
+                            max: 0.8,
+                            step: 0.01,
+                            adjustable: true,
+                          }}
+                          text={`${Math.round(darken * 100)}%`}
+                          onChange={(v) => {
+                            setDarken(v)
+                            setEditDirty(true)
+                          }}
+                        />
+                        <GenSlider
+                          icon={<Drop className="w-4 h-4" />}
+                          label="模糊"
+                          value={blur}
+                          ctl={{
+                            default: 0,
+                            min: 0,
+                            max: 24,
+                            step: 1,
+                            adjustable: true,
+                          }}
+                          text={`${Math.round(blur)}`}
+                          onChange={(v) => {
+                            setBlur(v)
+                            setEditDirty(true)
+                          }}
+                        />
+                        <FlipToggleRow
+                          flipX={flipX}
+                          flipY={flipY}
+                          onToggleX={() => {
+                            setFlipX((v) => !v)
+                            setEditDirty(true)
+                          }}
+                          onToggleY={() => {
+                            setFlipY((v) => !v)
+                            setEditDirty(true)
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={resetAdjust}
+                          className="w-full h-11 rounded-xl bg-[var(--pf-bg-5)] pf-fs-13 font-semibold text-[var(--pf-i-55)] flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all"
+                        >
+                          <ArrowCounterClockwise className="w-4 h-4" />
+                          恢复默认
+                        </button>
+                          </>
+                        )}
+                      </section>
 
                     {photo && (
                       <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
                         <div className="flex items-center justify-between">
-                          <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
+                          <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)]">
                             景深
                           </h3>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={depthOn}
-                            aria-label="景深"
-                            onClick={toggleDepth}
-                            className={`w-[52px] h-[30px] rounded-full p-1 transition-colors duration-200 flex items-center shrink-0 cursor-pointer ${
-                              depthOn
-                                ? "bg-[var(--pf-ok-solid)]"
-                                : "bg-[var(--pf-bg-10)]"
-                            }`}
-                          >
-                            <div
-                              className={`w-[22px] h-[22px] rounded-full bg-white shadow-xs transition-transform duration-200 ${
-                                depthOn ? "translate-x-[22px]" : "translate-x-0"
-                              }`}
-                            />
-                          </button>
-                        </div>
-
-                        {segmentError && !segmenting && (
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="flex-1 min-w-0 pf-fs-12 font-medium text-[var(--pf-danger)] truncate">
-                              {segmentError}
+                          {segmenting ? (
+                            <span className="flex items-center gap-1.5 text-[var(--pf-i-45)] whitespace-nowrap shrink-0">
+                              <CircleNotch className="w-4 h-4 animate-spin shrink-0" weight="bold" />
+                              <span className="pf-fs-12 font-medium">抠图中</span>
                             </span>
+                          ) : hasFg ? (
                             <button
                               type="button"
-                              onClick={() => void retrySegment()}
-                              className="h-8 px-3 shrink-0 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-ink)] active:scale-95 transition-all cursor-pointer"
+                              role="switch"
+                              aria-checked={depthOn}
+                              aria-label="景深"
+                              onClick={toggleDepth}
+                              className={`w-[52px] h-[30px] rounded-full p-1 transition-colors duration-200 flex items-center shrink-0 cursor-pointer ${
+                                depthOn
+                                  ? "bg-[var(--pf-ok-solid)]"
+                                  : "bg-[var(--pf-bg-10)]"
+                              }`}
                             >
-                              重试
+                              <div
+                                className={`w-[22px] h-[22px] rounded-full bg-white shadow-xs transition-transform duration-200 ${
+                                  depthOn ? "translate-x-[22px]" : "translate-x-0"
+                                }`}
+                              />
                             </button>
-                          </div>
-                        )}
+                          ) : null}
+                        </div>
 
                         {depthOn && hasFg && !segmenting && (
                           <button
@@ -3439,17 +3524,30 @@ export default function DepthWatchface({
                 </div>
               </div>
 
-              <BottomBar>
+              <BottomBar className="flex-col">
+                {installing && installPct > 0 && (
+                  <div className="w-full h-1 rounded-full bg-[var(--pf-bg-10)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[var(--pf-primary-solid)] transition-[width] duration-200"
+                      style={{ width: `${installPct}%` }}
+                    />
+                  </div>
+                )}
+                {installed && (
+                  <div className="flex items-center gap-1.5 text-[var(--pf-ok)]">
+                    <CheckCircle className="w-4 h-4" weight="fill" />
+                    <span className="pf-fs-12 font-semibold">安装完成</span>
+                  </div>
+                )}
                 <PfButton
                   size="lg"
                   fullWidth
                   disabled={
-                    !photo ||
-                    !currentStyle ||
                     saving ||
                     building ||
                     installing ||
-                    segmenting
+                    segmenting ||
+                    (unlocked && (!photo || !currentStyle))
                   }
                   onClick={() => void buildAndInstall()}
                 >
@@ -3670,7 +3768,7 @@ export default function DepthWatchface({
                   }`}
                 >
                   <PaintBrush className="w-4 h-4" />
-                  涂抹
+                  保留
                 </button>
                 <button
                   type="button"

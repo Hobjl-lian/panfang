@@ -1,19 +1,7 @@
-import React, { useState, useRef, useEffect, useLayoutEffect } from "react";
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useId } from "react";
 import developerAvatar from "./assets/developer-avatar.png";
 import appIcon from "./assets/app-icon.png";
 import afdianIcon from "./assets/afdian-icon.svg";
-import wp01 from "./assets/wallpapers/wp-01.svg";
-import wp02 from "./assets/wallpapers/wp-02.svg";
-import wp03 from "./assets/wallpapers/wp-03.svg";
-import wp04 from "./assets/wallpapers/wp-04.svg";
-import wp05 from "./assets/wallpapers/wp-05.svg";
-import wp06 from "./assets/wallpapers/wp-06.svg";
-import wp07 from "./assets/wallpapers/wp-07.svg";
-import wp08 from "./assets/wallpapers/wp-08.svg";
-import wp09 from "./assets/wallpapers/wp-09.svg";
-import wp10 from "./assets/wallpapers/wp-10.svg";
-import wp11 from "./assets/wallpapers/wp-11.svg";
-import wp12 from "./assets/wallpapers/wp-12.svg";
 import DialPreviewFrame, { AppIconFrame, previewCornerRadius, previewImageScale } from "./DialPreviewFrame";
 import {
   invoke,
@@ -23,7 +11,6 @@ import {
   b64ToDataUrl,
   dataUrlToB64,
   sniffImageMime,
-  isPhotoDialBinSummary,
   normalizeWfList,
   frameSizeFor,
   DEMO_SCREEN,
@@ -32,7 +19,6 @@ import {
   type ArchiveEntry,
   type ArchiveData,
   type SavedPhoto,
-  type BinStyleSection,
   type LayerModelDoc,
   type ScreenInfo,
   type PhotoCrop,
@@ -45,15 +31,12 @@ import {
   appUpdateInstall,
   type AppUpdateCheck,
   type GenConfig,
-  type GenColorEntry,
-  type GenNumCtl,
   type GenParams,
   type GenPhoto,
   type GenPlan,
   defaultGenParams,
   genericGenPlan,
   genSolidDefaultColor,
-  genRefFrameOf,
   genLocksOf,
   applyGenLocks,
   resolveCtl,
@@ -69,14 +52,21 @@ import {
 } from "./tauri";
 import { PHOTO_ACCEPT } from "./mediaSource";
 import { drawClampedBlur } from "./canvasBlur";
-import { DragSlider, GenCustomColorPanel, GenSlider } from "./Slider";
+import { GenCustomColorPanel, GenSlider } from "./Slider";
 import VideoWatchface from "./VideoWatchface";
 import DepthWatchface from "./DepthWatchface";
-import { InstallSheet, FlipToggleRow, type InstallSheetPhase } from "./components";
+import { BottomSheet, InstallSheet, FlipToggleRow, PfButton, type InstallSheetPhase } from "./components";
+import { PF_LARGE_ACTION_CLASS } from "./components/Button";
+import type { InstallRecoveryAction } from "./components/InstallSheet";
 import { FlapRescueSheet } from "./components/FlapRescueSheet";
 import MarketFilterPopover from "./components/MarketFilterPopover";
 import { MarketPreviewPicker } from "./components/MarketPreviewPicker";
 import { OnboardingGuideWizard } from "./components/OnboardingGuideWizard";
+import SmartDiagSheet from "./components/SmartDiagSheet";
+import {
+  getDiagTicket, readLastDiagTicket, saveLastDiagTicket, uploadDiagTicket, type DiagScene, type DiagTicket,
+  type SavedDiagTicket,
+} from "./smartDiag";
 import { useFitnessAppStatus } from "./components/useFitnessAppStatus";
 import SpotlightTour, { type SpotlightStep } from "./SpotlightTour";
 import { readScroll, resetScroll, useScrollMemory } from "./useScrollMemory";
@@ -101,2240 +91,130 @@ import {
   ArrowCounterClockwise, MagnifyingGlassPlus, MagnifyingGlass, SunDim, Palette, Drop, IconContext,
   LockSimple, VideoCamera, Images, Stack,
   User, Storefront, Copy, CopySimple, CrownSimple,
-  Package, WarningCircle
+  Package, WarningCircle, ChatCircleDots, DownloadSimple
 } from "@phosphor-icons/react";
 
-/** 已购列表的设备型号简写：避免长设备名或双设备并排时挤占空间（如 小米手环 9 Pro / 10 Pro → Mi9P/Mi10P） */
-function formatShortDeviceLabel(raw: string): string {
-  const parts = raw
-    .split(/[/、|｜,+]+/)
-    .map(s => s.trim())
-    .filter(Boolean);
-  if (parts.length === 0) return raw;
-
-  let lastSeries: "Mi" | "RW" | "MiS" | "vW" | "" = "";
-
-  const shortenOne = (name: string): string => {
-    const s = name.replace(/\s+/g, " ").trim();
-    let m: RegExpMatchArray | null;
-    if ((m = s.match(/(?:小米|Xiaomi)?\s*(?:智能)?(?:手环|Smart\s*Band|Band)\s*(\d+)\s*Pro/i))) {
-      lastSeries = "Mi";
-      return `Mi${m[1]}P`;
-    }
-    if ((m = s.match(/(?:小米|Xiaomi)?\s*(?:智能)?(?:手环|Smart\s*Band|Band)\s*(\d+)/i))) {
-      lastSeries = "Mi";
-      return `Mi${m[1]}`;
-    }
-    if ((m = s.match(/(?:红米|REDMI|Redmi)\s*(?:手表|Watch)\s*(\d+)\s*(?:青春版|Lite)/i))) {
-      lastSeries = "RW";
-      return `RW${m[1]}L`;
-    }
-    if ((m = s.match(/(?:红米|REDMI|Redmi)\s*(?:手表|Watch)\s*(\d+)/i))) {
-      lastSeries = "RW";
-      return `RW${m[1]}`;
-    }
-    if ((m = s.match(/(?:小米|Xiaomi)\s*(?:手表|Watch)\s*S(\d+)/i))) {
-      lastSeries = "MiS";
-      return `MiS${m[1]}`;
-    }
-    if (/iQOO\s*WATCH\s*GT\s*2/i.test(s)) return "iQGT2";
-    if (/iQOO\s*WATCH\s*GT/i.test(s)) return "iQGT";
-    if (/iQOO\s*WATCH/i.test(s)) return "iQW";
-    if (/vivo\s*WATCH\s*GT\s*2/i.test(s)) return "vGT2";
-    if (/vivo\s*WATCH\s*GT/i.test(s)) return "vGT";
-    if ((m = s.match(/vivo\s*WATCH\s*(\d+)/i))) {
-      lastSeries = "vW";
-      return `vW${m[1]}`;
-    }
-    // 组合名称后半段省略系列名时的兜底（如 "小米手环 9 Pro / 10 Pro"、"红米手表 5 / 6"）
-    if ((m = s.match(/^(\d+)\s*Pro$/i))) {
-      const prefix = lastSeries || "Mi";
-      return `${prefix}${m[1]}P`;
-    }
-    if ((m = s.match(/^(\d+)\s*(?:青春版|Lite)$/i))) {
-      const prefix = lastSeries || "RW";
-      return `${prefix}${m[1]}L`;
-    }
-    if ((m = s.match(/^(\d+)$/)) && lastSeries) {
-      return `${lastSeries}${m[1]}`;
-    }
-    if ((m = s.match(/^S(\d+)$/i))) {
-      lastSeries = "MiS";
-      return `MiS${m[1]}`;
-    }
-    return s;
-  };
-
-  return Array.from(new Set(parts.map(shortenOne))).join("/");
-}
-
-/** 归类为整洁简短的标准设备名（去掉蓝牙后缀如 NFC版 / 陶瓷版 / (2)，避免管理页被截出省略号） */
-function formatCleanDeviceName(name?: string | null, model?: string | null): string {
-  const src = `${name || ""} ${model || ""}`.replace(/\s+/g, " ").trim();
-  if (!src) return "未知设备";
-  const rules: Array<[RegExp, string]> = [
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*10\s*pro/i, "小米手环 10 Pro"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\s*pro|\bm2402|\bn67\b/i, "小米手环 9 Pro"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*8\s*pro|\bm2333|\bm67\b/i, "小米手环 8 Pro"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*10\b|\bm2457|\bo62\b/i, "小米手环 10"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\b|\bm2345|\bn62\b/i, "小米手环 9"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*8\b|\bm2239/i, "小米手环 8"],
-    [/(?:红米|redmi)\s*(?:手表|watch)\s*6\b|\bm2445|\bxmrw6\b/i, "红米手表 6"],
-    [/(?:红米|redmi)\s*(?:手表|watch)\s*5\s*(?:青春版|lite)/i, "红米手表 5 青春版"],
-    [/(?:红米|redmi)\s*(?:手表|watch)\s*5\b|\bm2428|\bxmrw5\b/i, "红米手表 5"],
-    [/(?:红米|redmi)\s*(?:手表|watch)\s*4\b|\bm2315/i, "红米手表 4"],
-    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s4\b/i, "小米手表 S4"],
-    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s3\b/i, "小米手表 S3"],
-    [/iqoo\s*watch\s*gt\s*2/i, "iQOO Watch GT 2"],
-    [/iqoo\s*watch\s*gt/i, "iQOO Watch GT"],
-    [/vivo\s*watch\s*gt\s*2/i, "vivo Watch GT 2"],
-    [/vivo\s*watch\s*gt/i, "vivo Watch GT"]
-  ];
-  for (const [re, label] of rules) {
-    if (re.test(src)) return label;
-  }
-  const cleaned = (name || model || "")
-    .replace(/\s*(?:NFC版?|陶瓷版?|标准版?|蓝牙版?|eSIM版?)/gi, "")
-    .replace(/\s*[（(]\d+[)）]\s*$/g, "")
-    .trim();
-  return cleaned || (name || model || "未知设备");
-}
-
-/**
- * AstroBox 设备代号 → 展示名。
- *
- * 服务端有一份同样内容的 `model_display_name`（生成接口文案用）；这里是给本地 toast 用的。
- * **加机型时两边一起加**——服务端那份在 `server/src/market.rs` 的 `MODEL_RULES`。
- */
-const DEVICE_CODE_LABELS: Record<string, string> = {
-  xmb9p: "小米手环 9 Pro",
-  xmb10p: "小米手环 10 Pro",
-  xmb11: "小米手环 11",
-  xmb10: "小米手环 10",
-  xmb9: "小米手环 9",
-  xmrw5: "红米手表 5",
-  xmrw6: "红米手表 6"
-};
-
-/** 代号 → 展示名；认不出回落到「当前设备」（只用于文案，不参与任何匹配） */
-const deviceCodeLabel = (code?: string | null) =>
-  (code && DEVICE_CODE_LABELS[code]) || "当前设备";
-
-/**
- * 画一条圆角矩形路径（预览画布用；`roundRect` 是 Chrome 99+，旧内核走这条兜底）
- */
-function roundRectPath(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number
-) {
-  const rr = Math.max(0, Math.min(r, Math.min(w, h) / 2));
-  ctx.moveTo(x + rr, y);
-  ctx.lineTo(x + w - rr, y);
-  ctx.arcTo(x + w, y, x + w, y + rr, rr);
-  ctx.lineTo(x + w, y + h - rr);
-  ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
-  ctx.lineTo(x + rr, y + h);
-  ctx.arcTo(x, y + h, x, y + h - rr, rr);
-  ctx.lineTo(x, y + rr);
-  ctx.arcTo(x, y, x + rr, y, rr);
-  ctx.closePath();
-}
-
-/** 大小写不敏感地比较两个 #RRGGBB */
-function sameHexColor(a: string, b: string) {
-  return a.toLowerCase() === b.toLowerCase();
-}
-
-/** 层卡片/浮层上的短标签：背景照片 → 背景，相框内照片 → 相框内 */
-function genSlotLabel(photo: GenPhoto, count: number) {
-  const s = (photo.label || "").replace(/照片|图片/g, "").trim();
-  if (s) return s;
-  if (count === 1) return "照片";
-  return photo.base === "frame" ? "相框内" : "背景";
-}
-
-/**
- * 色板（纯色预设 / 相框色号共用同一个组件，保证两处观感完全一致）。
- *
- * - 8 列网格，圆球尺寸一致；
- * - 容器可滚 + 吃掉 overscroll：颜色多时能滚，且不会带着整页跑；
- * - 内边距给选中环留位置，避免环被容器裁掉（之前横向滚动条切掉了球顶）；
- * - 每个球逐个弹出（延迟递增），像一串珠子被弹开，不是「啪」地一下全出来。
- */
-function GenSwatchGrid(props: {
-  items: { key: string; color: string; name?: string; on: boolean }[];
-  onPick: (key: string) => void;
-}) {
-  const { items, onPick } = props;
-  return (
-    <div className="gen-swatch-scroll">
-      {/* 6 列 + 大圆点：8 列时每个格子里圆点几乎顶满，选中环会被容器边缘切掉。
-          列间距给足，圆点缩在格子中间，环怎么都不会碰到裁剪边界。 */}
-      <div className="grid grid-cols-6 gap-x-3 gap-y-3 justify-items-center">
-        {items.map(it => (
-          <button
-            key={it.key}
-            type="button"
-            onClick={() => onPick(it.key)}
-            title={it.name || it.color}
-            className={`w-10 h-10 rounded-full transition-transform duration-150 cursor-pointer active:scale-90 ${
-              it.on ? "ring-2 ring-[var(--pf-primary)] ring-offset-1 ring-offset-white" : "ring-1 ring-[var(--pf-bd-10)]"
-            }`}
-            style={{ background: it.color }}
-          />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/** 隐私政策 / 用户协议所在站点（已备案域名上的静态页；App 内、登录页、购买页都指向这里） */
-const LEGAL_BASE = "https://api.hobjl-shop.top";
-
-/** App 备案号（工信部要求：在 App 显著位置标明编号，并链接备案管理系统） */
-const APP_BEIAN_NO = "粤ICP备2026135374号-2A";
-const BEIAN_URL = "https://beian.miit.gov.cn/";
-
-/**
- * 页面状态：停在那里画哪一屏。和下面的路由表分工不同 ——
- * 路由表说「用户能停在哪」（几条路、落在哪个 Tab、要不要恢复），这里说「停在那儿渲染什么」。
- * 路由表里每一行的 step 必须是这里的值（ROUTES 用 satisfies 卡着），写错名字编译就报错。
- * 安装过程不再占页面：统一由底部 <InstallSheet /> 浮层呈现（进度 → 成功 → 自动收起）。
- */
-/** 剩余时间口语化：45 秒 / 2 分 30 秒 / 超过 1 小时。按 5 秒取整，免得数字一直跳。 */
-function formatEta(seconds: number): string {
-  const rounded = Math.max(5, Math.ceil(seconds / 5) * 5);
-  if (rounded < 60) return `${rounded} 秒`;
-  if (rounded >= 3600) return "超过 1 小时";
-  const minutes = Math.floor(rounded / 60);
-  const rest = rounded % 60;
-  return rest ? `${minutes} 分 ${rest} 秒` : `${minutes} 分`;
-}
-
-type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "about_developer" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_templates";
-
-/** 逐包更新状态（服务端 packages + App 安装快照逐包比较后补上 needs_update/new） */
-interface PaidPackageStatus {
-  file_id: string;
-  file_name?: string;
-  watchface_id?: string | null;
-  version?: string | null;
-  /** bin（小米）/ rpk（vivo） */
-  format?: "bin" | "rpk" | string;
-  needs_update?: boolean;
-  new?: boolean;
-}
-
-/** 付费资源（服务端 /v1/me 的返回，只含有包体的设备行） */
-interface PaidVariant {
-  variant_id: string;
-  name: string;
-  device_models: string[];
-  screen: [number | null, number | null];
-  /** xiaomi / vivo（老服务端没有这个字段，按包体扩展名兜底） */
-  vendor?: "xiaomi" | "vivo" | string;
-  latest_version: string | null;
-  /** 最新版本的**整行内容指纹**（老口径；新逻辑优先用 packages 逐包比较） */
-  latest_sha?: string | null;
-  /** 最新版每个包的指纹与逐包更新状态 */
-  packages?: PaidPackageStatus[];
-  /** 真正需要下载/安装的包（变化或新增）；更新时默认只勾这些 */
-  update_file_ids?: string[];
-  /** 下面三个由 App 侧（paid_list 命令）按本机安装记录补上 */
-  installed?: boolean;
-  installed_version?: string | null;
-  has_update?: boolean;
-}
-interface PaidProduct {
-  product_id: string;
-  name: string;
-  variants: PaidVariant[];
-}
-
-/**
- * `paid_list` 的响应（服务端 `/v1/me` 原样返回）：
- * 除了已购资源，还带一条「我是谁」——账号页要显示爱发电身份给卖家认人。
- * 老服务端没有 `afdian` 段，所以是可选。
- */
-interface PaidListResponse {
-  products?: PaidProduct[];
-  afdian?: { user_id?: string; name?: string } | null;
-  /** 会员档位（老服务端没有这段）：top = 尊享/金主，basic = 轻悦；口径是历史上买过就算
-   *  `name` 是具体称呼（尊享 / 金主 / 轻悦）；老服务端没有，按 tier 兜底 */
-  member?: { is_member?: boolean; tier?: "top" | "basic" | null; name?: string | null } | null;
-}
-
-/** 一个版本里的包体（`paid_latest_file` 的 files 项；勾选安装用 file_id） */
-interface PaidFile {
-  file_id: string;
-  file_name?: string;
-  size?: number;
-  watchface_id?: string | null;
-  version?: string | null;
-}
-
-/** 本机安装记录（`paid_installs_get`）：某个设备行上次装的是哪个版本 + 装出来的表盘 id */
-interface PaidInstallRecord {
-  product_id: string;
-  variant_id: string;
-  version: string;
-  sha: string;
-  dials: string[];
-  at: number;
-}
-
-interface DeviceItem {
-  id: string;
-  name: string;
-  model: string;
-  /** 电量：未连接设备时拿不到真值 → null（界面显示 --%） */
-  battery: number | null;
-  /** 设备品牌：缺省当小米（兼容旧数据）；vivo 设备只在本机存在，不来自小米云端 */
-  brand?: "xiaomi" | "vivo";
-}
-
-interface InstalledDial {
-  id: string;
-  name: string;
-  isCurrent: boolean;
-  isPhotoDial?: boolean;
-}
-
-interface InstalledQuickApp {
-  packageName: string;
-  name: string;
-  version?: string;
-  /** 集市快应用条目：带上它就按集市卸载，顺带清掉本机安装记录 */
-  marketApp?: MarketFace;
-}
-
-const MOCK_DEVICES: DeviceItem[] = [
-  // id 就是蓝牙地址（真机也是这么用的）：演示态写成 MAC 形状，界面上的地址行才是真样式
-  { id: "74:FB:17:AD:FF:A6", name: "Xiaomi 手环 10", model: "主力设备", battery: 78 },
-  { id: "3C:AF:B7:F4:C6:75", name: "Xiaomi 手环 9 Pro", model: "备用", battery: 45 },
-  { id: "E8:E6:09:10:46:FD", name: "Redmi Watch 5", model: "家庭", battery: 92 }
-];
-
-/** 管理页的「视频表盘 ID → 本地作品」映射（一个作品可能对应多个历史成品 ID） */
-type VideoDialProject = {
-  id: string;
-  title?: string;
-  style_id?: string;
-  style_name?: string;
-  canvas_w?: number;
-  canvas_h?: number;
-  preview_b64?: string;
-  preview_composited?: boolean;
-  preview_url?: string;
-};
-
-const LARGE_STYLES = [
-  "亮屏-玻璃拟物", "亮屏-极简线条", "亮屏-像素怀旧", "亮屏-数字排版",
-  "亮屏-赛博霓虹", "亮屏-钛金质感", "息屏常显-极暗", "息屏常显-空心字",
-  "息屏常显-单色红", "息屏常显-单色绿", "节电夜览-微光"
-];
-
-// 选项文案统一为「配色 1 / 配色 2 ...」，不使用色名与色板色块
-const LARGE_COLORS = [
-  { name: "配色 1", hex: "#4361EE" },
-  { name: "配色 2", hex: "#22252A" },
-  { name: "配色 3", hex: "#D4973B" },
-  { name: "配色 4", hex: "#4D8B6F" },
-  { name: "配色 5", hex: "#9EABB8" },
-  { name: "配色 6", hex: "#E85D04" },
-  { name: "配色 7", hex: "#7209B7" },
-  { name: "配色 8", hex: "#E63946" },
-  { name: "配色 9", hex: "#2D6A4F" },
-  { name: "配色 10", hex: "#DDBEA9" },
-  { name: "配色 11", hex: "#1D3557" },
-  { name: "配色 12", hex: "#70C1B3" }
-];
-
-const LARGE_CONTAINERS_TOP = [
-  "玻璃-细", "玻璃-粗", "普通-中", "无边框",
-  "胶囊微光", "金属磨砂", "线条镂空", "双层重叠",
-  "圆角矩阵", "极简单行", "色块底板"
-];
-
-const LARGE_CONTAINERS_BOTTOM = [
-  "玻璃-细", "玻璃-粗", "普通-中", "无边框",
-  "三段切分", "大圆角卡", "双环仪表", "独立卡片",
-  "心率优先", "能量环形", "步数进度"
-];
-
-// 多达 10+ 张正方形高精壁纸库预设（离线：本地渐变占位素材，不联网）
-const INITIAL_WALLPAPERS = [
-  wp01, wp02, wp03, wp04, wp05, wp06,
-  wp07, wp08, wp09, wp10, wp11, wp12
-];
-
-/**
- * 编辑页的一张「容器 N - 槽位名」卡片。
- * 卡片数量**跟着模型里的可编辑槽位走**（有几个槽位就几张，不写死两个、不限两个）。
- */
-interface ContainerCard {
-  /** 模型里的槽位序号（演示态没有真实槽位 → null，只做界面预览） */
-  slot: number | null;
-  /** 槽位名（顶部槽位 / 底部数据槽 / 槽位 N） */
-  label: string;
-  /** 候选文案（界面显示这一列；重名时会带「(2)」这种后缀） */
-  options: string[];
-  /** 候选对应的真实动作序号（与 options 一一对应，下发用；演示态为空） */
-  ids: number[];
-  /**
-   * 当前选中的候选**动作序号**——容器的身份只认它，不认名字：
-   * .bin 里两个不同动作可以同名（内容不同），按名字会「一起选中」且选中的那个下发不出去。
-   */
-  selectedId: number | null;
-  /** 当前选中的文案（只用于显示） */
-  selected: string;
-  /**
-   * 用户是否**点过**这张卡片。下发判据是它，而不是「选中的是不是默认项」——
-   * 列表第一项就是该槽位的默认项，用「等于默认项＝没改动」会让**第一项永远发不出去**
-   * （2026-10-07 用户报的「第一个怎么点都应用不上」就是这么来的）。
-   */
-  touched: boolean;
-}
-
-/**
- * 候选名字去重：同一个槽位里出现重复名字时，给第 2、3… 个加「(2)」「(3)」后缀。
- * 为什么需要：文件里两个候选同名时界面完全分不清谁是谁（身份仍走动作序号，这里只管看得见）。
- */
-function dedupeNames(names: string[]): string[] {
-  const used = new Set<string>();
-  return names.map((n) => {
-    let label = n;
-    let k = 1;
-    while (used.has(label)) {
-      k += 1;
-      label = `${n} (${k})`;
-    }
-    used.add(label);
-    return label;
-  });
-}
-
-/**
- * 槽位名：模型里的槽位（SlotModel）只有序号没有名字 → 前两个沿用设计稿的
- * 「顶部槽位 / 底部数据槽」，其余按序号给通用名（槽位 3、槽位 4 …）。
- */
-function slotLabelFor(order: number): string {
-  if (order === 0) return "顶部槽位";
-  if (order === 1) return "底部数据槽";
-  return `槽位 ${order + 1}`;
-}
-
-/** 演示态（未连接设备 / 浏览器预览）的两张容器卡片：与设计稿的默认选择完全一致 */
-const DEMO_CONTAINERS: ContainerCard[] = [
-  { slot: null, label: "顶部槽位", options: LARGE_CONTAINERS_TOP, ids: [], selectedId: null, selected: LARGE_CONTAINERS_TOP[0], touched: false },
-  { slot: null, label: "底部数据槽", options: LARGE_CONTAINERS_BOTTOM, ids: [], selectedId: null, selected: LARGE_CONTAINERS_BOTTOM[1], touched: false }
-];
-
-/** 快应用图标占位（浏览器预览用）：纯色圆角方块 + 首字 */
-const demoAppIcon = (bg: string, ch: string) =>
-  `data:image/svg+xml;utf8,${encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" rx="22" fill="${bg}"/><text x="48" y="63" font-size="40" font-family="-apple-system,sans-serif" font-weight="600" fill="#fff" text-anchor="middle">${ch}</text></svg>`
-  )}`;
-
-/** 快应用列表的一句话简介：取完整简介（已去群号/链接）的第一句，最多 42 字 */
-function marketAppBrief(desc?: string | null): string {
-  const s = (desc || "").replace(/\s+/g, " ").trim();
-  if (!s) return "";
-  const first = s.split(/[。！？!?]/)[0] || s;
-  return first.length > 42 ? `${first.slice(0, 42)}…` : first;
-}
-
-
-const DEMO_MARKET_APPS: MarketFace[] = [
-  {
-    id: "demo_app_1", variantId: "demo_v_1", name: "节拍器",
-    description: "可调速的节拍器，支持重音和震动提示，适合练琴和节奏训练。",
-    tags: ["工具"], screen: [212, 520], coverUrl: demoAppIcon("#d97757", "节"),
-    restype: "quickapp", author: "Zeora315", appVersion: "1.2.0", appVersionCode: 12, size: 180224
-  },
-  {
-    id: "demo_app_2", variantId: "demo_v_2", name: "进制转换器",
-    description: "二进制、八进制、十进制、十六进制相互转换，支持大数。",
-    tags: ["工具"], screen: [212, 520], coverUrl: demoAppIcon("#4f7a6a", "进"),
-    restype: "quickapp", author: "DDlhy", appVersion: "1.0.0", appVersionCode: 3, size: 20480,
-    installed: true
-  },
-  {
-    id: "demo_app_3", variantId: "demo_v_3", name: "2048N",
-    description: "经典 2048 数字合并游戏，支持手势滑动与最高分记录。",
-    tags: ["游戏"], screen: [212, 520], coverUrl: demoAppIcon("#c9a227", "2"),
-    restype: "quickapp", author: "CJackHwang", appVersion: "2.1.0", appVersionCode: 21, size: 111616,
-    has_update: true
-  },
-  {
-    id: "demo_app_4", variantId: "demo_v_4", name: "矩阵计算器",
-    description: "矩阵加减乘、转置、行列式与求逆，理工科随手腕计算。",
-    tags: ["工具"], screen: [212, 520], coverUrl: demoAppIcon("#5b6bd6", "矩"),
-    restype: "quickapp", author: "jes-benjamin", appVersion: "1.4.2", appVersionCode: 14, size: 171008
-  },
-  {
-    id: "demo_app_5", variantId: "demo_v_5", name: "羊了个羊",
-    description: "层层消除的休闲小游戏，一关比一关难。",
-    tags: ["游戏"], screen: [212, 520], coverUrl: demoAppIcon("#3f8f5b", "羊"),
-    restype: "quickapp", author: "HazeNoTea", appVersion: "1.0.3", appVersionCode: 3, size: 187392
-  },
-  {
-    id: "demo_app_6", variantId: "demo_v_6", name: "ATRI",
-    description: "基于 ATRI 主题的互动小应用，包含立绘与剧情片段。",
-    tags: ["其他"], screen: [212, 520], coverUrl: demoAppIcon("#b2567a", "A"),
-    restype: "quickapp", author: "liuyuze61", appVersion: "2.0.0", appVersionCode: 20, size: 4513792
-  },
-  {
-    id: "demo_app_7", variantId: "demo_v_7", name: "腕上词典",
-    description: "离线英汉词典，支持模糊匹配与生词本。",
-    tags: ["工具"], screen: [212, 520], coverUrl: demoAppIcon("#6b5b8a", "词"),
-    restype: "quickapp", author: "pcai7296", appVersion: "1.1.0", appVersionCode: 11, size: 2010112
-  },
-  {
-    id: "demo_app_8", variantId: "demo_v_8", name: "天空消消乐",
-    description: "三消玩法，支持连锁消除与道具，适合碎片时间。",
-    tags: ["游戏"], screen: [212, 520], coverUrl: demoAppIcon("#4a8fb5", "消"),
-    restype: "quickapp", author: "HazeNoTea", appVersion: "1.0.5", appVersionCode: 5, size: 209920
-  }
-];
-
-/** 容器卡片的展开态：一个卡片一个（`container-<下标>`） */
-type AccordionSection = "style" | "color" | `container-${number}` | null;
-
-/** 读取本地持久化开关（无 localStorage / 无值时退回默认值） */
-function readStoredFlag(key: string, fallback: boolean): boolean {
-  try {
-    const v = localStorage.getItem(key);
-    return v === null ? fallback : v === "1";
-  } catch {
-    return fallback;
-  }
-}
-
-/** 写入本地持久化开关 */
-function storeFlag(key: string, value: boolean) {
-  try {
-    localStorage.setItem(key, value ? "1" : "0");
-  } catch {
-    /* 忽略：无 localStorage 时只在内存生效 */
-  }
-}
-
-/** 读取本地持久化的字符串列表（无 localStorage / 坏数据一律当空） */
-function readStoredList(key: string): string[] {
-  try {
-    const raw = localStorage.getItem(key);
-    const arr = raw ? (JSON.parse(raw) as unknown) : null;
-    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-/** 写入本地持久化的字符串列表（失败静默：无 localStorage 时只在内存生效） */
-function storeList(key: string, list: string[]) {
-  try {
-    localStorage.setItem(key, JSON.stringify(list));
-  } catch {
-    /* 忽略 */
-  }
-}
-
-/** 「稍后」记住的版本（同一版本静默 24 小时，强制更新不受限） */
-const APP_UPDATE_SNOOZE_KEY = "panfang.updateSnoozed";
-const APP_UPDATE_SNOOZE_MS = 24 * 3600 * 1000;
-
-/** 视频表盘首次进入的使用说明：点过「我已知晓」后不再弹 */
-const VIDEO_NOTICE_ACK_KEY = "panfang.videoNoticeAck.v1";
-
-function readUpdateSnooze(): { version: string; at: number } | null {
-  try {
-    const raw = localStorage.getItem(APP_UPDATE_SNOOZE_KEY);
-    if (!raw) return null;
-    const v = JSON.parse(raw) as { version?: unknown; at?: unknown };
-    if (typeof v.version !== "string" || typeof v.at !== "number") return null;
-    return { version: v.version, at: v.at };
-  } catch {
-    return null;
-  }
-}
-
-function snoozeUpdate(version: string | undefined) {
-  if (!version) return;
-  try {
-    localStorage.setItem(APP_UPDATE_SNOOZE_KEY, JSON.stringify({ version, at: Date.now() }));
-  } catch {
-    /* 存不下就本次会话生效，下次开屏会再弹一次 */
-  }
-}
-
-// ================= 页面栈 / 页面恢复（逐级返回 + 退出 App 后回到上次页面） =================
-
-/** 主界面 Tab（与 activeTab 同口径） */
-type TabKey = "home" | "market" | "manage" | "settings";
-
-/**
- * 一级页的标题（首页没有大标题，只有设备胶囊）。
- * 标题渲染在全局顶栏里：初始在内容流的 68px 处、32px 大标题；往上滚时缩小并滑到顶部居中。
- */
-const TAB_TITLES: Record<TabKey, string | null> = {
-  home: null,
-  market: "集市",
-  manage: "设备管理",
-  settings: "设置",
-};
-
-/**
- * 折叠标题的几何口径（参考微信顶栏：标题离状态栏/挖孔留一段，但不把顶栏抬太高）：
- *   顶栏高 82；内容起点 = 顶栏高 + 12 = 94；收起后小标题顶 = 54（19px 字，下沿 73）。
- * 2026-11-24：整体下移 12px，给系统状态栏多留一点距离。
- * 标题只有两态：大标题在起点、小标题在顶部居中；中间不做位移与缩放。
- * 不用 env(safe-area-inset-top)：这台机器的 WebView 会把它报成整个状态栏高度，
- * 叠加后会多出一大截空白（2026-10-30 试过，页面被顶下去太多）。
- */
-const HEADER_H = 82;
-const TOPBAR_H = "calc(var(--pf-status-bar-h, 38px) + 48px)";
-const TITLE_END_TOP = "calc(var(--pf-status-bar-h, 38px) + 12px)";
-/** 大标题回归滚动流后，scrollTop 与橡皮筋上推之和超过 44px（迟滞 32px）自动切换为小标题 */
-const TITLE_SWITCH_AT = 44;
-
-/**
- * 二级页统一顶栏：渲染在页面滚动容器**外面**（App 根层的绝对定位覆盖层），
- * 因此滚动、overscroll 回弹都不会带走它。内容顶部由 subpage-top 留出状态栏 + 56px。
- * 无遮罩 2 层裁切高度纯渐进模糊底 + 左侧返回 + 屏幕正中 17px 标题（与一级页折叠后的小标题同一水平线）。
- */
-function SubPageTopBar({
-  title,
-  onBack,
-  action
-}: {
-  title: string;
-  onBack: () => void;
-  /** 右侧文字动作（目前只有「使用指引」用：重看界面引导） */
-  action?: { label: string; onClick: () => void };
-}) {
-  return (
-    <div className="absolute top-0 left-0 right-0 z-40 pointer-events-none" style={{ height: TOPBAR_H }}>
-      <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
-        <span className="pf-frost pf-frost-1" />
-        <span className="pf-frost pf-frost-2" />
-      </div>
-      <div
-        className="relative z-40 h-full px-6"
-        style={{ paddingTop: "var(--pf-status-bar-h, 38px)" }}
-      >
-        <div className="relative flex h-11 items-center">
-          <button
-            type="button"
-            onClick={onBack}
-            aria-label="返回"
-            className="pointer-events-auto w-11 h-11 -ml-2.5 rounded-full flex items-center justify-center text-[var(--pf-i-80)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer shrink-0"
-          >
-            <CaretLeft className="w-6 h-6 stroke-[2]" />
-          </button>
-          <span className="pointer-events-none absolute inset-x-0 text-center pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-none">
-            {title}
-          </span>
-          {action && (
-            <button
-              type="button"
-              onClick={action.onClick}
-              className="pointer-events-auto ml-auto -mr-1 h-9 px-1.5 rounded-lg pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
-            >
-              {action.label}
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** 二级页标题与返回目标：顶栏是全局层，靠这张表决定当前页显示什么 */
-const SECONDARY_PAGES: Record<string, { title: string; back: string }> = {
-  vivo_scan: { title: "连接 VIVO 手表", back: "welcome" },
-  login: { title: "连接小米设备", back: "welcome" },
-  settings_appearance: { title: "个性化", back: "main/settings" },
-  settings_account: { title: "账号", back: "main/settings" },
-  settings_device: { title: "设备与连接", back: "main/settings" },
-  connect_help: { title: "怎么连上手环", back: "main/home" },
-  onboarding_guide: { title: "使用指引", back: "main/home" },
-  paid_bind: { title: "绑定爱发电", back: "main/home" },
-  paid_dials: { title: "我的表盘", back: "main/home" },
-  photo_templates: { title: "照片表盘", back: "main/home" },
-  market_detail: { title: "表盘详情", back: "main/market" },
-  install_confirm: { title: "确认安装", back: "main/home" },
-  about_app: { title: "关于应用", back: "main/settings" },
-  about_developer: { title: "关于开发者", back: "about" },
-  open_source_licenses: { title: "开源许可与致谢", back: "about" }
-};
-
-/** 界面态持久化的键（登录凭证由 Rust 侧本地文件持久化，这里只存界面） */
-const UI_STORE_KEY = "panfang.ui";
-
-/**
- * 已从设备列表移除的设备 id（mac）。
- * 小米账号里的设备删不掉也不该删 —— 这里只记住「列表里别再出现它」；
- * 「重新导入设备列表」会清空这个名单，把账号下的设备重新拉全（用户 2026-10-08 要求）。
- */
-const HIDDEN_DEVICES_KEY = "panfang.hiddenDevices";
-
-/**
- * 本机记住的 vivo 设备（扫描发现、连接成功后写入）。
- * vivo 没有云端设备列表，刷新账号设备时不能被冲掉，所以单独存一份。
- * 只记地址与名字，openId 由 Rust 侧按地址保存在应用数据目录，前端不碰。
- */
-const VIVO_DEVICES_KEY = "panfang.vivoDevices";
-
-/**
- * 首次启动在首屏选了哪一类手表（"xiaomi" / "vivo"）。
- * 只影响「启动时该不该强制登录」：vivo 不需要小米账号，选过 vivo 且本机有表就允许直接进主界面。
- */
-const ONBOARDING_KEY = "panfang.onboarding";
-
-type OnboardingSource = "xiaomi" | "vivo";
-
-function readOnboarding(): OnboardingSource | null {
-  try {
-    const v = localStorage.getItem(ONBOARDING_KEY);
-    return v === "xiaomi" || v === "vivo" ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-function storeOnboarding(src: OnboardingSource) {
-  try {
-    localStorage.setItem(ONBOARDING_KEY, src);
-  } catch {
-    /* 忽略：无 localStorage 时只在本次会话内生效 */
-  }
-}
-
-function readVivoDevices(): DeviceItem[] {
-  try {
-    const raw = localStorage.getItem(VIVO_DEVICES_KEY);
-    const arr = raw ? (JSON.parse(raw) as unknown) : null;
-    if (!Array.isArray(arr)) return [];
-    return arr
-      .filter(
-        (x): x is { id: string; name?: string } =>
-          !!x && typeof (x as { id?: unknown }).id === "string"
-      )
-      .map(x => ({
-        id: x.id,
-        name: x.name || "vivo 手表",
-        model: "vivo 手表",
-        battery: null,
-        brand: "vivo" as const
-      }));
-  } catch {
-    return [];
-  }
-}
-
-function storeVivoDevices(list: DeviceItem[]) {
-  try {
-    localStorage.setItem(
-      VIVO_DEVICES_KEY,
-      JSON.stringify(
-        list
-          .filter(d => d.brand === "vivo")
-          .map(d => ({ id: d.id, name: d.name }))
-      )
-    );
-  } catch {
-    /* 忽略：无 localStorage 时只在本次会话内生效 */
-  }
-}
-
-/**
- * 路由表 —— 「App 有哪些页面」的唯一真相。
- *
- * 加一个页面 = 在这里加一行；下面三样都从这张表长出来，不用再各记一遍：
- *   step     渲染哪一屏（必须是 FlowStep 里的值，写错名字编译就报错）
- *   tab      停在哪一栏（底部 Tab 高亮、顶栏大标题都看它）
- *   persist  退到后台 / 重启后允不允许恢复到这一页；false = 瞬时过程，回来退回进来之前那一页
- */
-const ROUTES = {
-  welcome: { step: "welcome", tab: "home", persist: true },
-  "vivo-scan": { step: "vivo_scan", tab: "home", persist: false },
-  login: { step: "login", tab: "home", persist: true },
-  devices: { step: "device_select", tab: "home", persist: true },
-  paid: { step: "paid_bind", tab: "home", persist: true },
-  "paid/dials": { step: "paid_dials", tab: "home", persist: true },
-  "photo-templates": { step: "photo_templates", tab: "home", persist: true },
-  "settings/account": { step: "settings_account", tab: "settings", persist: true },
-  "settings/device": { step: "settings_device", tab: "settings", persist: true },
-  "settings/appearance": { step: "settings_appearance", tab: "settings", persist: true },
-  "connect-help": { step: "connect_help", tab: "home", persist: true },
-  guide: { step: "onboarding_guide", tab: "home", persist: true },
-  // 安装本身不再占路由（底部浮层呈现）；确认页仍是页面，重启后回到进来之前那一页
-  "install-confirm": { step: "install_confirm", tab: "home", persist: false },
-  "dial-edit": { step: "dial_edit", tab: "manage", persist: true },
-  generator: { step: "photo_generator", tab: "manage", persist: true },
-  video: { step: "video_watchface", tab: "home", persist: true },
-  depth: { step: "depth_watchface", tab: "home", persist: true },
-  about: { step: "about_app", tab: "settings", persist: true },
-  "about/developer": { step: "about_developer", tab: "settings", persist: true },
-  "about/licenses": { step: "open_source_licenses", tab: "settings", persist: true },
-  // 集市表盘详情：从集市列表进来，重启后回集市列表
-  "market/item": { step: "market_detail", tab: "market", persist: false },
-  "main/home": { step: "main", tab: "home", persist: true },
-  "main/market": { step: "main", tab: "market", persist: true },
-  "main/manage": { step: "main", tab: "manage", persist: true },
-  "main/settings": { step: "main", tab: "settings", persist: true }
-} as const satisfies Record<string, { step: FlowStep; tab: TabKey; persist: boolean }>;
-
-const ROUTE_LOOKUP: Partial<Record<string, { step: FlowStep; tab: TabKey }>> = ROUTES;
-
-/** 路由字符串 → 页面状态（恢复与返回时用）；认不出的路由一律回首页 */
-function parseRoute(route: string): { step: FlowStep; tab: TabKey } {
-  const hit = ROUTE_LOOKUP[route];
-  return hit ? { step: hit.step, tab: hit.tab } : { step: "main", tab: "home" };
-}
-
-/** 已知路由集合（持久化恢复白名单）：从表里推，不再手抄一份 */
-const KNOWN_ROUTES: string[] = Object.entries(ROUTES)
-  .filter(([, r]) => r.persist)
-  .map(([name]) => name);
-
-/**
- * 退出 App 时持久化的界面态 —— **只允许页面级状态**，列表就是全部白名单：
- *   页面栈 / 账号资料 / 当前设备 / 表盘列表 / 编辑中的表盘。
- * **绝不写入任何瞬时状态**：连接中（connectingId / connectToken / connectSettled）、
- * 加载中（isApplying / isLoggingIn / installProgress）、浮层（抽屉 / 菜单 / 各种确认框）、
- * 错误文案、deviceBusy / 心跳计数 —— 它们跨进程恢复只会把界面「卡」在上一次的状态里。
- * （`writePersistedUi` 与 `readPersistedUi` 都只认白名单字段，旧版本多写进去的键会在首次写入时被清掉。）
- */
-interface PersistedUi {
-  /** 页面栈（栈底 = 根页面：登录页或一级界面） */
-  stack: string[];
-  profile: { nickname: string; phoneTail: string; avatarInitial: string } | null;
-  device: DeviceItem | null;
-  dials: InstalledDial[];
-  editingDial: InstalledDial | null;
-}
-
-/** 读取上次退出时的界面态（无 localStorage / 坏数据一律当没有） */
-function readPersistedUi(): PersistedUi | null {
-  try {
-    const raw = localStorage.getItem(UI_STORE_KEY);
-    if (!raw) return null;
-    const p = JSON.parse(raw) as Partial<PersistedUi> | null;
-    if (!p || typeof p !== "object") return null;
-    return {
-      stack: Array.isArray(p.stack) ? (p.stack as string[]).filter(r => typeof r === "string") : [],
-      profile: p.profile && typeof p.profile === "object" ? p.profile : null,
-      device: p.device && typeof p.device === "object" ? p.device : null,
-      dials: Array.isArray(p.dials) ? p.dials : [],
-      editingDial: p.editingDial && typeof p.editingDial === "object" ? p.editingDial : null
-    };
-  } catch {
-    return null;
-  }
-}
-
-/** 写入界面态（失败静默：无 localStorage 时只在本次会话内生效） */
-function writePersistedUi(v: PersistedUi) {
-  try {
-    localStorage.setItem(UI_STORE_KEY, JSON.stringify(v));
-  } catch {
-    /* 忽略 */
-  }
-}
-
-/**
- * 恢复出来的页面栈要体检一遍：
- * - 一级界面（main/*）只保留最后一次的那条，并放到栈底（第三轮 4c：一级界面之间切换不产生返回记录）；
- * - 栈底必须是根页面（登录页 / 一级界面）——只有根页面才允许退出 App；
- * - 裁剪页的现场（待裁剪照片）在内存里，重启恢复不了 → 退到编辑页；
- * - 编辑页要有「编辑中的表盘」对象，没有就退到管理页。
- */
-function sanitizeBootStack(p: PersistedUi | null): string[] {
-  const raw = (p?.stack || []).filter(r => KNOWN_ROUTES.includes(r));
-  const lastMain = [...raw].reverse().find(r => r.startsWith("main/"));
-  const rest = raw.filter(r => !r.startsWith("main/"));
-  const stack = (lastMain ? [lastMain, ...rest] : rest).slice(-20);
-  if (!stack.length) return ["welcome"];
-  // 登录页不再是根页面：旧存档以 login 为根时补一层首屏，返回/侧滑能退回首屏
-  if (stack[0] === "login") stack.unshift("welcome");
-  // 「登录过小米账号」或「选过 vivo 且本机有手表」都算完成接入；否则只允许首屏/登录/选设备
-  const loggedIn = !!p?.profile?.nickname;
-  const vivoReady = readOnboarding() === "vivo" && readVivoDevices().length > 0;
-  if (
-    !loggedIn &&
-    !vivoReady &&
-    stack.some(r => r !== "welcome" && r !== "login" && r !== "devices")
-  ) {
-    return ["welcome"];
-  }
-  if (stack[0] !== "welcome" && stack[0] !== "login" && !stack[0].startsWith("main/")) {
-    return ["welcome"];
-  }
-  // 编辑页/制作壁纸页的现场（留档字节、图层模型、照片）都在内存里，重启恢复不了：
-  // 一律退回去 —— 否则编辑页会拿设计稿的演示数据充数（真机上出现过「假表盘」就是这个）。
-  while (
-    stack.length > 1 &&
-    (stack[stack.length - 1] === "generator" ||
-      stack[stack.length - 1] === "dial-edit")
-  ) {
-    stack.pop();
-  }
-  return stack;
-}
-
-/**
- * 登录账号 → 界面上的账号资料（掩码形态，不编造：拿不到就留空）。
- * 手机号 → `138****8888`；邮箱 → `abc***@xx.com`（@ 前保留首 3 位 + `***`）；
- * 头像字母 = 账号首字符。`phoneTail` 只给「小米账号 - 尾号 xxxx」这一句用。
- */
-function profileFromAccount(acc: string): { nickname: string; phoneTail: string; avatarInitial: string } {
-  const t = acc.trim();
-  if (!t) return { nickname: "", phoneTail: "", avatarInitial: "" };
-  if (t.includes("@")) {
-    const [local, domain = ""] = t.split("@");
-    return {
-      nickname: `${local.slice(0, 3)}***@${domain}`,
-      phoneTail: "",
-      avatarInitial: (local[0] || "").toUpperCase()
-    };
-  }
-  const digits = t.replace(/\D/g, "");
-  if (digits.length >= 8) {
-    return {
-      nickname: `${digits.slice(0, 3)}****${digits.slice(-4)}`,
-      phoneTail: digits.slice(-4),
-      avatarInitial: digits[0]
-    };
-  }
-  return { nickname: t, phoneTail: "", avatarInitial: t[0].toUpperCase() };
-}
-
-/** 电量显示：拿不到真值时显示 --%（设计稿的 `{N}` 位） */
-function fmtBattery(battery: number | null | undefined): string {
-  return battery === null || battery === undefined ? "--" : String(battery);
-}
-
-/**
- * 包体大小（勾选安装时让用户心里有数）：< 1MB 用 KB，其余一位小数 MB。
- * 拿不到大小（老服务端没有 size）返回空串，界面就不显示这一列。
- */
-function fmtSize(bytes: number | null | undefined): string {
-  if (!bytes || bytes <= 0) return "";
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  const mb = bytes / 1024 / 1024;
-  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
-}
-
-/**
- * 集市筛选用标签：付费/免费永远排最前面（它们是资源性质，不是风格），
- * 其余按出现次数降序（大家用得多的先露头）。
- */
-function marketTagOptions(faces: MarketFace[]): string[] {
-  const counts = new Map<string, number>();
-  for (const f of faces) {
-    for (const t of f.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
-  }
-  // 前三颗固定：付费/免费是资源性质，照片表盘按用户要求紧跟其后
-  const head = ["付费", "免费", "照片表盘"];
-  const rank = (t: string) => {
-    const i = head.indexOf(t);
-    return i < 0 ? head.length : i;
-  };
-  return [...counts.keys()].sort(
-    (a, b) => rank(a) - rank(b) || (counts.get(b) || 0) - (counts.get(a) || 0) || a.localeCompare(b)
-  );
-}
-
-/**
- * 集市预览图的最大高度（一排 3 个时按这个高度算自然宽度）。
- * 列宽放不下就等比缩，所以 336/432 这种宽画布不会撑出列。
- */
-const PREVIEW_MAX_H = 200;
-
-/**
- * 集市卡片名称下的那一行：免费固定「免费」，付费拼 `¥{价}`。
- * 服务端的价格已经是「3.9」这种短字符串；没填就只显示「付费」。
- */
-function marketPriceLabel(face: MarketFace): string {
-  if (face.kind !== "paid") return "免费";
-  const p = (face.price || "").trim();
-  return p ? `¥${p}` : "付费";
-}
-
-/**
- * 集市条目对应的已购资源：只有付费条目才匹配。
- * 新服务端带 paidProductId，直接按 product_id 对上；老服务端没有这个字段时按名称兜底
- *（卖家改过名前的老条目会对不上，宁可当没买过，也不误判成已解锁）。
- */
-function findOwnedPaidForMarketFace(
-  face: MarketFace,
-  paidProducts: PaidProduct[]
-): PaidProduct | undefined {
-  if (face.kind !== "paid") return undefined;
-  const productId = (face.paidProductId || "").trim();
-  if (productId) return paidProducts.find(p => p.product_id === productId);
-  const name = face.name.trim();
-  return paidProducts.find(p => (p.name || "").trim() === name);
-}
-
-/**
- * 集市卡片名称下那一行：已购优先「已解锁」；会员价 / 尊享免费按档位展示；
- * 其余保持原来的浅灰价格文案。
- */
-function MarketCardPrice(props: {
-  face: MarketFace;
-  ownedPaid: PaidProduct | undefined;
-  memberTier: "top" | "basic" | null;
-}) {
-  const { face, ownedPaid, memberTier } = props;
-  if (ownedPaid) {
-    return <div className="pf-fs-13 font-medium text-[var(--pf-ok)]">已解锁</div>;
-  }
-  if (face.kind === "paid") {
-    const price = (face.price || "").trim();
-    const listPrice = (face.listPrice || "").trim();
-    // 尊享 + 尊享免费表盘：0 元直接可获取
-    if (memberTier === "top" && face.memberOnly && price === "0") {
-      return <div className="pf-fs-13 font-medium text-[var(--pf-amber)]">尊享免费</div>;
-    }
-    // 会员价：服务端已把 price 换成会员价，原价不同才划线
-    if (
-      (memberTier === "top" || memberTier === "basic") &&
-      !face.memberOnly &&
-      price !== "" &&
-      listPrice !== "" &&
-      price !== listPrice
-    ) {
-      return (
-        <div className="pf-fs-13 font-medium text-[var(--pf-amber)]">
-          ¥{price}
-          <span className="ml-1 pf-fs-12 font-normal text-[var(--pf-i-30)] line-through">¥{listPrice}</span>
-        </div>
-      );
-    }
-    // 轻悦会员看尊享免费表盘：按普通原价计费，不亮暖金、不划线
-    if (memberTier === "basic" && face.memberOnly) {
-      const original = listPrice || price;
-      return (
-        <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">
-          {original ? `¥${original}` : "付费"}
-        </div>
-      );
-    }
-  }
-  return <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">{marketPriceLabel(face)}</div>;
-}
-
-/**
- * 集市排序轮换：不让「最上面永远是那几个」。
- *
- * 做法是**时间窗口 + 本机标识的确定性洗牌**：
- *  - 同一小时内、同一台手机上顺序固定，来回切标签、刷新列表都不跳；
- *  - 过了这个窗口再进集市，整体换一批；
- *  - 种子掺了本机安装标识，不同买家看到的排头也不一样，曝光更分散。
- *
- * 为什么不是「每次打开都随机」：用户看完第 3 行一刷新就换位置，会找不到东西；
- * 也不放在服务端算：那边只能给全站同一个顺序，解决不了「所有人都看到同一批新品」。
- */
-const MARKET_ROTATE_MS = 60 * 60 * 1000;
-let marketRotateState: { win: number; seed: number } | null = null;
-
-/** 本机安装标识（一次性随机后落盘）：让不同手机排出来的顺序不同 */
-function marketDeviceSeed(): number {
-  try {
-    const key = "market_rotate_seed";
-    let v = localStorage.getItem(key);
-    if (!v) {
-      v = String(Math.floor(Math.random() * 0xffffffff));
-      localStorage.setItem(key, v);
-    }
-    return Number(v) >>> 0;
-  } catch {
-    return 0x9e3779b9;
-  }
-}
-
-/** 读当前排序种子：渲染时只读，绝不在这里换批（否则用户盯着列表，跨过整点会自己跳一下） */
-function marketRotateSeed(): number {
-  return marketRotateState ? marketRotateState.seed : marketRotateRefresh();
-}
-
-/** 换批的唯一入口：只在「进集市 / 刷新列表」时调，且同一窗口内不变 */
-function marketRotateRefresh(): number {
-  const win = Math.floor(Date.now() / MARKET_ROTATE_MS);
-  if (marketRotateState && marketRotateState.win === win) return marketRotateState.seed;
-  const seed = (win ^ marketDeviceSeed()) >>> 0;
-  marketRotateState = { win, seed };
-  return seed;
-}
-
-/** mulberry32：极小、够用的确定性伪随机（同一 seed 得到同一串数） */
-function mulberry32(a: number): () => number {
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/** 32 位字符串哈希（FNV-1a）：同一 id 每次得到同一个数，给确定性洗牌当抖动种子 */
-function hashStr32(s: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return h >>> 0;
-}
-
-/**
- * 加权确定性排序：新品、下载热度、人工置顶 + 每台设备固定的抖动。
- * 同一 seed 下顺序稳定；换窗口 seed 整体换一批，但权重高的更容易留在前排。
- */
-function weightedShuffleBySeed(arr: MarketFace[], seed: number): MarketFace[] {
-  const nowSec = Date.now() / 1000;
-  const scored = arr.map(f => {
-    let newBoost = 0;
-    if (typeof f.createdAt === "number" && f.createdAt > 0) {
-      const ageDays = Math.max(0, (nowSec - f.createdAt) / 86400);
-      if (ageDays < 14) newBoost = 3.0 * (1 - ageDays / 14);
-    }
-    const hotBoost = Math.min(1.6, Math.log10((f.downloads || 0) + 1) * 0.7);
-    const pinBoost = typeof f.sortOrder === "number" && f.sortOrder < 0 ? 5.0 : 0;
-    const jitter = mulberry32((seed ^ hashStr32(f.id)) >>> 0)() * 2.2;
-    return { f, score: newBoost + hotBoost + pinBoost + jitter };
-  });
-  scored.sort((a, b) => b.score - a.score);
-  return scored.map(x => x.f);
-}
-
-/** 5:1 穿插：每放 5 个主推，插 1 个次推；任一方放完就把另一方剩余依次接上 */
-function interleaveRatio<T>(primary: T[], secondary: T[], ratio = 5): T[] {
-  const out: T[] = [];
-  let pi = 0;
-  let si = 0;
-  while (pi < primary.length || si < secondary.length) {
-    for (let k = 0; k < ratio && pi < primary.length; k++) out.push(primary[pi++]);
-    if (si < secondary.length) out.push(secondary[si++]);
-  }
-  return out;
-}
-
-/**
- * 集市排序：**自家付费优先，其次自家免费，最后第三方免费**。
- *
- * 用户要求（2026-11-13）：
- *   1. 自家付费表盘尽量多推、排在最前；
- *   2. 其次是自家做的免费表盘；
- *   3. 第三方免费表盘尽量往后靠。
- *
- * 默认推荐流（没选标签、没搜索）在分组基础上再叠推流权重：
- *   未购自家付费按 5:1 穿插自家免费，已购付费与第三方免费排在后面；
- *   新品 / 热度 / 人工置顶都参与加权，组内仍按窗口种子确定性排序。
- */
-function marketGroup(f: MarketFace): number {
-  const isOwn = (f.source || "own") === "own";
-  if (isOwn && f.kind === "paid") return 0;
-  if (isOwn) return 1;
-  return 2;
-}
-
-/**
- * 按标签 + 搜索词筛（空选 = 全部），再按推荐流 / 筛选流排序。
- * 多选标签按交集（AND）过滤：表盘必须同时包含所有已选标签。
- * 筛选在本地做，集市条目只有几十个。
- * 搜索匹配表盘名与标签（关键字），不分大小写。
- */
-function filterMarketFaces(
-  faces: MarketFace[],
-  selectedTags: string[],
-  query = "",
-  paidProducts: PaidProduct[] = []
-): MarketFace[] {
-  const q = query.trim().toLowerCase();
-  const hit = faces.filter(f => {
-    if (selectedTags.length > 0 && !selectedTags.every(t => (f.tags || []).includes(t))) return false;
-    if (!q) return true;
-    const hay = [f.name || "", ...(f.tags || [])].join(" ").toLowerCase();
-    return hay.includes(q);
-  });
-  const seed = marketRotateSeed();
-
-  // 默认推荐流：自家未购付费 + 自家免费（5:1 穿插），已购与第三方免费靠后
-  if (selectedTags.length === 0 && !q) {
-    const ownUnpaidPaid: MarketFace[] = [];
-    const ownFree: MarketFace[] = [];
-    const ownOwnedPaid: MarketFace[] = [];
-    const extFree: MarketFace[] = [];
-    for (const f of hit) {
-      const isOwn = (f.source || "own") === "own";
-      if (!isOwn) {
-        extFree.push(f);
-      } else if (f.kind === "paid") {
-        if (findOwnedPaidForMarketFace(f, paidProducts)) ownOwnedPaid.push(f);
-        else ownUnpaidPaid.push(f);
-      } else {
-        ownFree.push(f);
-      }
-    }
-    return [
-      ...interleaveRatio(
-        weightedShuffleBySeed(ownUnpaidPaid, seed),
-        weightedShuffleBySeed(ownFree, seed),
-        5
-      ),
-      ...weightedShuffleBySeed(ownOwnedPaid, seed),
-      ...weightedShuffleBySeed(extFree, seed)
-    ];
-  }
-
-  // 有标签或搜索词：保留原来的三组结构，组内按推流权重排
-  const groups: MarketFace[][] = [[], [], []];
-  for (const f of hit) groups[marketGroup(f)].push(f);
-  return groups.flatMap(g => weightedShuffleBySeed(g, seed));
-}
-
-/**
- * 界面能正常显示所需的最低 WebView 主版本。
- *
- * 2026-11-05 起产物整体降到 Chrome 83 打包（vite.config.ts 的 `PF_LEGACY_WEBVIEW`，默认开启）：
- * 逻辑赋值、`@layer`、逻辑属性简写、`100dvh` 都在构建期抹平了，所以门槛跟着从 111 降到 83。
- * 低于 83（Android 7~10 里那些从没更新过 WebView 的机器）仍然拦，那档没验过。
- */
-const WEBVIEW_MIN_MAJOR = 83;
-
-/**
- * 切换设备的排序：**当前设备永远排第一条**，其余保持账号里的原顺序。
- * 列表只有几台，稳定排序比按最近使用更好理解（用户要找的就是「现在这台」）。
- */
-function orderDevicesForSwitch(devices: DeviceItem[], currentId: string | null): DeviceItem[] {
-  if (!currentId) return devices;
-  const current = devices.find(device => device.id === currentId);
-  if (!current) return devices;
-  return [current, ...devices.filter(device => device.id !== currentId)];
-}
-
-/** 蓝牙地址：真机是 MAC（大写冒号分隔）；浏览器演示态的假 id 不显示这一行 */
-function formatDeviceAddr(addr: string): string | null {
-  return /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(addr) ? addr.toUpperCase() : null;
-}
-
-/**
- * 设备卡：一台一张，显示设备名 + 蓝牙地址，右侧「⋯」开操作菜单。
- *
- * 2026-11-05 按用户给的参考图重做：
- * - 不要左侧图标 —— 每张卡图形都一样，等于没有信息量；
- * - 名字下面显示蓝牙地址 —— 同名设备只能靠它区分（小米账号里 "(2)" 这种后缀不是唯一凭据）；
- * - 当前设备排最上面（排序由调用方负责），用蓝字 + 描边 + 一行「当前设备，状态」标注；
- * - 连接/断开/删除三个动作里，连接是点卡片（主操作），另两个收进「⋯」。
- */
-function DeviceCard({
-  device,
-  isCurrent,
-  isConnecting,
-  isConnected,
-  surface = "sheet",
-  onSelect,
-  onMore
-}: {
-  device: DeviceItem;
-  /** 是不是「当前设备」（排在最上面、带标注的那台） */
-  isCurrent: boolean;
-  isConnecting: boolean;
-  isConnected: boolean;
-  /**
-   * 卡片站在什么底色上：托盘是白底 → 卡片用浅灰；首次「选择设备」整页是浅灰底 → 卡片用白。
-   * 不区分的话，整页那种情况下卡片会和页面底色糊成一片（浏览器里实测过）。
-   */
-  surface?: "sheet" | "page";
-  onSelect: (device: DeviceItem) => void;
-  /** 右侧「⋯」：带元素本身，用来把菜单贴着它弹出来 */
-  onMore: (device: DeviceItem, anchor: HTMLElement) => void;
-}) {
-  const addr = formatDeviceAddr(device.id);
-  const status = isConnecting ? "正在连接" : isConnected ? "已连接" : "未连接";
-  // 状态色按用户要求：未连接红、已连接绿（连接中给蓝，跟转圈同一个色）
-  const statusColor = isConnecting
-    ? "text-[var(--pf-primary)]"
-    : isConnected
-      ? "text-[var(--pf-ok)]"
-      : "text-[var(--pf-danger)]";
-  const surfaceClass =
-    surface === "page"
-      ? "bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
-      : "bg-[var(--pf-page)]";
-  return (
-    <div
-      className={`w-full rounded-2xl px-4 py-3.5 transition-colors ${
-        isCurrent ? "bg-[var(--pf-primary-5)] ring-1 ring-[var(--pf-primary-25)]" : surfaceClass
-      }`}
-    >
-      <div className="flex items-start gap-3">
-        <button
-          type="button"
-          onClick={() => onSelect(device)}
-          aria-label={`${device.name}：${isConnected ? "点击断开连接" : "点击连接"}`}
-          className="min-w-0 flex-1 text-left cursor-pointer active:opacity-60 transition-opacity"
-        >
-          {isCurrent && (
-            <span className="block pf-fs-12 font-medium mb-1">
-              <span className="text-[var(--pf-i-45)]">当前设备 / </span>
-              <span className={statusColor}>{status}</span>
-            </span>
-          )}
-          <span
-            className={`block truncate pf-fs-16 font-semibold tracking-tight ${
-              isConnected ? "text-[var(--pf-primary)]" : "text-[var(--pf-ink)]"
-            }`}
-          >
-            {device.name}
-          </span>
-          {addr && (
-            <span className="block mt-1 pf-fs-12 font-normal tracking-wide text-[var(--pf-i-35)]">
-              {addr}
-            </span>
-          )}
-        </button>
-
-        {isConnecting ? (
-          <CircleNotch className="w-4 h-4 mt-1.5 shrink-0 animate-spin text-[var(--pf-primary)]" />
-        ) : (
-          <button
-            type="button"
-            onClick={event => onMore(device, event.currentTarget)}
-            aria-label={`${device.name}：更多操作`}
-            className="w-8 h-8 -mr-1.5 -mt-0.5 shrink-0 rounded-full flex items-center justify-center text-[var(--pf-i-30)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer"
-          >
-            <DotsThree className="w-5 h-5" strokeWidth={2.5} />
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/**
- * Miuix 同源物理橡皮筋（对照 `clients/panfang-chat` 所用 `miuix-ui` `SpringMath` / `SpringOperator`）：
- * - 全程 `{ passive: true }` 监听，绝不调用 `preventDefault()` 阻断 Android Chromium 原生 120Hz 滚动与 Fling 甩出惯性；
- * - 纯 `translate3d` 整块平移，不做 `scaleY`/`scaleX` 拉伸，文字卡片零形变；
- * - 三次阻尼曲线（起手 1:1 跟手，上限为容器跨度的 1/3）+ Web Animations API（GPU 合成器线程）临界阻尼解析弹簧回弹；
- * - 连续滑动撞边零停顿切入橡皮筋，回传竖向位移驱动短/长页大小标题平滑切换。
- */
-function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
-  const onTabOverscrollRef = useRef(onTabOverscroll);
-  onTabOverscrollRef.current = onTabOverscroll;
-
-  useEffect(() => {
-    type SpringState = {
-      anim: Animation;
-      A: number;
-      B: number;
-      omega: number;
-      durationMs: number;
-      axis: "x" | "y";
-      headerTimer: number | null;
-    };
-    const activeSprings = new WeakMap<HTMLElement, SpringState>();
-    const runningSet = new Set<HTMLElement>();
-
-    let node: HTMLElement | null = null;
-    let root: HTMLElement | null = null;
-    let target: HTMLElement | null = null;
-    let axis: "x" | "y" = "y";
-    let startX = 0;
-    let startY = 0;
-    let prevCur = 0;
-    let prevScrollPos = 0;
-    let rawDrag = 0;
-    let currentPos = 0;
-    let overscrollSign = 0;
-    let releaseVel = 0;
-    let lastMoveTime = 0;
-    let lockedAxis = false;
-    let always = false;
-    let cachedScrollable = false;
-    let cachedMax = 0;
-    let cachedRange = 360;
-    let dragVel = 0;
-    let lastDragTime = 0;
-    let flingCleanup: (() => void) | null = null;
-
-    const calcEmaVel = (prevVel: number, prevTs: number, deltaPos: number) => {
-      const now = performance.now();
-      const dt = (now - prevTs) / 1000;
-      if (dt <= 0.001) return null;
-      const inst = Math.max(-6000, Math.min(6000, deltaPos / dt));
-      return { vel: prevVel * 0.45 + inst * 0.55, ts: now };
-    };
-
-    const updateVel = (deltaPos: number) => {
-      const next = calcEmaVel(releaseVel, lastMoveTime, deltaPos);
-      if (next) {
-        releaseVel = next.vel;
-        lastMoveTime = next.ts;
-      }
-    };
-
-    const updateDragVel = (deltaPos: number) => {
-      const next = calcEmaVel(dragVel, lastDragTime, deltaPos);
-      if (next) {
-        dragVel = next.vel;
-        lastDragTime = next.ts;
-      }
-    };
-
-    const stopFlingWatch = () => {
-      if (flingCleanup) {
-        flingCleanup();
-        flingCleanup = null;
-      }
-    };
-
-    const rangeOf = (el: HTMLElement, ax: "x" | "y") =>
-      ax === "y" ? Math.max(360, el.clientHeight) : Math.max(240, el.clientWidth);
-
-    /** Miuix SpringMath.obtainDampingDistance: (x - x^2 + x^3/3) * range, x in [0, 1] */
-    const miuixDamping = (raw: number, range: number) => {
-      if (raw === 0) return 0;
-      const x = Math.min(1, Math.max(0, Math.abs(raw) / range));
-      return Math.sign(raw) * (x - x * x + (x * x * x) / 3) * range;
-    };
-
-    /** Miuix SpringMath.obtainTouchDistance: 三次阻尼精确反函数，回弹中途接住时无跳变 */
-    const miuixTouchDistance = (offset: number, range: number) => {
-      const maxOffset = range / 3;
-      const abs = Math.min(Math.abs(offset), maxOffset);
-      if (abs <= 0) return 0;
-      const inner = range - 3 * abs;
-      const term =
-        Math.pow(range, 2 / 3) * Math.sign(inner) * Math.pow(Math.abs(inner), 1 / 3);
-      return Math.sign(offset) * (range - term);
-    };
-
-    const find = (el: HTMLElement | null, want: "x" | "y") => {
-      while (el && el !== document.body) {
-        if (el.dataset.rb === want) {
-          if (el.dataset.rbAlways === "1") return el;
-          const max =
-            want === "y" ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth;
-          if (max > 2) return el;
-        }
-        el = el.parentElement;
-      }
-      return null;
-    };
-
-    const notifyTabOffset = (offsetY: number) => {
-      onTabOverscrollRef.current(offsetY);
-    };
-
-    const evalSpringPos = (st: SpringState): number => {
-      const ct = st.anim.currentTime;
-      const tMs = typeof ct === "number" ? ct : 0;
-      const t = Math.max(0, Math.min(st.durationMs, tMs)) / 1000;
-      return (st.A + st.B * t) * Math.exp(-st.omega * t);
-    };
-
-    const stopSpring = (el: HTMLElement): { pos: number; axis: "x" | "y" } | null => {
-      const st = activeSprings.get(el);
-      if (!st) return null;
-      const pos = evalSpringPos(st);
-      if (st.headerTimer !== null) {
-        window.clearTimeout(st.headerTimer);
-      }
-      activeSprings.delete(el);
-      runningSet.delete(el);
-      st.anim.cancel();
-      return { pos, axis: st.axis };
-    };
-
-    const startSpring = (el: HTMLElement, initPos: number, initVel: number, ax: "x" | "y") => {
-      stopSpring(el);
-      const isTab = el.dataset.rbTab === "1";
-      if (Math.abs(initPos) < 0.3 && Math.abs(initVel) < 120) {
-        el.style.transition = "";
-        el.style.transform = "";
-        if (isTab && ax === "y") notifyTabOffset(0);
-        return;
-      }
-      if (typeof el.animate !== "function") {
-        el.style.transition = "";
-        el.style.transform = "";
-        if (isTab && ax === "y") notifyTabOffset(0);
-        return;
-      }
-
-      // Miuix SpringMath 临界阻尼（zeta = 1.0）精确解析解：x(t) = (A + B*t) * e^(-omega*t)
-      const clampVel = Math.max(-2500, Math.min(2500, Math.abs(initVel) < 80 ? 0 : initVel));
-      const period = Math.abs(clampVel) > 1800 ? 0.52 : 0.4;
-      const omega = (2 * Math.PI) / period;
-      // 反向松手（手指正把橡皮筋往回带）时，速度不超过「刚好回到 0」所需的 omega*A：
-      // 否则 B 变号，位移会先冲过 0 再弹回来，看着像往反方向又抽了一下。
-      const springVel =
-        initPos * clampVel < 0
-          ? Math.sign(clampVel) * Math.min(Math.abs(clampVel), omega * Math.abs(initPos))
-          : clampVel;
-      const A = initPos;
-      const B = springVel + omega * initPos;
-
-      let durationSec = 0.56;
-      for (let t = 0.24; t <= 0.56; t += 0.02) {
-        const expTerm = Math.exp(-omega * t);
-        const x = (A + B * t) * expTerm;
-        const v = (springVel - omega * B * t) * expTerm;
-        if (Math.abs(x) < 0.5 && Math.abs(v) < 15) {
-          durationSec = t;
-          break;
-        }
-      }
-      const durationMs = Math.round(durationSec * 1000);
-
-      const SAMPLES = 40;
-      const keyframes: Keyframe[] = [];
-      for (let i = 0; i < SAMPLES; i++) {
-        const t = (i / SAMPLES) * durationSec;
-        const x = (A + B * t) * Math.exp(-omega * t);
-        keyframes.push({
-          transform:
-            ax === "y" ? `translate3d(0, ${x.toFixed(2)}px, 0)` : `translate3d(${x.toFixed(2)}px, 0, 0)`,
-        });
-      }
-      keyframes.push({
-        transform: ax === "y" ? "translate3d(0, 0px, 0)" : "translate3d(0px, 0, 0)",
-      });
-
-      // 不使用 fill: "forwards"，避免动画结束后遗留合成层；启动同时清除内联样式交由合成器接管
-      const anim = el.animate(keyframes, { duration: durationMs, easing: "linear" });
-      el.style.transition = "";
-      el.style.transform = "";
-
-      const st: SpringState = {
-        anim,
-        A,
-        B,
-        omega,
-        durationMs,
-        axis: ax,
-        headerTimer: null,
-      };
-      activeSprings.set(el, st);
-      runningSet.add(el);
-
-      if (isTab && ax === "y") {
-        if (initPos < -32) {
-          let expandMs = durationMs;
-          const stepSec = 0.008;
-          for (let t = stepSec; t <= durationSec; t += stepSec) {
-            const x = (A + B * t) * Math.exp(-omega * t);
-            if (x >= -32) {
-              expandMs = Math.round(t * 1000);
-              break;
-            }
-          }
-          st.headerTimer = window.setTimeout(() => {
-            if (activeSprings.get(el) === st) {
-              st.headerTimer = null;
-              notifyTabOffset(0);
-            }
-          }, expandMs);
-        } else {
-          notifyTabOffset(0);
-        }
-      }
-
-      anim.onfinish = () => {
-        if (activeSprings.get(el) !== st) return;
-        if (st.headerTimer !== null) {
-          window.clearTimeout(st.headerTimer);
-          st.headerTimer = null;
-        }
-        activeSprings.delete(el);
-        runningSet.delete(el);
-        el.style.transition = "";
-        el.style.transform = "";
-        if (isTab && ax === "y") notifyTabOffset(0);
-      };
-    };
-
-    function attach(el: HTMLElement) {
-      detach();
-      root = el;
-      el.addEventListener("touchmove", onMove, { passive: true });
-      el.addEventListener("touchend", onEnd, { passive: true });
-      el.addEventListener("touchcancel", onEnd, { passive: true });
-    }
-
-    function detach() {
-      if (!root) return;
-      root.removeEventListener("touchmove", onMove);
-      root.removeEventListener("touchend", onEnd);
-      root.removeEventListener("touchcancel", onEnd);
-      root = null;
-    }
-
-    const watchFling = (
-      el: HTMLElement,
-      ax: "x" | "y",
-      fingerVel: number
-    ) => {
-      stopFlingWatch();
-      const flingDir = fingerVel > 0 ? 1 : -1;
-      const startTs = performance.now();
-      const initPos = ax === "y" ? el.scrollTop : el.scrollLeft;
-      const initMax = Math.max(
-        0,
-        ax === "y" ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth
-      );
-      if (initMax <= 2) return;
-
-      // data-rb-soft 的容器（详情页这类短内容页）：滑行到边界自然停住，不做触边回弹；
-      // 拖动到边界的阻尼回弹不受影响（那套在 onEnd 里，一级页面与详情页共用）。
-      const softEdge = el.dataset.rbSoft === "1";
-
-      // 松手瞬间已贴死边界且余速足够大：直接转化为边界溢出弹性回弹
-      if ((flingDir > 0 && initPos <= 0.5) || (flingDir < 0 && initPos >= initMax - 1.5)) {
-        if (softEdge) return;
-        const impactVel = Math.min(1800, Math.abs(fingerVel) * 0.45);
-        if (Math.abs(fingerVel) > 450 && impactVel >= 200) {
-          startSpring(el, 0, flingDir * impactVel, ax);
-        }
-        return;
-      }
-
-      let prevPos = initPos;
-      let prevTs = startTs;
-      let scrollSpeed = 0;
-      let sampleCount = 0;
-      let idleTimer = 0;
-      let rafCheck = 0;
-
-      const finish = () => {
-        if (idleTimer) window.clearTimeout(idleTimer);
-        if (rafCheck) cancelAnimationFrame(rafCheck);
-        el.removeEventListener("scroll", onFlingScroll);
-        if (flingCleanup === finish) flingCleanup = null;
-      };
-
-      const checkEdge = (cur: number, now: number) => {
-        if (
-          sampleCount >= 1 &&
-          ((flingDir > 0 && cur <= 0.5) || (flingDir < 0 && initMax > 2 && cur >= initMax - 1.5))
-        ) {
-          const sinceSample = Math.max(0, (now - prevTs) / 1000);
-          const sinceStart = Math.max(0, (now - startTs) / 1000);
-          const rawRemain =
-            sampleCount >= 2 && scrollSpeed > 0
-              ? scrollSpeed * Math.exp(-2.5 * sinceSample)
-              : Math.abs(fingerVel) * Math.exp(-3.0 * sinceStart);
-          finish();
-          // 详情页这类短内容页：滑到边界自然停住，不弹（拖拽回弹在 onEnd 里，不受影响）
-          if (softEdge) return true;
-          const impactVel = Math.min(1800, rawRemain * 0.48);
-          if (impactVel >= 200 && el.isConnected && !activeSprings.has(el)) {
-            startSpring(el, 0, flingDir * impactVel, ax);
-          }
-          return true;
-        }
-        return false;
-      };
-
-      const resetIdle = () => {
-        if (idleTimer) window.clearTimeout(idleTimer);
-        idleTimer = window.setTimeout(finish, 110);
-      };
-
-      const onFlingScroll = () => {
-        if (!el.isConnected) {
-          finish();
-          return;
-        }
-        const now = performance.now();
-        const cur = ax === "y" ? el.scrollTop : el.scrollLeft;
-        const dt = (now - prevTs) / 1000;
-        const moved = cur - prevPos;
-        if (dt > 0.004 && moved * flingDir < 0) {
-          const inst = Math.min(6000, Math.abs(moved) / dt);
-          scrollSpeed = sampleCount === 0 ? inst : scrollSpeed * 0.4 + inst * 0.6;
-          sampleCount++;
-          prevPos = cur;
-          prevTs = now;
-        }
-        if (checkEdge(cur, now)) return;
-        resetIdle();
-      };
-
-      flingCleanup = finish;
-      el.addEventListener("scroll", onFlingScroll, { passive: true });
-      resetIdle();
-      rafCheck = requestAnimationFrame(() => {
-        rafCheck = 0;
-        if (flingCleanup !== finish || !el.isConnected) return;
-        const cur = ax === "y" ? el.scrollTop : el.scrollLeft;
-        checkEdge(cur, performance.now());
-      });
-    };
-
-    /* ---------- 越界后接管滚动（照 Miuix `OverScrollOutOfBound` 的语义） ----------
-     * 原生滚动器和橡皮筋互不知情：手指一反向，浏览器就先把位移滚掉，橡皮筋再跟着缩，
-     * 视觉上就是「页面抢跑 / 内容丢失」。Miuix 能干净是因为它的 `onPreScroll` 先把反向
-     * delta 从滚动器手里扣走（`Overscroll.kt`：拿掉 actualConsumed，剩下的才给滚动）。
-     * 这里等价的做法分两步：越界那一刻先把容器切成不可原生滚动（`overflow: hidden`），
-     * 再用 `preventDefault()` + 自己写 `scrollTop` 接管；橡皮筋先吃 delta、吃不完的才滚动。
-     * 只 preventDefault 不行：合成器仍会滚一帧，两边来回抢就是卡顿与内容被吞。
-     */
-    let owning = false;
-    let ownEl: HTMLElement | null = null;
-    let ownHandler: ((e: TouchEvent) => void) | null = null;
-    let ownOverflowProp: "overflowY" | "overflowX" | null = null;
-    let scrollPos = 0;
-    let scrollMax = 0;
-    let flingRaf = 0;
-
-    const stopOwnFling = () => {
-      if (flingRaf) {
-        cancelAnimationFrame(flingRaf);
-        flingRaf = 0;
-      }
-    };
-
-    const releaseOwn = () => {
-      if (ownEl && ownHandler) ownEl.removeEventListener("touchmove", ownHandler);
-      if (ownEl && ownOverflowProp) ownEl.style[ownOverflowProp] = "";
-      ownEl = null;
-      ownHandler = null;
-      ownOverflowProp = null;
-      owning = false;
-    };
-
-    const writeScroll = (el: HTMLElement, v: number) => {
-      if (axis === "y") el.scrollTop = v;
-      else el.scrollLeft = v;
-    };
-
-    /** 把橡皮筋画到容器上（接管态与被动态共用） */
-    const paintBand = (el: HTMLElement) => {
-      const off = miuixDamping(rawDrag, cachedRange);
-      updateVel(off - currentPos);
-      currentPos = off;
-      el.style.transition = "none";
-      el.style.transform =
-        axis === "y"
-          ? `translate3d(0, ${off.toFixed(2)}px, 0)`
-          : `translate3d(${off.toFixed(2)}px, 0, 0)`;
-      if (el.dataset.rbTab === "1" && axis === "y") notifyTabOffset(off);
-    };
-
-    /** 接管态的一帧：橡皮筋先吃反向位移，吃不下的才变成滚动（Miuix onPreScroll） */
-    const ownDelta = (el: HTMLElement, d: number) => {
-      let free = d;
-      if (rawDrag !== 0 && rawDrag * d < 0) {
-        const absorbed = Math.abs(rawDrag) <= Math.abs(d) ? -rawDrag : d;
-        rawDrag += absorbed;
-        if (Math.abs(rawDrag) < 0.01) rawDrag = 0;
-        free = d - absorbed;
-      } else if (rawDrag !== 0) {
-        // 同向：还在边界外，位移全进橡皮筋
-        rawDrag += d;
-        free = 0;
-      }
-
-      if (free !== 0) {
-        const want = -free;
-        const next = Math.min(scrollMax, Math.max(0, scrollPos + want));
-        const applied = next - scrollPos;
-        scrollPos = next;
-        if (applied !== 0) updateDragVel(applied);
-        const rest = want - applied;
-        if (rest !== 0) {
-          // 滚到另一侧边界：剩下的位移转成那一侧的橡皮筋
-          rawDrag += -rest;
-        }
-      }
-      // 无条件回写：原生滚动可能已经抢跑一帧，接管期间滚动位置只能听我们的
-      writeScroll(el, scrollPos);
-      paintBand(el);
-    };
-
-    /** 接管开始时先落一帧，避免第一帧看着没反应 */
-    const beginOwn = (el: HTMLElement, extra: number) => {
-      owning = true;
-      ownEl = el;
-      scrollMax = Math.max(
-        0,
-        axis === "y" ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth
-      );
-      scrollPos = axis === "y" ? el.scrollTop : el.scrollLeft;
-      rawDrag += extra;
-      // ★ 只靠 preventDefault 停不住合成器：它照样在底下滚，我们再写回来，一帧赢一帧输，
-      // 表现就是页面来回抽、顶部内容被一点点吃掉、顶栏标题在阈值上来回闪。
-      // 把容器本身切成不可原生滚动，抢的源头就没了（hidden 仍可被 JS 写 scrollTop）。
-      ownOverflowProp = axis === "y" ? "overflowY" : "overflowX";
-      el.style[ownOverflowProp] = "hidden";
-      // 接管前记的是「手指速度」，接管后记的是「滚动速度」，方向相反：清掉重记，
-      // 否则松手时拿到的余速方向是错的，惯性会往反方向窜。
-      dragVel = 0;
-      releaseVel = 0;
-      lastDragTime = performance.now();
-      lastMoveTime = lastDragTime;
-      stopSpring(el);
-      stopFlingWatch();
-      stopOwnFling();
-      ownHandler = (e: TouchEvent) => {
-        if (e.touches.length !== 1) return;
-        e.preventDefault();
-        const cur = axis === "y" ? e.touches[0].clientY : e.touches[0].clientX;
-        const d = cur - prevCur;
-        prevCur = cur;
-        ownDelta(el, d);
-      };
-      el.addEventListener("touchmove", ownHandler, { passive: false });
-      writeScroll(el, scrollPos);
-      paintBand(el);
-    };
-
-    /** 接管态的惯性滑行（原生滚动已被 preventDefault 停掉，得自己跑） */
-    const startOwnFling = (el: HTMLElement, v0: number) => {
-      stopOwnFling();
-      let v = v0;
-      let last = performance.now();
-      const step = () => {
-        flingRaf = 0;
-        if (!el.isConnected) return;
-        const now = performance.now();
-        const dt = Math.max(0.001, Math.min(0.05, (now - last) / 1000));
-        last = now;
-        const next = Math.min(scrollMax, Math.max(0, scrollPos + v * dt));
-        const applied = next - scrollPos;
-        scrollPos = next;
-        if (applied !== 0) writeScroll(el, scrollPos);
-        if (Math.abs(applied) < 0.1) {
-          // 贴边停下：余速变成那一侧的橡皮筋（顶=往下推、底=往上推）
-          const impact = Math.min(1800, Math.abs(v) * 0.45);
-          if (impact >= 200 && Math.abs(v0) > 450 && el.dataset.rbSoft !== "1") {
-            startSpring(el, 0, -Math.sign(v) * impact, axis);
-          }
-          return;
-        }
-        v *= Math.exp(-2.6 * dt);
-        if (Math.abs(v) < 30) return;
-        flingRaf = requestAnimationFrame(step);
-      };
-      flingRaf = requestAnimationFrame(step);
-    };
-
-    const onStart = (event: TouchEvent) => {
-      detach();
-      stopFlingWatch();
-      stopOwnFling();
-      releaseOwn();
-      node = null;
-      rawDrag = 0;
-      currentPos = 0;
-      prevScrollPos = 0;
-      overscrollSign = 0;
-      releaseVel = 0;
-      dragVel = 0;
-      lockedAxis = false;
-      lastMoveTime = performance.now();
-      lastDragTime = lastMoveTime;
-      target =
-        event.touches.length === 1 && event.target instanceof Element
-          ? (event.target as HTMLElement)
-          : null;
-      if (!target) return;
-      if (target.closest("input, textarea, [contenteditable='true'], [role='slider'], [data-no-rb]")) {
-        target = null;
-        return;
-      }
-
-      let box: HTMLElement | null = target;
-      let resuming: { el: HTMLElement; spring: SpringState } | null = null;
-      let rbContainer: HTMLElement | null = null;
-      while (box && box !== document.body) {
-        if (box.dataset.rb) {
-          if (!rbContainer) rbContainer = box;
-          const sp = activeSprings.get(box);
-          if (sp) {
-            const curSpringPos = evalSpringPos(sp);
-            const spPos = sp.axis === "y" ? box.scrollTop : box.scrollLeft;
-            const spMax = Math.max(
-              0,
-              sp.axis === "y" ? box.scrollHeight - box.clientHeight : box.scrollWidth - box.clientWidth
-            );
-            const atSpringEdge =
-              spMax <= 2 ||
-              (curSpringPos > 0 && spPos <= 1) ||
-              (curSpringPos < 0 && spPos >= spMax - 1.5);
-            if (Math.abs(curSpringPos) < 4 || !atSpringEdge) {
-              stopSpring(box);
-              box.style.transition = "";
-              box.style.transform = "";
-              if (box.dataset.rbTab === "1" && sp.axis === "y") notifyTabOffset(0);
-            } else {
-              resuming = { el: box, spring: sp };
-              break;
-            }
-          }
-        }
-        box = box.parentElement;
-      }
-      if (!rbContainer) {
-        target = null;
-        return;
-      }
-
-      startX = event.touches[0].clientX;
-      startY = event.touches[0].clientY;
-
-      if (resuming) {
-        const sp = stopSpring(resuming.el)!;
-        node = resuming.el;
-        axis = sp.axis;
-        always = node.dataset.rbAlways === "1";
-        cachedMax = Math.max(
-          0,
-          axis === "y"
-            ? node.scrollHeight - node.clientHeight
-            : node.scrollWidth - node.clientWidth
-        );
-        cachedScrollable = cachedMax > 2;
-        cachedRange = rangeOf(node, axis);
-        prevScrollPos = axis === "y" ? node.scrollTop : node.scrollLeft;
-        currentPos = sp.pos;
-        rawDrag = miuixTouchDistance(sp.pos, cachedRange);
-        overscrollSign = sp.pos >= 0 ? 1 : -1;
-        prevCur = axis === "y" ? startY : startX;
-        lockedAxis = true;
-        node.style.transition = "none";
-        node.style.transform =
-          axis === "y"
-            ? `translate3d(0, ${currentPos.toFixed(2)}px, 0)`
-            : `translate3d(${currentPos.toFixed(2)}px, 0, 0)`;
-        if (node.dataset.rbTab === "1" && axis === "y") notifyTabOffset(currentPos);
-        attach(resuming.el);
-        return;
-      }
-
-      attach(rbContainer);
-    };
-
-    const onMove = (event: TouchEvent) => {
-      if (!target || event.touches.length !== 1) return;
-      if (owning) return; // 接管后由 ownHandler 独占处理，别重复喂 delta
-      const curX = event.touches[0].clientX;
-      const curY = event.touches[0].clientY;
-
-      if (!lockedAxis) {
-        const dx = curX - startX;
-        const dy = curY - startY;
-        if (Math.max(Math.abs(dx), Math.abs(dy)) < 3) return;
-        const want: "x" | "y" = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
-        const el = find(target, want);
-        if (!el) {
-          target = null;
-          detach();
-          return;
-        }
-        const sp = stopSpring(el);
-        node = el;
-        axis = want;
-        always = el.dataset.rbAlways === "1";
-        cachedMax = Math.max(
-          0,
-          axis === "y" ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth
-        );
-        cachedScrollable = cachedMax > 2;
-        cachedRange = rangeOf(el, axis);
-        prevScrollPos = axis === "y" ? el.scrollTop : el.scrollLeft;
-        prevCur = axis === "y" ? startY : startX;
-        const atSpringEdge =
-          !cachedScrollable ||
-          (sp && sp.pos > 0 && prevScrollPos <= 1) ||
-          (sp && sp.pos < 0 && prevScrollPos >= cachedMax - 1.5);
-        if (sp && Math.abs(sp.pos) >= 4 && atSpringEdge) {
-          currentPos = sp.pos;
-          rawDrag = miuixTouchDistance(sp.pos, cachedRange);
-          overscrollSign = sp.pos >= 0 ? 1 : -1;
-          el.style.transition = "none";
-          el.style.transform =
-            axis === "y"
-              ? `translate3d(0, ${currentPos.toFixed(2)}px, 0)`
-              : `translate3d(${currentPos.toFixed(2)}px, 0, 0)`;
-        } else if (sp) {
-          el.style.transition = "";
-          el.style.transform = "";
-        }
-        lockedAxis = true;
-      }
-
-      const el = node;
-      if (!el) return;
-      const cur = axis === "y" ? curY : curX;
-      const step = cur - prevCur;
-      prevCur = cur;
-      const pos = axis === "y" ? el.scrollTop : el.scrollLeft;
-
-      // 竖向 + 有原生滚动的容器：走「越界后接管」的 Miuix 路径。
-      // 橡皮筋先吃反向位移，滚动只有一个来源，不会出现两边同时消耗导致的抢跑。
-      if (axis === "y" && cachedScrollable) {
-        if (rawDrag !== 0) {
-          // 回弹进行中被手指接住：立刻接管，按 Miuix 的消耗规则继续
-          beginOwn(el, 0);
-          ownDelta(el, step);
-          return;
-        }
-        const wantScroll = -step; // 手指上移 → 滚动位置要增加
-        const gotScroll = pos - prevScrollPos; // 浏览器这一帧实际滚了多少
-        prevScrollPos = pos;
-        const leftover = wantScroll - gotScroll; // 没被滚动吃掉的位移
-        const topEdge = pos <= 0.5 && leftover < -0.5;
-        const bottomEdge = pos >= cachedMax - 1.5 && leftover > 0.5;
-        if (topEdge || bottomEdge) {
-          beginOwn(el, -leftover);
-          return;
-        }
-        updateDragVel(step);
-        return;
-      }
-
-      if (rawDrag === 0) {
-        if (!cachedScrollable) {
-          if (!always) {
-            prevScrollPos = pos;
-            return;
-          }
-          overscrollSign = step >= 0 ? 1 : -1;
-          rawDrag = step;
-        } else {
-          const atTop = pos <= 0.5 && prevScrollPos <= 0.5;
-          // 连续两帧都在底部就算到底。★ 不要加「这一帧没滚动」的条件（以前有）：
-          // 那会让到底后先白卡一帧，下一帧才突然跟进一截，手感就是「停一下、猛地弹一下」。
-          const atBottom = pos >= cachedMax - 1.5 && prevScrollPos >= cachedMax - 1.5;
-          if (atTop && step > 0) {
-            const consumed = Math.max(0, prevScrollPos - pos);
-            const excess = step - consumed;
-            if (excess <= 0) {
-              prevScrollPos = pos;
-              return;
-            }
-            const activeSp = stopSpring(el);
-            const baseRaw =
-              activeSp && activeSp.pos > 0 ? miuixTouchDistance(activeSp.pos, cachedRange) : 0;
-            overscrollSign = 1;
-            rawDrag = baseRaw + excess;
-          } else if (atBottom && step < 0) {
-            const consumed = Math.max(0, pos - prevScrollPos);
-            const excess = step + consumed;
-            if (excess >= 0) {
-              prevScrollPos = pos;
-              return;
-            }
-            const activeSp = stopSpring(el);
-            const baseRaw =
-              activeSp && activeSp.pos < 0 ? miuixTouchDistance(activeSp.pos, cachedRange) : 0;
-            overscrollSign = -1;
-            rawDrag = baseRaw + excess;
-          } else {
-            updateDragVel(step);
-            prevScrollPos = pos;
-            return;
-          }
-        }
-        el.style.transition = "none";
-        lastMoveTime = performance.now();
-        releaseVel = 0;
-      } else {
-        if (cachedScrollable && step * overscrollSign < 0) {
-          // 横向容器（轮播/横滑卡，带 scroll-snap）和竖向不同：这里没有接管滚动，
-          // 手指一往回挪就整段交还原生滚动，snap 才能正常工作。
-          const leftEdge = overscrollSign > 0 ? pos > 2 : pos < cachedMax - 2;
-          if (leftEdge) {
-            stopSpring(el);
-            el.style.transition =
-              Math.abs(currentPos) > 1 ? "transform 140ms cubic-bezier(0.22, 1, 0.36, 1)" : "";
-            el.style.transform = "";
-            if (el.dataset.rbTab === "1" && axis === "y") notifyTabOffset(0);
-            rawDrag = 0;
-            currentPos = 0;
-            releaseVel = 0;
-            prevScrollPos = pos;
-            return;
-          }
-        }
-        rawDrag += step;
-        if (cachedScrollable && overscrollSign * rawDrag <= 0) {
-          rawDrag = 0;
-          currentPos = 0;
-          releaseVel = 0;
-          el.style.transition = "";
-          el.style.transform = "";
-          if (el.dataset.rbTab === "1" && axis === "y") notifyTabOffset(0);
-          prevScrollPos = pos;
-          return;
-        }
-      }
-      prevScrollPos = pos;
-
-      const nextPos = miuixDamping(rawDrag, cachedRange);
-      updateVel(nextPos - currentPos);
-      currentPos = nextPos;
-      el.style.transform =
-        axis === "y"
-          ? `translate3d(0, ${nextPos.toFixed(2)}px, 0)`
-          : `translate3d(${nextPos.toFixed(2)}px, 0, 0)`;
-      if (el.dataset.rbTab === "1" && axis === "y") notifyTabOffset(nextPos);
-    };
-
-    const onEnd = () => {
-      target = null;
-      const el = node;
-      node = null;
-
-      // 接管态收尾：橡皮筋回弹 + 自己跑惯性（原生滚动已被 preventDefault 停掉）
-      if (owning && el) {
-        const now = performance.now();
-        const vScroll = now - lastDragTime > 60 ? 0 : dragVel; // 正 = 往页面下方滚
-        const vBand = now - lastMoveTime > 45 ? 0 : releaseVel; // 正 = 继续往外拉
-        releaseOwn();
-        prevScrollPos = scrollPos;
-        if (Math.abs(currentPos) > 0.3) {
-          const towardContent = currentPos > 0 ? vScroll > 0 : vScroll < 0;
-          startSpring(el, currentPos, vBand, axis);
-          // 手指正把橡皮筋往回带：余速按 Miuix 的 /2.133 衰减后交给内容滚动
-          if (towardContent && Math.abs(vScroll) > 400) startOwnFling(el, vScroll * 0.53);
-        } else {
-          notifyTabOffset(0);
-          if (Math.abs(vScroll) > 160) startOwnFling(el, vScroll);
-        }
-        rawDrag = 0;
-        currentPos = 0;
-        prevScrollPos = 0;
-        dragVel = 0;
-        releaseVel = 0;
-        detach();
-        return;
-      }
-
-      if (el) {
-        if (Math.abs(currentPos) > 0.3) {
-          const vel = performance.now() - lastMoveTime > 45 ? 0 : releaseVel;
-          startSpring(el, currentPos, vel, axis);
-        } else {
-          if (el.style.transition) el.style.transition = "";
-          if (el.style.transform) el.style.transform = "";
-          notifyTabOffset(0);
-          const fVel = performance.now() - lastDragTime > 60 ? 0 : dragVel;
-          if (cachedScrollable && Math.abs(fVel) > 160) {
-            watchFling(el, axis, fVel);
-          }
-        }
-      } else {
-        notifyTabOffset(0);
-      }
-      rawDrag = 0;
-      currentPos = 0;
-      prevScrollPos = 0;
-      dragVel = 0;
-      detach();
-    };
-
-    document.addEventListener("touchstart", onStart, { passive: true });
-    return () => {
-      document.removeEventListener("touchstart", onStart);
-      stopFlingWatch();
-      stopOwnFling();
-      releaseOwn();
-      runningSet.forEach(el => {
-        const st = activeSprings.get(el);
-        if (st) {
-          if (st.headerTimer !== null) window.clearTimeout(st.headerTimer);
-          st.anim.cancel();
-        }
-        activeSprings.delete(el);
-      });
-      runningSet.clear();
-      notifyTabOffset(0);
-      detach();
-    };
-  }, []);
-}
-
-/**
- * 系统 WebView 过旧时的说明页（安卓专有；桌面与浏览器预览走不到这里）。
- * 为什么要有：低版本 WebView 上界面是「半透明面整片消失 + 滚动区失效」，用户只会以为
- * App 坏了。这里给一句人话 + 一个「去更新」的直达入口（原生打开系统 WebView 的应用详情页），
- * 同时允许强行继续（有些内核版本号低但显示没问题）。
- */
-function WebViewGateScreen({ major, onContinue }: { major: number; onContinue: () => void }) {
-  return (
-    <IconContext.Provider value={{ weight: "bold" }}>
-      <div className="min-h-screen bg-[var(--pf-page)] md:bg-[#0C0D0E] flex items-center justify-center p-0 md:p-6 select-none font-sans">
-        <div className="w-full md:max-w-[400px] h-[100dvh] md:h-[844px] bg-[var(--pf-page)] md:rounded-[44px] relative flex flex-col overflow-hidden">
-          <div className="flex-1 flex flex-col justify-between px-7 safe-top pb-12">
-            <div />
-            <div className="flex flex-col items-center text-center">
-              <div className="w-14 h-14 rounded-2xl bg-[var(--pf-bg-5)] flex items-center justify-center">
-                <ArrowsClockwise size={26} className="text-[var(--pf-i-40)]" />
-              </div>
-              <h2 className="pf-fs-18 font-semibold text-[var(--pf-ink)] mt-4">系统组件版本过旧</h2>
-              <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] leading-relaxed mt-2 max-w-[280px]">
-                这台手机的系统 WebView 版本较低（Chrome {major}），盘坊的界面可能显示不全。
-                更新手机系统后重新打开盘坊。
-              </p>
-            </div>
-            <div className="flex flex-col gap-3">
-              <button
-                type="button"
-                onClick={() => openWebViewSettings()}
-                className="w-full h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
-              >
-                去更新系统 WebView
-              </button>
-              <button
-                type="button"
-                onClick={onContinue}
-                className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-60)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
-              >
-                仍然继续（界面可能异常）
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </IconContext.Provider>
-  );
-}
-
-const SPOTLIGHT_STEPS: SpotlightStep[] = [
-  {
-    id: "device",
-    selector: '[data-tour="device"]',
-    title: "先看设备状态",
-    desc: "这里显示电量和连接状态，点一下可以切换或重连设备。"
-  },
-  {
-    id: "paid",
-    selector: '[data-tour="paid"]',
-    title: "已购表盘从这里装",
-    desc: "绑定爱发电后，买过的表盘会自动同步，一键装进手表。"
-  },
-  {
-    id: "manage",
-    selector: '[data-tour="manage"]',
-    title: "在管理里编辑表盘",
-    desc: "设备上已装的表盘都在这里，可以切换、卸载或自定义样式。"
-  }
-];
-
-export default function App() {
+import type {
+  SmartDiagRequest,
+  FlowStep,
+  PaidPackageStatus,
+  PaidVariant,
+  PaidProduct,
+  PaidListResponse,
+  PaidFile,
+  PaidInstallRecord,
+  DeviceItem,
+  InstalledDial,
+  InstalledQuickApp,
+  VideoDialProject,
+  DepthDialProject,
+  DialFeatureEntry,
+  ContainerCard,
+  AccordionSection,
+  TabKey,
+  OnboardingSource,
+  PersistedUi,
+} from "./app/types";
+import {
+  DIAG_BANNER_TIMEOUT_MS,
+  DIAG_BANNER_EXIT_MS,
+  DIAG_SUPPORT_CARD,
+  DIAG_SUPPORT_ROW,
+  DIAG_SUPPORT_ICON,
+  DIAG_SUPPORT_TITLE,
+  DIAG_SUPPORT_SUBTITLE,
+  DIAG_SUPPORT_TRAILING,
+  DIALOG_ACTION_PAIR,
+  DIAG_CONNECT_BUTTON,
+  DEVICE_CODE_LABELS,
+  deviceCodeLabel,
+  LEGAL_BASE,
+  APP_BEIAN_NO,
+  BEIAN_URL,
+  MOCK_DEVICES,
+  DIAL_FEATURE_MAP_KEY,
+  LARGE_STYLES,
+  LARGE_COLORS,
+  LARGE_CONTAINERS_TOP,
+  LARGE_CONTAINERS_BOTTOM,
+  INITIAL_WALLPAPERS,
+  DEMO_CONTAINERS,
+  DEMO_MARKET_APPS,
+  APP_UPDATE_SNOOZE_MS,
+  VIDEO_NOTICE_ACK_KEY,
+  TAB_TITLES,
+  TOPBAR_H,
+  TITLE_END_TOP,
+  TITLE_SWITCH_AT,
+  SECONDARY_PAGES,
+  HIDDEN_DEVICES_KEY,
+  ROUTES,
+  KNOWN_ROUTES,
+  PREVIEW_MAX_H,
+  WEBVIEW_MIN_MAJOR,
+  SPOTLIGHT_STEPS,
+} from "./app/constants";
+import {
+  readStoredFlag,
+  storeFlag,
+  readStoredList,
+  storeList,
+  readUpdateSnooze,
+  snoozeUpdate,
+  readOnboarding,
+  storeOnboarding,
+  readVivoDevices,
+  storeVivoDevices,
+  parseRoute,
+  readPersistedUi,
+  writePersistedUi,
+  sanitizeBootStack,
+} from "./app/storage";
+import {
+  formatShortDeviceLabel,
+  formatCleanDeviceName,
+  roundRectPath,
+  genSlotLabel,
+  formatEta,
+  dedupeNames,
+  slotLabelFor,
+  profileFromAccount,
+  fmtBattery,
+  fmtSize,
+  orderDevicesForSwitch,
+  formatDeviceAddr,
+} from "./app/helpers";
+import {
+  marketAppBrief,
+  marketTagOptions,
+  marketPriceLabel,
+  findOwnedPaidForMarketFace,
+  marketRotateSeed,
+  marketRotateRefresh,
+  filterMarketFaces,
+} from "./app/marketUtils";
+import { useRubberBand } from "./hooks/useRubberBand";
+import {
+  DiagSupportActions,
+  GenSwatchGrid,
+  SubPageTopBar,
+  MarketCardPrice,
+  DeviceCard,
+  WebViewGateScreen,
+} from "./components/AppSubComponents";
+
+import { AppContext } from "./app/AppContext";
+import { OnboardingPages } from "./pages/OnboardingPages";
+import { MainTabsView } from "./pages/MainTabsView";
+import { SettingsSubPages } from "./pages/SettingsSubPages";
+import { PaidAndPhotoPages } from "./pages/PaidAndPhotoPages";
+import { MarketDetailPage } from "./pages/MarketDetailPage";
+import { DialEditorPage } from "./pages/DialEditorPage";
+import { WallpaperGenPage } from "./pages/WallpaperGenPage";
+import { AboutPages } from "./pages/AboutPages";
+import { AppOverlays } from "./components/AppOverlays";
+
+function useAppController() {
   // 全页 Miuix 物理橡皮筋：Tab 上拉越过顶部/底部时同步回传竖向位移，联动大小标题平滑切换
   useRubberBand(offsetY => {
     if (rbOffsetYRef.current === offsetY) return;
@@ -2701,10 +581,9 @@ export default function App() {
       // 结果码 0：手环校验没通过，常见是文件没下完整
       code = "dial_verify_failed";
       msg = "手环没通过这张表盘的校验，多半是文件没下完整，重新下载一次再装";
-    } else if (raw.includes("failed to send MASS payload")) {
-      // 传输层写失败（链路抖动/手环离太远），跟表盘本身无关
+    } else if (/timed out waiting for install prepare response|prepare response channel closed|install connection interrupted|failed to send MASS payload|connection reset by peer|dial_transfer_lost/i.test(raw)) {
       code = "dial_transfer_lost";
-      msg = "传输中断：手环没接收完文件，请把手机靠近手环、保持 App 在前台后重试";
+      msg = "连接中断，请重连后重试";
     } else if (
       raw.includes("install result message missing") ||
       raw.includes("timed out waiting for install result")
@@ -3026,12 +905,14 @@ export default function App() {
   const collapseScrollRef = useRef(0);
   const rbOffsetYRef = useRef(0);
 
-  /** 根据 scrollTop + 橡皮筋上推量同步大小标题显隐（迟滞：>44px 折叠，<=32px 展开） */
-  const updateTabHeader = () => {
+  /** 根据 scrollTop + 橡皮筋上推量同步大小标题显隐（迟滞：>44px 折叠，<=32px 展开）。
+   *  force = 强制写一次 DOM：切 Tab / 从二级页返回时大小标题是刚挂载的，元素上的 dataset
+   *  还没有值，不能因为「状态没翻转」就跳过写入，否则滚动位置恢复了、标题却还留在展开态。 */
+  const updateTabHeader = (force = false) => {
     const effective = collapseScrollRef.current + Math.max(0, -rbOffsetYRef.current);
     const wasCollapsed = collapseCollapsedRef.current;
     const collapsed = wasCollapsed ? effective > 32 : effective > TITLE_SWITCH_AT;
-    if (collapsed === wasCollapsed) return;
+    if (!force && collapsed === wasCollapsed) return;
     collapseCollapsedRef.current = collapsed;
     const big = collapseTitleRef.current;
     const small = collapseSmallRef.current;
@@ -3049,7 +930,7 @@ export default function App() {
     if (currentStep !== "main") return;
     collapseScrollRef.current = readScroll(`main/${activeTab}`);
     rbOffsetYRef.current = 0;
-    updateTabHeader();
+    updateTabHeader(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, currentStep]);
 
@@ -3147,6 +1028,8 @@ export default function App() {
   const [marketOwnedRefreshing, setMarketOwnedRefreshing] = useState(false);
   /** 会员权益说明弹窗（点集市标题右侧会员微章打开） */
   const [memberBenefitOpen, setMemberBenefitOpen] = useState(false);
+  const marketOwnedAskTitleId = useId();
+  const memberBenefitTitleId = useId();
   /** 集市卡片网格与实测可用的图片宽度（一排 3 个，宽画布要等比缩） */
   const marketGridRef = useRef<HTMLDivElement | null>(null);
   const [marketCardInnerW, setMarketCardInnerW] = useState(0);
@@ -3261,6 +1144,21 @@ export default function App() {
   const [videoDialProjects, setVideoDialProjects] = useState<
     Record<string, VideoDialProject>
   >({});
+  /** 本地景深表盘作品：按成品表盘 ID 索引，编辑页据此直达对应作品 */
+  const [depthDialProjects, setDepthDialProjects] = useState<
+    Record<string, DepthDialProject>
+  >({});
+  /** 已购表盘 ID → 景深 / 视频模板映射缓存（离线进编辑页也能认出） */
+  const [dialFeatureMap, setDialFeatureMap] = useState<
+    Record<string, DialFeatureEntry>
+  >(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(DIAL_FEATURE_MAP_KEY) || "{}");
+      return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    } catch {
+      return {};
+    }
+  });
   /** 视频表盘模板样式 ID → 透明时钟叠层 URL（管理页给视频表盘缩略图补齐真实时间图层） */
   const [videoOverlayByStyle, setVideoOverlayByStyle] = useState<Record<string, string>>({});
   /** 管理页「我的表盘」白卡是否处于管理模式（显露启用/卸载按钮） */
@@ -3279,6 +1177,10 @@ export default function App() {
   }, [currentStep, activeTab, selectedDevice.id]);
   /** 从管理页点开某个已装视频表盘时，交给视频表盘页直接打开的作品 ID */
   const [videoOpenId, setVideoOpenId] = useState("");
+  /** 从编辑页或安装完成浮层直达视频表盘模板列表时，自动展开的模板 ID */
+  const [videoOpenTemplateId, setVideoOpenTemplateId] = useState("");
+  /** 从编辑页直达景深表盘作品详情时，打开的本地作品 ID */
+  const [depthOpenId, setDepthOpenId] = useState("");
   const [editingDial, setEditingDial] = useState<InstalledDial | null>(boot.editingDial);
 
   // —— 页面滚动位置记忆 ——
@@ -3308,6 +1210,12 @@ export default function App() {
   /** 集市详情：从详情里点安装再返回，也要回到原位置 */
   const marketDetailScroll = useScrollMemory("market/item", {
     active: currentStep === "market_detail" && !!marketDetail
+  });
+  /** 照片表盘模板列表：点模板会进编辑页 / 集市详情，返回要回到原来的位置 */
+  const photoTemplatesScroll = useScrollMemory("photo-templates", {
+    active: currentStep === "photo_templates",
+    ready: marketLoaded,
+    itemCount: marketFaces.length
   });
   /** 设置 › 账号：会压一层登录页；设置 › 设备：会压 vivo 扫描 / 连接帮助 */
   const settingsAccountScroll = useScrollMemory("settings/account", {
@@ -3826,6 +1734,12 @@ export default function App() {
     applyRoute(thenRoute ?? route, direction);
   };
 
+  /** 重看聚光灯引导：先回首页，等页面栈稳定后再打开 */
+  const replaySpotlight = () => {
+    resetStackTo("main/home");
+    window.setTimeout(() => setSpotlightOpen(true), 200);
+  };
+
   // —— 真实链路（Tauri）会话态：浏览器里没有 window.__TAURI__ 时全程退回演示数据 ——
   /** 账号下云端设备（含 mac / authkey / model）→ 设备列表与连接用 */
   const accountDevices = useRef<CloudDevice[]>([]);
@@ -3932,6 +1846,9 @@ export default function App() {
   const dialDefaultSeq = useRef(0);
   /** 照片表盘编辑页下方的「样式与组件」总折叠（默认收起，进页/换表盘时重置） */
   const [editParamsExpanded, setEditParamsExpanded] = useState(false);
+  /** 照片表盘编辑页是否有尚未应用到手表的改动（如刚从壁纸合成器保存回来的壁纸） */
+  const [dialEditDirty, setDialEditDirty] = useState(false);
+  const [dialExitAsk, setDialExitAsk] = useState(false);
   /** 壁纸网格的真实宽度：按列宽把预览图撑到最大 */
   const wallGridRef = useRef<HTMLDivElement | null>(null);
   const [wallGridWidth, setWallGridWidth] = useState(0);
@@ -3995,6 +1912,9 @@ export default function App() {
   const [appliedSuccess, setAppliedSuccess] = useState(false);
   /** 刚装完的表盘如果有壁纸方案 → 成功浮层给一个「去做壁纸」的快捷入口 */
   const [installedGenPlan, setInstalledGenPlan] = useState<{ id: string } | null>(null);
+  const [installedFeatureAction, setInstalledFeatureAction] = useState<
+    { kind: "video"; templateId: string } | { kind: "depth" } | null
+  >(null);
   /** 照片表盘页点「已解锁未安装 / 需重装」时弹出的安装确认对象 */
   const [photoInstallAsk, setPhotoInstallAsk] = useState<{
     face: MarketFace;
@@ -4072,6 +1992,10 @@ export default function App() {
   const canvasScreen: ScreenInfo = dialScreens.device ?? dialScreens.dial ?? DEMO_SCREEN;
   /** 当前编辑的是不是本机某个视频作品：图片区换成「视频表盘编辑」，隐藏普通图层编辑项 */
   const editingVideoProject = editingDial ? videoDialProjects[editingDial.id] : undefined;
+  /** 当前编辑的是不是本机某个景深作品 */
+  const editingDepthProject = editingDial ? depthDialProjects[editingDial.id] : undefined;
+  /** 当前编辑表盘对应的已购创作能力（视频模板 / 景深） */
+  const editingDialFeature = editingDial ? dialFeatureMap[editingDial.id] : undefined;
   /** 编辑页主画布框：照片表盘略放大作为视觉主体，同时给下方成品表盘墙留足呼吸空间 */
   const canvasFrame = frameSizeFor(
     canvasScreen,
@@ -4229,7 +2153,7 @@ export default function App() {
 
   /**
    * 让「等待设备操作」与「掉线」赛跑：链路一断就不再干等（原来要等 25 秒停滞看门狗）。
-   * 用法：withStallGuard(linkLostRace(inv("device_install_payload", {...})))
+   * 安装命令等待 Rust 完成断链恢复，编辑和单次设备操作使用这个掉线保护。
    */
   const linkLostRace = <T,>(p: Promise<T>): Promise<T> =>
     new Promise<T>((resolve, reject) => {
@@ -4554,19 +2478,6 @@ export default function App() {
     return null;
   };
 
-  const refreshDeviceData = async (addr: string) => {    if (!invoke) return;
-    try {
-      const st = (await invoke("device_get_data", { addr, dataType: "status" })) as
-        | { battery?: { capacity?: number } }
-        | null;
-      const cap = Number(st?.battery?.capacity);
-      if (Number.isFinite(cap)) patchBattery(addr, Math.round(cap));
-    } catch {
-      /* 认证未完成 / 设备未上报 → 保持原值 */
-    }
-    await refreshDials(addr);
-  };
-
   /** 掉线只提示一次（心跳每 12~15 秒一次，别刷屏）；重新探测成功即复位 */
   const reportedLoss = useRef(false);
 
@@ -4690,13 +2601,18 @@ export default function App() {
   };
 
   /** 用系统浏览器打开外部链接（App 内；浏览器演示让 <a> 自己开新标签） */
+  const openExternal = async (url: string) => {
+    if (!/^https?:\/\//i.test(url)) throw new Error("链接不可用");
+    if (invoke) {
+      await invoke("open_external", { url });
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
   const openLink = (e: React.MouseEvent, url: string) => {
-    const inv = invoke;
-    if (!inv) return;
+    if (!invoke) return;
     e.preventDefault();
-    // 只放行 http(s)：链接来自后台配置/服务端，别让奇怪的 scheme 进系统意图
-    if (!/^https?:\/\//i.test(url)) return;
-    inv("open_external", { url }).catch(() => {
+    void openExternal(url).catch(() => {
       /* 打不开就算了：不打断用户 */
     });
   };
@@ -4748,15 +2664,22 @@ export default function App() {
       lines.push("（本机诊断信息读取失败）");
     }
     const text = lines.join("\n");
-    setDiagText(text);
     try {
       await navigator.clipboard.writeText(text);
+      setDiagText(null);
       showToast("已复制，粘贴给开发者即可", "success");
     } catch {
       // WebView 不给剪贴板时不要装作成功：让用户长按下面的文字自己复制
+      setDiagText(text);
       showToast("请长按下方文字复制", "error");
     }
   };
+
+  const diagExtra = () => ({
+    device_name: connected.current.name || null,
+    device_model: connected.current.model || null,
+    connected: isDeviceConnected,
+  });
 
   /** 导出诊断包：Rust 侧生成脱敏 zip，安卓走系统分享、桌面弹另存为；失败退回复制。 */
   const [diagBusy, setDiagBusy] = useState(false);
@@ -4764,12 +2687,7 @@ export default function App() {
     if (diagBusy) return;
     setDiagBusy(true);
     try {
-      const extra = {
-        device_name: connected.current.name || null,
-        device_model: connected.current.model || null,
-        connected: isDeviceConnected,
-      };
-      const r = (await invoke?.("diag_export", { extra })) as { path?: string } | null;
+      const r = (await invoke?.("diag_export", { extra: diagExtra() })) as { path?: string } | null;
       if (!r?.path) throw new Error("诊断包生成失败");
       const shared = await invoke?.("diag_share", { path: r.path });
       if (shared !== false) {
@@ -4777,12 +2695,133 @@ export default function App() {
       }
     } catch (err) {
       console.error("[diag_export]", err);
-      showToast("导出失败，已改为复制诊断信息", "error");
+      showToast("导出失败，已改为复制排查信息", "error");
       await copyDiag();
     } finally {
       setDiagBusy(false);
     }
   };
+
+  const [smartDiag, setSmartDiag] = useState<(SmartDiagRequest & {
+    id: number;
+    open: boolean;
+    savedTicket?: SavedDiagTicket;
+    initialTicket?: DiagTicket | null;
+  }) | null>(null);
+  const [diagBanner, setDiagBanner] = useState<{
+    request: SmartDiagRequest;
+    ticket: DiagTicket | null;
+    exiting?: boolean;
+  } | null>(null);
+  const [lastDiagTicket, setLastDiagTicket] = useState(readLastDiagTicket);
+  const smartDiagId = useRef(0);
+  const smartDiagOpen = useRef(false);
+  const diagUpload = useRef<SmartDiagRequest | null>(null);
+
+  useEffect(() => {
+    if (!diagBanner) return;
+    const timer = window.setTimeout(() => {
+      setDiagBanner(current => {
+        if (current !== diagBanner) return current;
+        return current.exiting ? null : { ...current, exiting: true };
+      });
+    }, diagBanner.exiting ? DIAG_BANNER_EXIT_MS : DIAG_BANNER_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [diagBanner]);
+
+  /**
+   * 手动收起横幅：和 10 秒自动收起走同一条退场动画（先 exiting 再卸载），
+   * 避免点 X 时整条横幅「啪」地消失。已经退场中则保持原样。
+   */
+  const dismissDiagBanner = useCallback(() => {
+    setDiagBanner(current => (current && !current.exiting ? { ...current, exiting: true } : current));
+  }, []);
+
+  const closeSmartDiag = useCallback(() => {
+    smartDiagOpen.current = false;
+    setSmartDiag(prev => prev && { ...prev, open: false });
+  }, []);
+
+  const openSmartDiag = (request: SmartDiagRequest & {
+    savedTicket?: SavedDiagTicket;
+    initialTicket?: DiagTicket | null;
+  }) => {
+    smartDiagOpen.current = true;
+    setDiagBanner(null);
+    setDiagText(null);
+    setSmartDiag({ ...request, id: ++smartDiagId.current, open: true });
+  };
+
+  const startSmartDiag = (scene: DiagScene) => {
+    if (!diagUpload.current) {
+      const startedAt = Date.now();
+      const result = uploadDiagTicket(diagExtra(), scene).then(ticket => {
+        const prev = readLastDiagTicket();
+        const token = ticket.access_token ?? (prev?.code === ticket.ticket_code ? prev.accessToken : null);
+        const saved = { code: ticket.ticket_code, accessToken: token };
+        saveLastDiagTicket(saved);
+        setLastDiagTicket(saved);
+        return { ...ticket, access_token: token };
+      }).catch(() => null);
+      const request = { scene, startedAt, result };
+      diagUpload.current = request;
+      void result.then(ticket => {
+        diagUpload.current = null;
+        if (!smartDiagOpen.current) setDiagBanner({ request, ticket });
+      });
+    }
+    openSmartDiag(diagUpload.current);
+  };
+
+  const openLastSmartDiag = () => {
+    if (!lastDiagTicket) return;
+    openSmartDiag({
+      scene: "other",
+      savedTicket: lastDiagTicket,
+      startedAt: Date.now(),
+      result: getDiagTicket(lastDiagTicket.code, lastDiagTicket.accessToken).catch(() => null),
+    });
+  };
+
+  const diagBannerView: {
+    title: string;
+    detail: string;
+    Icon: React.ElementType;
+    tone: string;
+  } | null = !diagBanner
+    ? null
+    : !diagBanner.ticket
+      ? {
+        title: "智能排查未连上服务",
+        detail: "点此改用离线排查",
+        Icon: WarningCircle,
+        tone: "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]"
+      }
+      : diagBanner.ticket.status === "auto_answered"
+        ? {
+          title: "智能排查已完成",
+          detail: "点此查看处理步骤",
+          Icon: Check,
+          tone: "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]"
+        }
+        : {
+          title: "已生成排查码",
+          detail: `#${diagBanner.ticket.ticket_code}，点此查看`,
+          Icon: ChatCircleDots,
+          tone: "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
+        };
+  const diagBannerMessage = diagBannerView ? `${diagBannerView.title}，${diagBannerView.detail}` : "";
+
+  const diagSupportActions = (
+    <DiagSupportActions
+      onStart={() => startSmartDiag("other")}
+      onViewLast={lastDiagTicket ? openLastSmartDiag : undefined}
+      onCopy={() => void copyDiag()}
+      onExport={() => void exportDiag()}
+      exportBusy={diagBusy}
+      diagText={diagText}
+    />
+  );
 
   /**
    * 连接失败引导卡（**设备抽屉与「选择设备」整页共用**）。
@@ -4792,7 +2831,7 @@ export default function App() {
     <div className="bg-[var(--pf-page)] rounded-2xl p-4 mb-3 text-center">
       <div className="flex flex-col items-center gap-2">
         <div className="w-8 h-8 rounded-full bg-[var(--pf-danger-10)] text-[var(--pf-danger)] flex items-center justify-center shrink-0">
-          <WarningCircle className="w-4 h-4" weight="fill" />
+          <WarningCircle aria-hidden="true" className="w-4 h-4" weight="fill" />
         </div>
         <div className="min-w-0">
           <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
@@ -4803,34 +2842,29 @@ export default function App() {
           </p>
         </div>
       </div>
-      <div className="flex gap-2 mt-3">
-        <button
-          type="button"
+      <PfButton fullWidth size="sm" className={`mt-3 ${DIAG_CONNECT_BUTTON}`} onClick={() => startSmartDiag("connect")}>
+        <MagnifyingGlass aria-hidden="true" className="w-4 h-4" />一键智能排查
+      </PfButton>
+      <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+        <PfButton
+          fullWidth
+          size="lg"
+          variant="secondary"
           onClick={() => {
             helpFromDrawer.current = true; // 返回时把浮窗还回去
             pushRoute("connect-help");
           }}
-          className="flex-1 h-[40px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-13 active:scale-[0.98] transition-all cursor-pointer"
         >
           看怎么连
-        </button>
-        <button
-          type="button"
+        </PfButton>
+        <PfButton
+          fullWidth
+          size="lg"
+          variant="secondary"
           onClick={() => failedDevice && handleSelectDevice(failedDevice)}
-          className="flex-1 h-[40px] rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-75)] font-medium pf-fs-13 active:scale-95 transition-all cursor-pointer"
         >
           重试
-        </button>
-      </div>
-      <div className="flex justify-center mt-2">
-        <button
-          type="button"
-          disabled={diagBusy}
-          onClick={() => void exportDiag()}
-          className="pf-fs-12 font-medium text-[var(--pf-i-40)] hover:text-[var(--pf-i-60)] transition-colors cursor-pointer disabled:opacity-50"
-        >
-          {diagBusy ? "正在导出…" : "导出诊断包"}
-        </button>
+        </PfButton>
       </div>
     </div>
   ) : null;
@@ -5267,6 +3301,9 @@ export default function App() {
   /** 制作壁纸页有东西没保存时：系统返回/侧滑先弹「是否保存」，别直接退走（返回 true = 已拦下） */
   const genBackGuardRef = useRef<(() => boolean) | null>(null);
   const genPoppedHistoryRef = useRef(false);
+  /** 表盘编辑页有未应用到手表的改动时：返回/侧滑先弹确认，防止壁纸和设置直接丢失 */
+  const dialBackGuardRef = useRef<(() => boolean) | null>(null);
+  const dialPoppedHistoryRef = useRef(false);
   /** 视频表盘页的内部层级（模板/编辑/进度/详情）：返回 true = 已在页内退了一级 */
   const videoBackGuardRef = useRef<(() => boolean) | null>(null);
   /** 景深表盘页的内部层级（选择模板/编辑）：返回 true = 已在页内退了一级 */
@@ -5277,6 +3314,7 @@ export default function App() {
   const modalClosedByPopRef = useRef(false);
 
   const hasModalOverlay = !!(
+    smartDiag?.open ||
     spotlightOpen ||
     deviceMenu ||
     uninstallConfirmDial ||
@@ -5291,6 +3329,11 @@ export default function App() {
     memberBenefitOpen
   );
   closeTopModalRef.current = () => {
+    if (smartDiag?.open) {
+      modalClosedByPopRef.current = true;
+      closeSmartDiag();
+      return true;
+    }
     if (spotlightOpen) {
       modalClosedByPopRef.current = true;
       closeSpotlight();
@@ -5485,11 +3528,75 @@ export default function App() {
       } catch {
         /* 本地没有作品目录：保持空表 */
       }
+      try {
+        const dv = (await invoke("depth_projects_list")) as { items?: any[] };
+        const dmap: Record<string, DepthDialProject> = {};
+        const ditems = Array.isArray(dv?.items) ? [...dv.items] : [];
+        ditems.sort(
+          (a, b) =>
+            Number(a?.updated_at || a?.created_at || 0) -
+            Number(b?.updated_at || b?.created_at || 0)
+        );
+        for (const p of ditems) {
+          if (!p?.watchface_id || !p?.id) continue;
+          dmap[String(p.watchface_id)] = {
+            id: String(p.id),
+            title: p.title,
+            style_id: p?.style_id ? String(p.style_id) : undefined,
+            style_name: p.style_name,
+            canvas_w: p.canvas_w,
+            canvas_h: p.canvas_h,
+            preview_b64: p.preview_b64,
+          };
+        }
+        if (alive) setDepthDialProjects(dmap);
+      } catch {
+        /* 本地没有景深作品目录：保持空表 */
+      }
     })();
     return () => {
       alive = false;
     };
   }, [currentStep, activeTab, dials.length]);
+
+  /** 同步已购表盘里的景深 / 视频模板关联到本地缓存，编辑页离线也能识别 */
+  useEffect(() => {
+    if (!paidProducts.length) return;
+    setDialFeatureMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const p of paidProducts) {
+        const supportsDepth = !!p.supports_depth;
+        const videoTemplateId = p.video_template_id ? String(p.video_template_id) : undefined;
+        if (!supportsDepth && !videoTemplateId) continue;
+        for (const v of p.variants || []) {
+          for (const pkg of v.packages || []) {
+            const wid = pkg?.watchface_id ? String(pkg.watchface_id).trim() : "";
+            if (!wid) continue;
+            const cur = next[wid];
+            if (
+              cur?.supportsDepth === (supportsDepth || undefined) &&
+              cur?.videoTemplateId === videoTemplateId
+            ) {
+              continue;
+            }
+            next[wid] = {
+              ...(supportsDepth ? { supportsDepth: true } : {}),
+              ...(videoTemplateId ? { videoTemplateId } : {}),
+            };
+            changed = true;
+          }
+        }
+      }
+      if (!changed) return prev;
+      try {
+        localStorage.setItem(DIAL_FEATURE_MAP_KEY, JSON.stringify(next));
+      } catch {
+        /* 存储已满时忽略 */
+      }
+      return next;
+    });
+  }, [paidProducts]);
   useEffect(() => {
     const onPop = (event: PopStateEvent) => {
       // 应用自己触发的返回先认领：安装刚开始时从确认页退回上一页的那次 popstate
@@ -5520,6 +3627,12 @@ export default function App() {
       // 制作壁纸页还有没保存的东西：不再在 popstate 里重推 history，只同步减 depth，并在用户取消退出时恢复历史
       if (genBackGuardRef.current?.()) {
         genPoppedHistoryRef.current = true;
+        navDepth.current = Math.max(0, navDepth.current - 1);
+        return;
+      }
+      // 表盘编辑页有尚未应用到手表的改动：同样先拦截 popstate，让用户确认是否离开
+      if (dialBackGuardRef.current?.()) {
+        dialPoppedHistoryRef.current = true;
         navDepth.current = Math.max(0, navDepth.current - 1);
         return;
       }
@@ -5738,6 +3851,12 @@ export default function App() {
           installBeat.current = Date.now(); // 阶段在动 → 停滞看门狗别误判
           const stage = String((ev.payload as { stage?: string } | null)?.stage || "");
           switch (stage) {
+            case "reconnecting":
+            case "retrying":
+              resetInstallEta();
+              setInstallProgress(0);
+              setProgressPhase(stage === "reconnecting" ? "连接中断，正在重新连接…" : "已重新连接，正在重试安装…");
+              break;
             case "push":
               setProgressPhase("正在传输至手表…");
               break;
@@ -5854,7 +3973,7 @@ export default function App() {
           if (wasRed) {
             showToast("已重新连接到手环");
             const a = p.addr || connected.current.addr;
-            if (a) void refreshDials(a);
+            if (a && !installBusyRef.current) void refreshDials(a);
           }
         })
       );
@@ -6527,6 +4646,9 @@ export default function App() {
     setCurrentWallpaperIndex(0);
     setIsApplying(false);
     setAppliedSuccess(false);
+    setDialEditDirty(false);
+    setDialExitAsk(false);
+    dialPoppedHistoryRef.current = false;
     setRenderPreviewUrl(null);
     // 默认照片不能带到下一个表盘：先清空，等这一页的 .bin 读出来再取
     setDialDefaultPhoto(null);
@@ -6562,6 +4684,7 @@ export default function App() {
    *  卡片按「槽位 id」（演示卡按槽位名）定位而不是可见列表下标——样式过滤后可见下标 ≠ 全量容器下标，
    *  按下标写会改到别的（被过滤隐藏的）卡片，看起来就是「点了没反应」。 */
   const selectContainerAt = (slot: number | null, label: string, optionIndex: number) => {
+    setDialEditDirty(true);
     setContainers(prev =>
       prev.map(c => {
         const hit = slot == null ? c.slot == null && c.label === label : c.slot === slot;
@@ -6579,6 +4702,7 @@ export default function App() {
   // 添加新照片：App 内走系统选图（读成 data URL），浏览器演示用本地素材
   /** 删除第 idx 张壁纸：列表与元数据同步移除，选中索引收到合法范围，相册存档即时更新 */
   const handleRemoveWallpaper = (idx: number) => {
+    setDialEditDirty(true);
     const nextList = wallpapers.filter((_, i) => i !== idx);
     wallpaperMeta.current = wallpaperMeta.current.filter((_, i) => i !== idx);
     setWallpapers(nextList);
@@ -6630,10 +4754,10 @@ export default function App() {
     if (afterBindRef.current === "depth") {
       afterBindRef.current = null;
       if (currentRoute() === "paid") {
-        navStack.current = [...navStack.current.slice(0, -1), "depth"];
-        applyRoute("depth");
+        navStack.current = [...navStack.current.slice(0, -1), "depth-watchface"];
+        applyRoute("depth-watchface");
       } else {
-        pushRoute("depth");
+        pushRoute("depth-watchface");
       }
       return;
     }
@@ -6664,7 +4788,7 @@ export default function App() {
           applyRoute("market/item");
         }
       } else {
-        applyRoute("market/item");
+        pushRoute("market/item");
       }
       // 回流后静默刷新已购列表与会员档位：买过的直接变「安装」，
       // 没匹配到就提示一句，别让用户以为「绑了却没生效」。
@@ -6760,19 +4884,33 @@ export default function App() {
     pushRoute("photo-templates");
   };
 
-  const openDepthFlow = () => {
-    pushRoute("depth");
+  const openDepthFlow = (opts?: { projectId?: string } | unknown) => {
+    const projectId =
+      opts && typeof opts === "object" && "projectId" in opts && typeof (opts as { projectId?: unknown }).projectId === "string"
+        ? (opts as { projectId: string }).projectId
+        : "";
+    setDepthOpenId(projectId);
+    pushRoute("depth-watchface");
   };
 
-  const openVideoFlow = () => {
+  const openVideoFlow = (opts?: { projectId?: string; templateId?: string } | unknown) => {
     if (deviceVendor() === "vivo") {
       showToast("视频表盘仅支持小米设备", "error");
       return;
     }
+    const projectId =
+      opts && typeof opts === "object" && "projectId" in opts && typeof (opts as { projectId?: unknown }).projectId === "string"
+        ? (opts as { projectId: string }).projectId
+        : "";
+    const templateId =
+      opts && typeof opts === "object" && "templateId" in opts && typeof (opts as { templateId?: unknown }).templateId === "string"
+        ? (opts as { templateId: string }).templateId
+        : "";
     const inv = invoke;
     if (!inv) {
       // 浏览器预览没有原生桥：直接进页面，方便对界面
-      setVideoOpenId("");
+      setVideoOpenId(projectId);
+      setVideoOpenTemplateId(templateId);
       pushRoute("video");
       return;
     }
@@ -6795,7 +4933,8 @@ export default function App() {
       } catch {
         /* 状态读不到：按当前界面态走 */
       }
-      setVideoOpenId("");
+      setVideoOpenId(projectId);
+      setVideoOpenTemplateId(templateId);
       pushRoute("video");
     })();
   };
@@ -7590,6 +5729,7 @@ export default function App() {
    */
   const openInstallSheet = () => {
     if (currentRoute() === "install-confirm") goBackOr("main/home");
+    setInstalledFeatureAction(null);
     setInstallSheetPhase("installing");
   };
 
@@ -7685,54 +5825,82 @@ export default function App() {
    * 断连→重新连接，空间满→去管理表盘，登录过期→去绑定爱发电，
    * 电量低/已下架/不适配/已取消→不摆重试；其余传输与网络错误才照常重试。
    */
-  const installFailureUi: { retryLabel?: string; onRetry?: () => void } = (() => {
-    if (installSheetPhase !== "error" || !installError) {
-      return { retryLabel: "重试", onRetry: retryInstall };
-    }
-    const err = installError;
-    const closeSheet = () => {
-      setInstallError(null);
-      setInstallSheetPhase("idle");
-    };
-    if (!isDeviceConnected || /连接已断开|重连|断连|Disconnected|未连接/.test(err)) {
+  const closeInstallSheet = () => {
+    setInstallError(null);
+    setInstallSheetPhase("idle");
+  };
+  const installErrorText = installError ?? "";
+  const installNeedsDiagnosis = /连接中断|传输中断|传输失败|连接已断开|断连|未连接|请先连接|disconnected|停滞|超时|没有及时响应|没有回复安装结果|timeout|timed out/i.test(installErrorText);
+  const installHasLocalFix = !installNeedsDiagnosis && (
+    /电量过低|下架|适配|不支持|已取消|重启手表/.test(installErrorText) ||
+    (installSource === "local" && installErrorText.includes("重新下载"))
+  );
+  const installRecovery: InstallRecoveryAction | undefined = (() => {
+    if (installSheetPhase !== "error") return;
+    const err = installErrorText;
+    if (!installNeedsDiagnosis && /已满|装满|空间不足|存储不足|存储满|请先卸载|表盘数量上限|表盘已[到达]上限|在管理页|切到别的表盘|删除手表上的旧表盘/.test(err)) {
       return {
-        retryLabel: "重新连接",
-        onRetry: () => {
-          closeSheet();
-          openDeviceDrawer();
-        }
-      };
-    }
-    if (err.includes("满") || err.includes("空间不足") || err.includes("存储")) {
-      return {
-        retryLabel: "去管理表盘",
-        onRetry: () => {
-          closeSheet();
+        kind: "manage",
+        label: "去管理表盘",
+        run: () => {
+          closeInstallSheet();
           resetStackTo("main/manage");
         }
       };
     }
-    if (err.includes("登录已过期") || err.includes("请先绑定") || err.includes("授权")) {
+    if (!installNeedsDiagnosis && /登录(?:已)?过期|请先绑定|重新绑定|授权/.test(err)) {
       return {
-        retryLabel: "去绑定爱发电",
-        onRetry: () => {
-          closeSheet();
+        kind: "bind",
+        label: "去绑定爱发电",
+        run: () => {
+          closeInstallSheet();
           afterBindRef.current = null;
           pushRoute("paid_bind");
         }
       };
     }
-    if (
-      err.includes("电量过低") ||
-      err.includes("下架") ||
-      err.includes("适配") ||
-      err.includes("不支持") ||
-      err.includes("已取消")
-    ) {
-      return { onRetry: undefined };
+    if (installHasLocalFix || err.includes("请联系开发者")) {
+      return;
     }
-    return { retryLabel: "重试", onRetry: retryInstall };
+    if (!isDeviceConnected || /连接中断|连接已断开|重新连接|重连|断连|disconnected|未连接|请先连接/i.test(err)) {
+      return {
+        kind: "connect",
+        label: "重新连接",
+        run: () => {
+          closeInstallSheet();
+          openDeviceDrawer();
+        }
+      };
+    }
+    const pending = {
+      local: localInstall.current,
+      paid: paidTarget.current,
+      market: marketTarget.current,
+      custom: customInstallTaskRef.current,
+    }[installSource];
+    if (pending) return { kind: "install", label: "重试", run: retryInstall };
   })();
+  const hideInstallSmartDiag = installRecovery?.kind === "manage" ||
+    installRecovery?.kind === "bind" || installHasLocalFix;
+
+  const openDiagSettings = async (command: "diag_open_bt_settings" | "diag_open_app_settings", tip: string) => {
+    showToast(tip, "info");
+    if (invoke) {
+      try {
+        await invoke(command);
+        return;
+      } catch {
+        // 桌面端和无法打开设置的设备使用连接引导。
+      }
+    }
+    if (installSheetPhase === "error") closeInstallSheet();
+    if (currentStep === "connect_help") {
+      if (isDeviceDrawerOpen) closeDeviceDrawer();
+    } else {
+      helpFromDrawer.current = isDeviceDrawerOpen;
+      pushRoute("connect-help");
+    }
+  };
 
   /**
    * 装完自动收起浮层：没有「去做壁纸」下一步就 1.2 秒后收起（有部分安装则 1.8 秒）；
@@ -7740,13 +5908,13 @@ export default function App() {
    */
   useEffect(() => {
     if (installSheetPhase !== "done") return;
-    if (installedGenPlan) return;
+    if (installedGenPlan || installedFeatureAction) return;
     const timer = window.setTimeout(
       () => setInstallSheetPhase("idle"),
       installPartial ? 1800 : 1200
     );
     return () => window.clearTimeout(timer);
-  }, [installSheetPhase, installedGenPlan, installPartial]);
+  }, [installSheetPhase, installedGenPlan, installedFeatureAction, installPartial]);
 
   const installMarketPreview = (
     face: MarketFace,
@@ -7782,14 +5950,14 @@ export default function App() {
             setInstallProgress(0);
             resetInstallEta();
             installBeat.current = Date.now();
-            lastId = await withStallGuard(linkLostRace(inv("market_preview_install", {
+            lastId = await withStallGuard(inv("market_preview_install", {
               addr,
               variantId: face.variantId,
               package: pkg,
               deviceModel: connected.current.model || null,
               deviceName: connected.current.name || null,
               alreadyOnWatch: watchIds.has(pkg.watchfaceId)
-            }))) as string;
+            })) as string;
             completed++;
           }
           requireSameWatch();
@@ -7902,17 +6070,15 @@ export default function App() {
     void (async () => {
       try {
         const installedId = (await withStallGuard(
-          linkLostRace(
-            inv("market_install", {
-              addr,
-              variantId: face.variantId,
-              productId: face.id,
-              deviceName: connected.current.name || null,
-              deviceModel: connected.current.model || null,
-              faceName: face.name,
-              restype: face.restype || "watchface"
-            })
-          )
+          inv("market_install", {
+            addr,
+            variantId: face.variantId,
+            productId: face.id,
+            deviceName: connected.current.name || null,
+            deviceModel: connected.current.model || null,
+            faceName: face.name,
+            restype: face.restype || "watchface"
+          })
         )) as string | null;
         setInstallProgress(100);
         setProgressPhase(isApp ? "安装完成" : "安装完成，正在激活...");
@@ -8309,15 +6475,13 @@ export default function App() {
     void (async () => {
       try {
         const r = (await withStallGuard(
-          linkLostRace(
-            inv("paid_install", {
-              addr,
-              productId: product.product_id,
-              variantId: variant.variant_id,
-              deviceName: connected.current.name || null,
-              fileIds
-            })
-          )
+          inv("paid_install", {
+            addr,
+            productId: product.product_id,
+            variantId: variant.variant_id,
+            deviceName: connected.current.name || null,
+            fileIds
+          })
         )) as {
           lastId?: string | null;
           installed?: number;
@@ -8360,6 +6524,29 @@ export default function App() {
         const photoTarget = photoInstallTargetRef.current;
         setInstalledGenPlan(photoTarget ? { id: installedId || photoTarget } : null);
         if (photoTarget) photoInstallTargetRef.current = null;
+        // 同步本次安装的表盘 ID 到功能映射缓存，并在完成浮层提供直达入口
+        if (installedId && (product.supports_depth || product.video_template_id)) {
+          const entry: DialFeatureEntry = {
+            ...(product.supports_depth ? { supportsDepth: true } : {}),
+            ...(product.video_template_id ? { videoTemplateId: String(product.video_template_id) } : {}),
+          };
+          setDialFeatureMap((prev) => {
+            const next = { ...prev, [installedId]: entry };
+            try {
+              localStorage.setItem(DIAL_FEATURE_MAP_KEY, JSON.stringify(next));
+            } catch {
+              /* 忽略 */
+            }
+            return next;
+          });
+        }
+        if (deviceVendor() !== "vivo") {
+          if (product.video_template_id) {
+            setInstalledFeatureAction({ kind: "video", templateId: String(product.video_template_id) });
+          } else if (product.supports_depth) {
+            setInstalledFeatureAction({ kind: "depth" });
+          }
+        }
         setInstallProgress(100);
         setProgressPhase("已应用到你的手环");
         setInstallSheetPhase("done");
@@ -8477,19 +6664,17 @@ export default function App() {
           }
         }
         const msg = (await withStallGuard(
-          linkLostRace(
-            payload.projectId && !payload.b64
-              ? inv("video_project_install", {
-                  addr: payload.addr,
-                  projectId: payload.projectId
-                })
-              : inv("device_install_payload", {
-                  addr: payload.addr,
-                  dataB64: payload.b64 ?? "",
-                  ext: payload.ext,
-                  rewriteWatchfaceId: payload.rewriteId ?? null
-                })
-          )
+          payload.projectId && !payload.b64
+            ? inv("video_project_install", {
+                addr: payload.addr,
+                projectId: payload.projectId
+              })
+            : inv("device_install_payload", {
+                addr: payload.addr,
+                dataB64: payload.b64 ?? "",
+                ext: payload.ext,
+                rewriteWatchfaceId: payload.rewriteId ?? null
+              })
         )) as string | null;
         setInstallProgress(100);
         setProgressPhase(isQuickApp ? "已装到你的手环" : "已应用到你的手环");
@@ -9165,7 +7350,7 @@ export default function App() {
     if (genPoppedHistoryRef.current) {
       genPoppedHistoryRef.current = false;
       if (navStack.current.length <= 1) {
-        resetStackTo("main/manage");
+        resetStackTo("main/manage", undefined, "back");
       } else {
         navStack.current = navStack.current.slice(0, -1);
         applyRoute(currentRoute(), "back");
@@ -9203,6 +7388,7 @@ export default function App() {
       setGenSaving(false);
     }
     const n = genSessionMade + (genPendingEdit ? 1 : 0);
+    if (n > 0) setDialEditDirty(true);
     // 主动返回（不是系统返回/侧滑）：不要触发「是否保存」守卫。
     // 守卫只在用户自己按返回时问；保存动作已经生成并清场了。
     leavePhotoGeneratorPage(n > 0 ? `已保存 ${n} 张壁纸，在编辑页点「应用」推到手环` : "已返回");
@@ -9233,6 +7419,50 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentStep, genDirty]);
+
+  const restoreDialPoppedHistory = () => {
+    if (!dialPoppedHistoryRef.current) return;
+    dialPoppedHistoryRef.current = false;
+    navDepth.current += 1;
+    try {
+      window.history.pushState({ panfang: true, route: "dial-edit" }, "", "#dial-edit");
+    } catch {
+      /* 忽略 */
+    }
+  };
+
+  const cancelDialExitAsk = () => {
+    setDialExitAsk(false);
+    restoreDialPoppedHistory();
+  };
+
+  const leaveDialEditPage = () => {
+    dialBackGuardRef.current = null;
+    setDialEditDirty(false);
+    setDialExitAsk(false);
+    if (dialPoppedHistoryRef.current) {
+      dialPoppedHistoryRef.current = false;
+      if (navStack.current.length <= 1) {
+        resetStackTo("main/manage", undefined, "back");
+      } else {
+        navStack.current = navStack.current.slice(0, -1);
+        applyRoute(currentRoute(), "back");
+      }
+    } else {
+      goBackOr("main/manage");
+    }
+  };
+
+  useEffect(() => {
+    if (currentStep === "dial_edit" && dialEditDirty) {
+      dialBackGuardRef.current = () => {
+        setDialExitAsk(true);
+        return true;
+      };
+    } else {
+      dialBackGuardRef.current = null;
+    }
+  }, [currentStep, dialEditDirty]);
 
   /** 参数/照片/色号一变：补素材 → 重画预览 */
   useEffect(() => {
@@ -9385,6 +7615,7 @@ export default function App() {
           // 壁纸被设备拒绝时要说清楚，别把失败报成成功（其余情况沿用设计稿文案）
           const imgOk = report?.imageCode === null || report?.imageCode === undefined || report.imageCode === 0;
           if (imgOk) {
+            setDialEditDirty(false);
             showToast(
               currentWallpaperIndex === -1
                 ? "已恢复默认照片"
@@ -9433,11 +7664,6 @@ export default function App() {
     }, 1200);
   };
 
-  // 系统 WebView 过旧：整棵界面不渲染，只给说明页（否则用户看到的是"坏了"的界面）
-  if (webViewTooOld !== null) {
-    return <WebViewGateScreen major={webViewTooOld} onContinue={() => setWebViewTooOld(null)} />;
-  }
-
   // 设备托盘底栏排序：登了小米账号或列表里有小米设备时，小米相关操作排上方
   const drawerXiaomiFirst =
     !!userProfile.nickname || mockDevicesList.some(d => d.brand !== "vivo");
@@ -9476,4911 +7702,489 @@ export default function App() {
     openDeviceDrawer();
   };
 
+
+  return {
+    currentStep,
+    themeMode,
+    changeThemeMode,
+    fontSizeMode,
+    changeFontSizeMode,
+    userProfile,
+    setUserProfile,
+    account,
+    setAccount,
+    password,
+    setPassword,
+    isLoggingIn,
+    setIsLoggingIn,
+    connectingId,
+    connectedId,
+    setConnectedId,
+    selectedDevice,
+    flapRescueOpen,
+    setFlapRescueOpen,
+    isDeviceDrawerOpen,
+    setIsDeviceDrawerOpen,
+    isDeviceSwitchingAnim,
+    isDeviceConnected,
+    setIsDeviceConnected,
+    linkRetrying,
+    vivoBindState,
+    vivoDeviceInfo,
+    installStallCanCancel,
+    humanize,
+    TOAST_GAP,
+    activeTab,
+    toast,
+    bottomBarH,
+    enableLocalInstall,
+    setEnableLocalInstall,
+    spotlightOpen,
+    closeSpotlight,
+    paidBound,
+    paidDisplay,
+    paidAfdianId,
+    paidAfdianName,
+    miUserId,
+    memberTier,
+    memberTitle,
+    paidProducts,
+    paidUpdateCount,
+    paidShopUrl,
+    paidMode,
+    paidOauthUrl,
+    paidOauthCopied,
+    paidScreen,
+    paidLoaded,
+    paidUnsupportedOpen,
+    setPaidUnsupportedOpen,
+    paidBusy,
+    paidChecking,
+    installPicker,
+    installPreparing,
+    collapseTitleRef,
+    collapseSmallRef,
+    handleTabScroll,
+    installSheetPhase,
+    setInstallSheetPhase,
+    installKindRef,
+    installProgress,
+    installEtaSec,
+    progressPhase,
+    dialName,
+    marketFaces,
+    marketBanners,
+    marketLoaded,
+    marketLoading,
+    marketError,
+    marketUpdateCount,
+    marketDetail,
+    marketScreen,
+    marketNinePro,
+    marketDeviceCode,
+    marketBlockedForDevice,
+    marketTagsSelected,
+    marketTagMenu,
+    setMarketTagMenu,
+    marketTagWrapRef,
+    marketQuery,
+    setMarketQuery,
+    marketBannerIndex,
+    setMarketBannerIndex,
+    marketBannerRef,
+    marketOwnedAsk,
+    setMarketOwnedAsk,
+    marketOwnedRefreshing,
+    memberBenefitOpen,
+    setMemberBenefitOpen,
+    marketOwnedAskTitleId,
+    memberBenefitTitleId,
+    marketGridRef,
+    marketCardInnerW,
+    marketMode,
+    marketApps,
+    marketAppsLoaded,
+    marketAppsLoading,
+    marketAppsError,
+    marketAppQuery,
+    setMarketAppQuery,
+    marketAppCat,
+    setMarketAppCat,
+    marketAppCatMenu,
+    setMarketAppCatMenu,
+    uninstallingId,
+    previewPicker,
+    setPreviewPicker,
+    closeMarketFilters,
+    toggleMarketTag,
+    pendingLocal,
+    rewriteIdOn,
+    setRewriteIdOn,
+    rewriteId,
+    setRewriteId,
+    deviceIdList,
+    deviceIdFailed,
+    dials,
+    setDials,
+    quickApps,
+    quickAppsLoading,
+    uninstallingQuickAppPkg,
+    uninstallConfirmApp,
+    setUninstallConfirmApp,
+    videoDialProjects,
+    manageEditing,
+    setManageEditing,
+    manageLongPressRef,
+    manageLongPressedRef,
+    manageLongPressStartRef,
+    videoOpenId,
+    setVideoOpenId,
+    editingDial,
+    setEditingDial,
+    tabHomeScroll,
+    tabMarketScroll,
+    tabManageScroll,
+    tabSettingsScroll,
+    paidDialsScroll,
+    marketDetailScroll,
+    photoTemplatesScroll,
+    settingsAccountScroll,
+    settingsDeviceScroll,
+    aboutScroll,
+    deviceSelectScroll,
+    activeActionSheetDial,
+    setActiveActionSheetDial,
+    actionSheetPos,
+    setActionSheetPos,
+    uninstallConfirmDial,
+    setUninstallConfirmDial,
+    showLogoutConfirm,
+    setShowLogoutConfirm,
+    xiaomiLoggingOut,
+    setXiaomiLoggingOut,
+    paidAccountConfirm,
+    setPaidAccountConfirm,
+    deviceRemoveConfirm,
+    setDeviceRemoveConfirm,
+    deviceMenu,
+    setDeviceMenu,
+    appUpdate,
+    appUpdatePrompt,
+    setAppUpdatePrompt,
+    appUpdatePhase,
+    videoNoticeOpen,
+    appUpdateKnown,
+    runAppUpdateCheck,
+    startAppUpdate,
+    ackVideoNotice,
+    loginButtonText,
+    setLoginButtonText,
+    showLoginFallback,
+    setShowLoginFallback,
+    loginError,
+    setLoginError,
+    paidError,
+    connectError,
+    helpRetried,
+    setHelpRetried,
+    failedDevice,
+    showConnectHelpPrompt,
+    setShowConnectHelpPrompt,
+    installError,
+    installStoppable,
+    installStopRequested,
+    installPartial,
+    mockDevicesList,
+    setMockDevicesList,
+    vivoScanning,
+    vivoSearched,
+    vivoFound,
+    pageAnimSeq,
+    navDepth,
+    switchTab,
+    pushRoute,
+    helpFromDrawer,
+    openDeviceDrawer,
+    sheetDrag,
+    sheetDragging,
+    sheetClosing,
+    requestCloseDeviceDrawer,
+    openOnboardingGuide,
+    goBackOr,
+    resetStackTo,
+    replaySpotlight,
+    accountDevices,
+    connected,
+    batteryOf,
+    wfItems,
+    photoDialCache,
+    archivePreviewCache,
+    archivePreviews,
+    setArchivePreviews,
+    archivedIds,
+    luaIds,
+    binSession,
+    dialOptions,
+    renderPreviewUrl,
+    setRenderPreviewUrl,
+    appVersion,
+    styleOptions,
+    selectedStyle,
+    setSelectedStyle,
+    selectedColorName,
+    setSelectedColorName,
+    dialSessionState,
+    openSection,
+    setOpenSection,
+    wallpapers,
+    currentWallpaperIndex,
+    setCurrentWallpaperIndex,
+    wallManaging,
+    setWallManaging,
+    wallRenderCache,
+    dialDefaultPhoto,
+    dialDefaultLoading,
+    editParamsExpanded,
+    setEditParamsExpanded,
+    dialEditDirty,
+    setDialEditDirty,
+    dialExitAsk,
+    setDialExitAsk,
+    wallGridRef,
+    genPlan,
+    genLayers,
+    setGenLayers,
+    genActive,
+    setGenActive,
+    genColor,
+    setGenColor,
+    genLockFills,
+    genEffParams,
+    genRendering,
+    genSaving,
+    genCanvasRef,
+    genOverlayUrl,
+    genLiveDrag,
+    genExitAsk,
+    setGenExitAsk,
+    genDrag,
+    isApplying,
+    appliedSuccess,
+    installedGenPlan,
+    photoInstallAsk,
+    setPhotoInstallAsk,
+    photoInstallTargetRef,
+    currentColorHex,
+    mockTopContainer,
+    mockBottomContainer,
+    inferDeviceScreen,
+    screenInfoFromSize,
+    canvasScreen,
+    editingVideoProject,
+    editingDepthProject,
+    editingDialFeature,
+    installedFeatureAction,
+    setInstalledFeatureAction,
+    videoOpenTemplateId,
+    setVideoOpenTemplateId,
+    depthOpenId,
+    setDepthOpenId,
+    canvasFrame,
+    wallIsCapsule,
+    wallTileFrame,
+    wallTileRadius,
+    wallMockScale,
+    canvasSpecMismatch,
+    mockScale,
+    canvasImgScale,
+    showToast,
+    applyCloudDevices,
+    removeDeviceFromList,
+    clearHiddenDevices,
+    getManageDialPreview,
+    getManageDialScreen,
+    getManageDialOverlay,
+    handleSetCurrentDial,
+    requestUninstallDial,
+    openDialActionMenu,
+    handleConfirmUninstallQuickApp,
+    refreshDials,
+    openExternal,
+    openLink,
+    diagText,
+    copyDiag,
+    diagBusy,
+    exportDiag,
+    smartDiag,
+    diagBanner,
+    dismissDiagBanner,
+    closeSmartDiag,
+    openSmartDiag,
+    startSmartDiag,
+    diagBannerView,
+    diagBannerMessage,
+    diagSupportActions,
+    connectGuideCard,
+    themeIndexOf,
+    visibleColors,
+    visibleContainers,
+    wallCacheKeyOf,
+    genPoppedHistoryRef,
+    dialPoppedHistoryRef,
+    videoBackGuardRef,
+    depthBackGuardRef,
+    handleLogin,
+    handleDisconnectDevice,
+    openDeviceMenu,
+    onHandlePointerDown,
+    onHandlePointerMove,
+    onHandlePointerUp,
+    handleSelectDevice,
+    startVivoScan,
+    handlePickVivoDevice,
+    handleOpenDialEdit,
+    toggleSection,
+    selectContainerAt,
+    handleRemoveWallpaper,
+    handleAddWallpaper,
+    afterBindRef,
+    goToList,
+    openPaidFlow,
+    openPhotoTemplatesFlow,
+    openDepthFlow,
+    openVideoFlow,
+    copyPaidOauthUrl,
+    restartPaidOauth,
+    checkPaidAuthorization,
+    retryPaidMode,
+    handlePaidPrimary,
+    goPaidBindPage,
+    doPaidUnbind,
+    loadPaidList,
+    refreshMarketOwned,
+    loadMarket,
+    loadMarketApps,
+    switchMarketMode,
+    openMarketFace,
+    openMarketBanner,
+    runInstallTask,
+    cancelStalledInstall,
+    closeInstallSheet,
+    installRecovery,
+    hideInstallSmartDiag,
+    openDiagSettings,
+    installMarketPreview,
+    requestMarketPreview,
+    startMarketInstall,
+    requestUninstallMarketApp,
+    uninstallMarketApp,
+    paidUpdateDials,
+    marketUpdateDials,
+    deviceVendor,
+    vivoDeviceList,
+    connectHelpFitness,
+    variantMatchesVendor,
+    matchPaidVariant,
+    findMarketFaceForPaid,
+    runPaidInstall,
+    toggleInstallPick,
+    toggleInstallPickAll,
+    cancelInstallPicker,
+    confirmInstallPicker,
+    requestStopPaidInstall,
+    handleLocalInstall,
+    nextFreeRandomId,
+    confirmLocalInstall,
+    goMakeWallpaper,
+    pickGenPhoto,
+    setGenParam,
+    resetGenLayer,
+    setGenSolidMode,
+    setGenFillColor,
+    genDragStart,
+    genDragDelta,
+    genDragCommit,
+    handleGenerateWallpaper,
+    genSessionMade,
+    genPendingEdit,
+    genDirty,
+    cancelGenExitAsk,
+    saveGenWallpapers,
+    discardGenWallpapers,
+    cancelDialExitAsk,
+    leaveDialEditPage,
+    handleApplyDialConfig,
+    drawerXiaomiFirst,
+    paidBindForTemplate,
+    paidAwaiting,
+    pageAnimClass,
+    flapVendor,
+    flapDevWord,
+    reconnectFlapDevice,
+    webViewTooOld,
+    setWebViewTooOld,
+  };
+}
+
+export type AppCtx = ReturnType<typeof useAppController>;
+
+export default function App() {
+  const ctx = useAppController();
+  if (ctx.webViewTooOld !== null) {
+    return <WebViewGateScreen major={ctx.webViewTooOld} onContinue={() => ctx.setWebViewTooOld(null)} />;
+  }
+  const {
+    currentStep,
+    pageAnimSeq,
+    pageAnimClass,
+    deviceVendor,
+    goBackOr,
+    selectedDevice,
+    connected,
+    isDeviceConnected,
+    videoOpenId,
+    videoOpenTemplateId,
+    depthOpenId,
+    videoBackGuardRef,
+    navDepth,
+    runInstallTask,
+    refreshDials,
+    afterBindRef,
+    goPaidBindPage,
+    paidBound,
+    showToast,
+    paidScreen,
+    depthBackGuardRef,
+  } = ctx;
+
   return (
-    <IconContext.Provider value={{ weight: "bold" }}>
-    <div
-      className={`min-h-screen bg-[var(--pf-page)] ${
-        invoke ? "" : "md:bg-[#0C0D0E] md:p-6"
-      } flex items-center justify-center p-0 select-none font-sans`}
-    >
-      {/* 手机容器：400px 上限只给桌面浏览器预览；Android/桌面打包端直接全屏铺满 */}
-      <div
-        className={`w-full h-[100dvh] ${
-          invoke
-            ? ""
-            : "md:max-w-[400px] md:h-[844px] md:rounded-[44px] md:shadow-[0_20px_50px_rgba(0,0,0,0.3)]"
-        } bg-[var(--pf-page)] relative flex flex-col overflow-hidden`}
-      >
-        
-        {/* 核心内容视口容器（普通滚动，不再有全局拖拽形变；顶部假 iOS 状态栏已删） */}
+    <AppContext.Provider value={ctx}>
+      <IconContext.Provider value={{ weight: "bold" }}>
         <div
-          key={`page-${currentStep}-${pageAnimSeq}`}
-          className={`page-view-anim flex-1 flex flex-col overflow-hidden relative ${pageAnimClass}`}
+          className={`min-h-screen bg-[var(--pf-page)] ${
+            invoke ? "" : "md:bg-[#0C0D0E] md:p-6"
+          } flex items-center justify-center p-0 select-none font-sans`}
         >
-
-          {/* 0. 首屏：选手表（只有两台都没接过的首次启动才出现） */}
-          {currentStep === "welcome" && (
-            <div className="flex-1 flex flex-col px-6 safe-top pb-10">
-              <div className="pt-10">
-                <h1 className="pf-fs-34 font-bold text-[var(--pf-ink)] tracking-tight leading-tight">
-                  连接手表
-                </h1>
-                <p className="pf-fs-16 font-normal text-[var(--pf-i-45)] mt-2">
-                  先告诉我你戴的是哪一种
-                </p>
-              </div>
-
-              <div className="flex-1 flex flex-col justify-center gap-5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    storeOnboarding("xiaomi");
-                    // 推入而不是替换：登录页左上角返回 / 侧滑都回到首屏
-                    pushRoute("login");
-                  }}
-                  className="relative w-full h-[200px] text-left rounded-[30px] p-6 bg-[var(--pf-card)] pf-card-border overflow-hidden flex flex-col shadow-[inset_0_1px_0_var(--pf-card-hi),0_2px_4px_rgba(0,0,0,0.03),0_16px_38px_rgba(0,0,0,0.09)] cursor-pointer active:scale-[0.985] transition-transform duration-200"
-                >
-                  {/* 品牌淡渐变铺满整卡：角部径向光 + 对角线性底色，单色相、峰值叠加约 20% */}
-                  <div
-                    className="pointer-events-none absolute inset-0"
-                    style={{ background: "var(--pf-tint-xiaomi)" }}
-                    aria-hidden="true"
-                  />
-                  <div className="relative">
-                    <div className="font-brand-serif pf-fs-25 text-[var(--pf-ink)] leading-tight">
-                      我是小米 / 红米用户
-                    </div>
-                    <div className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1">
-                      小米手环、Redmi Watch
-                    </div>
-                  </div>
-                  <div className="relative mt-auto self-end w-9 h-9 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center">
-                    <CaretRight className="w-4 h-4 text-[var(--pf-i-45)]" />
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    storeOnboarding("vivo");
-                    // 进专门的连接引导页：先讲两步准备，再开始搜索
-                    pushRoute("vivo-scan");
-                  }}
-                  className="relative w-full h-[200px] text-left rounded-[30px] p-6 bg-[var(--pf-card)] pf-card-border overflow-hidden flex flex-col shadow-[inset_0_1px_0_var(--pf-card-hi),0_2px_4px_rgba(0,0,0,0.03),0_16px_38px_rgba(0,0,0,0.09)] cursor-pointer active:scale-[0.985] transition-transform duration-200"
-                >
-                  <div
-                    className="pointer-events-none absolute inset-0"
-                    style={{ background: "var(--pf-tint-vivo)" }}
-                    aria-hidden="true"
-                  />
-                  <div className="relative">
-                    <div className="font-brand-serif pf-fs-25 text-[var(--pf-ink)] leading-tight">
-                      我是 VIVO 用户
-                    </div>
-                    <div className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1">
-                      搜索附近的设备
-                    </div>
-                  </div>
-                  <div className="relative mt-auto self-end w-9 h-9 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center">
-                    <CaretRight className="w-4 h-4 text-[var(--pf-i-45)]" />
-                  </div>
-                </button>
-              </div>
-
-              {/* 底部：低权重出口 + 备案号。手环没带在身边也能先进首页看看 */}
-              <div className="pb-1 text-center space-y-2">
-                <button
-                  type="button"
-                  onClick={() => resetStackTo("main/home")}
-                  className="pf-fs-13 font-medium text-[var(--pf-i-35)] active:opacity-60 transition-opacity cursor-pointer"
-                >
-                  暂不连接，先看看
-                </button>
-                {/* App 备案要求显著位置可点开工信部系统 */}
-                <div>
-                  <a
-                    href={BEIAN_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => {
-                      openLink(e, BEIAN_URL);
-                    }}
-                    className="inline-flex items-center gap-1 pf-fs-12 font-medium text-[var(--pf-i-35)] hover:text-[var(--pf-primary)] transition-colors cursor-pointer"
-                  >
-                    <span>{APP_BEIAN_NO}</span>
-                    <ArrowSquareOut className="w-3 h-3 stroke-[2]" />
-                  </a>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* 0b. vivo 连接引导：先讲两步准备，再开始搜索 */}
-          {currentStep === "vivo_scan" && (
-            <div data-rb="y" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
-
-              <div>
-                <p className="pf-fs-17 font-normal text-[var(--pf-i-45)]">
-                  先做两步准备，再来搜索
-                </p>
-              </div>
-
-              <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 mt-6 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                <div className="flex gap-3.5">
-                  <div className="w-7 h-7 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-13 font-medium flex items-center justify-center shrink-0">
-                    1
-                  </div>
-                  <div className="min-w-0">
-                    <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                      退出「vivo 健康」
-                    </p>
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1 leading-relaxed">
-                      从最近任务里把它划掉，别让它占着手表
-                    </p>
-                  </div>
-                </div>
-                <div className="h-px bg-[var(--pf-bg-6)] my-4 ml-[42px]" />
-                <div className="flex gap-3.5">
-                  <div className="w-7 h-7 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-13 font-medium flex items-center justify-center shrink-0">
-                    2
-                  </div>
-                  <div className="min-w-0">
-                    <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                      手表进入「连接新手机」
-                    </p>
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1 leading-relaxed">
-                      手表「设置」→「系统管理」→「连接新手机」
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-5">
-                {vivoScanning && !vivoFound.length ? (
-                  <div className="w-full h-[52px] rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] font-medium pf-fs-17 flex items-center justify-center gap-2">
-                    <CircleNotch className="w-5 h-5 animate-spin" />
-                    正在搜索附近的手表…
-                  </div>
-                ) : vivoFound.length ? null : vivoSearched ? (
-                  <>
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] text-center leading-relaxed mb-3">
-                      没有发现手表。确认两步都做好后，再搜一次
-                    </p>
-                    <button
-                      type="button"
-                      onClick={startVivoScan}
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer"
-                    >
-                      重新搜索
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={startVivoScan}
-                    className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer"
-                  >
-                    开始搜索
-                  </button>
-                )}
-              </div>
-
-              {vivoFound.length > 0 && (
-                <div className="mt-6 flex flex-col gap-2.5">
-                  <p className="pf-fs-17 font-normal text-[var(--pf-i-45)]">
-                    发现 {vivoFound.length} 台，点按连接
-                  </p>
-                  {vivoFound.map(v => (
-                    <button
-                      key={v.id}
-                      type="button"
-                      onClick={() => handlePickVivoDevice(v)}
-                      className="w-full bg-[var(--pf-card)] pf-card-border rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer active:scale-[0.99] transition-all shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
-                    >
-                      <div className="min-w-0">
-                        <div className="pf-fs-16 font-semibold text-[var(--pf-ink)] truncate">{v.name}</div>
-                        <div className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          {connectingId === v.id ? "正在连接…" : v.id}
-                        </div>
-                      </div>
-                      <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-20)]" />
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={startVivoScan}
-                    className="mt-1 h-[44px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-medium pf-fs-16 active:scale-95 transition-all cursor-pointer"
-                  >
-                    重新搜索
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 1. 登录页 */}
-          {currentStep === "login" && (
-            <div data-rb="y" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar px-7 pb-12 subpage-top">
-              <div>
-                <p className="pf-fs-17 font-normal text-[var(--pf-i-45)]">
-                  登录小米账号以连接手环
-                </p>
-              </div>
-
-              <form onSubmit={handleLogin} className="flex flex-col my-auto">
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-2 flex flex-col divide-y divide-[var(--pf-bd-5)] shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                  <div className="px-5 py-4">
-                    <input
-                      type="text"
-                      value={account}
-                      onChange={(e) => {
-                        setAccount(e.target.value);
-                        if (loginError) setLoginError(null);
-                      }}
-                      placeholder="小米账号 / 手机号 / 邮箱"
-                      className="w-full pf-fs-17 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-i-25)] outline-none bg-transparent"
-                    />
-                  </div>
-                  <div className="px-5 py-4">
-                    <input
-                      type="password"
-                      value={password}
-                      onChange={(e) => {
-                        setPassword(e.target.value);
-                        if (loginError) setLoginError(null);
-                      }}
-                      placeholder="密码"
-                      className="w-full pf-fs-17 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-i-25)] outline-none bg-transparent"
-                    />
-                  </div>
-                </div>
-
-                {/* 登录按钮：高度 52，全圆角，白字 17/700，禁用 = black/10 底 + black/25 字 */}
-                <button
-                  type="submit"
-                  disabled={!account.trim() || !password.trim() || isLoggingIn}
-                  className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 mt-5 tracking-tight"
-                >
-                  <span>{loginButtonText}</span>
-                </button>
-
-                {/* 状态 C - 错误（行内提示，不弹窗，13px，#FF3B30） */}
-                {loginError && (
-                  <p className="pf-fs-13 text-[var(--pf-danger)] text-center font-medium mt-3 animate-in fade-in">
-                    {loginError}
-                  </p>
-                )}
-
-                {/* 状态 B - 异常兜底（平时不可见，只有异常才出现，一行行内次级动作） */}
-                {showLoginFallback && (
-                  <div className="flex items-center justify-center gap-3 mt-3.5 pf-fs-13 font-medium text-[var(--pf-i-80)] animate-in fade-in">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowLoginFallback(false);
-                        setLoginError(null);
-                        setLoginButtonText("正在登录…");
-                        setIsLoggingIn(true);
-                        // App 内：重新拉起受控验证窗口，收尾交给 wf-2fa 事件
-                        if (invoke) {
-                          void (async () => {
-                            setLoginButtonText("正在完成安全验证…");
-                            try {
-                              await invoke("xiaomi_2fa_open");
-                            } catch (err) {
-                              setIsLoggingIn(false);
-                              setLoginButtonText("登录");
-                              setShowLoginFallback(true);
-                              console.error("[2fa]", err);
-                              setLoginError("请在验证窗口里走完小米账号验证，窗口会自动关闭");
-                            }
-                          })();
-                          return;
-                        }
-                        setTimeout(() => {
-                          setLoginButtonText("正在完成安全验证…");
-                          setTimeout(() => {
-                            setIsLoggingIn(false);
-                            setLoginButtonText("登录");
-                            pushRoute("devices");
-                          }, 1000);
-                        }, 800);
-                      }}
-                      className="text-[var(--pf-primary)] font-medium hover:underline cursor-pointer active:scale-95 transition-all"
-                    >
-                      重新验证
-                    </button>
-                  </div>
-                )}
-                {/* 次要出口：vivo 用户不需要小米账号，别把人堵在登录页 */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    storeOnboarding("vivo");
-                    // 首屏 → 连接引导页（返回键回到首屏）
-                    resetStackTo("welcome", "vivo-scan");
-                  }}
-                  className="mt-5 pf-fs-13 font-medium text-[var(--pf-primary)] text-center cursor-pointer active:scale-95 transition-all"
-                >
-                  我是 VIVO 用户
-                </button>
-              </form>
-
-              <div className="text-center space-y-2">
-                {/* 白话说明账号用途：只读本机凭证，不上传密码 */}
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] leading-relaxed">
-                  仅用于读取本机设备连接凭证
-                </p>
-                {/* 取得同意的落点：登录前必须能看到协议与政策（也放进「关于应用」页） */}
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] leading-relaxed">
-                  登录即表示同意
-                  <button
-                    type="button"
-                    onClick={(e) => { openLink(e, `${LEGAL_BASE}/terms`); }}
-                    className="text-[var(--pf-primary)] font-medium cursor-pointer"
-                  >
-                    《用户协议》
-                  </button>
-                  与
-                  <button
-                    type="button"
-                    onClick={(e) => { openLink(e, `${LEGAL_BASE}/privacy`); }}
-                    className="text-[var(--pf-primary)] font-medium cursor-pointer"
-                  >
-                    《隐私政策》
-                  </button>
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* 2. 设备连接页 */}
-          {currentStep === "device_select" && (
-            <div className="flex-1 flex flex-col min-h-0 px-7 pb-8 relative">
-              {/* 顶部悬浮渐进模糊：大标题随列表一起滚，设备列表滑过时不生硬裁切 */}
-              <div
-                className="absolute top-0 left-0 right-0 z-40 pointer-events-none"
-                style={{ height: TOPBAR_H }}
-              >
-                <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
-                  <span className="pf-frost pf-frost-1" />
-                  <span className="pf-frost pf-frost-2" />
-                </div>
-              </div>
-
-              <div className="flex-1 min-h-0 overflow-hidden -mx-1">
-                <div
-                  ref={deviceSelectScroll.ref}
-                  onScroll={deviceSelectScroll.onScroll}
-                  data-rb="y" data-rb-always="1"
-                 
-                  className="h-full overflow-y-auto no-scrollbar subpage-top px-1"
-                >
-                  <div className="shrink-0">
-                    <h1 className="pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-tight">
-                      选择设备
-                    </h1>
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1.5">
-                      点按连接腕上设备
-                    </p>
-                  </div>
-                  <div className="flex flex-col gap-3 pb-6 mt-6">
-                  {mockDevicesList.length === 0 ? (
-                    /* C5. 空态样例 1：无设备 */
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 flex flex-col items-center text-center shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] leading-relaxed mb-4">
-                        {userProfile.nickname
-                          ? "账号下暂无设备，可以重新导入小米账号设备"
-                          : "还没有设备，点下方扫描附近的 vivo 手表即可连接"}
-                      </p>
-                      {/* 重新导入是小米账号专属：没登录不出现（vivo 用户不需要小米账号） */}
-                      {userProfile.nickname && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            // 重新导入 = 把账号下的设备全拉回来：先清掉「已移除」名单
-                            clearHiddenDevices();
-                            // App 内：重新拉一次账号下的设备（本地凭证续期）
-                            if (invoke) {
-                              void (async () => {
-                                try {
-                                  const devices = (await invoke("xiaomi_restore")) as CloudDevice[] | null;
-                                  applyCloudDevices(devices);
-                                } catch (err) {
-                                  console.error("[xiaomi_restore] 重新导入失败：", err);
-                                  showToast("重新导入失败，请稍后重试", "error");
-                                }
-                              })();
-                              return;
-                            }
-                            setMockDevicesList(MOCK_DEVICES);
-                          }}
-                          className="h-[44px] px-5 rounded-full bg-[var(--pf-xiaomi-10)] hover:bg-[var(--pf-xiaomi-15)] text-[var(--pf-xiaomi-ink)] font-medium pf-fs-16 cursor-pointer active:scale-95 transition-all"
-                        >
-                          重新导入小米设备
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    orderDevicesForSwitch(mockDevicesList, connectedId).map(device => (
-                      <DeviceCard
-                        key={device.id}
-                        device={device}
-                        isCurrent={!!connectedId && connectedId === device.id}
-                        isConnecting={connectingId === device.id}
-                        isConnected={!!connectedId && connectedId === device.id}
-                        surface="page"
-                        onSelect={handleSelectDevice}
-                        onMore={openDeviceMenu}
-                      />
-                    ))
-                  )}
-
-                  {connectGuideCard}
-
-                  {/* vivo 没有账号体系：附近的手表靠扫描发现（插件只上报 vivo / iQOO 广播）。
-                      小米账号用户这里不出现，避免和账号设备混在一起。 */}
-                  {!userProfile.nickname && (
-                    <button
-                      type="button"
-                      onClick={startVivoScan}
-                      className="w-full h-[52px] rounded-2xl border border-dashed border-[var(--pf-bd-15)] text-[var(--pf-i-60)] font-medium pf-fs-16 flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] transition-all"
-                    >
-                      <Watch className="w-4 h-4" />
-                      扫描附近的手表
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-
-              {/* 「切换账号」只对小米账号有意义；底部始终留一条低权重出口，手环不在身边也能进首页 */}
-              <div className="shrink-0 pt-4 flex flex-col items-center gap-3">
-                {userProfile.nickname && (
-                  <button
-                    type="button"
-                    onClick={() => pushRoute("login")}
-                    className="h-11 px-5 rounded-full bg-[var(--pf-card)] border border-[var(--pf-bd-5)] pf-fs-16 font-medium text-[var(--pf-primary)] shadow-[0_1px_3px_rgba(0,0,0,0.02)] cursor-pointer active:scale-95 transition-all"
-                  >
-                    切换小米账号
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => resetStackTo("main/home")}
-                  className="pf-fs-13 font-medium text-[var(--pf-i-35)] active:opacity-60 transition-opacity cursor-pointer"
-                >
-                  暂不连接，先看看
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* 3. 主界面 (首页 + 管理 + 设置 Tab) */}
-          {currentStep === "main" && (
-            <div className="flex-1 flex flex-col overflow-hidden relative">
-
-              {/* 全局顶栏：无遮罩 2 层裁切高度纯渐进模糊（常驻热备不销毁离屏缓冲），
-                  大标题回归滚动流内部 1:1 滚动，这里只留折叠后居中的小标题。 */}
-              <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
-                <span className="pf-frost pf-frost-1" />
-                <span className="pf-frost pf-frost-2" />
-              </div>
-              {TAB_TITLES[activeTab] && (
-                <div
-                  ref={collapseSmallRef}
-                  className="pf-title-small absolute z-[31] pointer-events-none whitespace-nowrap pf-fs-19 font-semibold text-[var(--pf-ink)] tracking-tight leading-none"
-                  style={{ top: TITLE_END_TOP, left: 0, right: 0, textAlign: "center" }}
-                >
-                  {TAB_TITLES[activeTab]}
-                </div>
-              )}
-              
-              {/* Tab 1: 首页 */}
-              {activeTab === "home" && (
-                <div key="tab-home" ref={tabHomeScroll.ref} onScroll={e => {
-                  tabHomeScroll.onScroll(e);
-                  handleTabScroll(e);
-                }} data-rb="y" data-rb-always="1" data-rb-tab="1" className="page-enter-anim flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar px-6 safe-top-tab pb-24">
-                  {/* 首屏没有大标题：内容从 68px 起点开始 */}
-                  <div>
-                    <div className="flex justify-center">
-                    <button
-                      type="button"
-                      onClick={openDeviceDrawer}
-                      data-tour="device"
-                      className={`inline-flex items-center gap-2 px-3.5 h-[40px] bg-[var(--pf-card)] rounded-full cursor-pointer active:scale-95 transition-all shadow-[0_1px_3px_rgba(0,0,0,0.02)] border border-[var(--pf-bd-5)] ${
-                        isDeviceSwitchingAnim ? "ring-2 ring-[var(--pf-primary)] scale-105" : ""
-                      }`}
-                    >
-                      {/* 连接状态：绿点=已连接，红点=未连接；掉线自动重连中显示「重连中…」 */}
-                      <span className={`w-2 h-2 rounded-full ${isDeviceConnected ? "bg-[var(--pf-ok-solid)]" : linkRetrying ? "bg-[var(--pf-amber-solid)]" : "bg-[var(--pf-danger-solid)]"}`} />
-                      <span className="pf-fs-13 font-medium text-[var(--pf-ink)] tracking-tight">
-                        {isDeviceConnected ? selectedDevice.name : linkRetrying ? "重连中…" : "未连接设备"}
-                      </span>
-                      <div className="flex items-center gap-1 pl-0.5 pf-fs-12 font-medium text-[var(--pf-i-40)]">
-                        <Lightning className="w-3.5 h-3.5 text-[var(--pf-amber)] fill-[var(--pf-amber)]" />
-                        <span>{isDeviceConnected ? `${fmtBattery(selectedDevice.battery)}%` : "--%"}</span>
-                      </div>
-                      <CaretRight className="w-3.5 h-3.5 text-[var(--pf-i-25)] stroke-[2] ml-0.5" />
-                    </button>
-                    </div>
-                  </div>
-
-                  <div className="my-auto py-4">
-                    {/* 全屏唯一品牌主色 Hero：「安装已购表盘」是首页第一动作 */}
-                    <button
-                      type="button"
-                      onClick={openPaidFlow}
-                      data-tour="paid"
-                      className="w-full min-h-[168px] rounded-3xl p-6 bg-[var(--pf-primary-solid)] text-white shadow-[0_10px_28px_rgba(67,97,238,0.22)] flex flex-col justify-between text-left active:scale-[0.99] transition-all cursor-pointer"
-                    >
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="min-w-0">
-                          <h2 className="pf-fs-22 font-bold text-white tracking-tight leading-tight">
-                            安装已购表盘
-                          </h2>
-                          <p className="pf-fs-13 font-medium text-white/75 mt-1.5">
-                            {paidBound
-                              ? paidUpdateCount > 0
-                                ? `${paidUpdateCount} 个表盘可更新`
-                                : "查看并一键安装"
-                              : "绑定爱发电同步已购"}
-                          </p>
-                        </div>
-                        <span className="w-11 h-11 shrink-0 rounded-2xl bg-white/15 text-white flex items-center justify-center">
-                          {paidBound ? (
-                            <Watch weight="bold" className="w-5 h-5" />
-                          ) : (
-                            <CrownSimple weight="bold" className="w-5 h-5" />
-                          )}
-                        </span>
-                      </div>
-
-                      <span className="inline-flex items-center gap-1.5 h-9 px-4 rounded-full bg-white text-[var(--pf-primary)] pf-fs-13 font-semibold self-start">
-                        {paidBound
-                          ? paidUpdateCount > 0
-                            ? `立即更新（${paidUpdateCount}）`
-                            : "查看已购表盘"
-                          : "去绑定爱发电"}
-                        <CaretRight className="w-3.5 h-3.5 stroke-[2.5]" />
-                      </span>
-                    </button>
-
-                    {/* 中间：视频 / 景深 / 照片入口；vivo 不支持这些，首页只留「安装已购表盘」。
-                        三卡退居第二梯队：中性图标 + 收紧高度，品牌蓝留给主卡独占。 */}
-                    {deviceVendor() !== "vivo" && (
-                      <div className="mt-4 grid grid-cols-2 grid-rows-2 gap-3 h-[132px]">
-                        <button
-                          type="button"
-                          onClick={openVideoFlow}
-                          data-tour="video"
-                          className="relative overflow-hidden row-span-2 h-full min-w-0 text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 flex flex-col justify-between active:scale-[0.97] transition-all duration-200 cursor-pointer group"
-                        >
-                          <span className="w-11 h-11 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
-                            <VideoCamera className="w-5 h-5" weight="bold" />
-                          </span>
-                          <h3 className="pf-fs-18 font-semibold text-[var(--pf-ink)] tracking-tight leading-tight">
-                            视频表盘
-                          </h3>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={openDepthFlow}
-                          data-tour="depth"
-                          className="h-full min-w-0 text-left bg-[var(--pf-card)] pf-card-border rounded-3xl px-4 flex items-center justify-between gap-2 active:scale-[0.97] transition-all duration-200 cursor-pointer group"
-                        >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
-                              <Stack className="w-5 h-5" weight="bold" />
-                            </span>
-                            <h3 className="pf-fs-15 font-semibold text-[var(--pf-ink)] tracking-tight leading-tight whitespace-nowrap">
-                              景深表盘
-                            </h3>
-                          </div>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={openPhotoTemplatesFlow}
-                          data-tour="photo"
-                          className="h-full min-w-0 text-left bg-[var(--pf-card)] pf-card-border rounded-3xl px-4 flex items-center justify-between gap-2 active:scale-[0.97] transition-all duration-200 cursor-pointer group"
-                        >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
-                              <Images className="w-5 h-5" weight="bold" />
-                            </span>
-                            <h3 className="pf-fs-15 font-semibold text-[var(--pf-ink)] tracking-tight leading-tight whitespace-nowrap">
-                              照片表盘
-                            </h3>
-                          </div>
-                        </button>
-                      </div>
-                    )}
-
-                    {/* 底部：本地资源安装次级横条（受开关控制） */}
-                    {enableLocalInstall && (
-                      <button
-                        type="button"
-                        onClick={handleLocalInstall}
-                        className="mt-3 w-full flex items-center justify-between px-5 h-[52px] rounded-3xl bg-[var(--pf-card)] pf-card-border active:scale-[0.98] transition-all cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
-                      >
-                        <div className="flex items-center gap-3">
-                          <FolderOpen className="w-5 h-5 text-[var(--pf-i-70)]" weight="bold" />
-                          <span className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-                            本地资源安装
-                          </span>
-                        </div>
-                        <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">
-                          表盘 / 快应用
-                        </span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Tab 2: 集市（免费表盘） */}
-              {activeTab === "market" && (() => {
-                const marketTags = marketTagOptions(marketFaces);
-                const filteredMarketFaces = filterMarketFaces(marketFaces, marketTagsSelected, marketQuery, paidProducts);
-                // 快应用：按名称/作者/描述搜索 + 工具/游戏/其他分类
-                // 服务端 tags 里混着「免费」，分类名按内容找，不能取第一个
-                const appCatOf = (a: MarketFace) =>
-                  (a.tags || []).find(t => t === "工具" || t === "游戏" || t === "其他") || "其他";
-                const filteredMarketApps = marketApps.filter(a => {
-                  if (marketAppCat && appCatOf(a) !== marketAppCat) return false;
-                  const q = marketAppQuery.trim().toLowerCase();
-                  if (!q) return true;
-                  return [a.name, a.author || "", a.description || ""].some(s =>
-                    s.toLowerCase().includes(q)
-                  );
-                });
-                const tagLabel =
-                  marketTagsSelected.length === 0
-                    ? "全部"
-                    : marketTagsSelected.length === 1
-                      ? marketTagsSelected[0]
-                      : `已选 ${marketTagsSelected.length}`;
-                return (
-                <div key="tab-market" ref={tabMarketScroll.ref} onScroll={e => {
-                  tabMarketScroll.onScroll(e);
-                  handleTabScroll(e);
-                }} data-rb="y" data-rb-always="1" data-rb-tab="1" className="page-enter-anim flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 safe-top-tab pb-24">
-                  {/* 大标题行：与其他页面同一套写法（h1 自带 60px 高、文字顶部对齐），会员微章右侧居中 */}
-                  <div className="h-[60px] shrink-0 flex items-start justify-between gap-3">
-                    <h1
-                      ref={collapseTitleRef}
-                      className="pf-title-big h-[60px] shrink-0 pl-2 pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-none"
-                    >
-                      {TAB_TITLES.market}
-                    </h1>
-                    {(memberTier === "top" || memberTier === "basic") && (
-                      <button
-                        type="button"
-                        onClick={() => setMemberBenefitOpen(true)}
-                        className="mt-0.5 h-8 px-3 rounded-full bg-[var(--pf-amber-10)] border border-[var(--pf-amber-15)] text-[var(--pf-amber)] pf-fs-12 font-medium flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer shrink-0"
-                      >
-                        <CrownSimple className="w-3.5 h-3.5" />
-                        {memberTitle}
-                      </button>
-                    )}
-                  </div>
-
-                  {/* 分类切换：表盘 | 快应用（整行两段等宽；搜索词、滚动位置各自保留） */}
-                  <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[var(--pf-seg-bg)] border border-[var(--pf-control-bd)] mb-3 shrink-0">
-                    {(["watchface", "quickapp"] as const).map(m => {
-                      const active = marketMode === m;
-                      return (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => switchMarketMode(m)}
-                          className={`h-9 rounded-full pf-fs-14 transition-colors cursor-pointer ${
-                            active
-                              ? "bg-[var(--pf-seg-on)] text-[var(--pf-ink)] shadow-[0_1px_2px_rgba(0,0,0,0.06)] font-semibold"
-                              : "text-[var(--pf-i-40)] font-medium"
-                          }`}
-                        >
-                          {m === "watchface" ? "表盘" : "快应用"}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                    {/* 搜索 + 筛选胶囊同一排（高度统一 h-9） */}
-                    <div ref={marketTagWrapRef} className="relative z-30 flex items-center gap-2 mb-5 shrink-0">
-                      <div className="relative flex-1 min-w-0">
-                        <MagnifyingGlass className="w-4 h-4 text-[var(--pf-i-25)] stroke-[2] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          value={marketMode === "quickapp" ? marketAppQuery : marketQuery}
-                          onChange={e =>
-                            (marketMode === "quickapp" ? setMarketAppQuery : setMarketQuery)(e.target.value)
-                          }
-                          placeholder={marketMode === "quickapp" ? "搜索快应用" : "搜索表盘"}
-                          inputMode="search"
-                          enterKeyHint="search"
-                          className="w-full h-9 pl-9 pr-9 rounded-full bg-[var(--pf-control-bg)] border border-[var(--pf-control-bd)] pf-fs-14 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-i-30)] outline-none"
-                        />
-                        {(marketMode === "quickapp" ? marketAppQuery : marketQuery).length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              (marketMode === "quickapp" ? setMarketAppQuery : setMarketQuery)("")
-                            }
-                            className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-[var(--pf-bg-6)] flex items-center justify-center text-[var(--pf-i-40)] active:scale-95 transition-transform cursor-pointer"
-                          >
-                            <X className="w-3 h-3 stroke-[2.4]" />
-                          </button>
-                        )}
-                      </div>
-                      {marketMode === "watchface" ? (
-                        !marketError && marketLoaded && marketTags.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setMarketTagMenu(v => !v)}
-                            aria-haspopup="dialog"
-                            aria-expanded={marketTagMenu}
-                            aria-controls={marketTagMenu ? "market-filter-panel" : undefined}
-                            className={`shrink-0 h-9 px-3.5 rounded-full border flex items-center justify-center gap-1.5 pf-fs-13 font-medium tracking-tight active:scale-[0.98] transition-all cursor-pointer ${
-                              marketTagsSelected.length > 0
-                                ? "border-[var(--pf-primary-25)] bg-[var(--pf-primary-5)] text-[var(--pf-primary)]"
-                                : "border-[var(--pf-control-bd)] bg-[var(--pf-control-bg)] text-[var(--pf-ink)]"
-                            }`}
-                          >
-                            <span className="truncate">{tagLabel}</span>
-                            <CaretDown
-                              className={`w-3.5 h-3.5 stroke-[2] shrink-0 transition-transform duration-200 ${
-                                marketTagsSelected.length > 0
-                                  ? "text-[var(--pf-primary)]"
-                                  : "text-[var(--pf-i-30)]"
-                              } ${marketTagMenu ? "rotate-180" : ""}`}
-                            />
-                          </button>
-                        )
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setMarketAppCatMenu(v => !v)}
-                          aria-haspopup="dialog"
-                          aria-expanded={marketAppCatMenu}
-                          aria-controls={marketAppCatMenu ? "market-filter-panel" : undefined}
-                          className={`shrink-0 h-9 px-3.5 rounded-full border flex items-center justify-center gap-1.5 pf-fs-13 font-medium tracking-tight active:scale-[0.98] transition-all cursor-pointer ${
-                            marketAppCat
-                              ? "border-[var(--pf-primary-25)] bg-[var(--pf-primary-5)] text-[var(--pf-primary)]"
-                              : "border-[var(--pf-control-bd)] bg-[var(--pf-control-bg)] text-[var(--pf-ink)]"
-                          }`}
-                        >
-                          <span className="truncate">{marketAppCat ?? "全部"}</span>
-                          <CaretDown
-                            className={`w-3.5 h-3.5 stroke-[2] shrink-0 transition-transform duration-200 ${
-                              marketAppCat ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                            } ${marketAppCatMenu ? "rotate-180" : ""}`}
-                          />
-                        </button>
-                      )}
-
-                      {marketMode === "watchface" &&
-                        !marketError &&
-                        marketLoaded &&
-                        marketTagMenu &&
-                        marketTags.length > 0 && (
-                        <MarketFilterPopover anchor={marketTagWrapRef} label="筛选表盘" onClose={closeMarketFilters}>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => toggleMarketTag(null)}
-                              className={`h-8 px-3 rounded-full pf-fs-12 font-medium whitespace-nowrap transition-colors active:scale-95 cursor-pointer ${
-                                marketTagsSelected.length === 0
-                                  ? "bg-[var(--pf-primary-solid)] text-white"
-                                  : "bg-[var(--pf-bg-4)] text-[var(--pf-i-60)]"
-                              }`}
-                            >
-                              全部
-                            </button>
-                            {marketTags.map(tag => {
-                              const active = marketTagsSelected.includes(tag);
-                              return (
-                                <button
-                                  key={tag}
-                                  type="button"
-                                  onClick={() => toggleMarketTag(tag)}
-                                  className={`h-8 px-3 rounded-full pf-fs-12 font-medium whitespace-nowrap transition-colors active:scale-95 cursor-pointer ${
-                                    active
-                                      ? "bg-[var(--pf-primary-solid)] text-white"
-                                      : "bg-[var(--pf-bg-4)] text-[var(--pf-i-60)]"
-                                  }`}
-                                >
-                                  {tag}
-                                </button>
-                              );
-                            })}
-                            {marketTagsSelected.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => toggleMarketTag(null)}
-                                className="h-8 px-3 rounded-full pf-fs-12 font-medium whitespace-nowrap border border-[var(--pf-bd-10)] text-[var(--pf-i-55)] transition-colors active:scale-95 cursor-pointer"
-                              >
-                                重置
-                              </button>
-                            )}
-                          </div>
-                        </MarketFilterPopover>
-                      )}
-
-                      {/* 快应用分类浮层：全部 / 工具 / 游戏 / 其他 */}
-                      {marketMode === "quickapp" && marketAppCatMenu && (
-                        <MarketFilterPopover anchor={marketTagWrapRef} label="筛选快应用" compact onClose={closeMarketFilters}>
-                          <div className="flex items-center gap-1.5">
-                            {(["全部", "工具", "游戏", "其他"] as const).map(cat => {
-                              const active = cat === "全部" ? marketAppCat === null : marketAppCat === cat;
-                              return (
-                                <button
-                                  key={cat}
-                                  type="button"
-                                  onClick={() => {
-                                    setMarketAppCat(cat === "全部" ? null : cat);
-                                    setMarketAppCatMenu(false);
-                                  }}
-                                  className={`h-8 px-3 rounded-full pf-fs-12 font-medium whitespace-nowrap transition-colors active:scale-95 cursor-pointer ${
-                                    active
-                                      ? "bg-[var(--pf-primary-solid)] text-white"
-                                      : "bg-[var(--pf-bg-4)] text-[var(--pf-i-60)]"
-                                  }`}
-                                >
-                                  {cat}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </MarketFilterPopover>
-                      )}
-                    </div>
-
-                  {/* Banner：后台配置，滑动切换；点它去付费表盘（或后台填的链接）—— 只在表盘分类显示 */}
-                  {marketMode === "watchface" && marketBanners.length > 0 && (
-                    <div className="mb-6">
-                      <div
-                        ref={marketBannerRef}
-                        onScroll={() => {
-                          const el = marketBannerRef.current;
-                          if (!el) return;
-                          const step = el.clientWidth + 12;
-                          setMarketBannerIndex(
-                            Math.max(0, Math.min(marketBanners.length - 1, Math.round(el.scrollLeft / step)))
-                          );
-                        }}
-                        data-rb="x" className="flex gap-3 overflow-x-auto no-scrollbar snap-x snap-mandatory"
-                      >
-                        {marketBanners.map(b => (
-                          <button
-                            key={b.id}
-                            type="button"
-                            onClick={e => openMarketBanner(e, b)}
-                            className="shrink-0 w-full snap-center rounded-3xl overflow-hidden bg-[var(--pf-bg-5)] cursor-pointer active:scale-[0.99] transition-transform"
-                          >
-                            <div className="w-full aspect-[2.35/1]">
-                              <img
-                                src={b.imageUrl}
-                                alt=""
-                                loading="lazy"
-                                className="w-full h-full block object-cover"
-                              />
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                      {marketBanners.length > 1 && (
-                        <div className="flex justify-center items-center gap-1.5 mt-2.5">
-                          {marketBanners.map((b, i) => (
-                            <span
-                              key={b.id}
-                              className={`h-1.5 rounded-full transition-all duration-200 ${
-                                i === marketBannerIndex ? "w-4 bg-[var(--pf-primary-solid)]" : "w-1.5 bg-[var(--pf-bg-15)]"
-                              }`}
-                            />
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* —— 快应用：一行一个卡片，整卡点进详情，右侧按钮单独安装 —— */}
-                  {marketMode === "quickapp" && (
-                    <>
-                      {marketAppsLoading && !marketAppsLoaded && (
-                        <p className="pf-fs-13 font-medium text-[var(--pf-i-40)] text-center py-10">正在加载…</p>
-                      )}
-
-                      {marketAppsError && (
-                        <div className="px-1 py-8 text-center">
-                          <p className="pf-fs-13 font-medium text-[var(--pf-danger)]">{marketAppsError}</p>
-                          <button
-                            type="button"
-                            onClick={() => void loadMarketApps()}
-                            className="mt-3 h-[40px] px-5 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-medium pf-fs-13 active:scale-95 transition-all cursor-pointer"
-                          >
-                            重试
-                          </button>
-                        </div>
-                      )}
-
-                      {!marketAppsError && marketAppsLoaded && filteredMarketApps.length === 0 && (
-                        <div className="py-16 text-center">
-                          <p className="pf-fs-16 font-medium text-[var(--pf-i-40)]">
-                            {marketAppQuery.trim()
-                              ? "没有找到相关快应用"
-                              : marketAppCat
-                                ? "该分类暂无快应用"
-                                : "这台设备暂时没有可装的快应用"}
-                          </p>
-                          {!!marketAppCat && !marketAppQuery.trim() && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMarketAppCat(null);
-                                setMarketAppCatMenu(false);
-                              }}
-                              className="mt-4 h-[40px] px-5 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-medium pf-fs-13 active:scale-95 transition-all cursor-pointer"
-                            >
-                              查看全部
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      {!marketAppsError && filteredMarketApps.length > 0 && (
-                        <div className="flex flex-col">
-                          {filteredMarketApps.map(app => {
-                            const uninstalling = uninstallingId === app.id;
-                            return (
-                            <div
-                              key={app.id}
-                              role="button"
-                              tabIndex={0}
-                              onClick={() => openMarketFace(app)}
-                              className="w-full flex items-center gap-4 py-3.5 text-left active:opacity-60 transition-opacity cursor-pointer"
-                            >
-                              <AppIconFrame src={app.coverUrl} size={56} />
-                              <div className="flex-1 min-w-0">
-                                <div className="pf-fs-17 font-semibold text-[var(--pf-ink)] truncate">
-                                  {app.name}
-                                </div>
-                                {marketAppBrief(app.description) && (
-                                  <div
-                                    className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1 leading-snug"
-                                    style={{
-                                      display: "-webkit-box",
-                                      WebkitLineClamp: 2,
-                                      WebkitBoxOrient: "vertical",
-                                      overflow: "hidden"
-                                    } as React.CSSProperties}
-                                  >
-                                    {marketAppBrief(app.description)}
-                                  </div>
-                                )}
-                              </div>
-                              <button
-                                type="button"
-                                disabled={uninstalling}
-                                onClick={e => {
-                                  e.stopPropagation();
-                                  // 已安装且没有更新 → 卸载（先确认）；有更新 → 更新；没装 → 安装
-                                  if (app.installed && !app.has_update) requestUninstallMarketApp(app);
-                                  else startMarketInstall(app);
-                                }}
-                                className={`shrink-0 w-[76px] h-9 rounded-full pf-fs-13 active:scale-95 transition-all cursor-pointer flex items-center justify-center disabled:opacity-60 disabled:active:scale-100 ${
-                                  app.installed && !app.has_update
-                                    ? "bg-[var(--pf-bg-6)] text-[var(--pf-i-45)] font-medium"
-                                    : "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                                }`}
-                              >
-                                {uninstalling
-                                  ? "卸载中"
-                                  : app.installed
-                                    ? app.has_update
-                                      ? "更新"
-                                      : "卸载"
-                                    : "安装"}
-                              </button>
-                            </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  )}
-
-                  {marketMode === "watchface" && (
-                    <>
-                  {marketLoading && !marketLoaded && (
-                    <p className="pf-fs-13 font-medium text-[var(--pf-i-40)] text-center py-10">正在加载…</p>
-                  )}
-
-                  {marketError && (
-                    <div className="px-1 py-8 text-center">
-                      <p className="pf-fs-13 font-medium text-[var(--pf-danger)]">{marketError}</p>
-                      <button
-                        type="button"
-                        onClick={() => void loadMarket()}
-                        className="mt-3 h-[40px] px-5 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-medium pf-fs-13 active:scale-95 transition-all cursor-pointer"
-                      >
-                        重试
-                      </button>
-                    </div>
-                  )}
-
-                  {!marketError && marketLoaded && filteredMarketFaces.length === 0 && (
-                    <div className="py-16 text-center">
-                      <p className="pf-fs-16 font-medium text-[var(--pf-i-40)]">
-                        {marketQuery.trim()
-                          ? "没有找到相关表盘"
-                          : marketTagsSelected.length >= 2
-                            ? "所选标签下还没有表盘"
-                            : marketTagsSelected.length === 1
-                              ? "这个标签下还没有表盘"
-                              : "还没有适配这台设备的表盘"}
-                      </p>
-                    </div>
-                  )}
-
-                  {!marketError && filteredMarketFaces.length > 0 && (
-                    <>
-                      <div ref={marketGridRef} className="grid grid-cols-3 gap-x-3 gap-y-5">
-                        {filteredMarketFaces.map(face => {
-                          // 一排 3 个、没有白卡：预览按「高 200 的自然宽度」算，列宽放不下就等比缩
-                          const naturalW = Math.max(
-                            1,
-                            Math.round((face.screen[0] * PREVIEW_MAX_H) / face.screen[1])
-                          );
-                          const previewW =
-                            marketCardInnerW > 0 ? Math.min(naturalW, marketCardInnerW) : naturalW;
-                          const previewH = Math.max(
-                            1,
-                            Math.round((previewW * face.screen[1]) / face.screen[0])
-                          );
-                          const imgScale = previewImageScale(face.screen);
-                          const ownedPaid = findOwnedPaidForMarketFace(face, paidProducts);
-                          return (
-                            <button
-                              key={face.id}
-                              type="button"
-                              onClick={() => openMarketFace(face)}
-                              className="pf-market-item min-w-0 flex flex-col items-center text-center cursor-pointer active:scale-[0.97] transition-transform"
-                            >
-                              <DialPreviewFrame
-                                screen={face.screen}
-                                width={previewW}
-                                height={previewH}
-                                className="shrink-0"
-                              >
-                                <img
-                                  src={face.coverUrl}
-                                  alt=""
-                                  width={previewW}
-                                  height={previewH}
-                                  loading="lazy"
-                                  decoding="async"
-                                  style={imgScale > 1 ? { transform: `scale(${imgScale})` } : undefined}
-                                  className="w-full h-full block"
-                                />
-                                {face.has_update && (
-                                  <span className="absolute top-1 right-1 h-5 px-1.5 rounded-full bg-[var(--pf-card)] pf-card-border pf-fs-10 font-medium text-[var(--pf-amber)] shadow-[0_1px_3px_rgba(0,0,0,0.10)] flex items-center z-10">
-                                    可更新
-                                  </span>
-                                )}
-                              </DialPreviewFrame>
-                              <div className="mt-2 w-full pf-fs-14 font-semibold text-[var(--pf-ink)] leading-snug truncate">
-                                {face.name}
-                              </div>
-                              <MarketCardPrice face={face} ownedPaid={ownedPaid} memberTier={memberTier} />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </>
-                  )}
-                    </>
-                  )}
-                </div>
-                );
-              })()}
-
-              {/* Tab 3: 管理 */}
-              {activeTab === "manage" && (() => {
-                /** 可编辑：非 Lua、非 vivo，且有本机留档（视频作品有自己的工程） */
-                const isDialEditable = (d: InstalledDial) =>
-                  !luaIds.current[d.id] &&
-                  selectedDevice.brand !== "vivo" &&
-                  (!invoke || !!archivedIds.current[d.id] || !!videoDialProjects[d.id]);
-                const currentDial = dials.find(d => d.isCurrent) || null;
-                const otherDials = dials.filter(d => d.id !== currentDial?.id);
-                // 「我的表盘」严格只放可编辑表盘：不可编辑的一律沉到下方紧凑列表
-                const galleryDials = otherDials.filter(d => isDialEditable(d));
-                const compactDials = otherDials.filter(d => !isDialEditable(d));
-                /**
-                 * 管理页自己的实时设备屏幕：型号/名称能推算就立刻用新规格，
-                 * 否则用已加载留档预览的真实宽高，再兜底集市规格 / 演示屏。
-                 * 不读编辑页的 canvasScreen，避免切换设备时沿用旧设备比例。
-                 */
-                const manageBaseScreen: ScreenInfo = (() => {
-                  const inferred = inferDeviceScreen({
-                    model: connected.current.model || selectedDevice.model,
-                    name: selectedDevice.name
-                  });
-                  if (inferred) return inferred;
-                  const addr = connected.current.addr || selectedDevice.id || "";
-                  for (const d of dials) {
-                    const entry = archivePreviews[`${addr}:${d.id}`] || archivePreviews[d.id];
-                    if (entry && entry.width > 0 && entry.height > 0) {
-                      return screenInfoFromSize(entry.width, entry.height);
-                    }
-                  }
-                  if (marketScreen && marketScreen[0] > 0 && marketScreen[1] > 0) {
-                    return screenInfoFromSize(marketScreen[0], marketScreen[1]);
-                  }
-                  return DEMO_SCREEN;
-                })();
-                const manageFallbackScreen: [number, number] = [
-                  manageBaseScreen.width,
-                  manageBaseScreen.height
-                ];
-                /** 主舞台按当前主表盘的真实规格走，居中更大气 */
-                const heroScreenTuple = currentDial
-                  ? getManageDialScreen(currentDial, manageFallbackScreen)
-                  : manageFallbackScreen;
-                const heroScreen = screenInfoFromSize(heroScreenTuple[0], heroScreenTuple[1]);
-                const heroFrame = frameSizeFor(heroScreen, 108, 144);
-                const heroImgScale = previewImageScale(heroScreenTuple);
-                const hasUpdate = (d: InstalledDial) =>
-                  paidUpdateDials.has(d.id) || marketUpdateDials.has(d.id);
-                /** 「可更新」橙色胶囊：顶卡、画廊、紧凑行共用 */
-                const renderUpdatePill = (d: InstalledDial) => {
-                  if (paidUpdateDials.has(d.id)) {
-                    return (
-                      <button
-                        type="button"
-                        onClick={e => {
-                          e.stopPropagation();
-                          const hit = paidUpdateDials.get(d.id);
-                          if (hit) runPaidInstall(hit.product, hit.variant);
-                        }}
-                        className="shrink-0 whitespace-nowrap pf-fs-12 font-medium text-[var(--pf-amber)] bg-[var(--pf-amber-15)] rounded-full px-2 py-0.5 cursor-pointer active:scale-95 transition-all"
-                      >
-                        可更新
-                      </button>
-                    );
-                  }
-                  if (marketUpdateDials.has(d.id)) {
-                    return (
-                      <button
-                        type="button"
-                        onClick={e => {
-                          e.stopPropagation();
-                          const hit = marketUpdateDials.get(d.id);
-                          if (hit) startMarketInstall(hit);
-                        }}
-                        className="shrink-0 whitespace-nowrap pf-fs-12 font-medium text-[var(--pf-amber)] bg-[var(--pf-amber-15)] rounded-full px-2 py-0.5 cursor-pointer active:scale-95 transition-all"
-                      >
-                        可更新
-                      </button>
-                    );
-                  }
-                  return null;
-                };
-                /** 主卡与画廊共用的真实预览图（视频作品再补一层透明时间叠层） */
-                const renderPreview = (d: InstalledDial, imgScale: number) => {
-                  const src = getManageDialPreview(d);
-                  const overlay = getManageDialOverlay(d);
-                  if (!src) {
-                    return (
-                      <div className="absolute inset-0 flex items-center justify-center">
-                        <Watch className="w-7 h-7 text-white/30" />
-                      </div>
-                    );
-                  }
-                  return (
-                    <>
-                      <img
-                        src={src}
-                        alt={d.name}
-                        draggable={false}
-                        className="absolute inset-0 w-full h-full object-cover"
-                        style={imgScale > 1 ? { transform: `scale(${imgScale})` } : undefined}
-                      />
-                      {overlay && (
-                        <img
-                          src={overlay}
-                          alt=""
-                          draggable={false}
-                          className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none"
-                          style={imgScale > 1 ? { transform: `scale(${imgScale})` } : undefined}
-                        />
-                      )}
-                    </>
-                  );
-                };
-                /** 长按表盘：在元素下方弹出操作菜单（450ms，移动超过 8px 取消） */
-                const openDialMenuAtRect = (dial: InstalledDial, r: DOMRect) => {
-                  const MENU_W = 144;
-                  const MENU_H = 132;
-                  const gap = 8;
-                  setActionSheetPos({
-                    left: Math.max(gap, Math.min(r.right - MENU_W, window.innerWidth - MENU_W - gap)),
-                    top:
-                      r.bottom + 4 + MENU_H > window.innerHeight - gap
-                        ? Math.max(gap, r.top - MENU_H - 4)
-                        : r.bottom + 4
-                  });
-                  setActiveActionSheetDial(dial);
-                };
-                const cancelDialLongPress = () => {
-                  if (manageLongPressRef.current !== null) {
-                    window.clearTimeout(manageLongPressRef.current);
-                    manageLongPressRef.current = null;
-                  }
-                  manageLongPressStartRef.current = null;
-                };
-                const startDialLongPress = (
-                  e: React.PointerEvent<HTMLDivElement>,
-                  dial: InstalledDial
-                ) => {
-                  if (manageEditing) return;
-                  manageLongPressedRef.current = false;
-                  manageLongPressStartRef.current = { x: e.clientX, y: e.clientY };
-                  const el = e.currentTarget;
-                  if (manageLongPressRef.current !== null) {
-                    window.clearTimeout(manageLongPressRef.current);
-                  }
-                  manageLongPressRef.current = window.setTimeout(() => {
-                    manageLongPressRef.current = null;
-                    manageLongPressedRef.current = true;
-                    openDialMenuAtRect(dial, el.getBoundingClientRect());
-                  }, 450);
-                };
-                const moveDialLongPress = (e: React.PointerEvent<HTMLDivElement>) => {
-                  const start = manageLongPressStartRef.current;
-                  if (!start) return;
-                  if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8) {
-                    cancelDialLongPress();
-                  }
-                };
-                const refetchDials = () => {
-                  if (invoke && connected.current.addr) void refreshDials(connected.current.addr);
-                };
-                return (
-                  <div key="tab-manage" ref={tabManageScroll.ref} onScroll={e => {
-                    tabManageScroll.onScroll(e);
-                    handleTabScroll(e);
-                  }} data-rb="y" data-rb-always="1" data-rb-tab="1" className="page-enter-anim flex-1 flex flex-col overflow-y-auto no-scrollbar px-4 safe-top-tab pb-24">
-                    {/* 顶行：与其他一级页完全同款的大标题（60px 高、文字顶对齐、左边距 32px） */}
-                    <h1
-                      ref={collapseTitleRef}
-                      className="pf-title-big h-[60px] shrink-0 pl-4 pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-none whitespace-nowrap"
-                    >
-                      {TAB_TITLES.manage}
-                    </h1>
-
-                    {!isDeviceConnected ? (
-                      <div className="flex-1 flex flex-col items-center justify-center gap-3 py-12">
-                        {/* 状态只展示不可点：唯一的操作是下面那颗按钮，避免两个入口打架 */}
-                        <div className="inline-flex items-center gap-2 pf-fs-15 font-medium text-[var(--pf-i-55)]">
-                          {linkRetrying ? (
-                            <CircleNotch className="w-4 h-4 animate-spin" />
-                          ) : (
-                            <Watch className="w-4 h-4" weight="duotone" />
-                          )}
-                          <span>{linkRetrying ? "正在自动重连" : "未连接设备"}</span>
-                        </div>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)]">
-                          {linkRetrying ? "正在自动重连，稍等一下" : "请连接设备后再查看表盘列表"}
-                        </p>
-                        <button
-                          type="button"
-                          onClick={openDeviceDrawer}
-                          className={
-                            linkRetrying
-                              ? "h-10 px-5 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                              : "h-10 px-5 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-13 font-semibold active:scale-95 transition-all cursor-pointer"
-                          }
-                        >
-                          {linkRetrying ? "手动切换设备" : "连接设备"}
-                        </button>
-                      </div>
-                    ) : (
-                      <div className={`transition-opacity duration-300 ${isDeviceSwitchingAnim ? "opacity-75" : "opacity-100"}`}>
-                        {/* 区块 1：无白卡，左侧定宽居中表盘舞台 + 右侧等高设备信息列。
-                            原来整组重心偏左：左侧内边距 4px → 20px，整组右移 16px。
-                            舞台定宽居中会自带一圈空白，信息列离预览图太远：
-                            舞台 44% → 43% 并把信息列的 pl-3 收平，整块左移约 14px。 */}
-                        <div className="flex items-center pl-5 pr-1 pt-2 pb-7">
-                          <div className="w-[43%] shrink-0 flex items-center justify-center">
-                            <DialPreviewFrame
-                              screen={heroScreenTuple}
-                              width={heroFrame.w}
-                              height={heroFrame.h}
-                              innerClassName="bg-[#181B22]"
-                              className={`shrink-0 ${currentDial && isDialEditable(currentDial) ? "cursor-pointer active:scale-[0.97] transition-transform" : ""}`}
-                              onClick={() => {
-                                if (currentDial && isDialEditable(currentDial)) handleOpenDialEdit(currentDial);
-                              }}
-                            >
-                              {currentDial ? (
-                                renderPreview(currentDial, heroImgScale)
-                              ) : (
-                                <div className="absolute inset-0 flex items-center justify-center">
-                                  <Watch className="w-8 h-8 text-white/25" />
-                                </div>
-                              )}
-                            </DialPreviewFrame>
-                          </div>
-
-                          <div className="flex-1 min-w-0 flex flex-col items-start justify-center">
-                            <button
-                              type="button"
-                              onClick={openDeviceDrawer}
-                              className={`inline-flex items-center gap-1.5 max-w-full cursor-pointer active:opacity-70 transition-opacity ${
-                                isDeviceSwitchingAnim ? "opacity-60" : ""
-                              }`}
-                            >
-                              <span className="pf-fs-18 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug whitespace-nowrap">
-                                {formatCleanDeviceName(selectedDevice.name, connected.current.model || selectedDevice.model)}
-                              </span>
-                              <CaretDown weight="fill" className="w-3.5 h-3.5 text-[var(--pf-ink)] shrink-0" />
-                            </button>
-
-                            <div className="mt-1.5 flex items-center gap-2.5 pf-fs-13 font-normal text-[var(--pf-i-50)] leading-snug">
-                              <span>{linkRetrying ? "重连中" : "已连接"}</span>
-                              <span>电量 {fmtBattery(selectedDevice.battery)}%</span>
-                            </div>
-
-                            {currentDial && (
-                              <div className="mt-1 flex items-center gap-1.5 max-w-full pf-fs-13 font-normal text-[var(--pf-i-50)] leading-snug">
-                                <span className="truncate">{currentDial.name}</span>
-                                {renderUpdatePill(currentDial)}
-                              </div>
-                            )}
-
-                            {dials.length === 0 ? (
-                              <button
-                                type="button"
-                                onClick={refetchDials}
-                                className="mt-4 h-9 px-5 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-75)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                              >
-                                刷新表盘列表
-                              </button>
-                            ) : currentDial && isDialEditable(currentDial) ? (
-                              <div className="mt-4 flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpenDialEdit(currentDial)}
-                                  className="h-9 px-6 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-14 font-medium active:scale-95 transition-all cursor-pointer"
-                                >
-                                  编辑表盘
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={e => openDialActionMenu(e, currentDial)}
-                                  aria-label="更多操作"
-                                  className="w-9 h-9 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-50)] hover:bg-[var(--pf-bg-10)] flex items-center justify-center active:scale-95 transition-all cursor-pointer"
-                                >
-                                  <DotsThree className="w-5 h-5" weight="bold" />
-                                </button>
-                              </div>
-                            ) : currentDial ? (
-                              <button
-                                type="button"
-                                onClick={e => openDialActionMenu(e, currentDial)}
-                                className="mt-4 h-9 px-5 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-65)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                              >
-                                更多操作
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        {/* 区块 2：我的表盘（白色圆角卡片，只放可编辑表盘） */}
-                        {galleryDials.length > 0 && (
-                          <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
-                            <div className="flex items-center justify-between mb-3.5 px-0.5">
-                              <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">我的表盘</h3>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  cancelDialLongPress();
-                                  manageLongPressedRef.current = false;
-                                  setManageEditing(v => !v);
-                                }}
-                                className={`px-3 h-[30px] rounded-full pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer ${
-                                  manageEditing
-                                    ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
-                                    : "bg-[var(--pf-bg-5)] text-[var(--pf-i-65)] hover:bg-[var(--pf-bg-10)]"
-                                }`}
-                              >
-                                {manageEditing ? "完成" : "管理"}
-                              </button>
-                            </div>
-                            <div className="grid grid-cols-3 gap-x-3 gap-y-4 justify-items-center">
-                              {galleryDials.map(dial => {
-                                const gTuple = getManageDialScreen(dial, manageFallbackScreen);
-                                const gScreen = screenInfoFromSize(gTuple[0], gTuple[1]);
-                                const gFrame = frameSizeFor(gScreen, 92, 130);
-                                const gImgScale = previewImageScale(gTuple);
-                                return (
-                                <div key={dial.id} className="w-full min-w-0 flex flex-col items-center">
-                                  <div className="relative">
-                                    <DialPreviewFrame
-                                      screen={gTuple}
-                                      width={gFrame.w}
-                                      height={gFrame.h}
-                                      innerClassName="bg-[#181B22]"
-                                      className="cursor-pointer active:scale-[0.96] transition-transform select-none"
-                                      onPointerDown={e => startDialLongPress(e, dial)}
-                                      onPointerMove={moveDialLongPress}
-                                      onPointerUp={cancelDialLongPress}
-                                      onPointerCancel={cancelDialLongPress}
-                                      onPointerLeave={cancelDialLongPress}
-                                      onClick={() => {
-                                        if (manageLongPressedRef.current) {
-                                          manageLongPressedRef.current = false;
-                                          return;
-                                        }
-                                        if (!manageEditing) handleOpenDialEdit(dial);
-                                      }}
-                                    >
-                                      {renderPreview(dial, gImgScale)}
-                                    </DialPreviewFrame>
-                                    {!manageEditing && hasUpdate(dial) && (
-                                      <div className="absolute -top-1.5 -right-1.5">
-                                        {renderUpdatePill(dial)}
-                                      </div>
-                                    )}
-                                    {manageEditing && (
-                                      <button
-                                        type="button"
-                                        onClick={e => {
-                                          e.stopPropagation();
-                                          requestUninstallDial(dial);
-                                        }}
-                                        aria-label="卸载表盘"
-                                        className="absolute -top-1.5 -right-1.5 w-6 h-6 rounded-full bg-[var(--pf-danger-solid)] text-white flex items-center justify-center shadow-sm active:scale-90 cursor-pointer"
-                                      >
-                                        <X className="w-3.5 h-3.5" weight="bold" />
-                                      </button>
-                                    )}
-                                  </div>
-                                  <div className="mt-2 w-full px-0.5 text-center pf-fs-12 font-semibold text-[var(--pf-ink)] leading-snug line-clamp-2">
-                                    {dial.name}
-                                  </div>
-                                  {manageEditing && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSetCurrentDial(dial)}
-                                      className="mt-1.5 h-6 px-3 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-70)] pf-fs-11 font-medium active:scale-95 cursor-pointer"
-                                    >
-                                      启用
-                                    </button>
-                                  )}
-                                </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* 区块 2.5：我的快应用（展示当前连接设备已安装的快应用，单行列表风格与「其他表盘」一致） */}
-                        <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
-                          <div className="px-4 pt-3.5 pb-2 flex items-baseline justify-between">
-                            <h3 className="pf-fs-15 font-semibold text-[var(--pf-ink)]">我的快应用</h3>
-                          </div>
-                          {quickAppsLoading && quickApps.length === 0 ? (
-                            <div className="px-4 py-4 border-t border-[var(--pf-bd-5)] flex items-center gap-2 pf-fs-13 text-[var(--pf-i-40)]">
-                              <CircleNotch className="w-4 h-4 animate-spin" />
-                              <span>正在读取已安装快应用</span>
-                            </div>
-                          ) : quickApps.length === 0 ? (
-                            <div className="px-4 py-4 border-t border-[var(--pf-bd-5)] pf-fs-13 font-normal text-[var(--pf-i-35)]">
-                              暂无已安装的快应用
-                            </div>
-                          ) : (
-                            quickApps.map(app => {
-                              const busy = uninstallingQuickAppPkg === app.packageName;
-                              return (
-                                <div
-                                  key={app.packageName}
-                                  className="px-4 py-3 flex items-center justify-between gap-3 border-t border-[var(--pf-bd-5)]"
-                                >
-                                  <div className="min-w-0 flex-1">
-                                    <div className="pf-fs-14 font-semibold text-[var(--pf-ink)] truncate">
-                                      {app.name}
-                                    </div>
-                                    {app.version ? (
-                                      <div className="pf-fs-11 text-[var(--pf-i-35)] mt-0.5 truncate">
-                                        v{app.version}
-                                      </div>
-                                    ) : null}
-                                  </div>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => setUninstallConfirmApp(app)}
-                                    className="h-7 px-3 rounded-full bg-[var(--pf-danger-10)] text-[var(--pf-danger)] pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer shrink-0 disabled:opacity-50"
-                                  >
-                                    {busy ? "卸载中" : "卸载"}
-                                  </button>
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-
-                        {/* 区块 3：其他表盘（不可编辑表盘统一沉底，独立白卡） */}
-                        {compactDials.length > 0 && (
-                          <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
-                            <div className="px-4 pt-3.5 pb-2 flex items-baseline justify-between">
-                              <h3 className="pf-fs-15 font-semibold text-[var(--pf-ink)]">其他表盘</h3>
-                            </div>
-                            {compactDials.map(dial => (
-                              <div
-                                key={dial.id}
-                                className="px-4 py-3 flex items-center justify-between gap-3 border-t border-[var(--pf-bd-5)]"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="pf-fs-14 font-semibold text-[var(--pf-ink)] truncate">
-                                    {dial.name}
-                                  </div>
-                                  <div className="pf-fs-11 text-[var(--pf-i-35)] mt-0.5">
-                                    {luaIds.current[dial.id]
-                                      ? "暂不支持编辑"
-                                      : selectedDevice.brand === "vivo"
-                                        ? "已安装"
-                                        : "不支持编辑"}
-                                  </div>
-                                </div>
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  {renderUpdatePill(dial)}
-                                  <button
-                                    type="button"
-                                    onClick={e => openDialActionMenu(e, dial)}
-                                    aria-label="更多操作"
-                                    className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--pf-i-30)] hover:bg-[var(--pf-bg-5)] active:scale-95 cursor-pointer"
-                                  >
-                                    <DotsThree className="w-5 h-5 stroke-[2]" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleSetCurrentDial(dial)}
-                                    className="h-7 px-3 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-70)] pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer"
-                                  >
-                                    启用
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {/* Tab 3: 设置（极简纯列表页） */}
-              {activeTab === "settings" && (
-                <div key="tab-settings" ref={tabSettingsScroll.ref} onScroll={e => {
-                  tabSettingsScroll.onScroll(e);
-                  handleTabScroll(e);
-                }} data-rb="y" data-rb-always="1" data-rb-tab="1" className="page-enter-anim flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 safe-top-tab pb-24">
-                  <div>
-                    {/* 大标题回归滚动流：1:1 跟手滚出顶栏，短页不折叠 */}
-                    <h1
-                      ref={collapseTitleRef}
-                      className="pf-title-big h-[60px] shrink-0 pl-2 pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-none"
-                    >
-                      {TAB_TITLES.settings}
-                    </h1>
-
-                    {/* 使用指引（4 步上手）：做成与「安装已购表盘」同尺寸的大卡，第一眼就能看到 */}
-                    <div className="mb-3">
-                      <button
-                        type="button"
-                        onClick={openOnboardingGuide}
-                        className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-6 shadow-[0_1px_3px_rgba(0,0,0,0.02)] active:scale-[0.97] transition-all duration-200 cursor-pointer group flex flex-col justify-between min-h-[168px]"
-                      >
-                        <div>
-                          <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight leading-tight">
-                            使用指引
-                          </h2>
-                          <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5">
-                            4 步把已购表盘装上设备
-                          </p>
-                        </div>
-                        <div className="flex justify-end">
-                          <span className="w-8 h-8 rounded-full bg-[var(--pf-bg-4)] text-[var(--pf-i-30)] flex items-center justify-center group-hover:bg-[var(--pf-bg-6)] group-hover:translate-x-0.5 transition-all">
-                            <CaretRight className="w-4 h-4" />
-                          </span>
-                        </div>
-                      </button>
-                    </div>
-
-                    {/* 账号：二级页（爱发电账号 / 小米账号 / 退出登录） */}
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                      <button
-                        type="button"
-                        onClick={() => pushRoute("settings/account")}
-                        className="w-full py-[15px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-9 h-9 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
-                            <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <circle cx="12" cy="8" r="4" />
-                              <path d="M4 21a8 8 0 0 1 16 0" />
-                            </svg>
-                          </div>
-                          <div className="min-w-0">
-                            <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                              账号
-                            </h4>
-                            <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
-                              {paidBound
-                                ? userProfile.nickname
-                                  ? "爱发电、小米已绑定"
-                                  : "爱发电已绑定"
-                                : userProfile.nickname
-                                  ? "爱发电未绑定"
-                                  : "绑定爱发电，同步已购表盘"}
-                            </p>
-                          </div>
-                        </div>
-                        <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-45)] transition-colors" />
-                      </button>
-                    </div>
-
-                    {/* 设备与连接：二级页（当前设备 / 重新导入 / 后台保持连接） */}
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                      <button
-                        type="button"
-                        onClick={() => pushRoute("settings/device")}
-                        className="w-full py-[15px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-9 h-9 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
-                            <Watch className="w-5 h-5 stroke-[2]" />
-                          </div>
-                          <div className="min-w-0">
-                            <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                              设备与连接
-                            </h4>
-                            <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
-                              {isDeviceConnected
-                                ? `已连接：${selectedDevice.name}`
-                                : linkRetrying
-                                  ? `重连中：${selectedDevice.name}`
-                                  : "未连接"}
-                            </p>
-                          </div>
-                        </div>
-                        <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-45)] transition-colors" />
-                      </button>
-                    </div>
-
-                    {/* 个性化：外观 / 字号 / 本地资源安装 */}
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                      <button
-                        type="button"
-                        onClick={() => pushRoute("settings/appearance")}
-                        className="w-full py-[15px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-9 h-9 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
-                            <Palette className="w-5 h-5 stroke-[2]" />
-                          </div>
-                          <div className="min-w-0">
-                            <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                              个性化
-                            </h4>
-                            <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
-                              主题、字号、本地安装
-                            </p>
-                          </div>
-                        </div>
-                        <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-45)] transition-colors" />
-                      </button>
-                    </div>
-
-                    {/* 关于应用 */}
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                      <button
-                        type="button"
-                        onClick={() => pushRoute("about")}
-                        className="w-full py-[15px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-9 h-9 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
-                            <Info className="w-5 h-5 stroke-[2]" />
-                          </div>
-                          <div className="min-w-0">
-                            <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                              关于应用
-                            </h4>
-                            <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                              检查更新与联系开发者
-                            </p>
-                          </div>
-                        </div>
-                        <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-45)] transition-colors" />
-                      </button>
-                    </div>
-
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 3.39 设置 › 个性化（二级页）：外观 / 字号 / 本地资源安装 */}
-          {currentStep === "settings_appearance" && (
-            <div data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
-              <div>
-
-                {/* 外观：跟随系统 / 深色 / 浅色 */}
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)] mt-5">
-                  <div className="px-5 pt-3 pb-2">
-                    <h2 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">外观</h2>
-                  </div>
-                  {([
-                    { key: "system", label: "跟随系统" },
-                    { key: "dark", label: "深色" },
-                    { key: "light", label: "浅色" }
-                  ] as const).map(row => (
-                    <button
-                      key={row.key}
-                      type="button"
-                      onClick={() => changeThemeMode(row.key)}
-                      className="w-full px-5 py-[12px] flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
-                    >
-                      <span className="pf-fs-15 font-medium text-[var(--pf-ink)]">{row.label}</span>
-                      {themeMode === row.key && (
-                        <Check className="w-5 h-5 shrink-0 text-[var(--pf-primary)] stroke-[2.4]" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-
-                {/* 字号 */}
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)] mt-3">
-                  <div className="px-5 pt-3 pb-2">
-                    <h2 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">字号</h2>
-                  </div>
-                  {([
-                    { key: "small", label: "小" },
-                    { key: "standard", label: "标准" },
-                    { key: "large", label: "大" }
-                  ] as const).map(row => (
-                    <button
-                      key={row.key}
-                      type="button"
-                      onClick={() => changeFontSizeMode(row.key)}
-                      className="w-full px-5 py-[12px] flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
-                    >
-                      <span className="pf-fs-15 font-medium text-[var(--pf-ink)]">{row.label}</span>
-                      {fontSizeMode === row.key && (
-                        <Check className="w-5 h-5 shrink-0 text-[var(--pf-primary)] stroke-[2.4]" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-
-                {/* 本地资源安装：开关（原设置页那一组，挪到这里） */}
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)] mt-3">
-                  <div className="px-5 py-[12px] flex items-center justify-between">
-                    <div className="pr-3 min-w-0">
-                      <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                        本地资源安装
-                      </h4>
-                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                        开启后首页底部显示本地文件安装入口
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !enableLocalInstall;
-                        setEnableLocalInstall(next);
-                        storeFlag("panfang.enableLocalInstall", next);
-                      }}
-                      className={`w-[52px] h-[30px] rounded-full p-1 transition-colors duration-200 cursor-pointer flex items-center shrink-0 ${
-                        enableLocalInstall ? "bg-[var(--pf-ok-solid)]" : "bg-[var(--pf-bg-10)]"
-                      }`}
-                    >
-                      <div
-                        className={`w-[22px] h-[22px] rounded-full bg-white shadow-xs transition-transform duration-200 ${
-                          enableLocalInstall ? "translate-x-[22px]" : "translate-x-0"
-                        }`}
-                      />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* 3.4 设置 › 账号（二级页）：爱发电账号 / 小米账号 / 退出登录 */}
-          {currentStep === "settings_account" && (
-            <div ref={settingsAccountScroll.ref} onScroll={settingsAccountScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
-              <div>
-
-                {/* ① 爱发电账号：所有用户都要绑，放在最上面、做得最醒目（用户 2026-11-15 要求）。
-                    买家报障时截这一张图，卖家就能把人对上。 */}
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                  <div className="px-5 pt-6 pb-5">
-                    <div className="flex items-center gap-2.5">
-                      {/* 爱发电 brand 图标（Figma 里画的真商标：紫底 + 白色 logo） */}
-                      <img
-                        src={afdianIcon}
-                        alt=""
-                        className="w-8 h-8 shrink-0 rounded-xl"
-                      />
-                      <p className="pf-fs-13 font-medium text-[var(--pf-i-40)]">爱发电账号</p>
-                    </div>
-                    {paidBound ? (
-                      <>
-                        <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3 truncate">
-                          {paidAfdianName || "已绑定"}
-                        </p>
-                        {/* 昵称可能重名、也可能是空的，唯一的这个才是卖家能查的 */}
-                        {(paidAfdianId || paidDisplay) && (
-                          <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1 break-all">
-                            爱发电 ID {paidAfdianId || `…${paidDisplay}`}
-                          </p>
-                        )}
-                        <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1">
-                          买过的表盘都会同步到这里
-                        </p>
-                      </>
-                    ) : (
-                      <>
-                        <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3">未绑定</p>
-                        <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1">
-                          绑定后同步你在爱发电买过的表盘
-                        </p>
-                      </>
-                    )}
-                  </div>
-                  <div
-                    className={`border-t border-[var(--pf-bd-5)] ${
-                      paidBound ? "grid grid-cols-2 divide-x divide-[var(--pf-bd-5)]" : ""
-                    }`}
-                  >
-                    {paidBound ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => setPaidAccountConfirm("switch")}
-                          className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                        >
-                          重新绑定
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPaidAccountConfirm("logout")}
-                          className="py-3.5 pf-fs-16 font-medium text-[var(--pf-danger)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                        >
-                          退出绑定
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => goPaidBindPage()}
-                        className="w-full py-3.5 pf-fs-16 font-semibold text-[var(--pf-primary)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                      >
-                        绑定爱发电账号
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* ② 小米账号（可选）：只为连接小米设备。放在爱发电下面、做成紧凑卡，
-                    vivo 用户不会误以为「必须登录小米账号」（用户 2026-11-15 反馈）。 */}
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                  <div className="px-5 pt-4 pb-3.5">
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-7 h-7 shrink-0 rounded-lg bg-[var(--pf-bg-5)] flex items-center justify-center">
-                        <User className="w-4 h-4 text-[var(--pf-i-45)] stroke-[2]" />
-                      </div>
-                      <p className="pf-fs-13 font-medium text-[var(--pf-i-40)]">小米账号</p>
-                      <span className="ml-auto pf-fs-12 font-medium text-[var(--pf-i-25)]">可选</span>
-                    </div>
-                    <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-2 truncate">
-                      {userProfile.nickname || "未登录"}
-                    </p>
-                    {/* 小米 ID：卖家在订单表里就是按这个（miUserId）认人的 */}
-                    {miUserId && (
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-0.5 break-all">
-                        小米 ID {miUserId}
-                      </p>
-                    )}
-                    {!userProfile.nickname && (
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-0.5">
-                        仅连接小米手环 / 手表时需要
-                      </p>
-                    )}
-                  </div>
-                  {userProfile.nickname ? (
-                    <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                      <button
-                        type="button"
-                        onClick={() => pushRoute("login")} // 登录页压在账号页上，返回能回账号页
-                        className="py-3 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                      >
-                        切换账号
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowLogoutConfirm(true)}
-                        className="py-3 pf-fs-16 font-medium text-[var(--pf-danger)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                      >
-                        退出登录
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => pushRoute("login")}
-                      className="w-full py-3 pf-fs-16 font-semibold text-[var(--pf-primary)] border-t border-[var(--pf-bd-5)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                    >
-                      去登录小米账号
-                    </button>
-                  )}
-                </div>
-
-                {/* ③ VIVO 设备（无需账号）：只在本机记着设备、没有云端账号 —— 对应小米账号的「身份」位置。
-                    纯小米用户看不到这张卡，避免多一个选项。 */}
-                {(vivoDeviceList.length > 0 || deviceVendor() === "vivo" || readOnboarding() === "vivo") && (
-                  <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                    <div className="px-5 pt-4 pb-3.5">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-7 h-7 shrink-0 rounded-lg bg-[var(--pf-primary-10)] flex items-center justify-center">
-                          <Watch className="w-4 h-4 text-[var(--pf-primary)] stroke-[2]" />
-                        </div>
-                        <p className="pf-fs-13 font-medium text-[var(--pf-i-40)]">VIVO 设备</p>
-                        <span className="ml-auto pf-fs-12 font-medium text-[var(--pf-i-25)]">无需账号</span>
-                      </div>
-                      <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-2 truncate">
-                        {vivoDeviceList.length > 0
-                          ? vivoDeviceList.map(d => d.name).join("、")
-                          : "还没有连接过"}
-                      </p>
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-0.5">
-                        {vivoDeviceList.length > 0
-                          ? `已绑定 ${vivoDeviceList.length} 台，扫描即可连接新的手表`
-                          : "扫描附近的设备即可连接"}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => pushRoute("vivo-scan")}
-                      className="w-full py-3 pf-fs-16 font-semibold text-[var(--pf-primary)] border-t border-[var(--pf-bd-5)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                    >
-                      {vivoDeviceList.length > 0 ? "扫描新的手表" : "扫描附近的设备"}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* 3.45 设置 › 设备与连接（二级页）：当前设备 / 重新导入 / 后台保持连接 */}
-          {currentStep === "settings_device" && (
-            <div ref={settingsDeviceScroll.ref} onScroll={settingsDeviceScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
-              <div>
-
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4 divide-y divide-[var(--pf-bd-5)]">
-                  {/* 当前设备：点按打开设备浮窗（全局覆盖层，返回只关浮窗） */}
-                  <button
-                    type="button"
-                    onClick={openDeviceDrawer}
-                    className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
-                  >
-                    <div className="min-w-0">
-                      <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                        当前设备
-                      </h4>
-                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1 truncate">
-                        {isDeviceConnected
-                          ? `已连接：${selectedDevice.name}`
-                          : linkRetrying
-                            ? `重连中：${selectedDevice.name}`
-                            : "未连接"}
-                      </p>
-                    </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
-                  </button>
-
-                  {/* vivo 绑定状态：型号/固件、绑到哪台手机、上次成功通道（失败静默，不占页面） */}
-                  {deviceVendor() === "vivo" && (vivoBindState || vivoDeviceInfo) && (
-                    <div className="px-5 py-3.5 space-y-1.5">
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">型号 / 系统版本</span>
-                        <span className="pf-fs-13 font-medium text-[var(--pf-i-70)] text-right truncate">
-                          {[vivoDeviceInfo?.model, vivoDeviceInfo?.firmwareVersion]
-                            .filter(Boolean)
-                            .join("，") || "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">绑定状态</span>
-                        <span className="pf-fs-13 font-medium text-[var(--pf-i-70)] text-right">
-                          {vivoBindState?.label || "未知"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">连接通道</span>
-                        <span className="pf-fs-13 font-medium text-[var(--pf-i-70)] text-right">
-                          {vivoBindState?.channel === "ble"
-                            ? "低功耗蓝牙"
-                            : vivoBindState?.channel === "spp"
-                              ? "经典蓝牙"
-                              : "—"}
-                        </span>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* 重新导入设备：与设备抽屉里的「重新导入小米设备」同一口径。
-                      小米账号专属 —— 没登录就不出现，vivo 用户不需要它。 */}
-                  {userProfile.nickname && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        clearHiddenDevices();
-                        if (invoke) {
-                          void (async () => {
-                            try {
-                              const devices = (await invoke("xiaomi_restore")) as CloudDevice[] | null;
-                              applyCloudDevices(devices);
-                              openDeviceDrawer();
-                            } catch (err) {
-                              console.error("[xiaomi_restore] 重新导入失败：", err);
-                              showToast("重新导入失败，请稍后重试", "error");
-                            }
-                          })();
-                          return;
-                        }
-                        setMockDevicesList(MOCK_DEVICES);
-                        openDeviceDrawer();
-                      }}
-                      className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
-                    >
-                      <div className="pr-3">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          重新导入小米设备
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1">
-                          从小米账号重新拉取设备列表
-                        </p>
-                      </div>
-                      <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
-                    </button>
-                  )}
-
-                  {/* vivo 没有账号体系：这里给一个直接去扫描的入口（仅当前是 vivo / 没有小米账号时显示） */}
-                  {(userProfile.nickname === "" || deviceVendor() === "vivo") && (
-                    <button
-                      type="button"
-                      onClick={() => pushRoute("vivo-scan")}
-                      className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
-                    >
-                      <div className="pr-3">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          扫描附近的 vivo 手表
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1">
-                          无需账号，手表进「连接新手机」即可连上
-                        </p>
-                      </div>
-                      <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
-                    </button>
-                  )}
-
-                  {/* 后台保活：连接期间有前台服务（常驻一条静默通知）；被 ROM 省电策略冻死会断连 */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!invoke) {
-                        showToast("浏览器预览里没有系统设置", "error");
-                        return;
-                      }
-                      // 后端按「最能帮到用户的一步」走并回报做了什么（already/dialog/settings/failed）——
-                      // 每次点都必须有可见反馈，否则「点了没反应」会被当成坏了（2026-10-10 用户反馈）
-                      void invoke("device_open_battery_settings")
-                        .then((r: { result?: string } | null) => {
-                          switch (r?.result) {
-                            case "already":
-                              showToast("盘坊已被系统允许后台运行");
-                              break;
-                            case "dialog":
-                              showToast("请在系统弹窗里选择「允许」", "info");
-                              break;
-                            case "settings":
-                              showToast("请在「电池」里把盘坊设为不受限制", "info");
-                              break;
-                            default:
-                              showToast("请到 系统设置 → 应用 → 盘坊 → 电池 里允许后台运行", "error");
-                          }
-                        })
-                        .catch(() => {
-                          showToast("请在系统设置里允许盘坊后台运行", "error");
-                        });
-                    }}
-                    className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
-                  >
-                    <div className="pr-3">
-                      <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                        后台保持连接
-                      </h4>
-                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1">
-                        打开系统的电池设置，允许盘坊在后台运行
-                      </p>
-                    </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* 3.5 怎么连上手环（连接失败后的自助帮助页） */}
-          {currentStep === "connect_help" && (() => {
-            const devName = failedDevice?.name || selectedDevice.name || "手环";
-            const isWatch = /watch|手表/i.test(devName);
-            /** 文案里的设备称呼跟机型走（手表/手环），别一会儿手表一会儿手环 */
-            const devWord = isWatch ? "手表" : "手环";
-            const connecting = connectingId !== null;
-            const healthAppName = connectHelpFitness.detected
-              ? connectHelpFitness.appName
-              : deviceVendor() === "vivo"
-                ? "vivo 健康"
-                : "小米运动健康";
-            const steps: { title: string; desc: string }[] = [
-              {
-                title: "关掉官方健康 App",
-                desc: `点「强行停止」并关闭「自启动」，别让${healthAppName}占着蓝牙。再确认手机蓝牙和「附近的设备」权限已开启`
-              },
-              {
-                title: `在${devWord}上打开「连接新手机」`,
-                desc: "设置 → 系统（部分版本为系统操作）→ 连接新手机"
-              },
-              {
-                title: `${devWord}放在手机旁边`,
-                desc: "保持 1 米内，电量充足"
-              },
-              {
-                title: `确认${devWord}没连着别的手机`,
-                desc: "如果连过其他手机，先在那里断开连接"
-              }
-            ];
-            return (
-              <div className="flex-1 flex flex-col min-h-0">
-                <div
-                  data-rb="y" data-rb-always="1"
-                  className="flex-1 overflow-y-auto no-scrollbar px-7 subpage-top"
-                >
-                  <div className="min-h-full flex flex-col justify-center py-4">
-                    <div className="space-y-3">
-                      {steps.map((s, i) => (
-                        <div
-                          key={i}
-                          className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-start gap-3.5"
-                        >
-                          <span className="w-8 h-8 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-14 font-medium flex items-center justify-center shrink-0">
-                            {i + 1}
-                          </span>
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                                {s.title}
-                              </h3>
-                              {i === 0 && connectHelpFitness.stopped && (
-                                <span className="inline-flex items-center h-5 px-1.5 rounded-full bg-[var(--pf-ok-12)] text-[var(--pf-ok)] pf-fs-11 font-medium">
-                                  已强停
-                                </span>
-                              )}
-                            </div>
-                            <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1 leading-snug">
-                              {s.desc}
-                            </p>
-                            {i === 0 && connectHelpFitness.detected && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const ok = await connectHelpFitness.openSettings();
-                                  if (!ok) {
-                                    showToast(
-                                      `打不开「${connectHelpFitness.appName}」的应用信息，请在系统设置里手动打开`,
-                                      "error"
-                                    );
-                                  }
-                                }}
-                                className="mt-2 inline-flex items-center pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
-                              >
-                                {connectHelpFitness.stopped
-                                  ? "再次打开应用信息 →"
-                                  : `去关闭${connectHelpFitness.appName} →`}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-4 leading-snug">
-                      不同系统版本的菜单名称可能略有差异，找到「连接新手机」即可。
-                    </p>
-
-                    {helpRetried && connectError && !connecting && (
-                      <p className="pf-fs-13 font-medium text-[var(--pf-danger)] mt-4">
-                        还是没连上，请确认{devWord}正处于「连接新手机」界面
-                      </p>
-                    )}
-
-                    {diagText && (
-                      <textarea
-                        readOnly
-                        value={diagText}
-                        rows={Math.min(8, diagText.split("\n").length + 1)}
-                        className="w-full mt-3 pf-fs-12 font-normal text-[var(--pf-i-55)] bg-[var(--pf-bg-3)] rounded-2xl p-3 outline-none resize-none select-text leading-relaxed"
-                      />
-                    )}
-                  </div>
-                </div>
-
-                <div className="shrink-0 bg-[var(--pf-page)] px-7 pt-2 pb-6 safe-bottom">
-                  <div className="flex items-center justify-center gap-5 mb-4">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        openLink(e, paidShopUrl || "https://afdian.com/a/Hobjl");
-                      }}
-                      className="pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
-                    >
-                      联系开发者
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void copyDiag()}
-                      className="pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
-                    >
-                      复制诊断信息
-                    </button>
-                    <button
-                      type="button"
-                      disabled={diagBusy}
-                      onClick={() => void exportDiag()}
-                      className="pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer disabled:opacity-50"
-                    >
-                      {diagBusy ? "正在导出…" : "导出诊断包"}
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={connecting}
-                    onClick={() => {
-                      if (failedDevice) {
-                        setHelpRetried(true);
-                        handleSelectDevice(failedDevice);
-                        return;
-                      }
-                      openDeviceDrawer();
-                    }}
-                    className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center tracking-tight"
-                  >
-                    {connecting
-                      ? "正在连接…"
-                      : failedDevice
-                        ? "我已设置好，重新连接"
-                        : "去选择设备"}
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* 3.6 4 步上手（新手引导；首页卡片与设置「使用指引」共用） */}
-          {currentStep === "onboarding_guide" && (() => {
-            const guideVendor =
-              readOnboarding() === "vivo" || deviceVendor() === "vivo" ? "vivo" : "xiaomi";
-            const guideDevWord =
-              guideVendor === "vivo" || /watch|手表/i.test(selectedDevice.name)
-                ? "手表"
-                : "手环";
-            return (
-              <OnboardingGuideWizard
-                vendor={guideVendor}
-                devWord={guideDevWord}
-                isDeviceConnected={isDeviceConnected}
-                paidBound={paidBound}
-                hasInstalledDials={dials.length > 0}
-                onOpenDeviceDrawer={openDeviceDrawer}
-                onOpenPaidFlow={openPaidFlow}
-                onOpenManage={() => switchTab("manage")}
-                onOpenConnectHelp={() => pushRoute("connect-help")}
-                onFinish={() => resetStackTo("main/home")}
-                onToast={showToast}
-              />
-            );
-          })()}
-
-          {/* 4. 绑定爱发电（付费表盘入口） */}
-          {currentStep === "paid_bind" && (
-            <div className="flex-1 flex flex-col justify-between px-7 pb-12 subpage-top">
-              <div>
-              </div>
-
-              <div className="my-auto flex flex-col items-center text-center">
-                {/* 爱发电 brand 图标（Figma 里画的真商标：紫底 + 白色 logo）；
-                    圆角按本页标准由 rounded-2xl 给（56px → 16px），资源里也预裁了 28.5% 兜底 */}
-                <img
-                  src={afdianIcon}
-                  alt=""
-                  className="w-14 h-14 shrink-0 rounded-2xl mb-6"
-                />
-
-                {paidBound ? (
-                  <>
-                    <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight">
-                      已绑定
-                    </h2>
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5">
-                      爱发电账号{paidAfdianName ? `（${paidAfdianName}）` : ""}
-                    </p>
-                    {paidAfdianId && (
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1.5 break-all max-w-[280px]">
-                        ID {paidAfdianId}
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight">
-                      {paidBindForTemplate ? "绑定爱发电解锁" : "同步已购表盘"}
-                    </h2>
-                    {/* 等待授权期间这段就是状态说明：别把解释塞到按钮下面，
-                        那里只留操作，底部才不至于两行灰字贴在一起。 */}
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5 max-w-[260px]">
-                      {paidBindForTemplate
-                        ? "绑定后即可同步你的已购模板权限"
-                        : paidOauthUrl
-                          ? "页面没反应或跳转失败，就复制授权链接，手动粘到浏览器里打开"
-                          : "绑定你在爱发电买过的表盘，之后每次购买也会自动到账"}
-                    </p>
-                  </>
-                )}
-
-                {paidError && (
-                  <p className="pf-fs-13 text-[var(--pf-danger)] font-medium mt-4">{paidError}</p>
-                )}
-              </div>
-
-              <div>
-                {/* 等待授权时主按钮改成「我已授权，立即检查」：只查当前会话，不作废旧授权；
-                    重新发起降到最下面一行文字按钮，需要时才用。 */}
-                <button
-                  type="button"
-                  disabled={paidAwaiting ? paidChecking : !paidBound && paidBusy}
-                  onClick={
-                    paidBound
-                      ? goToList
-                      : paidAwaiting
-                        ? checkPaidAuthorization
-                        : paidMode === "none"
-                          ? retryPaidMode
-                          : handlePaidPrimary
-                  }
-                  className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
-                >
-                  {paidAwaiting ? (
-                    <>
-                      {paidChecking && <CircleNotch className="w-[18px] h-[18px] animate-spin" />}
-                      {paidChecking ? "正在检查…" : "我已授权，立即检查"}
-                    </>
-                  ) : paidBusy ? (
-                    paidMode === "oauth" ? "等待授权…" : "正在绑定…"
-                  ) : paidBound ? (
-                    "查看我的表盘"
-                  ) : paidMode === "none" ? (
-                    "重新检测"
-                  ) : paidMode === "oauth" ? (
-                    "用爱发电账号登录"
-                  ) : (
-                    "去绑定爱发电"
-                  )}
-                </button>
-                {!paidBound && paidMode === "oauth" && !paidOauthUrl && (
-                  <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] text-center mt-3 leading-snug">
-                    会打开爱发电的授权页，登录自己的账号即可
-                  </p>
-                )}
-                {/* 等待授权：轮询照常跑，这个按钮把链接交到用户手上 */}
-                {paidAwaiting && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void copyPaidOauthUrl()}
-                      className="mt-3 w-full h-[52px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] font-medium pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
-                    >
-                      {paidOauthCopied ? (
-                        <Check className="w-[18px] h-[18px] text-[var(--pf-ok)] stroke-[3]" />
-                      ) : (
-                        <Copy className="w-[18px] h-[18px]" />
-                      )}
-                      {paidOauthCopied ? "已复制" : "复制授权链接"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={restartPaidOauth}
-                      className="mt-2.5 w-full h-10 rounded-full text-[var(--pf-i-45)] pf-fs-13 font-medium active:opacity-60 transition-opacity cursor-pointer"
-                    >
-                      重新发起绑定
-                    </button>
-                  </>
-                )}
-                {/* 取得同意的落点（付费页）：购买与使用即表示接受用户协议 */}
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] text-center mt-2 leading-snug">
-                  购买与使用即表示同意
-                  <button
-                    type="button"
-                    onClick={(e) => { openLink(e, `${LEGAL_BASE}/terms`); }}
-                    className="text-[var(--pf-primary)] font-medium cursor-pointer"
-                  >
-                    《用户协议》
-                  </button>
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* 4.5 我的表盘（已购资源列表） */}
-          {currentStep === "paid_dials" && (
-            <div ref={paidDialsScroll.ref} onScroll={paidDialsScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-7 pb-12 subpage-top">
-              {/* 顶部账号条：当前绑定的爱发电昵称 + 刷新 / 换号 */}
-              <div className="mb-3 shrink-0 min-h-12 py-2 rounded-2xl bg-[var(--pf-card)] pf-card-border px-3.5 flex items-center justify-between gap-2.5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <img src={afdianIcon} alt="" className="w-5 h-5 rounded-md shrink-0" />
-                  <span className="pf-fs-14 font-semibold text-[var(--pf-ink)] truncate">
-                    {paidBound ? paidAfdianName || "已绑定爱发电" : "未绑定爱发电"}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    aria-label="刷新"
-                    disabled={!paidLoaded}
-                    onClick={() => void loadPaidList()}
-                    className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-65)] flex items-center justify-center active:scale-95 transition-all cursor-pointer disabled:opacity-45"
-                  >
-                    <ArrowsClockwise className={`w-4 h-4 ${!paidLoaded ? "animate-spin" : ""}`} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPaidAccountConfirm("switch")}
-                    className="h-8 px-3 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer"
-                  >
-                    换号
-                  </button>
-                </div>
-              </div>
-
-              {!isDeviceConnected && (
-                <div className="mb-3 shrink-0 rounded-2xl bg-[var(--pf-card)] pf-card-border px-4 py-3 flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
-                    <Watch className="w-5 h-5" weight="duotone" />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="pf-fs-14 font-semibold text-[var(--pf-ink)]">未连接设备</p>
-                    <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5">
-                      连上设备后就能安装已购表盘
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={openDeviceDrawer}
-                    className="shrink-0 h-8 px-3.5 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-semibold active:scale-95 transition-all cursor-pointer"
-                  >
-                    去连接
-                  </button>
-                </div>
-              )}
-
-              {paidError && (
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 text-center shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                  <p className="pf-fs-13 text-[var(--pf-danger)] font-medium">{paidError}</p>
-                  <div className="mt-3 flex justify-center">
-                    <button
-                      type="button"
-                      onClick={() => void loadPaidList()}
-                      className="h-[40px] px-4 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-75)] font-medium pf-fs-13 active:scale-95 transition-all flex items-center justify-center"
-                    >
-                      重试
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {!paidError && !paidLoaded && (
-                <p className="pf-fs-13 font-medium text-[var(--pf-i-40)] text-center mt-10">正在同步…</p>
-              )}
-
-              {!paidError && paidLoaded && paidProducts.length === 0 && (
-                <div className="my-auto flex flex-col items-center text-center pb-16">
-                  <div className="w-14 h-14 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-25)] flex items-center justify-center mb-6">
-                    <Package className="w-6 h-6" weight="duotone" />
-                  </div>
-                  <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight">
-                    还没有可安装的表盘
-                  </h2>
-                  <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5">
-                    去爱发电看看有没有喜欢的
-                  </p>
-                  {paidShopUrl && (
-                    <a
-                      href={paidShopUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      onClick={e => openLink(e, paidShopUrl)}
-                      className="mt-6 w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all flex items-center justify-center tracking-tight"
-                    >
-                      去爱发电看看
-                    </a>
-                  )}
-                  <div className="mt-3 flex items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      disabled={!paidLoaded}
-                      onClick={() => void loadPaidList()}
-                      className="h-9 px-4 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-default"
-                    >
-                      刷新
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPaidAccountConfirm("switch")}
-                      className="h-9 px-4 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                    >
-                      切换账号
-                    </button>
-                  </div>
-                  <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-3 leading-relaxed">
-                    刚购买请点刷新，或确认是否登录了付款时的爱发电账号
-                  </p>
-                </div>
-              )}
-
-              {!paidError && paidLoaded && paidProducts.length > 0 && (() => {
-                /** 只有「已连接且认得出屏幕」时才谈适配：没连设备就把已购表盘全部正常列出 */
-                const linkedScreen = isDeviceConnected && !!paidScreen;
-                const rows = paidProducts.map(p => {
-                  const m = isDeviceConnected
-                    ? matchPaidVariant(p)
-                    : { variant: null, screenKnown: false };
-                  return { p, v: m.variant, face: findMarketFaceForPaid(p, m.variant) };
-                });
-                /** 当前可用：可更新的排最前，其次是未安装 / 已是最新 */
-                const supported = rows
-                  .filter(r => !linkedScreen || !!r.v)
-                  .sort((a, b) => Number(!!b.v?.has_update) - Number(!!a.v?.has_update));
-                const unsupported = linkedScreen ? rows.filter(r => !r.v) : [];
-                const updateCount = supported.filter(r => !!r.v?.has_update).length;
-
-                /** 一张紧凑卡：左封面 / 中间名称与适配信息 / 右操作按钮 */
-                const renderCard = (row: {
-                  p: PaidProduct;
-                  v: PaidVariant | null;
-                  face: MarketFace | undefined;
-                }) => {
-                  const { p, v, face } = row;
-                  const thumbH = 72;
-                  const thumbW = face
-                    ? Math.max(28, Math.round((thumbH * face.screen[0]) / face.screen[1]))
-                    : 48;
-                  const imgScale = face ? previewImageScale(face.screen) : 1;
-                  const versionText = !v
-                    ? ""
-                    : v.installed &&
-                        v.installed_version &&
-                        v.latest_version &&
-                        v.installed_version !== v.latest_version
-                      ? `${v.installed_version} → ${v.latest_version}`
-                      : v.latest_version
-                        ? `v${v.latest_version}`
-                        : "";
-                  const adaptText = v
-                    ? formatShortDeviceLabel(v.name)
-                    : !isDeviceConnected
-                      ? "连接设备后即可安装"
-                      : paidScreen
-                        ? "暂不支持当前设备"
-                        : "暂时无法识别当前设备";
-                  const preparing = installPreparing === p.product_id;
-                  return (
-                    <div
-                      key={p.product_id}
-                      onClick={() => {
-                        // 准备安装时别让点卡片再压一层详情页，避免安装流程把栈带乱
-                        if (face && !preparing) openMarketFace(face);
-                      }}
-                      className={`pf-list-item bg-[var(--pf-card)] pf-card-border rounded-2xl px-3.5 py-3 mb-2.5 flex items-center gap-3.5 ${
-                        face ? "cursor-pointer active:scale-[0.995] transition-transform duration-150" : ""
-                      }`}
-                    >
-                      {/* 左：集市封面（认不出就退回手表占位） */}
-                      <div className="shrink-0 h-[72px] flex items-center justify-center">
-                        {face ? (
-                          <DialPreviewFrame screen={face.screen} width={thumbW} height={thumbH}>
-                            <img
-                              src={face.coverUrl}
-                              alt={face.name}
-                              draggable={false}
-                              style={
-                                imgScale > 1 ? { transform: `scale(${imgScale})` } : undefined
-                              }
-                              className="w-full h-full block"
-                            />
-                          </DialPreviewFrame>
-                        ) : (
-                          <div className="w-12 h-[68px] rounded-xl bg-[var(--pf-bg-5)] text-[var(--pf-i-25)] flex items-center justify-center">
-                            <Watch className="w-6 h-6" />
-                          </div>
-                        )}
-                      </div>
-
-                      {/* 中：名称独占上方空间；状态标签、版本、适配设备在下方自然换行 */}
-                      <div className="flex-1 min-w-0">
-                        <h3
-                          className={`pf-fs-15 font-semibold tracking-tight leading-snug line-clamp-2 ${
-                            v ? "text-[var(--pf-ink)]" : "text-[var(--pf-i-40)]"
-                          }`}
-                        >
-                          {p.name}
-                        </h3>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1">
-                          {v?.has_update ? (
-                            <span className="shrink-0 pf-fs-12 font-medium text-[var(--pf-amber)] bg-[var(--pf-amber-15)] rounded-full px-2 py-[2px] leading-none">
-                              可更新
-                            </span>
-                          ) : v?.installed ? (
-                            <span className="shrink-0 pf-fs-12 font-medium text-[var(--pf-i-45)] bg-[var(--pf-bg-5)] rounded-full px-2 py-[2px] leading-none">
-                              已安装
-                            </span>
-                          ) : null}
-                          {versionText && (
-                            <span className="shrink-0 pf-fs-12 font-normal text-[var(--pf-i-45)] leading-snug">
-                              {versionText}
-                            </span>
-                          )}
-                          <span
-                            className={`pf-fs-12 font-normal leading-snug break-words ${
-                              v ? "text-[var(--pf-i-40)]" : "text-[var(--pf-i-30)]"
-                            }`}
-                          >
-                            {adaptText}
-                          </span>
-                        </div>
-                      </div>
-
-                      {/* 右：操作 */}
-                      {!isDeviceConnected ? (
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            openDeviceDrawer();
-                          }}
-                          className="shrink-0 h-9 px-3 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-semibold active:scale-95 transition-all cursor-pointer"
-                        >
-                          连接后安装
-                        </button>
-                      ) : v ? (
-                        <button
-                          type="button"
-                          disabled={preparing}
-                          onClick={e => {
-                            e.stopPropagation();
-                            runPaidInstall(p, v);
-                          }}
-                          className={`shrink-0 h-9 px-4 rounded-full pf-fs-13 active:scale-95 transition-all cursor-pointer disabled:cursor-default ${
-                            v.has_update || !v.installed
-                              ? preparing
-                                ? "bg-[var(--pf-primary-60)] text-white font-semibold"
-                                : "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                              : "bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] border border-[var(--pf-bd-5)] font-medium"
-                          }`}
-                        >
-                          {preparing
-                            ? "准备中…"
-                            : v.has_update
-                              ? "更新"
-                              : v.installed
-                                ? "重装"
-                                : "安装"}
-                        </button>
-                      ) : (
-                        <span className="shrink-0 pf-fs-12 font-medium text-[var(--pf-i-30)]">
-                          {paidScreen ? "暂不支持" : "无法识别"}
-                        </span>
-                      )}
-                    </div>
-                  );
-                };
-
-                return (
-                  <div className="pb-4">
-                    {updateCount > 0 && (
-                      <div className="flex items-center gap-2 rounded-xl bg-[var(--pf-amber-15)] px-3 py-2 mb-2.5">
-                        <ArrowClockwise className="w-4 h-4 shrink-0 text-[var(--pf-amber)]" weight="bold" />
-                        <span className="pf-fs-12 font-medium text-[var(--pf-amber)]">
-                          有 {updateCount} 个表盘可更新
-                        </span>
-                      </div>
-                    )}
-
-                    {supported.map(row => renderCard(row))}
-
-                    {unsupported.length > 0 && (
-                      <div className="mt-1">
-                        <button
-                          type="button"
-                          aria-expanded={paidUnsupportedOpen}
-                          onClick={() => setPaidUnsupportedOpen(open => !open)}
-                          className="w-full flex items-center justify-between gap-2 px-1 py-2.5 cursor-pointer text-[var(--pf-i-40)] hover:text-[var(--pf-i-60)] transition-colors"
-                        >
-                          <span className="pf-fs-13 font-medium">
-                            暂不支持当前设备（{unsupported.length} 个）
-                          </span>
-                          <CaretDown
-                            className={`w-4 h-4 shrink-0 transition-transform duration-200 ${
-                              paidUnsupportedOpen ? "rotate-180" : ""
-                            }`}
-                          />
-                        </button>
-                        {paidUnsupportedOpen && (
-                          <div className="pt-0.5">{unsupported.map(row => renderCard(row))}</div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
-          )}
-
-          {/* 4.8 照片表盘：按当前设备列出可编辑 / 可安装的照片表盘 */}
-          {currentStep === "photo_templates" && (() => {
-            type PhotoTemplateState = "editable" | "reinstall" | "install" | "locked";
-            interface PhotoTemplateItem {
-              key: string;
-              name: string;
-              screen: [number, number];
-              state: PhotoTemplateState;
-              face?: MarketFace;
-              dial?: InstalledDial;
-              preview: string | null;
-              ownedPaid?: PaidProduct;
-              ownedVariant?: PaidVariant;
-            }
-            const stateRank: Record<PhotoTemplateState, number> = {
-              editable: 0,
-              reinstall: 1,
-              install: 2,
-              locked: 3
-            };
-            const fallbackScreen: [number, number] = marketScreen ?? [
-              canvasScreen.width,
-              canvasScreen.height
-            ];
-            const items: PhotoTemplateItem[] = [];
-            const seenWatchfaceIds = new Set<string>();
-            for (const face of marketFaces) {
-              if (face.restype === "quickapp") continue;
-              if ((face.source || "own") !== "own") continue;
-              if (!(face.tags || []).some(t => t === "照片表盘" || t.includes("照片"))) continue;
-              if ((!!face.block9Pro && marketNinePro) || marketBlockedForDevice(face)) continue;
-              if (face.watchfaceId) seenWatchfaceIds.add(face.watchfaceId);
-              const isPaid = face.kind === "paid";
-              const ownedPaid = findOwnedPaidForMarketFace(face, paidProducts);
-              const ownedVariant = ownedPaid
-                ? ownedPaid.variants.find(
-                    v =>
-                      v.screen?.[0] === face.screen[0] &&
-                      v.screen?.[1] === face.screen[1] &&
-                      variantMatchesVendor(v, deviceVendor())
-                  )
-                : undefined;
-              const unlocked = !isPaid || !!ownedPaid;
-              const matchedDial = face.watchfaceId
-                ? dials.find(d => d.id === face.watchfaceId)
-                : undefined;
-              const isInstalledOnWatch = !!matchedDial;
-              const hasLocalArchive =
-                !!matchedDial &&
-                !luaIds.current[matchedDial.id] &&
-                (!invoke || !!archivedIds.current[matchedDial.id]);
-              const state: PhotoTemplateState =
-                isInstalledOnWatch && hasLocalArchive
-                  ? "editable"
-                  : unlocked
-                    ? isInstalledOnWatch
-                      ? "reinstall"
-                      : "install"
-                    : "locked";
-              items.push({
-                key: `face:${face.id}`,
-                name: face.name,
-                screen: face.screen,
-                state,
-                face,
-                dial: matchedDial,
-                preview: face.coverUrl,
-                ownedPaid,
-                ownedVariant
-              });
-            }
-            items.sort((a, b) => stateRank[a.state] - stateRank[b.state]);
-            // 兜底：已装且有留档的自有照片表盘，即使不在集市里也排到最前面，保证一个不漏
-            const extraItems: PhotoTemplateItem[] = [];
-            for (const dial of dials) {
-              if (!dial.isPhotoDial) continue;
-              if (
-                luaIds.current[dial.id] ||
-                !archivedIds.current[dial.id] ||
-                videoDialProjects[dial.id]
-              ) continue;
-              if (seenWatchfaceIds.has(dial.id)) continue;
-              const face = marketFaces.find(f => f.watchfaceId === dial.id);
-              extraItems.push({
-                key: `dial:${dial.id}`,
-                name: dial.name,
-                screen: face?.screen ?? fallbackScreen,
-                state: "editable",
-                face,
-                dial,
-                preview: getManageDialPreview(dial)
-              });
-            }
-            const list = [...extraItems, ...items];
-            const openPhotoItem = (item: PhotoTemplateItem) => {
-              if (item.state === "editable") {
-                if (item.dial) handleOpenDialEdit(item.dial, "photo-templates");
-                return;
-              }
-              if (item.state === "locked") {
-                if (item.face) openMarketFace(item.face);
-                return;
-              }
-              const face = item.face;
-              if (!face) return;
-              if (!isDeviceConnected) {
-                showToast("请先连接设备", "info");
-                openDeviceDrawer();
-                return;
-              }
-              if (face.kind === "paid" && !item.ownedVariant) {
-                showToast("已购买，暂未适配当前设备", "error");
-                return;
-              }
-              setPhotoInstallAsk({
-                face,
-                reinstall: item.state === "reinstall",
-                ownedPaid: item.ownedPaid,
-                ownedVariant: item.ownedVariant
-              });
-            };
-            return (
-              <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)]">
-                <div
-                  data-rb="y"
-                  data-rb-always="1"
-                  className="flex-1 overflow-y-auto no-scrollbar subpage-top px-3.5 pb-10"
-                >
-                  {marketLoading && list.length === 0 ? (
-                    <div className="min-h-[260px] flex items-center justify-center">
-                      <CircleNotch className="w-6 h-6 text-[var(--pf-i-30)] animate-spin" />
-                    </div>
-                  ) : list.length === 0 ? (
-                    <div className="min-h-[260px] flex flex-col items-center justify-center gap-4">
-                      <p className="pf-fs-15 font-medium text-[var(--pf-i-40)]">
-                        当前设备暂无可用照片表盘
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void loadMarket(false)}
-                        className="h-[36px] px-4 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                      >
-                        刷新
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-3 gap-x-3 gap-y-5 pt-2 justify-items-center">
-                      {list.map(item => {
-                        const s = item.screen;
-                        const frame = frameSizeFor(
-                          {
-                            width: s[0],
-                            height: s[1],
-                            radius: Math.round(Math.min(s[0], s[1]) * 0.13),
-                            shape: "square"
-                          },
-                          104,
-                          146
-                        );
-                        const imgScale = previewImageScale(s);
-                        return (
-                          <button
-                            key={item.key}
-                            type="button"
-                            onClick={() => openPhotoItem(item)}
-                            className="w-full min-w-0 flex flex-col items-center text-center cursor-pointer active:scale-[0.97] transition-transform"
-                          >
-                            <div className="relative shrink-0">
-                              <DialPreviewFrame screen={s} width={frame.w} height={frame.h}>
-                                {item.preview ? (
-                                  <img
-                                    src={item.preview}
-                                    alt={item.name}
-                                    width={frame.w}
-                                    height={frame.h}
-                                    loading="lazy"
-                                    decoding="async"
-                                    style={
-                                      imgScale > 1
-                                        ? { transform: `scale(${imgScale})` }
-                                        : undefined
-                                    }
-                                    className="w-full h-full block object-cover"
-                                  />
-                                ) : (
-                                  <div className="w-full h-full flex items-center justify-center">
-                                    <Watch className="w-6 h-6 text-white/30" />
-                                  </div>
-                                )}
-                              </DialPreviewFrame>
-                              {item.state === "locked" && (
-                                <span className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/55 backdrop-blur-sm text-white flex items-center justify-center">
-                                  <LockSimple className="w-3.5 h-3.5" weight="bold" />
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-2 w-full pf-fs-12 font-semibold text-[var(--pf-ink)] truncate text-center">
-                              {item.name}
-                            </div>
-                            {item.state === "editable" ? (
-                              <span className="pf-fs-11 font-medium text-[var(--pf-ok)]">
-                                已安装
-                              </span>
-                            ) : item.state === "reinstall" ? (
-                              <span className="pf-fs-11 font-medium text-[var(--pf-primary)]">
-                                需重装
-                              </span>
-                            ) : item.state === "install" ? (
-                              <span className="pf-fs-11 font-medium text-[var(--pf-i-40)]">
-                                未安装
-                              </span>
-                            ) : (
-                              <span className="pf-fs-11 font-medium text-[var(--pf-i-45)]">
-                                {item.face ? marketPriceLabel(item.face) : "付费"}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* 4.85 集市表盘详情：预览 → 名称/标签/简介 → 底部安装（已购的付费表盘也能直接装） */}
-          {currentStep === "market_detail" && marketDetail && (() => {
-            const face = marketDetail;
-            const isApp = face.restype === "quickapp";
-            const isPaid = face.kind === "paid";
-            const buyUrl = (face.buyUrl || "").trim() || "https://afdian.com/a/Hobjl";
-            // 已购判断：付费集市条目对上「已购表盘」里的同一个付费资源 = 已买过
-            const ownedPaid = findOwnedPaidForMarketFace(face, paidProducts);
-            const ownedVariant = ownedPaid
-              ? ownedPaid.variants.find(
-                  v =>
-                    v.screen?.[0] === face.screen[0] &&
-                    v.screen?.[1] === face.screen[1] &&
-                    variantMatchesVendor(v, deviceVendor())
-                )
-              : undefined;
-            const canInstall = !!ownedPaid && !!ownedVariant;
-            // 认不出本机屏幕（新型号不在型号表里）：连着设备时就按「不适配」拦下；
-            // 没连设备时仍允许点（点了会提示先连接）。
-            const compatible = marketScreen
-              ? face.screen[0] === marketScreen[0] && face.screen[1] === marketScreen[1]
-              : !isDeviceConnected;
-            // 后台勾了「屏蔽小米手环 9 Pro」/ 按型号屏蔽（红米手表 5）：
-            // 列表里本来就不出现，这里兜住「详情页开着时换了设备」的情况，别让按钮还能点
-            const blockedHere = (!!face.block9Pro && marketNinePro) || marketBlockedForDevice(face);
-            const canPreview = isPaid && !ownedPaid && !isApp && !blockedHere && compatible &&
-              deviceVendor() === "xiaomi" && !!face.previewPackages?.length;
-            // 已购但当前状态不是「可更新 / 已安装」时，补一枚「已解锁」胶囊
-            const showUnlocked =
-              isPaid &&
-              !!ownedPaid &&
-              !face.has_update &&
-              !face.installed &&
-              !ownedVariant?.has_update;
-            // 会员规则（只影响文案与价格行，真正扣款按爱发电那边配置的会员价）
-            const priceText = (face.price || "").trim();
-            const listPriceText = (face.listPrice || "").trim();
-            // 详情页价格：会员专享表盘对轻悦会员按原价展示；其余直接用服务端价格
-            const basicMemberOnly = memberTier === "basic" && !!face.memberOnly;
-            const detailPrice = basicMemberOnly
-              ? listPriceText || priceText
-              : priceText || listPriceText;
-            const detailListPrice =
-              !basicMemberOnly && !!priceText && !!listPriceText && listPriceText !== priceText
-                ? listPriceText
-                : "";
-            const topFreeDial = isPaid && !ownedPaid && memberTier === "top" && !!face.memberOnly && priceText === "0";
-            const memberOneYuan =
-              isPaid && !ownedPaid && (memberTier === "top" || memberTier === "basic") && !face.memberOnly && priceText === "1";
-            const payCtaLabel = topFreeDial
-              ? "尊享免费获取"
-              : memberOneYuan
-                ? "会员 1 元购买"
-                : "去爱发电";
-            const previewH = 200;
-            const previewW = Math.max(
-              1,
-              Math.round((face.screen[0] * previewH) / face.screen[1])
-            );
-            const detailScale = previewImageScale(face.screen);
-            // 作者：快应用有 author 字段；第三方表盘从来源署名里取；自家表盘就是开发者
-            const authorName =
-              (face.author || "").trim() ||
-              (face.source === "ext" && face.sourceLabel
-                ? (face.sourceLabel.split(/[｜\u00B7]/)[0] || "").trim()
-                : "") ||
-              "Hobjl";
-            // 历史数据里简介里有「表盘作者为…」整行：统一去掉，作者只在名称下面展示
-            const descriptionText = (face.description || "")
-              .replace(/^[ \t]*(?:表盘|应用)?作者(?:为|：|:)[^\n]*$/gm, "")
-              .replace(/\n{3,}/g, "\n\n")
-              .trim();
-            return (
-              <div className="relative flex-1 min-h-0 flex flex-col bg-[var(--pf-page)] overflow-hidden">
-                {/* 详情页滚动：走与一级页面同一套 JS 回弹（useRubberBand）。
-                    data-rb-soft 只关「滑行触边回弹」（短页一滑就到底，那一下最突兀），
-                    拖动到边界的阻尼和松手回弹完整保留。
-                    overscroll 关掉 WebView 自己的效果，避免与 JS 回弹叠加。 */}
-                <div
-                  ref={marketDetailScroll.ref}
-                  onScroll={marketDetailScroll.onScroll}
-                  data-rb="y"
-                  data-rb-always="1"
-                  data-rb-soft="1"
-                  className={`flex-1 min-h-0 overflow-y-auto no-scrollbar px-6 subpage-top ${canPreview ? "pb-40" : "pb-32"}`}
-                  style={{ overscrollBehaviorY: "contain" }}
-                >
-                  {/* 预览：表盘用设备预览框，快应用用同款质感的圆形图标 */}
-                  <div className="flex justify-center pt-5 pb-7">
-                    {isApp ? (
-                      <AppIconFrame src={face.coverUrl} size={112} />
-                    ) : (
-                      <DialPreviewFrame
-                        screen={face.screen}
-                        width={previewW}
-                        height={previewH}
-                      >
-                        <img
-                          src={face.coverUrl}
-                          alt={face.name}
-                          style={
-                            detailScale > 1
-                              ? { transform: `scale(${detailScale})` }
-                              : undefined
-                          }
-                          className="w-full h-full block"
-                        />
-                      </DialPreviewFrame>
-                    )}
-                  </div>
-
-                  <h1 className="pf-fs-24 font-bold text-[var(--pf-ink)] tracking-tight leading-tight text-center">
-                    {face.name}
-                  </h1>
-
-                  {/* 作者：表盘和快应用同一位置、同一字号，单独成行；第三方来源轻标 */}
-                  <div className="mt-2 flex items-center justify-center gap-2 flex-wrap">
-                    <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">{authorName}</span>
-                    {face.source === "ext" && (
-                      <span className="h-5 px-2 rounded-full bg-[var(--pf-bg-5)] pf-fs-11 font-medium text-[var(--pf-i-45)] flex items-center">
-                        第三方作品
-                      </span>
-                    )}
-                  </div>
-
-                  {(face.has_update || face.installed || showUnlocked) && (
-                    <div className="flex items-center justify-center gap-2 mt-3">
-                      {face.has_update ? (
-                        <span className="h-6 px-2.5 rounded-full bg-[var(--pf-amber-15)] pf-fs-12 font-medium text-[var(--pf-amber)] flex items-center">
-                          可更新
-                        </span>
-                      ) : face.installed ? (
-                        <span className="h-6 px-2.5 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-i-40)] flex items-center">
-                          已安装
-                        </span>
-                      ) : (
-                        <span className="h-6 px-2.5 rounded-full bg-[var(--pf-ok-12)] pf-fs-12 font-medium text-[var(--pf-ok)] flex items-center">
-                          已解锁
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {/* 价格：非会员也看得到原价，会员价照旧划线对比 */}
-                  {isPaid && !ownedPaid && !!detailPrice && (
-                    <div className="flex items-center justify-center gap-2 mt-2.5">
-                      {memberOneYuan ? (
-                        <>
-                          <span className="pf-fs-14 font-medium text-[var(--pf-amber)]">会员价 ¥1</span>
-                          {!!detailListPrice && (
-                            <span className="pf-fs-12 font-normal text-[var(--pf-i-30)] line-through">
-                              ¥{detailListPrice}
-                            </span>
-                          )}
-                        </>
-                      ) : detailPrice === "0" ? (
-                        <span className="pf-fs-15 font-medium text-[var(--pf-ink)]">
-                          {face.memberOnly && memberTier !== "top" ? "会员免费" : "免费"}
-                        </span>
-                      ) : (
-                        <>
-                          <span className="pf-fs-17 font-semibold text-[var(--pf-ink)]">¥{detailPrice}</span>
-                          {!!detailListPrice && (
-                            <span className="pf-fs-12 font-normal text-[var(--pf-i-30)] line-through">
-                              ¥{detailListPrice}
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {!isApp && (face.tags?.length ?? 0) > 0 && (
-                    <div className="flex flex-wrap justify-center gap-2 mt-4">
-                      {face.tags.map(tag => (
-                        <span
-                          key={tag}
-                          className="h-7 px-3 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-i-45)] flex items-center"
-                        >
-                          {tag}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {descriptionText && (
-                    <p className="pf-fs-15 font-normal text-[var(--pf-i-55)] leading-[1.8] mt-7 whitespace-pre-wrap">
-                      {descriptionText}
-                    </p>
-                  )}
-                </div>
-
-                <div
-                  data-pf-bottombar
-                  className="absolute bottom-0 left-0 right-0 bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] px-6 pt-3 safe-bottom-panel z-20"
-                >
-                  {isApp ? (
-                    // 快应用：安装 / 更新 / 卸载（装过显示灰色卸载）；按钮尺寸固定，文案变化不改大小
-                    (() => {
-                      const uninstalling = uninstallingId === face.id;
-                      return (
-                        <button
-                          type="button"
-                          disabled={!compatible || uninstalling}
-                          onClick={() => {
-                            if (face.installed && !face.has_update) requestUninstallMarketApp(face);
-                            else startMarketInstall(face);
-                          }}
-                          className={`w-full h-[52px] rounded-full pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center tracking-tight disabled:active:scale-100 ${
-                            !compatible
-                              ? "bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] font-medium"
-                              : face.installed && !face.has_update
-                                ? "bg-[var(--pf-bg-6)] text-[var(--pf-i-45)] font-medium"
-                                : "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                          }`}
-                        >
-                          {!compatible
-                            ? "不适配你的设备"
-                            : uninstalling
-                              ? "卸载中…"
-                              : face.installed
-                                ? face.has_update
-                                  ? "更新"
-                                  : "卸载"
-                                : "安装"}
-                        </button>
-                      );
-                    })()
-                  ) : blockedHere ? (
-                    <div className="w-full h-[52px] rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] font-medium pf-fs-17 flex items-center justify-center tracking-tight">
-                      {face.block9Pro && marketNinePro
-                        ? "不支持小米手环 9 Pro"
-                        : `不支持${deviceCodeLabel(marketDeviceCode)}`}
-                    </div>
-                  ) : isPaid && !canInstall && !!ownedPaid ? (
-                    // 已买过这个资源，但当前设备没有适配包体：不去爱发电，直接说清楚
-                    <button
-                      type="button"
-                      disabled
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] font-medium pf-fs-17 flex items-center justify-center tracking-tight cursor-default"
-                    >
-                      已购买，暂未适配当前设备
-                    </button>
-                  ) : isPaid && !canInstall ? (
-                    <div className="flex items-center gap-2.5">
-                      {canPreview ? (
-                        <button
-                          type="button"
-                          onClick={() => requestMarketPreview(face)}
-                          className="flex-1 min-w-0 h-[52px] rounded-full bg-[var(--pf-bg-6)] text-[var(--pf-i-75)] font-medium pf-fs-15 active:scale-[0.98] transition-all cursor-pointer"
-                        >
-                          下载预览版
-                        </button>
-                      ) : paidBound ? (
-                        <button
-                          type="button"
-                          disabled={marketOwnedRefreshing}
-                          onClick={() => void refreshMarketOwned()}
-                          className="w-[38%] shrink-0 h-[52px] rounded-full bg-[var(--pf-bg-6)] text-[var(--pf-i-75)] font-medium pf-fs-15 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center disabled:opacity-60 disabled:cursor-default"
-                        >
-                          {marketOwnedRefreshing ? "刷新中…" : "刷新授权"}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setMarketOwnedAsk(true)}
-                          className="w-[38%] shrink-0 h-[52px] rounded-full bg-[var(--pf-bg-6)] text-[var(--pf-i-75)] font-medium pf-fs-15 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center"
-                        >
-                          我已购买
-                        </button>
-                      )}
-                      <a
-                        href={buyUrl}
-                        onClick={e => openLink(e, buyUrl)}
-                        className="flex-1 min-w-0 h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
-                      >
-                        <img src={afdianIcon} alt="" className="w-5 h-5 rounded shrink-0" />
-                        {payCtaLabel}
-                      </a>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={!compatible}
-                      onClick={() => {
-                        if (isPaid && ownedPaid && ownedVariant) {
-                          // 走「安装已购表盘」同一条流程：多包弹勾选、更新只装变化的包
-                          runPaidInstall(ownedPaid, ownedVariant);
-                          return;
-                        }
-                        startMarketInstall(face);
-                      }}
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center tracking-tight"
-                    >
-                      {compatible
-                        ? isPaid
-                          ? ownedVariant?.has_update
-                            ? "更新"
-                            : "安装"
-                          : face.has_update
-                            ? "更新"
-                            : "安装"
-                        : "不适配你的设备"}
-                    </button>
-                  )}
-                  {canPreview && (
-                    <button
-                      type="button"
-                      disabled={paidBound && marketOwnedRefreshing}
-                      onClick={() => paidBound ? void refreshMarketOwned() : setMarketOwnedAsk(true)}
-                      className="mx-auto flex min-h-9 items-center px-3 pf-fs-13 text-[var(--pf-i-60)] disabled:opacity-60"
-                    >
-                      {paidBound ? marketOwnedRefreshing ? "刷新中…" : "刷新授权" : "我已购买"}
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-
-          {currentStep === "market_detail" && !marketDetail && (
-            <div className="flex-1 flex flex-col items-center justify-center px-6">
-              <p className="pf-fs-16 font-medium text-[var(--pf-i-40)]">这个内容已经不在集市里了</p>
-              <button
-                type="button"
-                onClick={() => resetStackTo("main/market")}
-                className="mt-4 h-[44px] px-5 rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
-              >
-                返回集市
-              </button>
-            </div>
-          )}
-
-          {/* 4.9 本地安装确认页：选完文件先停在这里（显示文件信息 + 可选复写表盘 ID） */}
-          {currentStep === "install_confirm" && pendingLocal && (() => {
-            const p = pendingLocal;
-            const isWatchface = p.kind === "watchface";
-            const idTrimmed = rewriteId.trim();
-            const idInvalid = rewriteIdOn && isWatchface && !isValidWatchfaceId(idTrimmed);
-            const idTaken = rewriteIdOn && isWatchface && !!deviceIdList?.includes(idTrimmed);
-            const canInstall = !rewriteIdOn || !isWatchface || (!idInvalid && !idTaken);
-            const originalTaken = isWatchface && !!p.originalId && !!deviceIdList?.includes(p.originalId);
-            const kindLabel =
-              p.kind === "quickapp" ? "快应用" : p.kind === "watchface" ? "表盘" : "未识别的文件";
-            const TypeIcon = isWatchface ? Watch : FileText;
-            return (
-              <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative">
-                {/* 内容整体在中部偏上：min-h-full + 居中，展开复写框时仍可滚动 */}
-                <div data-rb="y" data-rb-always="1" className="flex-1 overflow-y-auto px-5 subpage-top">
-                  <div className="min-h-full flex flex-col justify-center py-4 pb-32">
-                    {/* 大卡：文件信息（主视觉）。表盘名做标题放最顶上 */}
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                      <div className="flex items-start gap-3">
-                        <div className="min-w-0 flex-1">
-                          <p className="pf-fs-24 font-bold leading-[1.25] text-[var(--pf-ink)] break-words">
-                            {p.name}
-                          </p>
-                          <div className="flex items-center gap-2 mt-2.5">
-                            <span className="inline-flex items-center h-[22px] px-2 rounded-lg bg-[var(--pf-primary-7)] pf-fs-12 font-medium text-[var(--pf-primary)]">
-                              {kindLabel}
-                            </span>
-                            <span className="pf-fs-13 font-normal text-[var(--pf-i-45)]">
-                              {formatBytes(p.size)}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="w-12 h-12 rounded-2xl bg-[var(--pf-primary-7)] flex items-center justify-center shrink-0">
-                          <TypeIcon className="w-6 h-6 text-[var(--pf-primary)]" weight="duotone" />
-                        </div>
-                      </div>
-
-                      {isWatchface && (
-                        <div className="mt-4 pt-4 border-t border-[var(--pf-bd-5)]">
-                          <div className="flex items-center justify-between gap-3">
-                            <span className="pf-fs-13 font-normal text-[var(--pf-i-45)]">表盘 ID</span>
-                            <span className="pf-fs-13 font-mono font-medium tracking-wider text-[var(--pf-i-80)] truncate">
-                              {p.originalId || "读不出来"}
-                            </span>
-                          </div>
-                          {/* 原 ID 已存在：直接装会替换手环上那张（这正是要复写 ID 的场景） */}
-                          {originalTaken && !rewriteIdOn && (
-                            <div className="flex items-start gap-2 rounded-xl bg-[var(--pf-warn-weak)] px-3 py-2.5 mt-3">
-                              <Info className="w-4 h-4 text-[var(--pf-warn-ink)] shrink-0 mt-[1px]" weight="fill" />
-                              <p className="pf-fs-12 font-normal text-[var(--pf-warn-ink)] leading-relaxed">
-                                手环上已有同 ID 的表盘，直接安装会替换它；不想替换就打开「复写表盘 ID」
-                              </p>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* vivo 快应用：没有表盘 ID，给包名与版本让用户确认装的是哪个应用 */}
-                      {p.kind === "quickapp" && (p.appPackage || p.appVersion) && (
-                        <div className="mt-4 pt-4 border-t border-[var(--pf-bd-5)] space-y-2.5">
-                          {p.appPackage && (
-                            <div className="flex items-center justify-between gap-3">
-                              <span className="pf-fs-13 font-normal text-[var(--pf-i-45)]">包名</span>
-                              <span className="pf-fs-13 font-mono font-medium text-[var(--pf-i-80)] truncate">
-                                {p.appPackage}
-                              </span>
-                            </div>
-                          )}
-                          {p.appVersion && (
-                            <div className="flex items-center justify-between gap-3">
-                              <span className="pf-fs-13 font-normal text-[var(--pf-i-45)]">版本</span>
-                              <span className="pf-fs-13 font-medium text-[var(--pf-i-80)]">
-                                {p.appVersion}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {p.kind === "unknown" && (
-                        <div className="flex items-start gap-2 rounded-xl bg-[var(--pf-warn-weak)] px-3 py-2.5 mt-4">
-                          <Info className="w-4 h-4 text-[var(--pf-warn-ink)] shrink-0 mt-[1px]" weight="fill" />
-                          <p className="pf-fs-12 font-normal text-[var(--pf-warn-ink)] leading-relaxed">
-                            没认出这个文件类型，仍可尝试安装
-                          </p>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 小卡：复写表盘 ID（只有小米 .bin 表盘才有；快应用与 vivo 表盘都没有这个语义） */}
-                    {isWatchface && selectedDevice.brand !== "vivo" && (
-                      <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 mt-3 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                        <div className="flex items-start justify-between gap-4">
-                          <div className="min-w-0">
-                            <p className="pf-fs-16 font-semibold text-[var(--pf-ink)]">复写表盘 ID</p>
-                            <p className="pf-fs-12 font-normal text-[var(--pf-i-45)] mt-1 leading-relaxed">
-                              换一个新 ID 安装，不会覆盖手环上已有的同名表盘
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={rewriteIdOn && !!p.originalId}
-                            disabled={!p.originalId}
-                            onClick={() => setRewriteIdOn(v => !v)}
-                            className={`w-[52px] h-[30px] rounded-full p-1 transition-colors duration-200 flex items-center shrink-0 ${
-                              !p.originalId
-                                ? "bg-[var(--pf-bg-5)] opacity-40 cursor-not-allowed"
-                                : rewriteIdOn
-                                  ? "bg-[var(--pf-ok-solid)] cursor-pointer"
-                                  : "bg-[var(--pf-bg-10)] cursor-pointer"
-                            }`}
-                          >
-                            <div
-                              className={`w-[22px] h-[22px] rounded-full bg-white shadow-xs transition-transform duration-200 ${
-                                rewriteIdOn && p.originalId ? "translate-x-[22px]" : "translate-x-0"
-                              }`}
-                            />
-                          </button>
-                        </div>
-
-                        {!p.originalId ? (
-                          <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-2">
-                            读不出这个文件的表盘 ID，无法复写
-                          </p>
-                        ) : rewriteIdOn && (
-                          <div className="mt-3 pt-3 border-t border-[var(--pf-bd-5)]">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <input
-                                value={rewriteId}
-                                onChange={e =>
-                                  setRewriteId(e.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, 12))
-                                }
-                                maxLength={12}
-                                inputMode="text"
-                                autoCapitalize="characters"
-                                spellCheck={false}
-                                placeholder="9 或 12 位字母数字"
-                                className="flex-1 min-w-0 h-11 rounded-xl bg-[var(--pf-bg-4)] px-3 pf-fs-16 font-mono font-medium tracking-wider text-[var(--pf-ink)] outline-none focus:ring-2 focus:ring-[var(--pf-primary-25)]"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => setRewriteId(nextFreeRandomId())}
-                                className="h-11 px-3 rounded-xl bg-[var(--pf-primary-10)] hover:bg-[var(--pf-primary-15)] active:scale-95 transition-all text-[var(--pf-primary)] pf-fs-13 font-medium flex items-center gap-1 cursor-pointer shrink-0"
-                              >
-                                <ArrowsClockwise className="w-3.5 h-3.5" />
-                                随机
-                              </button>
-                            </div>
-                            <p
-                              className={`pf-fs-12 font-normal mt-2 ${
-                                idInvalid || idTaken ? "text-[#E63946]" : "text-[var(--pf-i-40)]"
-                              }`}
-                            >
-                              {idInvalid
-                                ? "表盘 ID 需要 9 或 12 位字母数字"
-                                : idTaken
-                                  ? "这个 ID 手环上已经有了，换一个再装"
-                                  : deviceIdFailed
-                                    ? "暂时读不到手环上的表盘列表，安装时还会再查一遍"
-                                    : deviceIdList
-                                      ? "已避开手环上已有的 ID"
-                                      : "正在核对手环上已有的 ID…"}
-                            </p>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* 底部主按钮：确认后才真正开始推送 */}
-                <div
-                  data-pf-bottombar
-                  className="absolute bottom-0 left-0 right-0 p-5 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col pt-3 z-30"
-                >
-                  <p className="text-center pf-fs-12 font-normal text-[var(--pf-i-40)] mb-2.5">
-                    将推送到 {connected.current.name || "手环"}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={confirmLocalInstall}
-                    disabled={!canInstall}
-                    className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-15)] disabled:text-[var(--pf-i-40)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center"
-                  >
-                    开始安装
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* 7. 表盘编辑页（全功能壁纸预览与快捷切换）。真机上必须先拿到真实留档：
-              没有就明确说「不能编辑」，绝不渲染设计稿的演示数据（假表盘）。 */}
-          {currentStep === "dial_edit" && editingDial && invoke && dialSessionState !== "ready" && (
-            <div className="flex-1 flex flex-col bg-[var(--pf-page)] overflow-hidden relative">
-              <SubPageTopBar title={editingDial.name} onBack={() => goBackOr("main/manage")} />
-              <div className="flex-1 flex items-start justify-center px-6 subpage-top">
-                <div className="w-full max-w-[420px] bg-[var(--pf-card)] pf-card-border rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.02)] p-5">
-                  {!isDeviceConnected || !connected.current.addr ? (
-                    <>
-                      <div className="pf-fs-16 font-semibold text-[var(--pf-ink)]">设备未连接</div>
-                      <div className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5 leading-relaxed">
-                        连接设备后即可编辑表盘。
-                      </div>
-                      <button
-                        type="button"
-                        onClick={openDeviceDrawer}
-                        className="w-full mt-4 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
-                      >
-                        去连接
-                      </button>
-                    </>
-                  ) : dialSessionState === "loading" || dialSessionState === "idle" ? (
-                    <>
-                      <div className="pf-fs-16 font-semibold text-[var(--pf-ink)]">正在载入表盘…</div>
-                      <div className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5 leading-relaxed">
-                        正在读取本地文件，请稍候。
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-                        非盘坊安装的表盘暂不支持编辑
-                      </div>
-                      <div className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5 leading-relaxed">
-                        这个表盘不是通过盘坊安装的，本地没有可编辑的文件。用盘坊重新安装后即可编辑。
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => pushRoute("paid/dials")}
-                        className="w-full mt-4 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
-                      >
-                        去我的表盘
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-          {currentStep === "dial_edit" && editingDial && (!invoke || dialSessionState === "ready") && (
-            <div className="flex-1 flex flex-col bg-[var(--pf-page)] overflow-hidden relative">
-              {/* 顶栏：盘坊同款渐进模糊（悬浮，不占内容流） */}
-              <SubPageTopBar title={editingDial.name} onBack={() => goBackOr("main/manage")} />
-
-              {/* 顶部固定：主表盘舞台；顶部留出顶栏高度，紧贴顶栏下方居中不遮挡 */}
-              <div className="px-6 subpage-top pb-4 flex flex-col items-center shrink-0 z-10 relative">
-                  <DialPreviewFrame
-                    screen={[canvasScreen.width, canvasScreen.height]}
-                    width={canvasFrame.w}
-                    height={canvasFrame.h}
-                    className="select-none"
-                    innerClassName="bg-black flex flex-col justify-between p-3.5"
-                  >
-                    {renderPreviewUrl ? (
-                      /* 真实渲染图：后端按设备像素出图，这里等比显示（contain 不拉伸），圆角由框裁切 */
-                      <img
-                        src={renderPreviewUrl}
-                        alt="表盘预览"
-                        className="absolute inset-0 w-full h-full object-contain transition-opacity duration-500"
-                        style={
-                          canvasImgScale > 1
-                            ? { transform: `scale(${canvasImgScale})` }
-                            : undefined
-                        }
-                      />
-                    ) : (
-                      <>
-                        {/* 背景壁纸实时联动预览 */}
-                        {editingDial.isPhotoDial ? (
-                          <img
-                            src={
-                              currentWallpaperIndex === -1 && dialDefaultPhoto
-                                ? b64ToDataUrl(dialDefaultPhoto.b64, "image/png")
-                                : wallpapers[currentWallpaperIndex] || wallpapers[0] || undefined
-                            }
-                            alt="表盘壁纸"
-                            className="absolute inset-0 w-full h-full object-cover opacity-90 transition-all duration-300"
-                            style={
-                              canvasImgScale > 1
-                                ? { transform: `scale(${canvasImgScale})` }
-                                : undefined
-                            }
-                          />
-                        ) : (
-                          <div 
-                            className="absolute inset-0 transition-opacity duration-500 opacity-25"
-                            style={{
-                              background: `radial-gradient(circle at 50% 35%, ${currentColorHex}, transparent 75%)`
-                            }}
-                          />
-                        )}
-
-                        {selectedStyle.includes("息屏常显") && (
-                          <div className="absolute inset-0 bg-[var(--pf-mask)] backdrop-grayscale z-20 flex flex-col items-center justify-center pointer-events-none">
-                            <span className="text-[34px] font-bold text-white font-mono tracking-tighter">09:41</span>
-                            <span className="text-[11px] text-white/40 font-medium mt-1">AOD 常亮</span>
-                          </div>
-                        )}
-
-                        {/* 设计稿那层槽位装饰：按 208×248 基准等比缩放进设备框，避免不同比例下走形 */}
-                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                          <div
-                            className="relative flex flex-col justify-between p-3.5"
-                            style={{
-                              width: "208px",
-                              height: "248px",
-                              flex: "none",
-                              transform: `scale(${mockScale})`,
-                              transformOrigin: "center center"
-                            }}
-                          >
-                            {/* 表盘【容器 1：顶部状态槽位】（演示画布跟着第 1 张容器卡片的选择变） */}
-                            <div className="relative z-10">
-                              <div 
-                                className={`w-full px-2.5 py-1.5 flex items-center justify-between transition-all duration-300 text-[11px] font-semibold ${
-                                  mockTopContainer === "玻璃-细" 
-                                    ? "bg-white/10 backdrop-blur-md rounded-full text-white/90 border border-white/15" 
-                                    : mockTopContainer === "玻璃-粗"
-                                    ? "bg-white/25 backdrop-blur-xl rounded-full text-white border border-white/25"
-                                    : mockTopContainer === "普通-中"
-                                    ? "bg-[var(--pf-media)] rounded-full text-white/85"
-                                    : "text-white/80"
-                                }`}
-                              >
-                                <span className="font-mono text-[10px]">10/06 周二</span>
-                                <div className="flex items-center gap-1">
-                                  <Footprints className="w-3 h-3 text-[var(--pf-ok)]" />
-                                  <span className="font-mono text-[10.5px]">6,820</span>
-                                </div>
-                              </div>
-                            </div>
-
-                            {/* 核心时间展示 */}
-                            <div className="relative z-10 flex flex-col items-center justify-center my-auto">
-                              <div 
-                                className="text-[44px] font-extrabold tracking-tighter font-mono leading-none transition-colors duration-300 drop-shadow-sm"
-                                style={{ color: currentColorHex }}
-                              >
-                                09:41
-                              </div>
-                              <span className="text-[11px] font-bold text-white/80 tracking-widest uppercase mt-0.5">
-                                XIAOMI FIT
-                              </span>
-                            </div>
-
-                            {/* 表盘【容器 2：底部数据槽位】（跟着第 2 张容器卡片的选择变） */}
-                            <div className="relative z-10">
-                              <div 
-                                className={`w-full p-2 flex items-center justify-around transition-all duration-300 ${
-                                  mockBottomContainer === "玻璃-细" 
-                                    ? "bg-white/10 backdrop-blur-md rounded-2xl border border-white/15 text-white" 
-                                    : mockBottomContainer === "玻璃-粗"
-                                    ? "bg-white/25 backdrop-blur-xl rounded-2xl border border-white/25 text-white"
-                                    : mockBottomContainer === "普通-中"
-                                    ? "bg-[var(--pf-media)] rounded-2xl text-white/90"
-                                    : "text-white"
-                                }`}
-                              >
-                                <div className="flex items-center gap-1 text-[11px] font-bold">
-                                  <Flame className="w-3 h-3 text-[var(--pf-amber)]" />
-                                  <span>420 kcal</span>
-                                </div>
-                                <div className="w-[1px] h-3 bg-white/15" />
-                                <div className="flex items-center gap-1 text-[11px] font-bold">
-                                  <Heart className="w-3 h-3 text-[#E63946] fill-[#E63946]" />
-                                  <span>76 bpm</span>
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      </>
-                    )}
-
-                  </DialPreviewFrame>
-
-                  {/* 表盘与当前设备规格不一致时才给告警（正常情况不占位置） */}
-                  {canvasSpecMismatch && (
-                    <div className="text-center pf-fs-12 font-medium text-[var(--pf-amber)] mt-1">
-                      {`该表盘为 ${canvasSpecMismatch.dial.width}×${canvasSpecMismatch.dial.height}，与当前设备 ${canvasSpecMismatch.device.width}×${canvasSpecMismatch.device.height} 不一致`}
-                    </div>
-                  )}
-              </div>
-
-              {/* 可滑动编辑主体区：只滚下面的配置卡片 */}
-              <div className="flex-1 min-h-0 overflow-hidden relative">
-                <div data-rb="y" data-rb-always="1" className="h-full overflow-y-auto no-scrollbar px-3.5 pb-32">
-                {/* 2. 手风琴式展开配置区（收紧版间距） */}
-                <div className="flex flex-col gap-2.5">
-                  
-                  {/* 视频表盘：图片区换成「视频表盘编辑」入口（打开作品详情） */}
-                  {editingVideoProject ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setVideoOpenId(editingVideoProject.id);
-                        pushRoute("video");
-                      }}
-                      className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between active:scale-[0.99] transition-all cursor-pointer"
-                    >
-                      <div className="min-w-0">
-                        <div className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">
-                          视频表盘编辑
-                        </div>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1 truncate">
-                          {editingVideoProject.title || "视频表盘"}
-                        </p>
-                      </div>
-                      <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
-                    </button>
-                  ) : editingDial.isPhotoDial && (
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-3 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex flex-col gap-3.5">
-                      <div className="flex items-center justify-between px-0.5">
-                        <div className="flex items-baseline gap-2">
-                          <span className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">
-                            壁纸
-                          </span>
-                          {(wallpapers.length > 0 || dialDefaultPhoto) && (
-                            <span className="pf-fs-12 font-medium text-[var(--pf-i-35)]">
-                              {wallpapers.length > 0 ? wallpapers.length : 1}
-                            </span>
-                          )}
-                        </div>
-
-                        {wallpapers.length > 0 && (
-                          <div className="flex items-center gap-2">
-                            {wallManaging && dialDefaultPhoto && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setCurrentWallpaperIndex(-1);
-                                  setWallManaging(false);
-                                  showToast("已切回默认壁纸，点底部「应用」生效");
-                                }}
-                                className="px-3 h-[30px] rounded-full pf-fs-12 font-medium bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] hover:bg-[var(--pf-bg-10)] active:scale-95 transition-all cursor-pointer"
-                              >
-                                恢复默认
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setWallManaging(v => !v)}
-                              className={`px-3 h-[30px] rounded-full pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer ${
-                                wallManaging
-                                  ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
-                                  : "bg-[var(--pf-bg-5)] text-[var(--pf-i-65)] hover:bg-[var(--pf-bg-10)]"
-                              }`}
-                            >
-                              {wallManaging ? "完成" : "管理"}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* 成品表盘壁纸墙：三种设备统一 10px 间距，列宽按容器实测宽度撑满 */}
-                      <div
-                        ref={wallGridRef}
-                        className={`grid ${wallIsCapsule ? "grid-cols-4" : "grid-cols-3"} gap-2.5 justify-items-center py-1`}
-                      >
-                        {/* 表盘自带的默认照片：不可删除；选中后「应用」= 恢复默认。
-                            用户有自制壁纸时收起，让壁纸墙只放自己的成品；删光后自动回到墙上。 */}
-                        {wallpapers.length === 0 && dialDefaultPhoto ? (() => {
-                          const isSelected = currentWallpaperIndex === -1;
-                          const rendered = wallRenderCache[wallCacheKeyOf(-1)];
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => setCurrentWallpaperIndex(-1)}
-                              aria-label="默认壁纸"
-                              style={{ borderRadius: wallTileRadius + 3 }}
-                              className={`relative p-[2px] transition-all cursor-pointer active:scale-95 ${
-                                isSelected
-                                  ? "ring-2 ring-[var(--pf-primary)]"
-                                  : "opacity-90 hover:opacity-100"
-                              }`}
-                            >
-                              <DialPreviewFrame
-                                screen={[canvasScreen.width, canvasScreen.height]}
-                                width={wallTileFrame.w}
-                                height={wallTileFrame.h}
-                                innerClassName="bg-black"
-                              >
-                                {rendered ? (
-                                  <img
-                                    src={rendered}
-                                    alt="默认表盘预览"
-                                    className="absolute inset-0 w-full h-full object-contain"
-                                    style={
-                                      canvasImgScale > 1
-                                        ? { transform: `scale(${canvasImgScale})` }
-                                        : undefined
-                                    }
-                                  />
-                                ) : (
-                                  <>
-                                    <img
-                                      src={b64ToDataUrl(dialDefaultPhoto.b64, "image/png")}
-                                      alt="默认照片"
-                                      className="absolute inset-0 w-full h-full object-cover"
-                                      style={
-                                        canvasImgScale > 1
-                                          ? { transform: `scale(${canvasImgScale})` }
-                                          : undefined
-                                      }
-                                    />
-                                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                      <div
-                                        className="relative flex flex-col justify-between p-3.5"
-                                        style={{
-                                          width: "208px",
-                                          height: "248px",
-                                          flex: "none",
-                                          transform: `scale(${wallMockScale})`,
-                                          transformOrigin: "center center"
-                                        }}
-                                      >
-                                        <div className="relative z-10 text-center">
-                                          <span className="font-mono text-[10px] font-semibold text-white/85">
-                                            10/06 周二
-                                          </span>
-                                        </div>
-                                        <div className="relative z-10 flex flex-col items-center justify-center my-auto">
-                                          <div
-                                            className="text-[44px] font-extrabold tracking-tighter font-mono leading-none drop-shadow-sm"
-                                            style={{ color: currentColorHex }}
-                                          >
-                                            09:41
-                                          </div>
-                                        </div>
-                                        <div className="h-3" />
-                                      </div>
-                                    </div>
-                                  </>
-                                )}
-                                <span className="absolute inset-x-0 bottom-0 pt-3 pb-1 bg-gradient-to-t from-black/65 to-transparent text-white pf-fs-10 font-medium text-center leading-none">
-                                  默认
-                                </span>
-                                {dialDefaultLoading && (
-                                  <span className="absolute inset-0 bg-white/45" aria-hidden="true" />
-                                )}
-                              </DialPreviewFrame>
-                            </button>
-                          );
-                        })() : (
-                          wallpapers.length === 0 && dialDefaultLoading && (
-                            <div
-                              style={{
-                                width: wallTileFrame.w + 4,
-                                height: wallTileFrame.h + 4,
-                                borderRadius: wallTileRadius + 3
-                              }}
-                              className="bg-[var(--pf-bg-5)] animate-pulse"
-                              aria-hidden="true"
-                            />
-                          )
-                        )}
-
-                        {wallpapers.map((url, idx) => {
-                          const isSelected = currentWallpaperIndex === idx;
-                          const rendered = wallRenderCache[wallCacheKeyOf(idx)];
-                          return (
-                            <button
-                              key={idx}
-                              type="button"
-                              onClick={() => setCurrentWallpaperIndex(idx)}
-                              aria-label={`壁纸 ${idx + 1}`}
-                              style={{ borderRadius: wallTileRadius + 3 }}
-                              className={`relative p-[2px] transition-all cursor-pointer active:scale-95 ${
-                                isSelected
-                                  ? "ring-2 ring-[var(--pf-primary)]"
-                                  : "opacity-90 hover:opacity-100"
-                              }`}
-                            >
-                              <DialPreviewFrame
-                                screen={[canvasScreen.width, canvasScreen.height]}
-                                width={wallTileFrame.w}
-                                height={wallTileFrame.h}
-                                innerClassName="bg-black"
-                              >
-                                {rendered ? (
-                                  <img
-                                    src={rendered}
-                                    alt={`壁纸预览 ${idx + 1}`}
-                                    className="absolute inset-0 w-full h-full object-contain"
-                                    style={
-                                      canvasImgScale > 1
-                                        ? { transform: `scale(${canvasImgScale})` }
-                                        : undefined
-                                    }
-                                  />
-                                ) : (
-                                  <>
-                                    <img
-                                      src={url}
-                                      alt={`壁纸 ${idx + 1}`}
-                                      className="absolute inset-0 w-full h-full object-cover opacity-90"
-                                      style={
-                                        canvasImgScale > 1
-                                          ? { transform: `scale(${canvasImgScale})` }
-                                          : undefined
-                                      }
-                                    />
-                                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                      <div
-                                        className="relative flex flex-col justify-between p-3.5"
-                                        style={{
-                                          width: "208px",
-                                          height: "248px",
-                                          flex: "none",
-                                          transform: `scale(${wallMockScale})`,
-                                          transformOrigin: "center center"
-                                        }}
-                                      >
-                                        <div className="relative z-10 text-center">
-                                          <span className="font-mono text-[10px] font-semibold text-white/85">
-                                            10/06 周二
-                                          </span>
-                                        </div>
-                                        <div className="relative z-10 flex flex-col items-center justify-center my-auto">
-                                          <div
-                                            className="text-[44px] font-extrabold tracking-tighter font-mono leading-none drop-shadow-sm"
-                                            style={{ color: currentColorHex }}
-                                          >
-                                            09:41
-                                          </div>
-                                        </div>
-                                        <div className="h-3" />
-                                      </div>
-                                    </div>
-                                  </>
-                                )}
-                              </DialPreviewFrame>
-
-                              {/* 管理态才显示删除按钮，平时零干扰 */}
-                              {wallManaging && (
-                                <span
-                                  onClick={e => {
-                                    e.stopPropagation();
-                                    handleRemoveWallpaper(idx);
-                                  }}
-                                  className="absolute -top-1 -right-1 z-10 w-6 h-6 rounded-full bg-[var(--pf-danger-solid)] text-white flex items-center justify-center shadow-sm active:scale-90 transition-transform cursor-pointer"
-                                >
-                                  <X className="w-3.5 h-3.5 stroke-[2.5]" />
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-
-                        {/* 新增壁纸格：纯图标自解释，零废话 */}
-                        <button
-                          type="button"
-                          onClick={handleAddWallpaper}
-                          aria-label="制作壁纸"
-                          style={{
-                            width: wallTileFrame.w + 4,
-                            height: wallTileFrame.h + 4,
-                            borderRadius: wallTileRadius + 3
-                          }}
-                          className="border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-bg-2)] hover:bg-[var(--pf-bg-5)] text-[var(--pf-i-40)] flex items-center justify-center active:scale-95 transition-all cursor-pointer"
-                        >
-                          <Plus className="w-6 h-6 stroke-[2]" />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {editingDial.isPhotoDial && !editingVideoProject && (
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.02)] overflow-hidden">
-                      <button
-                        type="button"
-                        onClick={() => setEditParamsExpanded(v => !v)}
-                        className="w-full text-left p-3.5 flex items-center justify-between cursor-pointer"
-                      >
-                        <span className="pf-fs-15 font-semibold text-[var(--pf-ink)]">样式与组件</span>
-                        <div className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform duration-300 ${
-                          editParamsExpanded ? "rotate-180 text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                        }`}>
-                          <CaretDown className="w-4 h-4 stroke-[2.2]" />
-                        </div>
-                      </button>
-                    </div>
-                  )}
-
-                  {(!editingDial.isPhotoDial || editingVideoProject || editParamsExpanded) && (
-                    <>
-                  {/* 卡片 1：表盘样式 */}
-                  <div
-                    id="acc-style"
-                    className={`pf-card-border rounded-2xl transition-all duration-300 overflow-hidden ${
-                      openSection === "style"
-                        ? "bg-[var(--pf-card)] ring-2 ring-[var(--pf-primary)]"
-                        : "bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.02)] hover:bg-[var(--pf-sheet)]"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleSection("style")}
-                      className="w-full text-left p-3.5 flex items-center justify-between cursor-pointer"
-                    >
-                      <div>
-                        <span className={`pf-fs-12 font-medium block transition-colors ${
-                          openSection === "style" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-45)]"
-                        }`}>
-                          表盘样式
-                        </span>
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-0.5">
-                          {selectedStyle}
-                        </h4>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className={`pf-fs-12 font-medium px-2 py-0.5 rounded-full transition-colors ${
-                          openSection === "style" ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "text-[var(--pf-i-35)]"
-                        }`}>
-                          {`${styleOptions.length} 种样式`}
-                        </span>
-                        <div className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform duration-300 ${
-                          openSection === "style" ? "rotate-180 text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                        }`}>
-                          <CaretDown className="w-4 h-4 stroke-[2.2]" />
-                        </div>
-                      </div>
-                    </button>
-
-                    {openSection === "style" && (
-                      <div className="px-4.5 pb-4 pt-1 border-t border-[var(--pf-bd-5)] animate-in fade-in slide-in-from-top-2 duration-200">
-                        <div data-rb="y" className="max-h-[200px] overflow-y-auto no-scrollbar flex flex-col gap-1 py-1">
-                          {styleOptions.map((st) => {
-                            const isSelected = selectedStyle === st;
-                            return (
-                              <button
-                                key={st}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedStyle(st);
-                                  // 配色跟随样式：新样式没有当前选中的配色时，回落到它的第一个可用配色
-                                  const th = (binSession.current?.model?.themes || []).find(
-                                    t => t.kind === "normal" && t.index === themeIndexOf(st)
-                                  );
-                                  const opt = dialOptions.current;
-                                  if (th?.colorGroups?.length && opt) {
-                                    const avail = opt.colorNames.filter((_, i) => {
-                                      const cid = opt.colorIds[i];
-                                      return cid != null && th.colorGroups.includes(cid);
-                                    });
-                                    if (avail.length && !avail.includes(selectedColorName)) {
-                                      setSelectedColorName(avail[0]);
-                                    }
-                                  }
-                                }}
-                                className={`w-full py-2 px-3 rounded-xl text-left flex items-center justify-between pf-fs-13 transition-all cursor-pointer ${
-                                  isSelected
-                                    ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                                    : "bg-[var(--pf-page)] hover:bg-[var(--pf-elev)] text-[var(--pf-i-80)] font-medium"
-                                }`}
-                              >
-                                <span>{st}</span>
-                                {isSelected && <Check className="w-4 h-4 stroke-[2.5]" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setOpenSection(null)}
-                          className="w-full mt-1.5 py-1.5 text-center pf-fs-12 font-medium text-[var(--pf-primary)] hover:bg-[var(--pf-primary-5)] rounded-lg transition-colors cursor-pointer"
-                        >
-                          收起选项
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 卡片 2：主题配色 —— 只有一种配色的表盘/样式不显示这张卡 */}
-                  {visibleColors.length >= 2 && (
-                  <div
-                    id="acc-color"
-                    className={`pf-card-border rounded-2xl transition-all duration-300 overflow-hidden ${
-                      openSection === "color"
-                        ? "bg-[var(--pf-card)] ring-2 ring-[var(--pf-primary)]"
-                        : "bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.02)] hover:bg-[var(--pf-sheet)]"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleSection("color")}
-                      className="w-full text-left p-3.5 flex items-center justify-between cursor-pointer"
-                    >
-                      <div>
-                        <span className={`pf-fs-12 font-medium block transition-colors ${
-                          openSection === "color" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-45)]"
-                        }`}>
-                          主题配色
-                        </span>
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-0.5">
-                          {selectedColorName}
-                        </h4>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className={`pf-fs-12 font-medium px-2 py-0.5 rounded-full transition-colors ${
-                          openSection === "color" ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "text-[var(--pf-i-35)]"
-                        }`}>
-                          {`${visibleColors.length} 种配色`}
-                        </span>
-                        <div className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform duration-300 ${
-                          openSection === "color" ? "rotate-180 text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                        }`}>
-                          <CaretDown className="w-4 h-4 stroke-[2.2]" />
-                        </div>
-                      </div>
-                    </button>
-
-                    {openSection === "color" && (
-                      <div className="px-4.5 pb-4 pt-1 border-t border-[var(--pf-bd-5)] animate-in fade-in slide-in-from-top-2 duration-200">
-                        <div data-rb="y" className="max-h-[200px] overflow-y-auto no-scrollbar flex flex-col gap-1 py-1">
-                          {visibleColors.map((col) => {
-                            const isSelected = selectedColorName === col.name;
-                            return (
-                              <button
-                                key={col.name}
-                                type="button"
-                                onClick={() => setSelectedColorName(col.name)}
-                                className={`w-full py-2 px-3 rounded-xl text-left flex items-center justify-between pf-fs-13 transition-all cursor-pointer ${
-                                  isSelected
-                                    ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                                    : "bg-[var(--pf-page)] hover:bg-[var(--pf-elev)] text-[var(--pf-i-80)] font-medium"
-                                }`}
-                              >
-                                <span>{col.name}</span>
-                                {isSelected && <Check className="w-4 h-4 stroke-[2.5]" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setOpenSection(null)}
-                          className="w-full mt-1.5 py-1.5 text-center pf-fs-12 font-medium text-[var(--pf-primary)] hover:bg-[var(--pf-primary-5)] rounded-lg transition-colors cursor-pointer"
-                        >
-                          收起选项
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  )}
-
-                  {/* 卡片 3..N：容器卡片 —— 只渲染当前样式引用的槽位（每个样式有自己的容器集合），下滑可见数量不写死 */}
-                  {visibleContainers.map((card, idx) => {
-                    // 手风琴 id / key 按槽位定位：切换样式后列表成员变化，按可见下标会串卡
-                    const section: AccordionSection = `container-${card.slot ?? idx}`;
-                    const isOpen = openSection === section;
-                    return (
-                      <div
-                        key={`container-${card.slot ?? idx}`}
-                        id={`acc-container-${card.slot ?? idx}`}
-                        className={`pf-card-border rounded-2xl transition-all duration-300 overflow-hidden ${
-                          isOpen
-                            ? "bg-[var(--pf-card)] ring-2 ring-[var(--pf-primary)]"
-                            : "bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.02)] hover:bg-[var(--pf-sheet)]"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => toggleSection(section)}
-                          className="w-full text-left p-3.5 flex items-center justify-between cursor-pointer"
-                        >
-                          <div>
-                            <span className={`pf-fs-12 font-medium block transition-colors ${
-                              isOpen ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-45)]"
-                            }`}>
-                              {`小组件 ${idx + 1}｜${card.label}`}
-                            </span>
-                            <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-0.5">
-                              {card.selected}
-                            </h4>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <span className={`pf-fs-12 font-medium px-2 py-0.5 rounded-full transition-colors ${
-                              isOpen ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "text-[var(--pf-i-35)]"
-                            }`}>
-                              {`${card.options.length} 种小组件`}
-                            </span>
-                            <div className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform duration-300 ${
-                              isOpen ? "rotate-180 text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                            }`}>
-                              <CaretDown className="w-4 h-4 stroke-[2.2]" />
-                            </div>
-                          </div>
-                        </button>
-
-                        {isOpen && (
-                          <div className="px-4.5 pb-4 pt-1 border-t border-[var(--pf-bd-5)] animate-in fade-in slide-in-from-top-2 duration-200">
-                            <div data-rb="y" className="max-h-[200px] overflow-y-auto no-scrollbar flex flex-col gap-1 py-1">
-                              {card.options.map((con, oi) => {
-                                // 选中判定按**动作序号**：两个候选同名时也能各自独立高亮
-                                const isSelected =
-                                  card.selectedId != null
-                                    ? card.ids[oi] === card.selectedId
-                                    : card.selected === con;
-                                return (
-                                  <button
-                                    key={card.slot != null ? `${card.slot}:${card.ids[oi] ?? oi}` : `${card.label}:${oi}`}
-                                    type="button"
-                                    onClick={() => selectContainerAt(card.slot, card.label, oi)}
-                                    className={`w-full py-2 px-3 rounded-xl text-left flex items-center justify-between pf-fs-13 transition-all cursor-pointer ${
-                                      isSelected
-                                        ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                                        : "bg-[var(--pf-page)] hover:bg-[var(--pf-elev)] text-[var(--pf-i-80)] font-medium"
-                                    }`}
-                                  >
-                                    <span>{con}</span>
-                                    {isSelected && <Check className="w-4 h-4 stroke-[2.5]" />}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => setOpenSection(null)}
-                              className="w-full mt-1.5 py-1.5 text-center pf-fs-12 font-medium text-[var(--pf-primary)] hover:bg-[var(--pf-primary-5)] rounded-lg transition-colors cursor-pointer"
-                            >
-                              收起选项
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                    </>
-                  )}
-
-                </div>
-              </div>
-              </div>
-
-              {/* 3. 底部固定主按钮「应用」（不透明纯色底 + 原有分隔线） */}
-              <div data-pf-bottombar className="absolute bottom-0 left-0 right-0 p-5 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col pt-3 z-30">
-                <button
-                  type="button"
-                  onClick={handleApplyDialConfig}
-                  disabled={isApplying || appliedSuccess}
-                  className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-ok-solid)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(0,0,0,0.10)]"
-                >
-                  {isApplying ? (
-                    <>
-                      <CircleNotch className="w-5 h-5 animate-spin" />
-                      <span>正在同步到手环...</span>
-                    </>
-                  ) : appliedSuccess ? (
-                    <>
-                      <Check className="w-5 h-5 stroke-[2]" />
-                      <span>已应用至手环</span>
-                    </>
-                  ) : (
-                    <span>应用</span>
-                  )}
-                </button>
-              </div>
-
-            </div>
-          )}
-
-          {/* 7.6 壁纸制作页（照片表盘专用；方案来自服务端 → 模板/控件都不写死）。
-              浅色，与外面一致；预览用画布直接画（拖动/滑杆要跟手），成品走 Rust。 */}
-          {currentStep === "photo_generator" && genPlan?.config && (() => {
-            const cfg = genPlan.config!;
-            const genScreen: [number, number] = [
-              cfg.canvas.w || canvasScreen.width,
-              cfg.canvas.h || canvasScreen.height
-            ];
-            const genPreviewFrame = frameSizeFor(
-              {
-                width: genScreen[0],
-                height: genScreen[1],
-                radius: Math.round(Math.min(genScreen[0], genScreen[1]) * 0.13),
-                shape: "square"
-              },
-              156,
-              206
-            );
-            const genThumbFrame = frameSizeFor(
-              {
-                width: genScreen[0],
-                height: genScreen[1],
-                radius: Math.round(Math.min(genScreen[0], genScreen[1]) * 0.13),
-                shape: "square"
-              },
-              34,
-              52
-            );
-            const photos = cfg.photos;
-            const colors = cfg.frame?.colors || [];
-            const missingAssets = (genPlan.missing || []).length > 0;
-            const allReady = photos.every(
-              (_, i) => !!genEffParams[i]?.fill || !!genLayers[i]?.full
-            );
-            const hasFrameLayer = photos.some(ph => ph.base === "frame");
-            const orderedPhotoIndices =
-              hasFrameLayer && photos.length > 1
-                ? [
-                    ...photos.map((_, i) => i).filter(i => photos[i].base === "frame"),
-                    ...photos.map((_, i) => i).filter(i => photos[i].base !== "frame")
-                  ]
-                : photos.map((_, i) => i);
-            const nextEmpty =
-              orderedPhotoIndices.find(
-                i => !genEffParams[i]?.fill && !genLayers[i]?.full
-              ) ?? -1;
-            const frameLayerIdx = photos.findIndex(
-              ph => ph.base === "frame" && !genLockFills[ph.id]
-            );
-            const frameLayerReady =
-              frameLayerIdx >= 0 &&
-              !!genLayers[frameLayerIdx]?.full &&
-              !genEffParams[frameLayerIdx]?.fill;
-            const activeIdx = Math.min(genActive, photos.length - 1);
-            const activePhoto = photos[activeIdx];
-            const activeParams = {
-              ...defaultGenParams(activePhoto),
-              ...(genEffParams[activeIdx] || {})
-            };
-            const activeLayer = genLayers[activeIdx] || { prev: "", full: "" };
-            const canDragPreview = !!activeLayer.full && !activeParams.fill;
-
-            /** 把相框内那张照片复制到背景层（保留各自的参数，纯色填充会被清掉） */
-            const syncFramePhotoToLayer = (targetIdx: number) => {
-              if (
-                frameLayerIdx < 0 ||
-                !genLayers[frameLayerIdx]?.full ||
-                genEffParams[frameLayerIdx]?.fill
-              ) {
-                showToast("请先选择相框内照片", "error");
-                return;
-              }
-              const src = genLayers[frameLayerIdx];
-              setGenLayers(prev => {
-                const next = [...prev];
-                next[targetIdx] = { prev: src.prev, full: src.full };
-                return next;
-              });
-              setGenParam(targetIdx, { fill: undefined });
-              setGenActive(targetIdx);
-            };
-
-            /** 一层照片的分区：来源切换 + 照片/纯色内容 */
-            const renderPhotoSection = (photo: typeof photos[number], i: number) => {
-              const ctl = photo.controls;
-              const p = { ...defaultGenParams(photo), ...(genEffParams[i] || {}) };
-              const layer = genLayers[i] || { prev: "", full: "" };
-              const isSolid = !!p.fill;
-              const fillColor = p.fill || "";
-              // 方案给这个配色锁了这一层：整块只读，不给来源切换/上传/滑杆
-              const lockFill = genLockFills[photo.id];
-              // 背景层可以复制相框内那张照片（纯色层不显示同步入口）
-              const canSyncFrame =
-                photo.base === "canvas" && frameLayerIdx >= 0 && frameLayerIdx !== i;
-              if (lockFill) {
-                return (
-                  <section
-                    key={photo.id}
-                    id={`gen-sec-${i}`}
-                    className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex flex-col gap-3"
-                  >
-                    <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-                      {genSlotLabel(photo, photos.length)}
-                    </h3>
-                    <div className="flex items-center gap-3">
-                      <div
-                        className="w-14 h-14 rounded-xl shrink-0"
-                        style={{ background: lockFill, boxShadow: "inset 0 0 0 1px rgba(0,0,0,0.08)" }}
-                      />
-                      <p className="flex-1 min-w-0 pf-fs-13 font-mono text-[var(--pf-i-55)]">{lockFill}</p>
-                      <LockSimple weight="bold" className="w-4 h-4 text-[var(--pf-i-25)] shrink-0" />
-                    </div>
-                  </section>
-                );
-              }
-              /**
-               * 注意：**不在 section 上挂 onPointerDown 去 setGenActive**。
-               * 那样手指一按下就触发一次重渲染，WebView 会把滚动手势打断 → 整个列表卡住不动
-               * （用户 2026-11-07 报的 bug）。改成「只有真正操作这一层的控件时才切 active」。
-               */
-              const patch = (q: Parameters<typeof setGenParam>[1]) => {
-                setGenActive(i);
-                setGenParam(i, q);
-              };
-              return (
-                <section
-                  key={photo.id}
-                  id={`gen-sec-${i}`}
-                  className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex flex-col gap-3"
-                >
-                  <div className="flex items-center justify-between">
-                    <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-                      {genSlotLabel(photo, photos.length)}
-                    </h3>
-                    {(isSolid || layer.full) && (
-                      <span className="pf-fs-12 font-medium text-[var(--pf-i-35)]">
-                        {isSolid ? "纯色" : "照片"}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* 来源切换（两粒胶囊，整行等分） */}
-                  <div className="flex rounded-full bg-[var(--pf-bg-5)] p-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGenActive(i);
-                        setGenSolidMode(i, false);
-                      }}
-                      className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
-                        !isSolid
-                          ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-[0_1px_3px_rgba(0,0,0,0.08)] font-semibold"
-                          : "text-[var(--pf-i-50)] font-medium"
-                      }`}
-                    >
-                      照片
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGenActive(i);
-                        setGenSolidMode(i, true);
-                      }}
-                      className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
-                        isSolid
-                          ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-[0_1px_3px_rgba(0,0,0,0.08)] font-semibold"
-                          : "text-[var(--pf-i-50)] font-medium"
-                      }`}
-                    >
-                      纯色
-                    </button>
-                  </div>
-
-                  {!isSolid ? (
-                    layer.full ? (
-                      <>
-                        {/* 缩略图与按钮同高（都是 56px），不再一大一小 */}
-                        <div className="flex items-stretch gap-3">
-                          <img
-                            src={layer.prev}
-                            alt=""
-                            className="w-14 h-14 rounded-xl object-cover bg-[var(--pf-bg-5)] shrink-0"
-                          />
-                          {canSyncFrame ? (
-                            <div className="flex-1 flex items-stretch gap-2">
-                              <button
-                                type="button"
-                                onClick={() => syncFramePhotoToLayer(i)}
-                                className="flex-1 h-14 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] hover:bg-[var(--pf-primary-15)] active:scale-[0.99] transition-all pf-fs-13 font-medium cursor-pointer"
-                              >
-                                同步相框图
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => pickGenPhoto(i)}
-                                className="flex-1 h-14 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all pf-fs-13 font-medium text-[var(--pf-i-70)] cursor-pointer"
-                              >
-                                更换照片
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => pickGenPhoto(i)}
-                              className="flex-1 h-14 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all pf-fs-13 font-medium text-[var(--pf-i-70)] cursor-pointer"
-                            >
-                              更换照片
-                            </button>
-                          )}
-                        </div>
-
-                        {ctl.scale.adjustable && (
-                          <GenSlider
-                            icon={<MagnifyingGlassPlus className="w-4 h-4" />}
-                            label="缩放"
-                            value={p.scale ?? 1}
-                            ctl={ctl.scale}
-                            text={`${(p.scale ?? 1).toFixed(2)}x`}
-                            onChange={v => patch({ scale: v })}
-                          />
-                        )}
-                        {ctl.rotation.adjustable && (
-                          <GenSlider
-                            icon={<ArrowClockwise className="w-4 h-4" />}
-                            label="旋转"
-                            value={p.rotation ?? 0}
-                            ctl={ctl.rotation}
-                            text={`${(p.rotation ?? 0) > 0 ? "+" : ""}${Math.round(p.rotation ?? 0)}°`}
-                            onChange={v => patch({ rotation: v })}
-                          />
-                        )}
-                        {ctl.darken.adjustable && (
-                          <GenSlider
-                            icon={<SunDim className="w-4 h-4" />}
-                            label="压暗"
-                            value={p.darken ?? 0}
-                            ctl={ctl.darken}
-                            text={`${Math.round((p.darken ?? 0) * 100)}%`}
-                            onChange={v => patch({ darken: v })}
-                          />
-                        )}
-                        {ctl.blur.adjustable && (
-                          <GenSlider
-                            icon={<Drop className="w-4 h-4" />}
-                            label="模糊"
-                            value={p.blur ?? 0}
-                            ctl={ctl.blur}
-                            text={`${Math.round(p.blur ?? 0)}`}
-                            onChange={v => patch({ blur: v })}
-                          />
-                        )}
-
-                        {(ctl.flipX.adjustable || ctl.flipY.adjustable) && (
-                          <FlipToggleRow
-                            flipX={!!p.flipX}
-                            flipY={!!p.flipY}
-                            onToggleX={() => patch({ flipX: !p.flipX })}
-                            onToggleY={() => patch({ flipY: !p.flipY })}
-                            showX={ctl.flipX.adjustable}
-                            showY={ctl.flipY.adjustable}
-                          />
-                        )}
-
-                        {/* 整行长条按钮，不再是一小段文字 */}
-                        <button
-                          type="button"
-                          onClick={() => resetGenLayer(i)}
-                          className="w-full h-11 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all pf-fs-13 font-medium text-[var(--pf-i-55)] cursor-pointer flex items-center justify-center gap-1.5"
-                        >
-                          <ArrowCounterClockwise className="w-4 h-4" />
-                          恢复默认
-                        </button>
-                      </>
-                    ) : canSyncFrame ? (
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => syncFramePhotoToLayer(i)}
-                          className={`h-24 rounded-2xl flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                            frameLayerReady
-                              ? "border border-[var(--pf-primary-25)] bg-[var(--pf-primary-10)] text-[var(--pf-primary)] active:scale-[0.99]"
-                              : "border border-[var(--pf-bd-10)] bg-[var(--pf-bg-3)] text-[var(--pf-i-30)]"
-                          }`}
-                        >
-                          <CopySimple className="w-6 h-6" />
-                          <span className="pf-fs-13 font-medium">同步相框图</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => pickGenPhoto(i)}
-                          className="h-24 rounded-2xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-bg-2)] flex flex-col items-center justify-center gap-1.5 text-[var(--pf-i-45)] active:scale-[0.99] transition-transform cursor-pointer"
-                        >
-                          <Plus className="w-6 h-6" />
-                          <span className="pf-fs-13 font-medium">选择照片</span>
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => pickGenPhoto(i)}
-                        className="w-full h-24 rounded-2xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-bg-2)] flex flex-col items-center justify-center gap-1.5 text-[var(--pf-i-45)] active:scale-[0.99] transition-transform cursor-pointer"
-                      >
-                        <Plus className="w-6 h-6" />
-                        <span className="pf-fs-13 font-medium">选择照片</span>
-                      </button>
-                    )
-                  ) : (
-                    /* 纯色：直接给自定义色板（色相 + 深浅两根滑杆）。
-                       预设色板整块去掉——用户 2026-11-07 明确说那一排圆点不要了。 */
-                    <div className="rounded-2xl bg-[var(--pf-bg-3)] p-3">
-                      <GenCustomColorPanel
-                        value={fillColor || "#FFFFFF"}
-                        onChange={hex => {
-                          setGenActive(i);
-                          setGenFillColor(i, hex);
-                        }}
-                      />
-                    </div>
-                  )}
-                </section>
-              );
-            };
-
-            return (
-              <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative">
-                {/* 顶部：渐进模糊悬浮层（返回问是否保存 / 标题 / 保存），内容从模糊底下滑过 */}
-                <div
-                  className="absolute top-0 left-0 right-0 z-40 pointer-events-none"
-                  style={{ height: TOPBAR_H }}
-                >
-                  <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
-                    <span className="pf-frost pf-frost-1" />
-                    <span className="pf-frost pf-frost-2" />
-                  </div>
-                  <div
-                    className="relative z-40 h-full px-4"
-                    style={{ paddingTop: "var(--pf-status-bar-h, 38px)" }}
-                  >
-                    <div className="relative flex h-11 items-center justify-between">
-                      <button
-                        type="button"
-                        aria-label="返回"
-                        onClick={() => {
-                          if (genDirty) {
-                            genPoppedHistoryRef.current = false;
-                            setGenExitAsk(true);
-                          } else goBackOr("main/manage");
-                        }}
-                        className="pointer-events-auto w-11 h-11 -ml-2.5 rounded-full flex items-center justify-center text-[var(--pf-i-80)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer"
-                      >
-                        <CaretLeft className="w-6 h-6 stroke-[2]" />
-                      </button>
-                      <span className="pointer-events-none absolute inset-x-16 text-center pf-fs-17 font-semibold tracking-tight leading-none truncate text-[var(--pf-ink)]">
-                        制作壁纸
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void saveGenWallpapers()}
-                        disabled={genRendering}
-                        className={`pointer-events-auto h-9 px-4 rounded-full active:scale-95 transition-all pf-fs-13 cursor-pointer flex items-center justify-center gap-1.5 ${
-                          genSessionMade > 0
-                            ? "bg-[var(--pf-primary-solid)] text-white hover:opacity-90 disabled:opacity-50 font-semibold"
-                            : "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] hover:bg-[var(--pf-primary-15)] disabled:text-[var(--pf-primary-50)] font-medium"
-                        }`}
-                      >
-                        {genRendering && genSaving ? <CircleNotch className="w-4 h-4 animate-spin" /> : null}
-                        保存
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* 预览：自然高度，真机玻璃屏框；选中某层照片后可拖动平移 */}
-                <div
-                  data-no-rb="1"
-                  className={`shrink-0 relative flex flex-col items-center justify-center touch-none px-6 subpage-top pb-3 bg-[var(--pf-page)] z-10 ${
-                    canDragPreview ? "cursor-grab active:cursor-grabbing" : ""
-                  }`}
-                  onMouseDown={e => {
-                    if (!canDragPreview) return;
-                    genDrag.current.active = true;
-                    genDragStart.current = {
-                      x: e.clientX,
-                      y: e.clientY,
-                      dx: activeParams.dx || 0,
-                      dy: activeParams.dy || 0
-                    };
-                    genLiveDrag.current = {
-                      layer: activeIdx,
-                      dx: activeParams.dx || 0,
-                      dy: activeParams.dy || 0
-                    };
-                  }}
-                  onMouseMove={e => {
-                    if (genDrag.current.active) genDragDelta(e.clientX, e.clientY);
-                  }}
-                  onMouseUp={() => {
-                    genDrag.current.active = false;
-                    genDragCommit();
-                  }}
-                  onMouseLeave={() => {
-                    genDrag.current.active = false;
-                    genDragCommit();
-                  }}
-                  onTouchStart={e => {
-                    if (!canDragPreview) return;
-                    genDrag.current.active = true;
-                    genDragStart.current = {
-                      x: e.touches[0].clientX,
-                      y: e.touches[0].clientY,
-                      dx: activeParams.dx || 0,
-                      dy: activeParams.dy || 0
-                    };
-                    genLiveDrag.current = {
-                      layer: activeIdx,
-                      dx: activeParams.dx || 0,
-                      dy: activeParams.dy || 0
-                    };
-                  }}
-                  onTouchMove={e => {
-                    if (genDrag.current.active) genDragDelta(e.touches[0].clientX, e.touches[0].clientY);
-                  }}
-                  onTouchEnd={() => {
-                    genDrag.current.active = false;
-                    genDragCommit();
-                  }}
-                  // 手势被系统/浏览器抢走（切后台、列表接管）时也要收尾：
-                  // 否则 genLiveDrag 会一直留着，之后每次重画都套着上一次的位移。
-                  onTouchCancel={() => {
-                    genDrag.current.active = false;
-                    genDragCommit();
-                  }}
-                >
-                  <DialPreviewFrame
-                    screen={genScreen}
-                    width={genPreviewFrame.w}
-                    height={genPreviewFrame.h}
-                    innerClassName="bg-black"
-                  >
-                    <canvas
-                      ref={genCanvasRef}
-                      className="w-full h-full block pointer-events-none select-none object-fill"
-                    />
-                    {genOverlayUrl && (
-                      <img
-                        src={genOverlayUrl}
-                        alt=""
-                        draggable={false}
-                        className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
-                      />
-                    )}
-                  </DialPreviewFrame>
-                  {missingAssets && (
-                    <div className="absolute top-1 left-6 right-6 text-center pointer-events-none">
-                      <p className="pf-fs-12 font-medium text-[var(--pf-amber)]">
-                        相框素材没下齐，请连网重开一次这一页
-                      </p>
-                    </div>
-                  )}
-                </div>
-
-                {photos.length > 1 && (
-                  <div className="mt-1.5 mb-0.5 flex items-center justify-center shrink-0 z-10 relative bg-[var(--pf-page)]">
-                    <div className="inline-flex rounded-full bg-[var(--pf-bg-5)] p-0.5">
-                      {orderedPhotoIndices.map(idx => {
-                        const ph = photos[idx];
-                        const p = { ...defaultGenParams(ph), ...(genEffParams[idx] || {}) };
-                        const disabled =
-                          !!genLockFills[ph.id] || !!p.fill || !genLayers[idx]?.full;
-                        return (
-                          <button
-                            key={ph.id}
-                            type="button"
-                            disabled={disabled}
-                            onClick={() => setGenActive(idx)}
-                            className={`h-6 px-3 rounded-full pf-fs-11 transition-all ${
-                              disabled
-                                ? "text-[var(--pf-i-25)] font-medium"
-                                : genActive === idx
-                                  ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm cursor-pointer font-semibold"
-                                  : "text-[var(--pf-i-50)] cursor-pointer font-medium"
-                            }`}
-                          >
-                            {genSlotLabel(ph, photos.length)}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {genSessionMade > 0 && wallpapers.length > 0 && (
-                  <div className="shrink-0 flex items-center justify-center gap-2 overflow-x-auto no-scrollbar px-4 pt-1 pb-2 max-w-full">
-                    {wallpapers.slice(0, genSessionMade).map((url, i) => (
-                      <DialPreviewFrame
-                        key={`${i}-${url.slice(-32)}`}
-                        screen={genScreen}
-                        width={genThumbFrame.w}
-                        height={genThumbFrame.h}
-                        className="card-in shrink-0"
-                        innerClassName="bg-black"
-                      >
-                        <img src={url} alt="" className="w-full h-full object-cover" />
-                        {genOverlayUrl && (
-                          <img
-                            src={genOverlayUrl}
-                            alt=""
-                            draggable={false}
-                            className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
-                          />
-                        )}
-                      </DialPreviewFrame>
-                    ))}
-                  </div>
-                )}
-
-                {/* 编辑区：固定占据下半屏，内部可滚 */}
-                <div className="flex-1 min-h-0 overflow-hidden relative">
-                  <div
-                    data-rb="y"
-                    data-rb-always="1"
-                    style={{ touchAction: "pan-y" }}
-                    className="h-full overflow-y-auto no-scrollbar px-3.5 pt-1 pb-4 flex flex-col gap-3"
-                  >
-                  {orderedPhotoIndices.map(i => renderPhotoSection(photos[i], i))}
-
-                  {/* 相框颜色：直接铺在列表底部，不再需要点开浮层 */}
-                  {colors.length > 1 && (
-                    <section className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex flex-col gap-3">
-                      <div className="flex items-center justify-between">
-                        <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">相框颜色</h3>
-                        <span className="pf-fs-12 font-normal text-[var(--pf-i-35)]">
-                          {colors.find(c => c.i === (genColor ?? colors[0]?.i))?.name || ""}
-                        </span>
-                      </div>
-                      <GenSwatchGrid
-                        items={colors.map(col => ({
-                          key: String(col.i),
-                          color: col.swatch || "#888",
-                          name: col.name,
-                          on: (genColor ?? colors[0]?.i) === col.i
-                        }))}
-                        onPick={key => setGenColor(Number(key))}
-                      />
-                    </section>
-                  )}
-                </div>
-                </div>
-
-                {/* 底部固定：只留生成按钮 */}
-                <div
-                  data-pf-bottombar
-                  className="px-4 pt-2 safe-bottom-panel bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col gap-2 shrink-0 z-30"
-                >
-                  {missingAssets ? (
-                    <button
-                      type="button"
-                      disabled
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-35)] font-medium pf-fs-17 flex items-center justify-center"
-                    >
-                      相框素材没下齐
-                    </button>
-                  ) : allReady ? (
-                    <button
-                      type="button"
-                      onClick={handleGenerateWallpaper}
-                      disabled={genRendering}
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-35)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2"
-                    >
-                      {genRendering ? (
-                        <>
-                          <CircleNotch className="w-5 h-5 animate-spin" />
-                          <span>正在合成…</span>
-                        </>
-                      ) : (
-                        <span>生成壁纸</span>
-                      )}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (nextEmpty < 0) return;
-                        setGenActive(nextEmpty);
-                        // 滚到缺的那一层，不然点了没反应（内容区是滚动的）
-                        document
-                          .getElementById(`gen-sec-${nextEmpty}`)
-                          ?.scrollIntoView({ behavior: "smooth", block: "center" });
-                      }}
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-45)] font-medium pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center"
-                    >
-                      {nextEmpty >= 0
-                        ? `选择${genSlotLabel(photos[nextEmpty], photos.length)}`
-                        : "选择照片"}
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-
+          {/* 手机容器：400px 上限只给桌面浏览器预览；Android/桌面打包端直接全屏铺满 */}
+          <div
+            className={`w-full h-[100dvh] ${
+              invoke
+                ? ""
+                : "md:max-w-[400px] md:h-[844px] md:rounded-[44px] md:shadow-[0_20px_50px_rgba(0,0,0,0.3)]"
+            } bg-[var(--pf-page)] relative flex flex-col overflow-hidden`}
+          >
+            {/* 核心内容视口容器（普通滚动，不再有全局拖拽形变；顶部假 iOS 状态栏已删） */}
+            <div
+              key={`page-${currentStep}-${pageAnimSeq}`}
+              className={`flex-1 flex flex-col overflow-hidden relative ${pageAnimClass}`}
+            >
+              <OnboardingPages />
+              <MainTabsView />
+              <SettingsSubPages />
+              <PaidAndPhotoPages />
+              <MarketDetailPage />
+              <DialEditorPage />
+              <WallpaperGenPage />
           {/* 视频表盘：只给小米设备；vivo 连接时整页不渲染，入口也由 deviceVendor 拦住 */}
           {currentStep === "video_watchface" && deviceVendor() !== "vivo" && (
             <VideoWatchface
@@ -14390,6 +8194,7 @@ export default function App() {
               deviceModel={connected.current.model || selectedDevice.model || ""}
               deviceConnected={isDeviceConnected}
               initialProjectId={videoOpenId || undefined}
+              initialTemplateId={videoOpenTemplateId || undefined}
               backGuardRef={videoBackGuardRef}
               onInternalDepthChange={(delta) => {
                 navDepth.current = Math.max(0, navDepth.current + delta);
@@ -14416,6 +8221,7 @@ export default function App() {
               deviceModel={connected.current.model || selectedDevice.model || ""}
               deviceConnected={isDeviceConnected}
               deviceScreen={paidScreen}
+              initialProjectId={depthOpenId || undefined}
               paidBound={paidBound}
               onOpenPaid={() => {
                 afterBindRef.current = "depth";
@@ -14434,1612 +8240,13 @@ export default function App() {
             />
           )}
 
-          {/* 8. 关于应用主页（一级页面，简约清晰） */}
-          {currentStep === "about_app" && (
-            <div ref={aboutScroll.ref} onScroll={aboutScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar px-6 pb-4 select-none subpage-top">
-              <div>
-                {/* 顶部返回导航 */}
-
-                {/* 应用主视觉：图标 + 盘坊 + v0.1.0 */}
-                <div className="flex flex-col items-center text-center pt-3 pb-4">
-                  {/* 参考参考图风格重新设计的应用图标：清透蓝青双色微光背景 + 悬浮白透毛玻璃表盘 + 立体卷角折纸与核心刻度 */}
-                  {/* 应用图标：与桌面图标同一套手绘设计稿（Figma 节点 21:77 导出，白底 + 内容 62%） */}
-                  <div className="w-24 h-24 rounded-[24px] overflow-hidden relative mb-4 select-none shadow-[0_8px_24px_rgba(0,0,0,0.10)]">
-                    <img src={appIcon} alt="盘坊" className="w-full h-full object-cover" />
-                  </div>
-                  <h2 className="pf-fs-24 font-bold text-[var(--pf-ink)] tracking-tight">
-                    盘坊
-                  </h2>
-                </div>
-
-                {/* 功能与详情列表组（包含关于开发者与开源许可） */}
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)]">
-                  {/* 一级入口：检查更新（App 自更新通道；发现新版本时副标题变蓝） */}
-                  <button
-                    type="button"
-                    onClick={() => void runAppUpdateCheck("manual")}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-9 h-9 shrink-0 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center">
-                        <ArrowClockwise className="w-5 h-5 stroke-[2]" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          检查更新
-                        </h4>
-                        <p
-                          className={`pf-fs-13 font-normal mt-0.5 ${
-                            appUpdateKnown ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-40)]"
-                          }`}
-                        >
-                          {appUpdateKnown
-                            ? `有新版本 v${appUpdateKnown}`
-                            : `当前版本 v${appVersion ?? "0.4.38"}`}
-                        </p>
-                      </div>
-                    </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-
-                  {/* 二级入口：关于开发者 */}
-                  <button
-                    type="button"
-                    onClick={() => pushRoute("about/developer")}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <img
-                        src={developerAvatar}
-                        alt="Hobjl"
-                        className="w-9 h-9 shrink-0 rounded-full object-cover ring-2 ring-[var(--pf-primary-15)] shadow-sm"
-                      />
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          关于开发者
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          Hobjl，小米官方表盘设计师
-                        </p>
-                      </div>
-                    </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-
-                  {/* 二级入口：开源许可与致谢 */}
-                  <button
-                    type="button"
-                    onClick={() => pushRoute("about/licenses")}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-9 h-9 shrink-0 rounded-xl bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-70)]">
-                        <FileText className="w-5 h-5 stroke-[2]" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          开源许可与致谢
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          AGPL-3.0 协议及 AstroBox-NG 致谢
-                        </p>
-                      </div>
-                    </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-
-                  {/* 外部链接：隐私政策（挂在已备案域名上，App 内只做跳转） */}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      openLink(e, `${LEGAL_BASE}/privacy`);
-                    }}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-9 h-9 shrink-0 rounded-xl bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-70)]">
-                        <ShieldCheck className="w-5 h-5 stroke-[2]" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          隐私政策
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          数据怎么处理
-                        </p>
-                      </div>
-                    </div>
-                    <ArrowSquareOut className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-
-                  {/* 外部链接：用户协议 */}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      openLink(e, `${LEGAL_BASE}/terms`);
-                    }}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-9 h-9 shrink-0 rounded-xl bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-70)]">
-                        <Scroll className="w-5 h-5 stroke-[2]" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          用户协议
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          付费与使用规则
-                        </p>
-                      </div>
-                    </div>
-                    <ArrowSquareOut className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-                </div>
-              </div>
-
-              {/* 底部极简版权 + 备案号（工信部要求：显著位置标明编号并链接备案管理系统） */}
-              <div className="text-center pt-6 pb-2">
-                <div className="mb-3">
-                  <a
-                    href="https://github.com/Hobjl-lian/panfang"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => {
-                      openLink(e, "https://github.com/Hobjl-lian/panfang");
-                    }}
-                    className="inline-flex items-center gap-1 pf-fs-12 font-medium text-[var(--pf-i-25)] hover:text-[var(--pf-primary)] transition-colors group cursor-pointer"
-                  >
-                    <span className="whitespace-nowrap">本应用以 AGPL-3.0 分发，点击查看源码</span>
-                    <ArrowSquareOut className="w-3 h-3 stroke-[2] text-[var(--pf-i-20)] group-hover:text-[var(--pf-primary)]" />
-                  </a>
-                </div>
-                <a
-                  href={BEIAN_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => {
-                    openLink(e, BEIAN_URL);
-                  }}
-                  className="inline-flex items-center gap-1 pf-fs-12 font-medium text-[var(--pf-i-30)] hover:text-[var(--pf-primary)] transition-colors cursor-pointer"
-                >
-                  <span>{APP_BEIAN_NO}</span>
-                  <ArrowSquareOut className="w-3 h-3 stroke-[2]" />
-                </a>
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-25)] mt-1.5">
-                  Designed & Developed by Hobjl
-                </p>
-              </div>
+              <AboutPages />
             </div>
-          )}
 
-          {/* 9. 关于开发者界面（二级页：克制、留白的 Apple 极简风格） */}
-          {currentStep === "about_developer" && (
-            <div className="flex-1 flex flex-col justify-between px-7 pb-12 select-none subpage-top">
-              {/* 顶部返回导航 */}
-
-              {/* 中间核心留白信息区 */}
-              <div className="flex flex-col items-center text-center my-auto px-2">
-                {/* 开发者头像 */}
-                <div className="mb-6">
-                  <img
-                    src={developerAvatar}
-                    alt="Hobjl"
-                    className="w-24 h-24 rounded-full object-cover shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
-                  />
-                </div>
-
-                {/* 名字 */}
-                <h2 className="pf-fs-26 font-bold text-[var(--pf-ink)] tracking-tight">
-                  Hobjl
-                </h2>
-
-                {/* 身份小标签 */}
-                <p className="pf-fs-13 font-medium text-[var(--pf-primary)] mt-1.5">
-                  开发者
-                </p>
-
-                {/* 简介文案：自然留白，纯净排版 */}
-                <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] leading-relaxed mt-6 max-w-[270px]">
-                  小米官方表盘设计师，米坛社区认证创作者。无论是否发电，希望你开心。
-                </p>
-              </div>
-
-              {/* 底部极简交互区：跳转爱发电 */}
-              <div className="w-full">
-                <a
-                  href="https://afdian.com/a/Hobjl?utm_source=copylink&utm_medium=link"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => {
-                    openLink(e, "https://afdian.com/a/Hobjl?utm_source=copylink&utm_medium=link");
-                  }}
-                  className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] hover:bg-[var(--pf-primary-strong)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer shadow-[0_8px_24px_rgba(0,0,0,0.10)] tracking-tight"
-                >
-                  <span>前往爱发电</span>
-                  <ArrowSquareOut className="w-5 h-5 stroke-[2]" />
-                </a>
-                {/* 找开发者时先把「版本 + 机型 + 最近问题」带上（比描述现象有用得多） */}
-                <div className="flex justify-center items-center gap-4 mt-4">
-                  <button
-                    type="button"
-                    onClick={() => void copyDiag()}
-                    className="pf-fs-13 font-medium text-[var(--pf-i-45)] hover:text-[var(--pf-i-70)] transition-colors cursor-pointer"
-                  >
-                    复制诊断信息
-                  </button>
-                  <button
-                    type="button"
-                    disabled={diagBusy}
-                    onClick={() => void exportDiag()}
-                    className="pf-fs-13 font-medium text-[var(--pf-i-45)] hover:text-[var(--pf-i-70)] transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    {diagBusy ? "正在导出…" : "导出诊断包"}
-                  </button>
-                </div>
-                {diagText && (
-                  <textarea
-                    readOnly
-                    value={diagText}
-                    rows={Math.min(8, diagText.split("\n").length + 1)}
-                    className="w-full mt-3 pf-fs-12 font-normal text-[var(--pf-i-55)] bg-[var(--pf-bg-3)] rounded-2xl p-3 outline-none resize-none select-text leading-relaxed"
-                  />
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* 10. 开源许可与致谢（二级页：长文本可滚动、严格规范排版） */}
-          {currentStep === "open_source_licenses" && (
-            <div data-rb="y" data-rb-always="1" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
-              <div>
-                {/* 顶部返回导航 */}
-
-                <div className="space-y-4 mt-3">
-                  {/* 致谢项目：AstroBox-NG */}
-                  <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                    <div className="flex items-center justify-between pb-3 border-b border-[var(--pf-bd-5)]">
-                      <div>
-                        <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight">
-                          AstroBox-NG
-                        </h3>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-primary)] mt-0.5">
-                          AGPL-3.0 + 附加署名条款
-                        </p>
-                      </div>
-                      <div className="w-8 h-8 rounded-full bg-[var(--pf-primary-10)] flex items-center justify-center text-[var(--pf-primary)]">
-                        <Code className="w-4 h-4 stroke-[2]" />
-                      </div>
-                    </div>
-
-                    <div className="pt-3.5 space-y-2.5 pf-fs-13">
-                      <div>
-                        <span className="text-[var(--pf-i-40)] block pf-fs-12 font-medium">作者</span>
-                        <span className="font-medium text-[var(--pf-i-80)]">AstralSight Studios</span>
-                      </div>
-                      <div>
-                        <span className="text-[var(--pf-i-40)] block pf-fs-12 font-medium">仓库地址</span>
-                        <a
-                          href="https://github.com/AstralSightStudios/AstroBox-NG"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => {
-                            openLink(e, "https://github.com/AstralSightStudios/AstroBox-NG");
-                          }}
-                          className="font-medium text-[var(--pf-primary)] break-all inline-flex items-center gap-1 hover:underline"
-                        >
-                          <span>https://github.com/AstralSightStudios/AstroBox-NG</span>
-                          <ArrowSquareOut className="w-3.5 h-3.5 stroke-[2] shrink-0" />
-                        </a>
-                      </div>
-                      <div className="bg-[var(--pf-page)] rounded-2xl p-3 pf-fs-13 text-[var(--pf-i-45)] leading-relaxed mt-2">
-                        遵循其 AGPL-3.0 附加署名条款，特此明确保留原项目仓库地址及作者 AstralSight Studios 署名，由衷感谢开源社区的杰出贡献。
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 本项目源码许可：GNU AGPL-3.0 */}
-                  <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                    <div className="flex items-center justify-between pb-3 border-b border-[var(--pf-bd-5)]">
-                      <div>
-                        <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight">
-                          GNU AGPL-3.0
-                        </h3>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-i-40)] mt-0.5">
-                          GNU Affero General Public License v3.0
-                        </p>
-                      </div>
-                      <div className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-40)]">
-                        <ShieldCheck className="w-4 h-4 stroke-[2]" />
-                      </div>
-                    </div>
-
-                    <div className="pt-3.5 pf-fs-13 text-[var(--pf-i-45)] leading-relaxed space-y-2.5">
-                      <p>
-                        本项目「盘坊」源码遵循 GNU Affero General Public License v3.0 协议分发。
-                      </p>
-                      <p>
-                        任何人均有权自由运行、研究、修改及分发本软件代码。若通过网络向用户提供修改后的版本服务，必须向该网络服务的所有使用者公开对应版本的完整源代码。
-                      </p>
-                      <div className="pt-1">
-                        <a
-                          href="https://www.gnu.org/licenses/agpl-3.0.html"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => openLink(e, "https://www.gnu.org/licenses/agpl-3.0.html")}
-                          className="inline-flex items-center gap-1 pf-fs-13 font-medium text-[var(--pf-primary)] hover:underline"
-                        >
-                          <span>阅读 GNU AGPL-3.0 完整条款 (gnu.org)</span>
-                          <ArrowSquareOut className="w-3.5 h-3.5 stroke-[2]" />
-                        </a>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 内嵌字体：思源宋体子集（只用于首屏卡片标题） */}
-                  <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                    <div className="flex items-center justify-between pb-3 border-b border-[var(--pf-bd-5)]">
-                      <div>
-                        <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight">
-                          Noto Serif SC
-                        </h3>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-i-40)] mt-0.5">
-                          SIL Open Font License 1.1
-                        </p>
-                      </div>
-                      <div className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-40)]">
-                        <FileText className="w-4 h-4 stroke-[2]" />
-                      </div>
-                    </div>
-
-                    <div className="pt-3.5 pf-fs-13 text-[var(--pf-i-45)] leading-relaxed space-y-2.5">
-                      <p>
-                        首屏卡片标题内嵌的思源宋体子集仅包含标题用字，遵循 SIL Open Font License 1.1 分发，许可全文随源码仓库提供。
-                      </p>
-                      <div className="pt-1">
-                        <a
-                          href="https://openfontlicense.org/open-font-license-official-text/"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) =>
-                            openLink(e, "https://openfontlicense.org/open-font-license-official-text/")
-                          }
-                          className="inline-flex items-center gap-1 pf-fs-13 font-medium text-[var(--pf-primary)] hover:underline"
-                        >
-                          <span>阅读 SIL OFL 1.1 完整条款</span>
-                          <ArrowSquareOut className="w-3.5 h-3.5 stroke-[2]" />
-                        </a>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-              <div className="pt-6">
-                <button
-                  type="button"
-                  onClick={() => goBackOr("about")}
-                  className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.98] transition-all text-[var(--pf-i-75)] font-medium pf-fs-16 cursor-pointer flex items-center justify-center tracking-tight"
-                >
-                  返回关于应用
-                </button>
-              </div>
-            </div>
-          )}
-
+            <AppOverlays />
+          </div>
         </div>
-
-        {/* 「⋯」菜单的全屏透明遮罩：点任意空白处即关闭 */}
-        {currentStep === "main" && activeActionSheetDial && (
-          <div
-            className="fixed inset-0 z-[58] cursor-default"
-            onClick={() => setActiveActionSheetDial(null)}
-          />
-        )}
-
-        {/* 表盘卡的「⋯」菜单：画在页面顶层（fixed，贴着按钮坐标），
-            **不能**放回卡片里 —— 卡片带 contain: paint，会把浮层裁成卡片大小。 */}
-        {currentStep === "main" && activeActionSheetDial && actionSheetPos && (() => {
-          const dial = activeActionSheetDial;
-          return (
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="fixed z-[59] w-36 bg-[var(--pf-sheet)] backdrop-blur-2xl rounded-2xl shadow-[0_8px_24px_rgba(0,0,0,0.10)] border border-[var(--pf-bd-10)] p-1.5 flex flex-col gap-0.5 pf-pop-in origin-top-right"
-              style={{ left: actionSheetPos.left, top: actionSheetPos.top }}
-            >
-              {!dial.isCurrent && (
-                <button
-                  type="button"
-                  onClick={() => handleSetCurrentDial(dial)}
-                  className="w-full px-3 py-2 text-left pf-fs-13 font-medium text-[var(--pf-ink)] hover:bg-[var(--pf-bg-5)] rounded-xl transition-colors cursor-pointer"
-                >
-                  设为当前
-                </button>
-              )}
-
-              {/* vivo 表盘没有可编辑的图层模型；Lua / 无留档表盘也进不了编辑器 */}
-              {selectedDevice.brand !== "vivo" &&
-                !luaIds.current[dial.id] &&
-                (!invoke || !!archivedIds.current[dial.id] || !!videoDialProjects[dial.id]) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveActionSheetDial(null);
-                      handleOpenDialEdit(dial);
-                    }}
-                    className="w-full px-3 py-2 text-left pf-fs-13 font-medium text-[var(--pf-ink)] hover:bg-[var(--pf-bg-5)] rounded-xl transition-colors cursor-pointer"
-                  >
-                    编辑表盘
-                  </button>
-                )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveActionSheetDial(null);
-                  requestUninstallDial(dial);
-                }}
-                className="w-full px-3 py-2 text-left pf-fs-13 font-medium text-[var(--pf-danger)] hover:bg-[var(--pf-danger-10)] rounded-xl transition-colors cursor-pointer"
-              >
-                卸载表盘
-              </button>
-            </div>
-          );
-        })()}
-
-        {/* 二级页统一顶栏（全局层，滚动与回弹都带不走） */}
-        {(() => {
-          const page = SECONDARY_PAGES[currentStep];
-          if (!page) return null;
-          return (
-            <SubPageTopBar
-              title={
-                currentStep === "market_detail" && marketDetail?.restype === "quickapp"
-                  ? "应用详情"
-                  : page.title
-              }
-              onBack={() => goBackOr(page.back)}
-              action={
-                currentStep === "onboarding_guide"
-                  ? {
-                      label: "重看引导",
-                      onClick: () => {
-                        resetStackTo("main/home");
-                        window.setTimeout(() => setSpotlightOpen(true), 220);
-                      }
-                    }
-                  : undefined
-              }
-            />
-          );
-        })()}
-
-        {/* 底部 Tab 栏（半透明底 + 均匀模糊 + 0.5px 发丝线，Miuix 式） */}
-        {currentStep === "main" && (
-          <div data-pf-bottombar className="pf-bottombar pf-hairline-top absolute bottom-0 left-0 right-0 px-2 pt-2.5 safe-bottom flex items-center justify-around z-30">
-            <button
-              type="button"
-              onClick={() => switchTab("home")}
-              className={`flex-1 flex flex-col items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === "home" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
-              }`}
-            >
-              <House className="w-6 h-6 stroke-[2.2]" />
-              <span className="pf-fs-12 font-medium">首页</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => switchTab("market")}
-              className="flex-1 flex items-center justify-center cursor-pointer"
-            >
-              <span
-                data-tour="market"
-                className={`flex flex-col items-center gap-1 px-4 py-1 rounded-2xl transition-colors ${
-                  activeTab === "market" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
-                }`}
-              >
-                <span className="relative">
-                  <Storefront className="w-6 h-6 stroke-[2.2]" />
-                  {marketUpdateCount > 0 && (
-                    <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[var(--pf-amber-solid)] ring-2 ring-[var(--pf-card)]" />
-                  )}
-                </span>
-                <span className="pf-fs-12 font-medium">集市</span>
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => switchTab("manage")}
-              className="flex-1 flex items-center justify-center cursor-pointer"
-            >
-              <span
-                data-tour="manage"
-                className={`flex flex-col items-center gap-1 px-4 py-1 rounded-2xl transition-colors ${
-                  activeTab === "manage" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
-                }`}
-              >
-                <SlidersHorizontal className="w-6 h-6 stroke-[2.2]" />
-                <span className="pf-fs-12 font-medium">管理</span>
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => switchTab("settings")}
-              className={`flex-1 flex flex-col items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === "settings" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
-              }`}
-            >
-              <GearSix className="w-6 h-6 stroke-[2.2]" />
-              <span className="pf-fs-12 font-medium">设置</span>
-            </button>
-          </div>
-        )}
-
-        {/* 设备切换托盘（底部弹出） */}
-        {isDeviceDrawerOpen && (
-          <div
-            className="absolute inset-0 z-50 flex flex-col justify-end"
-            onClick={requestCloseDeviceDrawer}
-          >
-            {/* 遮罩：跟着托盘下拽变淡，关闭时一起淡出。
-                这里**故意不用 backdrop-blur** —— 托盘滑出、卡片进场的整段时间里，
-                背景模糊每帧都要重算，安卓 WebView 上就是「一卡一顿」的抽动源头。 */}
-            <div
-              className="absolute inset-0 transition-opacity duration-200"
-              style={{ opacity: sheetClosing ? 0 : Math.max(0, 1 - sheetDrag / 360) }}
-            >
-              {/* pf-mask-in 带 fill-mode，会盖掉外层的拖动透明度，所以单独一层做入场淡入 */}
-              <div className="absolute inset-0 bg-[var(--pf-mask)] pf-mask-in" />
-            </div>
-            {/* 底部托盘：宽度铺满屏幕，只有上方两个圆角（参考用户给的样式，颜色/圆角用我们自己的） */}
-            <div
-              className="relative bg-[var(--pf-card)] pf-card-border rounded-t-[28px] max-h-[88%] flex flex-col overflow-hidden sheet-up"
-              style={{
-                transform: sheetClosing
-                  ? "translateY(100%)"
-                  : sheetDrag
-                    ? `translateY(${sheetDrag}px)`
-                    : undefined,
-                transition: sheetDragging ? "none" : "transform 300ms cubic-bezier(0.22, 1, 0.36, 1)"
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              {/* 抓手：按住会变深变宽，并且可以把托盘跟手拉下来 */}
-              <div
-                className="flex justify-center pt-2.5 pb-1.5 shrink-0 touch-none cursor-grab active:cursor-grabbing"
-                onPointerDown={onHandlePointerDown}
-                onPointerMove={onHandlePointerMove}
-                onPointerUp={onHandlePointerUp}
-                onPointerCancel={onHandlePointerUp}
-              >
-                <span
-                  className={`h-1 rounded-full transition-all duration-150 ${
-                    sheetDragging ? "w-11 bg-[var(--pf-bd-15)]" : "w-9 bg-[var(--pf-bg-15)]"
-                  }`}
-                />
-              </div>
-
-              {/* 标题 */}
-              <div className="px-5 pt-1.5 pb-3 flex items-center justify-between shrink-0">
-                <h3 className="pf-fs-20 font-semibold text-[var(--pf-ink)] tracking-tight">切换设备</h3>
-                <button
-                  type="button"
-                  onClick={requestCloseDeviceDrawer}
-                  aria-label="关闭"
-                  className="-mr-2 w-10 h-10 rounded-full flex items-center justify-center text-[var(--pf-i-40)] cursor-pointer active:bg-[var(--pf-bg-5)] active:scale-95 transition-all shrink-0"
-                >
-                  <X className="w-5 h-5 stroke-[2]" />
-                </button>
-              </div>
-
-              {/* 设备列表：当前设备排第一。橡皮筋交给全局 useRubberBand。 */}
-              <div
-                data-rb="y"
-                data-rb-always="1"
-                className="px-4 pb-4 overflow-y-auto no-scrollbar overscroll-contain min-h-0"
-              >
-                <div className="flex flex-col gap-2.5 py-5">
-                  {/* 连不上时的引导卡：放在列表**上方**，保证一眼能看到（列表会把下方内容挤出屏幕） */}
-                  {connectGuideCard}
-
-                  {mockDevicesList.length === 0 && (
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] text-center py-3 leading-relaxed">
-                      {userProfile.nickname
-                        ? "列表里没有设备了，点下方「重新导入小米设备」找回"
-                        : "还没有设备，点下方扫描附近的手表"}
-                    </p>
-                  )}
-
-                  {/* 排序与标注都按「选中的设备」而不是「已连接的设备」：
-                      没连上的时候也该看得出当前盯的是哪一台（参考图里就是「当前设备 / 未连接」）。
-                      每张卡延迟 30ms 依次进场，视觉上是被托盘甩出来、间距一段段拉开。 */}
-                  {orderDevicesForSwitch(mockDevicesList, selectedDevice.id).map((device, index) => (
-                    <div
-                      key={device.id}
-                      className="card-in"
-                      style={{ animationDelay: `${40 + index * 30}ms` }}
-                    >
-                      <DeviceCard
-                        device={device}
-                        isCurrent={selectedDevice.id === device.id}
-                        isConnecting={connectingId === device.id}
-                        isConnected={isDeviceConnected && selectedDevice.id === device.id}
-                        onSelect={d => {
-                          // 点已连接的那台只收托盘，绝不静默断连；断开留在右侧「⋯」菜单里
-                          if (isDeviceConnected && selectedDevice.id === d.id) {
-                            requestCloseDeviceDrawer();
-                            return;
-                          }
-                          handleSelectDevice(d);
-                        }}
-                        onMore={openDeviceMenu}
-                      />
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* 底部：扫描 / 重新导入 / 登录（托盘的收尾操作，固定不滚动）
-                  两个按钮同一层级，靠品牌色区分：蓝色=vivo（无需账号），橙色=小米（要素材来自小米账号）。
-                  「重新导入」是小米账号专属，没登录就整个不出现 —— 否则 vivo 用户会以为它是个通用功能，
-                  点下去却被送去登录小米账号（用户 2026-11-15 反馈）。
-                  已登小米账号或列表里有小米设备时，小米操作排在 vivo 扫描上方；没登录补登录入口。 */}
-              <div className="px-4 pt-3 pb-[calc(16px+env(safe-area-inset-bottom,0px))] border-t border-[var(--pf-bd-5)] shrink-0 flex flex-col gap-2">
-                {(() => {
-                  const vivoButton = (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        // 先收托盘再进连接引导页：两个底部面板不要叠着
-                        requestCloseDeviceDrawer();
-                        window.setTimeout(() => pushRoute("vivo-scan"), 260);
-                      }}
-                      className="w-full h-[44px] rounded-full bg-[var(--pf-primary-10)] hover:bg-[var(--pf-primary-15)] text-[var(--pf-primary)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2"
-                    >
-                      <Watch className="w-4 h-4 stroke-[2]" />
-                      <span>扫描附近的 vivo 手表</span>
-                    </button>
-                  );
-                  const xiaomiButton = userProfile.nickname ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        // 重新导入 = 把小米账号下的设备**全拉回来**：先清掉「已移除」名单，再拉一次
-                        clearHiddenDevices();
-                        // App 内：重新拉一次账号设备 / 已连接设备则刷新表盘列表
-                        if (invoke) {
-                          const addr = connected.current.addr;
-                          void (async () => {
-                            try {
-                              if (addr) await refreshDials(addr);
-                              const devices = (await invoke("xiaomi_restore")) as CloudDevice[] | null;
-                              applyCloudDevices(devices);
-                            } catch (err) {
-                              console.error("[xiaomi_restore] 重新导入失败：", err);
-                              showToast("重新导入失败，请稍后重试", "error");
-                            }
-                          })();
-                          return;
-                        }
-                        // 浏览器预览：把演示列表恢复原样（删除过的设备一并回来）
-                        setMockDevicesList(MOCK_DEVICES);
-                      }}
-                      className="w-full h-[44px] rounded-full bg-[var(--pf-xiaomi-10)] hover:bg-[var(--pf-xiaomi-15)] text-[var(--pf-xiaomi-ink)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2"
-                    >
-                      <ArrowsClockwise className="w-4 h-4 stroke-[2]" />
-                      <span>重新导入小米设备</span>
-                    </button>
-                  ) : null;
-                  return drawerXiaomiFirst ? (
-                    <>
-                      {xiaomiButton}
-                      {vivoButton}
-                    </>
-                  ) : (
-                    <>
-                      {vivoButton}
-                      {xiaomiButton}
-                    </>
-                  );
-                })()}
-                {!userProfile.nickname && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      requestCloseDeviceDrawer();
-                      window.setTimeout(() => pushRoute("login"), 260);
-                    }}
-                    className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2"
-                  >
-                    <User className="w-4 h-4 stroke-[2]" />
-                    <span>登录小米账号</span>
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 卸载表盘二次确认：精致居中 Apple 风格 Alert 对话框 */}
-        {uninstallConfirmDial && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setUninstallConfirmDial(null)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  卸载「{uninstallConfirmDial.name}」？
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  卸载后将从设备移除此表盘，通过盘坊获取的表盘可随时重装
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => setUninstallConfirmDial(null)}
-                  className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const id = uninstallConfirmDial.id;
-                    const name = uninstallConfirmDial.name;
-                    setUninstallConfirmDial(null);
-                    // App 内：等设备真的卸载成功再移除列表项，失败则回读列表纠正显示
-                    if (invoke && connected.current.addr) {
-                      const addr = connected.current.addr;
-                      invoke("watchface_uninstall", { addr, watchfaceId: id })
-                        .then(() => {
-                          setDials((prev) => prev.filter((d) => d.id !== id));
-                          showToast(`已从手环卸载「${name}」`);
-                          void refreshDials(addr);
-                        })
-                        .catch((err) => {
-                          showToast(humanize(err, "uninstall"), "error");
-                          void refreshDials(addr);
-                        });
-                      return;
-                    }
-                    setDials((prev) => prev.filter((d) => d.id !== id));
-                    showToast(`已从手环卸载「${name}」`);
-                  }}
-                  className="py-3.5 pf-fs-16 font-semibold text-[var(--pf-danger)] active:bg-[var(--pf-danger-10)] transition-colors cursor-pointer"
-                >
-                  卸载
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 卸载快应用二次确认：与表盘卸载同款简洁 Alert */}
-        {uninstallConfirmApp && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setUninstallConfirmApp(null)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  卸载快应用
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  确定从当前设备卸载「{uninstallConfirmApp.name}」吗？
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => setUninstallConfirmApp(null)}
-                  className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const app = uninstallConfirmApp;
-                    setUninstallConfirmApp(null);
-                    if (app.marketApp) uninstallMarketApp(app.marketApp);
-                    else void handleConfirmUninstallQuickApp(app);
-                  }}
-                  className="py-3.5 pf-fs-16 font-semibold text-[var(--pf-danger)] active:bg-[var(--pf-danger-10)] transition-colors cursor-pointer"
-                >
-                  确认卸载
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 照片表盘页的安装确认：需先安装到手表，装完才能编辑壁纸 */}
-        {photoInstallAsk && (() => {
-          const ask = photoInstallAsk;
-          return (
-            <div
-              className="absolute inset-0 z-[110] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-              onClick={() => setPhotoInstallAsk(null)}
-            >
-              <div
-                className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center p-6"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  {ask.reinstall ? "重新安装表盘" : "安装照片表盘"}
-                </h3>
-                <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-2 leading-relaxed">
-                  {ask.reinstall
-                    ? `需通过盘坊重新安装一次「${ask.face.name}」才能编辑壁纸，是否立即安装？`
-                    : `编辑壁纸前需要先安装「${ask.face.name}」，是否立即安装？`}
-                </p>
-                <div className="flex gap-3 mt-6">
-                  <button
-                    type="button"
-                    onClick={() => setPhotoInstallAsk(null)}
-                    className="flex-1 h-[44px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPhotoInstallAsk(null);
-                      photoInstallTargetRef.current = ask.face.watchfaceId || ask.face.id;
-                      if (ask.ownedPaid && ask.ownedVariant) {
-                        runPaidInstall(ask.ownedPaid, ask.ownedVariant);
-                      } else {
-                        startMarketInstall(ask.face);
-                      }
-                    }}
-                    className="flex-1 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
-                  >
-                    立即安装
-                  </button>
-                </div>
-              </div>
-            </div>
-          );
-        })()}
-
-        {/* 退出登录确认：精致居中 Apple 风格 Alert 对话框 */}
-        {/* 连续 3 次连不上：主动问一句要不要看帮助（样式与「退出登录确认」同一套） */}
-        {showConnectHelpPrompt && (
-          <div
-            className="absolute inset-0 z-[60] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setShowConnectHelpPrompt(false)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  连了 3 次都没成功
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  要不要看看正确的连接方法？
-                </p>
-              </div>
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => setShowConnectHelpPrompt(false)}
-                  className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  再试一次
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowConnectHelpPrompt(false);
-                    helpFromDrawer.current = true;
-                    pushRoute("connect-help");
-                  }}
-                  className="py-3.5 pf-fs-16 font-semibold text-[var(--pf-primary)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  看看怎么连
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 爱发电账号二次确认：退出 / 换账号 */}
-        {paidAccountConfirm && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setPaidAccountConfirm(null)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  {paidAccountConfirm === "switch" ? "换一个爱发电账号？" : "退出爱发电账号？"}
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  {paidAccountConfirm === "switch"
-                    ? "将退出当前账号，并打开爱发电授权页，用新账号重新登录"
-                    : "退出后需重新绑定，才能查看已购表盘"}
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => setPaidAccountConfirm(null)}
-                  className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  onClick={() => doPaidUnbind(paidAccountConfirm)}
-                  className="py-3.5 pf-fs-16 font-semibold text-[var(--pf-danger)] active:bg-[var(--pf-danger-10)] transition-colors cursor-pointer"
-                >
-                  {paidAccountConfirm === "switch" ? "继续" : "退出"}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 移除设备二次确认：只从列表移除，小米账号不动 */}
-        {/* 设备卡右侧「⋯」：贴着按钮弹出的小浮窗（只有两项，不遮挡整屏）。
-            连接是主操作（点卡片），断开与删除是次要操作，放这里避免误触。 */}
-        {deviceMenu && (
-          <>
-            {/* 点空白处关掉：透明遮罩，不压暗背景（这是小浮窗不是弹窗） */}
-            <div className="fixed inset-0 z-[58]" onClick={() => setDeviceMenu(null)} />
-            <div
-              className="fixed z-[59] w-[176px] rounded-2xl overflow-hidden bg-[var(--pf-card)] pf-card-border shadow-[0_10px_30px_rgba(0,0,0,0.16)] pf-pop-in origin-top-right"
-              style={{ left: deviceMenu.x, top: deviceMenu.y }}
-            >
-              <button
-                type="button"
-                disabled={!(isDeviceConnected && selectedDevice.id === deviceMenu.device.id)}
-                onClick={() => {
-                  const dev = deviceMenu.device;
-                  setDeviceMenu(null);
-                  // 断开连接 = 断开且**不再自动重连**（与点已连接那台同一套语义）
-                  handleDisconnectDevice(dev);
-                }}
-                className="w-full text-left px-4 py-3 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer disabled:text-[var(--pf-i-20)] disabled:cursor-default disabled:active:bg-transparent"
-              >
-                断开连接
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const dev = deviceMenu.device;
-                  setDeviceMenu(null);
-                  setDeviceRemoveConfirm(dev);
-                }}
-                className="w-full text-left px-4 py-3 pf-fs-16 font-medium text-[var(--pf-danger)] border-t border-[var(--pf-bd-5)] active:bg-[var(--pf-danger-10)] transition-colors cursor-pointer"
-              >
-                删除设备
-              </button>
-            </div>
-          </>
-        )}
-
-        {deviceRemoveConfirm && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setDeviceRemoveConfirm(null)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  从列表移除「{deviceRemoveConfirm.name}」？
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  {deviceRemoveConfirm.brand === "vivo"
-                    ? "移除后需要重新扫描才能连回来"
-                    : "小米账号里的设备不受影响；点「重新导入小米设备」即可找回来"}
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => setDeviceRemoveConfirm(null)}
-                  className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const dev = deviceRemoveConfirm;
-                    setDeviceRemoveConfirm(null);
-                    removeDeviceFromList(dev);
-                  }}
-                  className="py-3.5 pf-fs-16 font-semibold text-[var(--pf-danger)] active:bg-[var(--pf-danger-10)] transition-colors cursor-pointer"
-                >
-                  移除
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 视频表盘首次进入：使用建议与风险说明（固定弹窗，点遮罩不关，必须点按钮） */}
-        {videoNoticeOpen && currentStep === "video_watchface" && (
-          <div className="absolute inset-0 z-[90] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in">
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5 overflow-y-auto no-scrollbar min-h-0">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight text-center">
-                  视频表盘使用说明
-                </h3>
-                <div className="mt-3 space-y-1.5 pf-fs-13 font-normal text-[var(--pf-i-50)] leading-relaxed text-center">
-                  <p>1. 视频不超过 3 秒</p>
-                  <p>2. 优先选择「省电」或「标准」档</p>
-                  <p>3. 播放方式选择「播放 1 次」</p>
-                </div>
-                <div className="mt-4 space-y-1.5 pf-fs-13 font-normal text-[var(--pf-i-50)] leading-relaxed text-center">
-                  <p>不按推荐设置，可能耗电加快、滑动卡顿。</p>
-                  <p>在表盘界面，或同时运行比较占内存的应用时，手环可能重启；重启只会释放内存，不会损坏表盘或系统。</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={ackVideoNotice}
-                className="w-full shrink-0 py-3.5 border-t border-[var(--pf-bd-5)] pf-fs-16 font-semibold text-[var(--pf-primary)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-              >
-                我已知晓
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* App 更新：发现新版本（开屏自动弹出；样式与「退出登录确认」同一套 Apple 风格） */}
-        {appUpdatePrompt && appUpdate && (
-          <div className="absolute inset-0 z-[60] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in">
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5 overflow-y-auto no-scrollbar min-h-0">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  发现新版本 v{appUpdate.version_name}
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal mt-1.5 leading-relaxed whitespace-pre-line">
-                  {appUpdate.notes?.trim() || "建议更新到最新版本，体验会更好"}
-                </p>
-                {appUpdate.mandatory && (
-                  <p className="pf-fs-12 font-medium text-[var(--pf-danger)] mt-2">
-                    当前版本过旧，更新后才能继续使用
-                  </p>
-                )}
-                {appUpdate.size ? (
-                  <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-2">
-                    {Math.round((appUpdate.size / 1048576) * 10) / 10} MB，当前 v{appUpdate.current}
-                  </p>
-                ) : null}
-              </div>
-              <div
-                className={`shrink-0 border-t border-[var(--pf-bd-5)] ${
-                  appUpdate.mandatory ? "" : "grid grid-cols-2 divide-x divide-[var(--pf-bd-5)]"
-                }`}
-              >
-                {!appUpdate.mandatory && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      snoozeUpdate(appUpdate.version_name);
-                      setAppUpdatePrompt(false);
-                    }}
-                    className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                  >
-                    跳过
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void startAppUpdate()}
-                  className="w-full py-3.5 pf-fs-16 font-semibold text-[var(--pf-primary)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  立即更新
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* App 更新：下载 / 调起安装器的进度浮层（下载期间保持屏幕常亮） */}
-        {appUpdatePhase && (
-          <div className="absolute inset-0 z-[70] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in">
-            <div className="pf-sheet-in w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] p-6 shadow-2xl text-center">
-              <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">
-                {appUpdatePhase.step === "downloading"
-                  ? `正在下载 v${appUpdate?.version_name ?? ""}`
-                  : "正在打开安装器"}
-              </h3>
-              <div className="mt-4 h-2 rounded-full bg-[var(--pf-bg-8)] overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-[var(--pf-primary-solid)] transition-all duration-200"
-                  style={{ width: `${appUpdatePhase.step === "downloading" ? appUpdatePhase.percent : 100}%` }}
-                />
-              </div>
-              <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-2.5">
-                {appUpdatePhase.step === "downloading"
-                  ? `${appUpdatePhase.percent}%，请保持应用在前台`
-                  : "随后按系统提示点「安装」"}
-              </p>
-            </div>
-          </div>
-        )}
-
-        {previewPicker && (
-          <MarketPreviewPicker
-            packages={previewPicker.face.previewPackages ?? []}
-            onCancel={() => setPreviewPicker(null)}
-            onInstall={packages => {
-              setPreviewPicker(null);
-              installMarketPreview(previewPicker.face, previewPicker.addr, packages);
-            }}
-          />
-        )}
-
-        {/* 全站统一安装浮层：集市/付费/本地/视频/景深都走这一层，不再跳全屏安装页 */}
-        <InstallSheet
-          phase={installSheetPhase}
-          title={dialName}
-          statusText={
-            installSheetPhase === "done"
-              ? installPartial
-                ? `已安装 ${installPartial.installed}/${installPartial.total} 个，其余已按你的选择停止`
-                : installKindRef.current === "quickapp"
-                  ? "已装到你的手环"
-                  : "已应用到你的手环"
-              : installSheetPhase === "error"
-                ? "安装没有完成"
-                : progressPhase
-          }
-          progress={installProgress}
-          etaText={
-            installSheetPhase === "installing" && installProgress < 100 && installEtaSec != null
-              ? `预计还需 ${formatEta(installEtaSec)}`
-              : null
-          }
-          kind={installKindRef.current}
-          error={installError}
-          errorHint={
-            installError?.includes("安装未确认")
-              ? "重试会先删除手表上的半成品表盘，再重新安装"
-              : null
-          }
-          stoppable={installStoppable}
-          stopRequested={installStopRequested}
-          onRequestStop={requestStopPaidInstall}
-          canStallCancel={installStallCanCancel}
-          onStallCancel={cancelStalledInstall}
-          nextActionLabel={installedGenPlan ? "去做壁纸" : null}
-          onNextAction={() => {
-            setInstallSheetPhase("idle");
-            goMakeWallpaper();
-          }}
-          retryLabel={installFailureUi.retryLabel}
-          onRetry={installFailureUi.onRetry}
-          onExportDiag={() => void exportDiag()}
-          diagBusy={diagBusy}
-          onClose={() => {
-            setInstallError(null);
-            setInstallSheetPhase("idle");
-          }}
-        />
-
-        {/* 制作壁纸页「返回」时的保存确认（只在这一页新做了壁纸时才问） */}
-        {genExitAsk && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={cancelGenExitAsk}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={e => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  要保存这次做的壁纸吗？
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  {genPendingEdit
-                    ? `这次做了 ${genSessionMade} 张，还有 1 张没生成，点保存会一起生成`
-                    : `这次做了 ${genSessionMade} 张`}
-                </p>
-              </div>
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGenExitAsk(false);
-                    discardGenWallpapers();
-                  }}
-                  className="py-3.5 pf-fs-16 font-semibold text-[#C7332B] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  不保存
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGenExitAsk(false);
-                    saveGenWallpapers();
-                  }}
-                  className="py-3.5 pf-fs-16 font-semibold text-[var(--pf-primary)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  保存
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {showLogoutConfirm && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setShowLogoutConfirm(false)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  退出当前小米账号？
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  退出后将断开当前小米设备，已绑定的爱发电账号和已购表盘不受影响
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => setShowLogoutConfirm(false)}
-                  className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={xiaomiLoggingOut}
-                  onClick={async () => {
-                    setXiaomiLoggingOut(true);
-                    try {
-                      const keepVivo = invoke ? (await invoke("xiaomi_logout")) === true : false;
-                      if (invoke) {
-                        accountDevices.current = [];
-                        setMockDevicesList(devices => devices.filter(device => device.brand === "vivo"));
-                        if (!keepVivo) {
-                          connected.current = { addr: null, model: null, name: null };
-                          batteryOf.current = {};
-                          binSession.current = null;
-                          dialOptions.current = null;
-                          wfItems.current = [];
-                          photoDialCache.current = {};
-                          archivePreviewCache.current = {};
-                          setArchivePreviews({});
-                          setDials([]);
-                          setRenderPreviewUrl(null);
-                          setConnectedId(null);
-                          setIsDeviceDrawerOpen(false);
-                        }
-                      }
-                      setUserProfile(profileFromAccount(""));
-                      if (!keepVivo) {
-                        setEditingDial(null);
-                        setIsDeviceConnected(false);
-                        resetStackTo("welcome");
-                      }
-                      setShowLogoutConfirm(false);
-                      showToast("已安全退出");
-                    } catch (e) {
-                      showToast(humanize(e, "xiaomi_logout"), "error");
-                    } finally {
-                      setXiaomiLoggingOut(false);
-                    }
-                  }}
-                  className="py-3.5 pf-fs-16 font-semibold text-[var(--pf-danger)] active:bg-[var(--pf-danger-10)] transition-colors cursor-pointer"
-                >
-                  {xiaomiLoggingOut ? "正在退出…" : "退出登录"}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 多包体安装：勾选要装哪些（表盘1..N = 安装顺序；默认全选，支持全选） */}
-        {installPicker && (() => {
-          const pickedCount = installPicker.picked.filter(Boolean).length;
-          // 已选包体合计大小（用户最关心「这一装要传多少」）
-          const pickedBytes = installPicker.files.reduce(
-            (sum, f, i) => sum + (installPicker.picked[i] ? (f.size ?? 0) : 0),
-            0
-          );
-          const pickedSize = fmtSize(pickedBytes);
-          // 更新模式：没变的包不参与「全选」，默认也不勾（仍可手动勾选重装）
-          const selectable = installPicker.files.map(
-            (_, i) => !installPicker.updateMode || installPicker.status[i] !== "latest"
-          );
-          const selectableCount = selectable.filter(Boolean).length;
-          const checkedSelectable = installPicker.picked.filter(
-            (on, i) => selectable[i] && on
-          ).length;
-          const allOn = selectableCount > 0 && checkedSelectable === selectableCount;
-          const someOn = checkedSelectable > 0 && !allOn;
-          return (
-            <div
-              className="absolute inset-0 z-[80] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-              onClick={cancelInstallPicker}
-            >
-              <div
-                className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="pt-6 px-6 pb-3 text-center">
-                  <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                    {installPicker.updateMode ? "选择要更新的表盘" : "选择要安装的表盘"}
-                  </h3>
-                  <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                    {installPicker.updateMode
-                      ? "默认只选有更新的款式，没变的可以不装"
-                      : "默认全部安装，可以只勾选需要的"}
-                  </p>
-                </div>
-
-                <div data-rb="y" className="max-h-[46vh] overflow-y-auto px-2 pb-1 min-h-0">
-                  <button
-                    type="button"
-                    onClick={toggleInstallPickAll}
-                    className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                  >
-                    <span
-                      className={`w-[22px] h-[22px] rounded-lg flex items-center justify-center shrink-0 border-2 ${
-                        allOn || someOn ? "bg-[var(--pf-primary-solid)] border-[var(--pf-primary)]" : "bg-[var(--pf-card)] border-[var(--pf-bd-20)]"
-                      }`}
-                    >
-                      {allOn ? (
-                        <Check className="w-3.5 h-3.5 text-white stroke-[3]" />
-                      ) : someOn ? (
-                        <span className="w-2.5 h-[2px] bg-[var(--pf-card)] pf-card-border rounded-full" />
-                      ) : null}
-                    </span>
-                    <span className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-                      {installPicker.updateMode ? "全选可更新" : "全选"}
-                    </span>
-                  </button>
-                  <div className="h-px bg-[var(--pf-bg-5)] mx-4" />
-                  {installPicker.files.map((f, i) => {
-                    const st = installPicker.status[i] ?? "normal";
-                    return (
-                      <button
-                        key={f.file_id}
-                        type="button"
-                        onClick={() => toggleInstallPick(i)}
-                        className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                      >
-                        <span
-                          className={`w-[22px] h-[22px] rounded-lg flex items-center justify-center shrink-0 border-2 ${
-                            installPicker.picked[i] ? "bg-[var(--pf-primary-solid)] border-[var(--pf-primary)]" : "bg-[var(--pf-card)] border-[var(--pf-bd-20)]"
-                          }`}
-                        >
-                          {installPicker.picked[i] && (
-                            <Check className="w-3.5 h-3.5 text-white stroke-[3]" />
-                          )}
-                        </span>
-                        <span className="flex-1 min-w-0 text-left">
-                          <span
-                            className={`block pf-fs-16 font-medium ${
-                              st === "latest" ? "text-[var(--pf-i-45)]" : "text-[var(--pf-ink)]"
-                            }`}
-                          >
-                            表盘{i + 1}
-                            {f.version && (
-                              <span className="ml-1.5 pf-fs-12 font-normal text-[var(--pf-i-35)]">
-                                v{f.version}
-                              </span>
-                            )}
-                          </span>
-                          {installPicker.updateMode && st !== "normal" && (
-                            <span
-                              className={`block pf-fs-12 font-normal mt-0.5 ${
-                                st === "latest"
-                                  ? "text-[var(--pf-i-35)]"
-                                  : st === "new"
-                                    ? "text-[var(--pf-primary)]"
-                                    : "text-[var(--pf-amber)]"
-                              }`}
-                            >
-                              {st === "latest" ? "已是最新" : st === "new" ? "新增款式" : "有更新"}
-                            </span>
-                          )}
-                        </span>
-                        {/* 单个包体大小：多包体（比如 4 个配色近 40MB）装之前先有个数 */}
-                        <span className="shrink-0 pf-fs-12 font-normal text-[var(--pf-i-35)] tabular-nums">
-                          {fmtSize(f.size)}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* 已选合计：个数 + 大小（多包体一次装几十 MB，先让用户看清） */}
-                <p className="px-6 pb-3 text-center pf-fs-12 font-normal text-[var(--pf-i-35)]">
-                  {pickedCount > 0
-                    ? `已选 ${pickedCount} 个表盘${pickedSize ? `，共 ${pickedSize}` : ""}`
-                    : "至少选一个表盘"}
-                </p>
-
-                <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)] shrink-0">
-                  <button
-                    type="button"
-                    onClick={cancelInstallPicker}
-                    className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={confirmInstallPicker}
-                    disabled={pickedCount === 0}
-                    className={`py-3.5 pf-fs-16 font-semibold transition-colors ${
-                      pickedCount === 0
-                        ? "text-[var(--pf-i-25)] cursor-default"
-                        : "text-[var(--pf-primary)] active:bg-[var(--pf-primary-10)] cursor-pointer"
-                    }`}
-                  >
-                    {installPicker.updateMode
-                      ? pickedCount > 1
-                        ? `更新 ${pickedCount} 个表盘`
-                        : "更新这个表盘"
-                      : "开始安装"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          );
-        })()}
-
-        {/* 「我已购买」轻确认：未绑定爱发电时引导去绑定，绑完回原表盘详情页 */}
-        {marketOwnedAsk && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setMarketOwnedAsk(false)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={e => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5 text-center">
-                <div className="mx-auto w-11 h-11 rounded-full bg-[var(--pf-primary-7)] flex items-center justify-center mb-3">
-                  <LockSimple className="w-5 h-5 text-[var(--pf-primary)]" weight="bold" />
-                </div>
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug text-center">
-                  绑定爱发电账号
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal mt-1.5 leading-relaxed text-center">
-                  绑定购买该表盘的爱发电账号后，系统会自动识别你已购的全部表盘并直接安装。
-                </p>
-              </div>
-              <div className="grid grid-cols-2 border-t border-[var(--pf-bd-5)] divide-x divide-[var(--pf-bd-5)]">
-                <button
-                  type="button"
-                  onClick={() => setMarketOwnedAsk(false)}
-                  className="py-3.5 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                >
-                  暂不
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMarketOwnedAsk(false);
-                    afterBindRef.current = "market_detail";
-                    goPaidBindPage();
-                  }}
-                  className="py-3.5 pf-fs-16 font-semibold text-[var(--pf-primary)] active:bg-[var(--pf-primary-10)] transition-colors cursor-pointer"
-                >
-                  去绑定爱发电
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 会员权益说明：点集市标题右侧的会员微章打开 */}
-        {memberBenefitOpen && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setMemberBenefitOpen(false)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={e => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <div className="mx-auto w-11 h-11 rounded-full bg-[var(--pf-amber-10)] flex items-center justify-center mb-3">
-                  <CrownSimple className="w-5 h-5 text-[var(--pf-amber)]" weight="fill" />
-                </div>
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  {memberTitle ?? "会员"}权益
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal mt-1.5 leading-relaxed">
-                  {memberTier === "top"
-                    ? "全场普通付费表盘享 1 元会员价，尊享会员免费表盘可免费获取。"
-                    : "全场普通付费表盘享 1 元会员价，不含尊享会员免费表盘（尊享免费表盘按原价计费）。"}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMemberBenefitOpen(false)}
-                className="w-full py-3.5 border-t border-[var(--pf-bd-5)] pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-              >
-                知道了
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* 反复断开：先确认官方健康 App 状态，再给「强停 → 重连」的最短路径 */}
-        <FlapRescueSheet
-          open={flapRescueOpen}
-          vendor={flapVendor}
-          devWord={flapDevWord}
-          onClose={() => setFlapRescueOpen(false)}
-          onReconnect={reconnectFlapDevice}
-          onToast={showToast}
-        />
-
-        {/* 3 步聚光灯界面引导：全屏遮罩 + 精准圆角镂空 */}
-        <SpotlightTour open={spotlightOpen} steps={SPOTLIGHT_STEPS} onClose={closeSpotlight} />
-
-        {/* 悬浮全局提示条：规范高 44，全圆角，底 #0C0D0E，白字 13/700
-            error 用红叉，info 用蓝色信息，success 用绿勾；fixed + z-[200] 保证压在安装浮层之上 */}
-        {toast && (
-          <div
-            className="fixed left-6 right-6 z-[200] flex justify-center pointer-events-none"
-            // 浮窗跟随底栏：底栏低就往下、底栏高（编辑页应用栏/裁剪页面板）跟着抬，
-            // 与底栏顶边恒定间隔 TOAST_GAP；无底栏页面用 80px 基础位置
-            style={{ bottom: bottomBarH > 0 ? bottomBarH + TOAST_GAP : 80 }}
-          >
-            <div className="bg-[var(--pf-toast)] text-white pf-fs-13 font-medium min-h-[44px] max-w-full px-5 py-2.5 rounded-2xl flex items-center gap-2 text-center animate-in fade-in slide-in-from-bottom-2 duration-200 shadow-[0_8px_24px_rgba(0,0,0,0.10)]">
-              {toast.kind === "error" ? (
-                <X className="w-4 h-4 text-[var(--pf-danger)] stroke-[2.5] shrink-0" />
-              ) : toast.kind === "info" ? (
-                <Info weight="fill" className="w-4 h-4 text-[var(--pf-primary)] shrink-0" />
-              ) : (
-                <Check className="w-4 h-4 text-[var(--pf-ok)] stroke-[2.5] shrink-0" />
-              )}
-              <span className="min-w-0 whitespace-normal break-words leading-snug">{toast.msg}</span>
-            </div>
-          </div>
-        )}
-
-      </div>
-    </div>
-    </IconContext.Provider>
+      </IconContext.Provider>
+    </AppContext.Provider>
   );
 }

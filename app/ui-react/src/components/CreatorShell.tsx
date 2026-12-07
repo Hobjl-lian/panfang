@@ -447,27 +447,26 @@ export function WorkDetailPage({
       </div>
 
       <BottomBar>
-        <button
+        <PfButton
           type="button"
           disabled={primaryDisabled}
           onClick={onPrimaryClick}
-          className={`flex-1 h-[52px] rounded-full pf-fs-16 font-semibold active:scale-[0.98] transition-all flex items-center justify-center gap-2 ${
-            primaryDisabled
-              ? "bg-[var(--pf-bg-5)] text-[var(--pf-i-25)]"
-              : "bg-[var(--pf-primary-solid)] text-white cursor-pointer shadow-[0_8px_24px_rgba(0,0,0,0.10)]"
-          }`}
+          size="lg"
+          className="flex-1 self-stretch shadow-[0_8px_24px_rgba(0,0,0,0.10)]"
         >
           {primaryIcon}
           {primaryLabel}
-        </button>
-        <button
+        </PfButton>
+        <PfButton
           type="button"
           onClick={onSecondaryClick}
-          className="h-[52px] px-5 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-75)] pf-fs-15 font-medium cursor-pointer active:scale-[0.98] transition-all flex items-center justify-center gap-1.5 shrink-0"
+          size="lg"
+          variant="secondary"
+          className="flex-1 self-stretch"
         >
           <PencilSimple className="w-4 h-4 stroke-[2]" />
           {secondaryLabel}
-        </button>
+        </PfButton>
       </BottomBar>
 
       <BottomSheet open={moreOpen} onClose={() => setMoreOpen(false)}>

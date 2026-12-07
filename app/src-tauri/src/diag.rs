@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -75,31 +75,16 @@ pub fn report_webview_probe(dir: &std::path::Path) {
     let Ok(text) = std::fs::read_to_string(dir.join("webview_probe")) else {
         return;
     };
-    let field = |key: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(key))
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
-    let ua = field("ua=").unwrap_or_default();
-    // Kotlin 侧已经把主版本算好了；万一没有就自己从 UA 里抠一次（两边同一个正则）。
-    let major = field("major=")
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|value| *value > 0)
-        .or_else(|| {
-            let rest = ua.split_once("Chrome/")?.1;
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse().ok()
-        });
-    let Some(major) = major else { return };
+    let Some(major) = webview_major(&text) else { return };
     // 版本够用的用户不报：省上报量，也只关心够不着门槛的这一群。
     if major >= WEBVIEW_MIN_MAJOR {
         return;
     }
-    let provider = field("provider=").unwrap_or_default();
+    let ua = probe_field(&text, "ua=").unwrap_or_default();
+    let provider = probe_field(&text, "provider=").unwrap_or_default();
     // 机型是 Kotlin 侧一起写进来的（Rust 这边登记手机型号要等 connkeep 的异步探测，
     // 这条上报赶在它前面），既进正文也当 device_model，后台不用再靠 IP 猜是谁。
-    let model = field("model=").unwrap_or_default();
+    let model = probe_field(&text, "model=").unwrap_or_default();
     // 同一台手机、同一套版本组合只报一次 —— 进程重启后节流表是空的，
     // 不靠这个标记的话每启动一次就重发一次。
     let marker = dir.join("webview_probe_reported");
@@ -122,8 +107,30 @@ pub fn report_webview_probe(dir: &std::path::Path) {
         "webview",
         &format!("too_old_{major}"),
         &detail,
-        if model.is_empty() { None } else { Some(model.as_str()) },
+        if model.is_empty() { None } else { Some(model) },
     );
+}
+
+fn probe_field<'a>(probe: &'a str, key: &str) -> Option<&'a str> {
+    probe
+        .lines()
+        .find_map(|line| line.strip_prefix(key))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn webview_major(probe: &str) -> Option<u32> {
+    // Kotlin 会写入算好的主版本，老探测文件也可以从 UA 取。
+    probe_field(probe, "major=")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| *value > 0)
+        .or_else(|| {
+            let (_, version) = probe_field(probe, "ua=")?.split_once("Chrome/")?;
+            let end = version
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(version.len());
+            version[..end].parse::<u32>().ok().filter(|value| *value > 0)
+        })
 }
 
 fn recent_buf() -> &'static Mutex<Vec<Value>> {
@@ -341,41 +348,121 @@ pub struct ExportResult {
 }
 
 const EXPORT_LOG_LINES: usize = 2000;
+#[cfg(not(target_os = "android"))]
+const EXPORT_LOG_BYTES: u64 = 512 * 1024;
+const UPLOAD_LOG_BYTES: usize = 350 * 1024;
+const TICKET_COLLECTION_TIMEOUT: Duration = Duration::from_secs(8);
+const TICKET_UPLOAD_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// 导出诊断包：现场上下文 + 最近事件 + 日志尾部。只写本地，不上传。
-#[tauri::command]
-pub fn diag_export(app: tauri::AppHandle, extra: Option<Value>) -> Result<ExportResult, String> {
-    let dir = DIR.get().ok_or_else(|| "诊断目录未初始化".to_string())?;
+struct DiagBundle {
+    report: Value,
+    events: Value,
+    log_tail: String,
+}
+
+fn collect_redacted_bundle(app: &tauri::AppHandle, extra: Option<Value>) -> DiagBundle {
     let ctx = context_buf().lock().map(|m| m.clone()).unwrap_or_default();
+    let events = recent();
+    let major = DIR
+        .get()
+        .and_then(|dir| std::fs::read_to_string(dir.join("webview_probe")).ok())
+        .and_then(|probe| webview_major(&probe));
+    let phone = match (PHONE.get(), major) {
+        (Some((model, os)), _) => json!({ "model": model, "os": os, "webview_major": major }),
+        (None, Some(major)) => json!({ "webview_major": major }),
+        (None, None) => Value::Null,
+    };
 
     let report = json!({
         "meta": {
             "app_version": env!("CARGO_PKG_VERSION"),
-            "version_code": version_code(&app),
+            "version_code": version_code(app),
             "package": "com.wristry.app",
             "platform": std::env::consts::OS,
             "exported_at": unix_now(),
-            "device_fp": DEVICE_FP.get().map(|s| s.as_str()),
+            "device_fp": DEVICE_FP.get().map(|fp| mask_device_fp(fp)),
         },
-        "phone": PHONE
-            .get()
-            .map(|(m, o)| json!({ "model": m, "os": o }))
-            .unwrap_or(Value::Null),
+        "phone": phone,
         "watch": ctx.get("watch").cloned().unwrap_or(Value::Null),
         "connection": ctx.get("connection").cloned().unwrap_or(Value::Null),
         "install": ctx.get("install").cloned().unwrap_or(Value::Null),
         // vivo 空间快照：剩余空间 / 本包大小 / 需要多少 / 表盘数量。
         // 买家报「装不上」时，先看这一组数就知道是不是空间问题。
         "vivo": ctx.get("vivo").cloned().unwrap_or(Value::Null),
+        // 上次 Rust panic 的位置与消息（见 crash.rs）。release 包的系统崩溃弹窗只有地址，
+        // 这一条才是能直接定位到源文件行号的现场。
+        "last_panic": ctx.get("last_panic").cloned().unwrap_or(Value::Null),
         "ui": extra.unwrap_or(Value::Null),
-        "session": { "recent_events": recent().len() },
+        "session": { "recent_events": events.len() },
     });
 
-    let report_text =
-        redact_text(&serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
-    let events_text =
-        redact_text(&serde_json::to_string_pretty(&recent()).map_err(|e| e.to_string())?);
-    let log_text = redact_text(&collect_log_tail(&app));
+    DiagBundle {
+        report: redact_json(report),
+        events: redact_json(Value::Array(events)),
+        log_tail: redact_text(&collect_log_tail(app)),
+    }
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let norm: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "cookie",
+        "openid",
+    ]
+    .iter()
+    .any(|s| norm.ends_with(s))
+        || matches!(
+            norm.as_str(),
+            "authorization"
+                | "redeemcode"
+                | "coupon"
+                | "cdkey"
+                | "activationcode"
+                | "credential"
+                | "credentials"
+                | "email"
+                | "emailaddress"
+        )
+}
+
+// 先脱敏字段再序列化，带引号和反斜杠的日志也能保持有效的 JSON。
+fn redact_json(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_text(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_json).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| {
+                    let v = if is_sensitive_json_key(&k) && !v.is_null() {
+                        Value::String("[已隐藏]".to_string())
+                    } else {
+                        redact_json(v)
+                    };
+                    (redact_text(&k), v)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// 导出诊断包：现场上下文 + 最近事件 + 日志尾部。只写本地，不上传。
+#[tauri::command]
+pub fn diag_export(app: tauri::AppHandle, extra: Option<Value>) -> Result<ExportResult, String> {
+    let dir = DIR.get().ok_or_else(|| "诊断目录未初始化".to_string())?;
+    let bundle = collect_redacted_bundle(&app, extra);
+    let report_text = serde_json::to_string_pretty(&bundle.report).map_err(|e| e.to_string())?;
+    let events_text = serde_json::to_string_pretty(&bundle.events).map_err(|e| e.to_string())?;
 
     let out_dir = dir.join("diag");
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
@@ -389,7 +476,7 @@ pub fn diag_export(app: tauri::AppHandle, extra: Option<Value>) -> Result<Export
         for (name, text) in [
             ("report.json", report_text.as_str()),
             ("events.json", events_text.as_str()),
-            ("app.log", log_text.as_str()),
+            ("app.log", bundle.log_tail.as_str()),
         ] {
             zw.start_file(name, opts)
                 .map_err(|e| format!("写入诊断包失败：{e}"))?;
@@ -405,6 +492,152 @@ pub fn diag_export(app: tauri::AppHandle, extra: Option<Value>) -> Result<Export
         file_name,
         bytes,
     })
+}
+
+/// 一键智能排查：上传与本地导出相同的脱敏现场，只限制上传日志的长度。
+#[tauri::command]
+pub async fn diag_upload_ticket(
+    app: tauri::AppHandle,
+    extra: Option<Value>,
+    scene: Option<String>,
+    user_tag: Option<String>,
+    access_token: Option<String>,
+) -> Result<Value, String> {
+    tokio::time::timeout(TICKET_UPLOAD_TIMEOUT, async move {
+        let request = ticket_request(
+            reqwest::Method::POST,
+            "/v1/diag/tickets",
+            TICKET_UPLOAD_TIMEOUT,
+            access_token,
+        )?;
+        let mut collect = tokio::task::spawn_blocking(move || {
+            let bundle = collect_redacted_bundle(&app, extra);
+            let scene = match scene.as_deref() {
+                Some(scene @ ("connect" | "install" | "crash")) => scene,
+                _ => "other",
+            };
+            let mut body = json!({
+                "report": bundle.report,
+                "events": bundle.events,
+                "log_tail": limit_log_tail(&bundle.log_tail),
+                "scene": scene,
+            });
+            if let Some(tag) = user_tag {
+                body["user_tag"] = Value::String(redact_text(&tag));
+            }
+            request.json(&body)
+        });
+        let request = match tokio::time::timeout(TICKET_COLLECTION_TIMEOUT, &mut collect).await {
+            Ok(result) => result.map_err(|_| "暂时无法收集排查信息".to_string())?,
+            Err(_) => {
+                collect.abort(); // 已开始的原生采集可能继续，但不会再发出上传请求。
+                return Err("收集排查信息超时，请改用离线排查".to_string());
+            }
+        };
+        send_ticket_request(request).await
+    })
+    .await
+    .map_err(|_| "智能排查请求超时，请稍后再试".to_string())?
+}
+
+#[tauri::command]
+pub async fn diag_ticket_feedback(
+    code: String,
+    helpful: bool,
+    note: Option<String>,
+    access_token: Option<String>,
+) -> Result<Value, String> {
+    let path = ticket_path(&code)?;
+    let request = ticket_request(
+        reqwest::Method::POST,
+        &format!("{path}/feedback"),
+        Duration::from_secs(12),
+        access_token,
+    )?;
+    send_ticket_request(request.json(&json!({ "helpful": helpful, "note": note }))).await
+}
+
+#[tauri::command]
+pub async fn diag_ticket_status(code: String, access_token: Option<String>) -> Result<Value, String> {
+    let path = ticket_path(&code)?;
+    let request = ticket_request(
+        reqwest::Method::GET,
+        &path,
+        Duration::from_secs(10),
+        access_token,
+    )?;
+    send_ticket_request(request).await
+}
+
+fn ticket_path(code: &str) -> Result<String, String> {
+    let valid = code.strip_prefix("D-").is_some_and(|digits| {
+        (4..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    });
+    if !valid {
+        return Err("排查码格式有误".to_string());
+    }
+    Ok(format!("/v1/diag/tickets/{code}"))
+}
+
+fn ticket_request(
+    method: reqwest::Method,
+    path: &str,
+    timeout: Duration,
+    access_token: Option<String>,
+) -> Result<reqwest::RequestBuilder, String> {
+    let (base, token) = transport().ok_or_else(|| "排查服务暂未就绪，请稍后再试".to_string())?;
+    let fp = DEVICE_FP
+        .get()
+        .ok_or_else(|| "设备尚未准备好，请稍后再试".to_string())?;
+    let client = crate::paid::http().map_err(|_| "暂时无法启动排查请求".to_string())?;
+    let mut request = client
+        .request(method, format!("{}{path}", base.trim_end_matches('/')))
+        .header("X-Device-Fp", fp.as_str())
+        .timeout(timeout);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(access_token) = access_token.filter(|token| !token.is_empty()) {
+        let mut header = reqwest::header::HeaderValue::from_str(&access_token)
+            .map_err(|_| "排查凭据格式有误".to_string())?;
+        header.set_sensitive(true);
+        request = request.header("X-Diag-Token", header);
+    }
+    Ok(request)
+}
+
+async fn send_ticket_request(request: reqwest::RequestBuilder) -> Result<Value, String> {
+    let response = request.send().await.map_err(ticket_network_error)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "智能排查服务暂时无法处理请求（{}）",
+            status.as_u16()
+        ));
+    }
+    response.json().await.map_err(|err| {
+        if err.is_decode() {
+            "暂时无法读取排查结果，请稍后再试".to_string()
+        } else {
+            ticket_network_error(err)
+        }
+    })
+}
+
+fn ticket_network_error(err: reqwest::Error) -> String {
+    if err.is_timeout() {
+        "智能排查请求超时，请稍后再试".to_string()
+    } else {
+        "暂时连不上智能排查服务，请检查网络后再试".to_string()
+    }
+}
+
+fn limit_log_tail(log: &str) -> &str {
+    let mut start = log.len().saturating_sub(UPLOAD_LOG_BYTES);
+    while !log.is_char_boundary(start) {
+        start += 1;
+    }
+    &log[start..]
 }
 
 /// 分享诊断包：安卓走系统分享面板；桌面弹另存为。返回 false 表示用户取消。
@@ -483,26 +716,104 @@ fn collect_log_tail(app: &tauri::AppHandle) -> String {
 
 #[cfg(not(target_os = "android"))]
 fn read_tail(path: &std::path::Path, max_lines: usize) -> String {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return String::new();
+    use std::io::{Read, Seek, SeekFrom};
+
+    let read = || -> std::io::Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let start = len.saturating_sub(EXPORT_LOG_BYTES);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(len - start).read_to_end(&mut bytes)?;
+        // 跳过可能被截断的第一行，避免把只剩一半的凭据送去脱敏。
+        let bytes = if start == 0 {
+            bytes.as_slice()
+        } else {
+            bytes.splitn(2, |b| *b == b'\n').nth(1).unwrap_or(&[])
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let mut lines: Vec<_> = text.lines().rev().take(max_lines).collect();
+        lines.reverse();
+        Ok(lines.join("\n"))
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+    read().unwrap_or_default()
 }
 
-/// 导出前统一脱敏：长密钥、MAC、手机号、本应用数据目录。
+fn mask_device_fp(fp: &str) -> String {
+    let chars: Vec<_> = fp.chars().collect();
+    if chars.len() <= 8 {
+        return "***".to_string();
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}***{suffix}")
+}
+
+/// 导出和上传前统一脱敏，设备指纹原值只留在需要鉴权的请求头。
 pub fn redact_text(input: &str) -> String {
-    let mut s = scrub_secretish(input);
-    s = redact_macs(&s);
-    s = redact_phones(&s);
+    let mut s = input.to_owned();
     if let Some(dir) = DIR.get() {
         let p = dir.to_string_lossy();
         if !p.is_empty() {
             s = s.replace(p.as_ref(), "<app_data>");
         }
     }
-    s
+    if let Some(fp) = DEVICE_FP.get() {
+        s = s.replace(fp, &mask_device_fp(fp));
+    }
+    s = redact_tokens(
+        &s,
+        |ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-' | '@' | '\''),
+        is_email,
+    );
+    s = scrub_secretish(&s);
+    s = redact_macs(&s);
+    s = redact_tokens(
+        &s,
+        |ch| ch.is_ascii_alphanumeric() || ch == '-',
+        is_redeem_code,
+    );
+    redact_phones(&s)
+}
+
+fn redact_tokens(
+    text: &str,
+    token_char: impl Fn(char) -> bool,
+    is_sensitive: impl Fn(&str) -> bool,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive(|ch| !token_char(ch)) {
+        let token = chunk.trim_end_matches(|ch| !token_char(ch) || matches!(ch, '.' | '\''));
+        if is_sensitive(token) {
+            out.push_str("[已隐藏]");
+            out.push_str(&chunk[token.len()..]);
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
+fn is_email(token: &str) -> bool {
+    let Some((local, domain)) = token.split_once('@') else { return false };
+    let Some((_, tld)) = domain.rsplit_once('.') else { return false };
+    !local.is_empty()
+        && tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && domain.split('.').all(|label| {
+            !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_redeem_code(token: &str) -> bool {
+    let Some((prefix, rest)) = token.split_once('-') else { return false };
+    (2..=8).contains(&prefix.len())
+        && prefix.bytes().all(|b| b.is_ascii_uppercase())
+        && rest.contains('-')
+        && rest.split('-').all(|segment| {
+            (3..=8).contains(&segment.len())
+                && segment.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 fn redact_macs(s: &str) -> String {
@@ -579,4 +890,83 @@ fn redact_phones(s: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_redaction_preserves_escaped_text_and_json_types() {
+        let report = json!({
+            "last_panic": { "text": "token=secret\"异常\" 手机 13800138000" },
+            "vivo": { "free_bytes": 123456, "connected": false },
+        });
+        let redacted = redact_json(report);
+
+        assert_eq!(
+            redacted["last_panic"]["text"],
+            "token=[已隐藏]\"异常\" 手机 138****8000"
+        );
+        assert_eq!(
+            redacted["vivo"],
+            json!({ "free_bytes": 123456, "connected": false })
+        );
+    }
+
+    #[test]
+    fn redaction_masks_emails_redeem_codes_and_fingerprints() {
+        assert_eq!(
+            redact_text("邮箱：user.name+tag@example.com，兑换码：WF-X3m7-ABCD；备用：PF-ABCD-1234-EFGH"),
+            "邮箱：[已隐藏]，兑换码：[已隐藏]；备用：[已隐藏]"
+        );
+        assert_eq!(
+            redact_text("user@example.com. D-1234 AA-BB-CC-DD-EE-FF"),
+            "[已隐藏]. D-1234 AA:BB:**:**:**:FF"
+        );
+        assert_eq!(mask_device_fp("01a3456789bcdeff"), "01a3***deff");
+        assert_eq!(mask_device_fp("12345678"), "***");
+    }
+
+    #[test]
+    fn ticket_code_accepts_only_four_to_ten_ascii_digits() {
+        for code in ["D-0000", "D-1234567890"] {
+            assert_eq!(ticket_path(code), Ok(format!("/v1/diag/tickets/{code}")));
+        }
+        for code in ["D-123", "D-12345678901", "D-１２３４", "D-1234\n", "D-1234/x", "d-1234"] {
+            assert!(ticket_path(code).is_err(), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn webview_probe_uses_explicit_major_or_falls_back_to_ua() {
+        assert_eq!(webview_major("major=120\r\nua=Chrome/98.0"), Some(120));
+        assert_eq!(webview_major("major=0\nua=App Chrome/83.1"), Some(83));
+        assert_eq!(webview_major("ua=App Chrome/0.0"), None);
+        assert_eq!(webview_major("provider=android"), None);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_log_tail_bounds_bytes_and_lines() {
+        let path = std::env::temp_dir().join(format!("panfang-log-{:016x}.txt", rand::random::<u64>()));
+        let text = format!("旧日志\n{}\r\n前一行\r\n末行\r\n", "字".repeat(EXPORT_LOG_BYTES as usize / 3 + 1));
+        std::fs::write(&path, text).unwrap();
+        let bounded = read_tail(&path, EXPORT_LOG_LINES);
+        let last_line = read_tail(&path, 1);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(bounded, "前一行\n末行");
+        assert_eq!(last_line, "末行");
+    }
+
+    #[test]
+    fn upload_log_limit_keeps_a_valid_utf8_tail() {
+        let log = format!("{}末行", "字".repeat(UPLOAD_LOG_BYTES / 3 + 1));
+        let tail = limit_log_tail(&log);
+
+        assert!(tail.len() <= UPLOAD_LOG_BYTES);
+        assert!(tail.len() > UPLOAD_LOG_BYTES - 3);
+        assert!(tail.ends_with("末行"));
+        assert_eq!(limit_log_tail("短日志"), "短日志");
+    }
 }

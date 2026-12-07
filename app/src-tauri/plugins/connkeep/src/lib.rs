@@ -149,6 +149,13 @@ impl<R: Runtime> ConnKeep<R> {
             .map_err(|e| e.to_string())
     }
 
+    /// 打开系统蓝牙开关设置页。
+    pub fn open_bluetooth_settings(&self) -> Result<(), String> {
+        self.handle
+            .run_mobile_plugin::<()>("openBluetoothSettings", ())
+            .map_err(|e| e.to_string())
+    }
+
     /// 「后台保持连接」一键入口：插件按最有用的一步走（弹系统对话框 / 开应用信息页 / 本来就已经允许），
     /// 返回实际做了什么：`"already" | "dialog" | "settings" | "failed"`（前端据此给一句提示）。
     /// 详见 Kotlin 侧 `batteryHelp` 的判定顺序注释。
@@ -206,6 +213,9 @@ impl<R: Runtime> ConnKeep<R> {
         Ok(PhoneInfo::default())
     }
     pub fn open_app_settings(&self) -> Result<(), String> {
+        Err("连接保活仅安卓可用".into())
+    }
+    pub fn open_bluetooth_settings(&self) -> Result<(), String> {
         Err("连接保活仅安卓可用".into())
     }
     pub fn battery_help(&self) -> Result<String, String> {

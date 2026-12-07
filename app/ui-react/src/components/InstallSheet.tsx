@@ -1,7 +1,15 @@
-import { Check, WarningCircle, Watch } from "@phosphor-icons/react"
-import { PfPillButton } from "./Button"
+import { Check, MagnifyingGlass, WarningCircle, Watch } from "@phosphor-icons/react"
+import { PfButton, PfPillButton } from "./Button"
 
 export type InstallSheetPhase = "idle" | "installing" | "done" | "error"
+
+const ERROR_ACTION_CLASS = "min-w-0 rounded-full! px-2"
+
+export interface InstallRecoveryAction {
+  kind: "install" | "connect" | "manage" | "bind"
+  label: string
+  run: () => void
+}
 
 export interface InstallSheetProps {
   phase: InstallSheetPhase
@@ -19,10 +27,8 @@ export interface InstallSheetProps {
   onStallCancel?: () => void
   nextActionLabel?: string | null
   onNextAction?: () => void
-  retryLabel?: string
-  onRetry?: () => void
-  onExportDiag?: () => void
-  diagBusy?: boolean
+  recovery?: InstallRecoveryAction
+  onSmartDiag?: () => void
   onClose: () => void
 }
 
@@ -43,10 +49,8 @@ export function InstallSheet({
   onStallCancel,
   nextActionLabel,
   onNextAction,
-  retryLabel = "重试",
-  onRetry,
-  onExportDiag,
-  diagBusy = false,
+  recovery,
+  onSmartDiag,
   onClose,
 }: InstallSheetProps) {
   if (phase === "idle") return null
@@ -148,7 +152,7 @@ export function InstallSheet({
               </div>
             ) : null}
             <p className="mt-4 text-center pf-fs-12 font-normal text-[var(--pf-i-40)]">
-              请勿退出应用
+              请保持屏幕常亮、勿切后台
             </p>
           </>
         ) : null}
@@ -169,63 +173,52 @@ export function InstallSheet({
                 ) : null}
               </div>
             ) : null}
-            {onRetry ? (
-              <div className="mt-5 grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="h-12 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-fs-15 font-medium active:scale-[0.98] transition-all flex items-center justify-center cursor-pointer"
+            <div className="mt-5 grid gap-2.5">
+              {onSmartDiag && (
+                <PfButton
+                  fullWidth
+                  variant={recovery?.kind === "connect" ? "secondary" : "primary"}
+                  className={ERROR_ACTION_CLASS}
+                  onClick={onSmartDiag}
                 >
+                  <MagnifyingGlass aria-hidden="true" className="size-4 shrink-0" />一键智能排查
+                </PfButton>
+              )}
+              <div className={`grid gap-2.5 ${recovery ? "grid-cols-2" : "grid-cols-1"}`}>
+                <PfButton size="lg" fullWidth variant="secondary" onClick={onClose}>
                   关闭
-                </button>
-                <button
-                  type="button"
-                  onClick={onRetry}
-                  className="h-12 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-15 font-semibold active:scale-[0.98] transition-all flex items-center justify-center cursor-pointer"
-                >
-                  {retryLabel}
-                </button>
+                </PfButton>
+                {recovery && (
+                  <PfButton
+                    size="lg"
+                    fullWidth
+                    variant={onSmartDiag && recovery.kind !== "connect" ? "secondary" : "primary"}
+                    onClick={recovery.run}
+                  >
+                    {recovery.label}
+                  </PfButton>
+                )}
               </div>
-            ) : (
-              <button
-                type="button"
-                onClick={onClose}
-                className="mt-5 w-full h-12 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-fs-15 font-medium active:scale-[0.98] transition-all flex items-center justify-center cursor-pointer"
-              >
-                关闭
-              </button>
-            )}
-            {onExportDiag ? (
-              <div className="mt-2 flex justify-center">
-                <button
-                  type="button"
-                  disabled={diagBusy}
-                  onClick={onExportDiag}
-                  className="py-2 px-3 pf-fs-12 font-medium text-[var(--pf-i-45)] active:opacity-60 cursor-pointer disabled:opacity-50"
-                >
-                  {diagBusy ? "正在导出日志…" : "多次失败？导出诊断日志"}
-                </button>
-              </div>
-            ) : null}
+            </div>
           </>
         ) : null}
 
         {phase === "done" && nextActionLabel ? (
           <div className="mt-5 grid grid-cols-2 gap-3">
-            <button
+            <PfButton
               type="button"
               onClick={onClose}
-              className="h-12 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-fs-15 font-medium active:scale-[0.98] transition-all flex items-center justify-center cursor-pointer"
+              size="lg" variant="secondary"
             >
               关闭
-            </button>
-            <button
+            </PfButton>
+            <PfButton
               type="button"
               onClick={onNextAction}
-              className="h-12 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-15 font-semibold active:scale-[0.98] transition-all flex items-center justify-center cursor-pointer"
+              size="lg"
             >
               {nextActionLabel}
-            </button>
+            </PfButton>
           </div>
         ) : null}
       </div>

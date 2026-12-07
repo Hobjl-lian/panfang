@@ -14,6 +14,7 @@ export interface BottomSheetProps {
   zIndexClass?: string
   maxWidthClass?: string
   cardClassName?: string
+  labelledBy?: string
   children?: ReactNode
 }
 
@@ -25,6 +26,7 @@ export function BottomSheet({
   zIndexClass = "z-[90]",
   maxWidthClass = "max-w-sm",
   cardClassName = "",
+  labelledBy,
   children,
 }: BottomSheetProps) {
   // open 为 true 时立即挂载；变 false 后继续保持挂载，直到退场动画播完
@@ -59,6 +61,8 @@ export function BottomSheet({
       <div
         role="dialog"
         aria-modal="true"
+        aria-labelledby={labelledBy}
+        inert={exiting}
         className={`w-full ${maxWidthClass} bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col ${cardMotionClass} ${cardClassName}`}
         onClick={(event) => event.stopPropagation()}
       >
@@ -95,11 +99,11 @@ export function ConfirmDialog({
           {title}
         </h3>
         <div className="grid grid-cols-2 gap-3 mt-5">
-          <PfButton size="sm" variant="secondary" onClick={onCancel}>
+          <PfButton size="lg" variant="secondary" onClick={onCancel}>
             {cancelLabel}
           </PfButton>
           <PfButton
-            size="sm"
+            size="lg"
             variant={danger ? "danger" : "primary"}
             onClick={onConfirm}
           >

@@ -197,6 +197,16 @@ class ConnKeepPlugin(private val activity: Activity) : Plugin(activity) {
         if (Looper.myLooper() == Looper.getMainLooper()) launch() else activity.runOnUiThread(launch)
     }
 
+    @Command
+    fun openBluetoothSettings(invoke: Invoke) {
+        val launch = {
+            val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+            if (startActivitySafely(intent)) invoke.resolve()
+            else invoke.reject("OPEN_BT_SETTINGS_FAILED", "无法打开系统蓝牙设置")
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) launch() else activity.runOnUiThread(launch)
+    }
+
     /**
      * 小米运动健康 / Zepp Life / vivo 健康的安装与「强制停止」状态。
      *

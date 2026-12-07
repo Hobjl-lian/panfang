@@ -21,6 +21,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : TauriActivity() {
+  private external fun setNativeActivityAvailable(available: Boolean)
   /** 本进程读到的系统 WebView UA（onCreate 早期取一次，Rust 侧启动时也要用）。 */
   private var webViewUa: String? = null
   private var activeWebView: WebView? = null
@@ -61,7 +62,13 @@ class MainActivity : TauriActivity() {
     webViewUa = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull()
     webViewUa?.let { writeWebViewProbe(it) }
     super.onCreate(savedInstanceState)
+    setNativeActivityAvailable(true)
     warnIfWebViewTooOld(webViewUa ?: runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull())
+  }
+
+  override fun onDestroy() {
+    setNativeActivityAvailable(false)
+    super.onDestroy()
   }
 
   override fun onWebViewCreate(webView: WebView) {

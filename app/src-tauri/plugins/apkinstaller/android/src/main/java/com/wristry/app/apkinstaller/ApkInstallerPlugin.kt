@@ -94,7 +94,13 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         val lines = if (args.lines in 100..20000) args.lines else 2000
         val text = try {
             val proc = Runtime.getRuntime().exec(
-                arrayOf("logcat", "-d", "-t", lines.toString(), "-s", "WFInstaller:*"),
+                // `rust:*` 是 Rust 自己的 panic 文本（线程名 / 文件:行:列 / 消息），
+                // `DEBUG`/`libc` 是原生崩溃时 debuggerd 写的 Abort message 与 tombstone。
+                // 以前只抓 WFInstaller，买家发来的包永远看不到「为什么崩」。
+                arrayOf(
+                    "logcat", "-d", "-t", lines.toString(),
+                    "-s", "WFInstaller:*", "rust:*", "DEBUG:*", "libc:*"
+                ),
             )
             val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
             proc.waitFor()

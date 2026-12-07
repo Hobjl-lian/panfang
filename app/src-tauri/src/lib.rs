@@ -3,6 +3,7 @@ pub mod binface_cmd;
 pub mod bridge;
 pub mod cloud;
 pub mod conn;
+pub mod crash;
 pub mod depth;
 pub mod diag;
 pub mod generator_cmd;
@@ -47,6 +48,9 @@ async fn live_photo_pair(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 越早越好：setup 里任何一次 panic 也要留下位置与消息（此时日志器还没装，
+    // 但 hook 本身不会失败，之后 attach 到数据目录即可补写文件）。
+    crash::install();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -123,6 +127,9 @@ pub fn run() {
                 // 设备指纹在这之前已经由 apkinstaller 插件的 Kotlin 侧写好
                 // （`paid/android_id`），Ctx 加载时直接读文件派生稳定指纹。
                 let _ = paid::ctx(&paid::paid_dir(&dir));
+                // 崩溃现场：登记目录 → 把上次 panic 上报（买家不用做任何操作）
+                crash::attach(&dir);
+                crash::report_pending(&dir);
                 // WebView 版本探测（Kotlin 在 super.onCreate 之前写好）：
                 // 低于界面门槛就上报一次，用来判断「老的系统 WebView」到底影响多少台手机。
                 diag::report_webview_probe(&dir);
@@ -224,6 +231,11 @@ pub fn run() {
             diag_report,
             diag::diag_export,
             diag::diag_share,
+            diag::diag_upload_ticket,
+            diag::diag_ticket_feedback,
+            diag::diag_ticket_status,
+            diag_open_bt_settings,
+            diag_open_app_settings,
             system_bars_light,
             install_back_lock,
             keep_screen_on,
@@ -309,6 +321,40 @@ fn open_webview_settings(app: tauri::AppHandle) -> Result<(), String> {
     app.inappbrowser()
         .open_webview_settings()
         .map_err(|err| err.to_string())
+}
+
+/// 打开系统蓝牙设置页（用于蓝牙关闭时的快捷跳转）。
+#[tauri::command]
+async fn diag_open_bt_settings(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        use connkeep::ConnKeepExt;
+        tauri::async_runtime::spawn_blocking(move || app.conn_keep().open_bluetooth_settings())
+            .await
+            .map_err(|err| err.to_string())?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("系统蓝牙设置仅安卓版可用".into())
+    }
+}
+
+/// 打开盘坊的 Android 应用权限设置页（用于蓝牙/定位权限缺失时的快捷跳转）。
+#[tauri::command]
+async fn diag_open_app_settings(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        use connkeep::ConnKeepExt;
+        tauri::async_runtime::spawn_blocking(move || app.conn_keep().open_app_settings())
+            .await
+            .map_err(|err| err.to_string())?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("应用权限设置仅安卓版可用".into())
+    }
 }
 
 /// 「反馈」页用：最近几条失败打点 + 版本号，让买家一键复制给开发者。

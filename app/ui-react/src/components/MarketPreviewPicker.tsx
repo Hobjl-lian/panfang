@@ -1,4 +1,5 @@
-import React, { useLayoutEffect, useRef, useState } from "react";
+import { PfButton } from "./Button";
+import { useLayoutEffect, useRef, useState } from "react";
 import { formatBytes, type MarketPreviewPackage } from "../tauri";
 
 export function MarketPreviewPicker({
@@ -63,15 +64,15 @@ export function MarketPreviewPicker({
         <p className="pb-2 pf-fs-12 text-[var(--pf-i-55)]" aria-live="polite">
           {selected.size ? `已选择 ${selected.size} 个款式` : "至少选择一个款式"}
         </p>
-        <div className="flex justify-end gap-2">
-          <button type="button" className="h-11 rounded-full px-4" onClick={onCancel}>取消</button>
-          <button
+        <div className="grid grid-cols-2 gap-2">
+          <PfButton type="button" size="lg" variant="secondary" onClick={onCancel}>取消</PfButton>
+          <PfButton
             type="submit"
             disabled={!selected.size}
-            className="h-11 rounded-full px-4 bg-[var(--pf-primary-solid)] text-white disabled:opacity-50"
+            size="lg"
           >
             开始安装
-          </button>
+          </PfButton>
         </div>
       </form>
     </dialog>

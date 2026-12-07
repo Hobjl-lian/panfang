@@ -277,6 +277,8 @@ type Props = {
   deviceConnected: boolean;
   /** 从表盘管理页点某个已装的视频表盘进来时，直接打开这个作品 */
   initialProjectId?: string;
+  /** 从表盘编辑页或安装完成浮层直达时，直接进入模板列表并展开对应模板 */
+  initialTemplateId?: string;
   /** App 的返回守卫：页内不是首页时接管系统返回，逐级退 */
   backGuardRef?: { current: (() => boolean) | null };
   /** 页内进/退一级时同步 App 的 navDepth（页内也占历史条目，必须和 App 记的深度一致） */
@@ -455,24 +457,10 @@ function previewSrc(p: { preview_b64?: string; preview_url?: string }): string {
   return "";
 }
 
-/** 缩略图按画布比例：高度固定，宽度随画布宽高比（212 细长、432 偏方）；未知画布回退 336×480 */
-function thumbSize(cw?: number, ch?: number, h = 56): { w: number; h: number } {
-  const w = cw && ch ? cw : 336;
-  const hh = cw && ch ? ch : 480;
-  return { w: Math.max(16, Math.round((h * w) / hh)), h };
-}
-
 /** 模板样式缩略图：在列宽（约 84px）与最大高度 116px 内等比缩放 */
 function styleThumbSize(cw: number, ch: number, maxW = 84, maxH = 116): { w: number; h: number } {
   const k = Math.min(maxW / cw, maxH / ch);
   return { w: Math.max(1, Math.round(cw * k)), h: Math.max(1, Math.round(ch * k)) };
-}
-
-function fmtDate(ts?: number): string {
-  if (!ts) return "";
-  const d = new Date(ts * 1000);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 function newProjectId(): string {
@@ -820,6 +808,7 @@ export default function VideoWatchface({
   deviceModel,
   deviceConnected,
   initialProjectId,
+  initialTemplateId,
   backGuardRef,
   onInternalDepthChange,
   onInstallTask,
@@ -828,7 +817,9 @@ export default function VideoWatchface({
   paidBound = false,
   showToast,
 }: Props) {
-  const [screen, setScreen] = useState<Screen>(initialProjectId ? "project" : "home");
+  const [screen, setScreen] = useState<Screen>(
+    initialProjectId ? "project" : initialTemplateId ? "templates" : "home",
+  );
   /** 页内转场序号：每次前进/返回都换 key，保证缩放淡入动画重新播放 */
   const [screenSeq, setScreenSeq] = useState(0);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -1085,7 +1076,9 @@ export default function VideoWatchface({
    * 页内页面栈：每进一级先压一条历史（地址仍然是 #video），系统返回时由守卫弹一级。
    * 以前是「返回时再补一条历史」，安卓 WebView 的 canGoBack() 会瞬时为 false → 直接退出 App。
    */
-  const screensRef = useRef<Screen[]>([initialProjectId ? "project" : "home"]);
+  const screensRef = useRef<Screen[]>([
+    initialProjectId ? "project" : initialTemplateId ? "templates" : "home",
+  ]);
 
   const pushScreen = (next: Screen) => {
     if (screensRef.current[screensRef.current.length - 1] === next) return;
@@ -1985,6 +1978,23 @@ export default function VideoWatchface({
       if (screensRef.current.length === 1) openProject(hit);
     }
   }, [initialProjectId, projects]);
+
+  // 表盘编辑页或安装完成浮层直达模板：进入模板列表后自动拉取并展开对应模板
+  const openedTemplateRef = useRef("");
+  useEffect(() => {
+    if (initialProjectId || !initialTemplateId) return;
+    void loadTemplates();
+  }, [initialProjectId, initialTemplateId, loadTemplates]);
+
+  useEffect(() => {
+    if (initialProjectId || !initialTemplateId) return;
+    if (openedTemplateRef.current === initialTemplateId) return;
+    const hit = templates.find((t) => t.id === initialTemplateId);
+    if (hit) {
+      openedTemplateRef.current = initialTemplateId;
+      setExpandedTemplates((prev) => ({ ...prev, [hit.id]: true }));
+    }
+  }, [initialProjectId, initialTemplateId, templates]);
 
   const editExisting = async (p: Project, nav: "push" | "replace" = "push") => {
     if (!invoke) return;
@@ -5558,14 +5568,14 @@ export default function VideoWatchface({
             </p>
             <div className="grid grid-cols-2 gap-3 mt-5">
               <PfButton
-                size="sm"
+                size="lg"
                 variant="danger"
                 onClick={() => void confirmExit("discard")}
               >
                 不保存
               </PfButton>
               <PfButton
-                size="sm"
+                size="lg"
                 variant="primary"
                 onClick={() => void confirmExit("save")}
               >

@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { PointerEvent as ReactPointerEvent } from "react"
-import { CheckCircle, CaretLeft } from "@phosphor-icons/react"
+import { CaretLeft, CheckCircle, Question } from "@phosphor-icons/react"
 import { PfButton } from "./Button"
 import {
   AfdianSyncIllustration,
@@ -27,7 +27,6 @@ export interface OnboardingGuideWizardProps {
 }
 
 interface WizardStep {
-  short: string
   title: string
   desc: string
   done: boolean
@@ -86,32 +85,24 @@ export function OnboardingGuideWizard({
 
   const pairPath =
     vendor === "vivo" ? "设置 → 系统管理 → 连接新手机" : "设置 → 系统 → 连接新手机"
-  const pairCrumbs = pairPath
-    .split("→")
-    .map(part => part.trim())
-    .filter(Boolean)
 
   const steps: WizardStep[] = [
     {
-      short: "关健康",
       title: `关掉${appName}`,
       desc: "先点「强行停止」，再关闭「自启动」",
       done: fitness.stopped || isDeviceConnected,
     },
     {
-      short: "连设备",
       title: "打开「连接新手机」",
-      desc: "",
+      desc: `在${devWord}上打开后，再回盘坊连接`,
       done: isDeviceConnected,
     },
     {
-      short: "爱发电",
       title: "登录爱发电",
       desc: "同步已购表盘",
       done: paidBound,
     },
     {
-      short: "装表盘",
       title: "一键安装表盘",
       desc: "在「我的表盘」中选择款式即可安装",
       done: paidBound && hasInstalledDials,
@@ -168,7 +159,7 @@ export function OnboardingGuideWizard({
   }
 
   const handleSkip = () => {
-    if (active < 3) goTo(active + 1)
+    if (active < steps.length - 1) goTo(active + 1)
     else onFinish()
   }
 
@@ -208,24 +199,16 @@ export function OnboardingGuideWizard({
         }}
       >
         <div className="min-h-full flex flex-col">
-          {/* 顶部：一行编号 + 一条分段进度条 */}
-          <div className="pt-1">
-            <div className="flex items-center justify-between">
-              <span className="pf-fs-11 font-medium text-[var(--pf-i-40)] tabular-nums">
-                {String(active + 1).padStart(2, "0")} / {String(steps.length).padStart(2, "0")}
-              </span>
-              <span className="pf-fs-11 font-normal text-[var(--pf-i-40)]">{step.short}</span>
-            </div>
-
-            <div className="mt-2 flex gap-1.5">
+          <div className="flex shrink-0 items-center gap-3">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5" role="group" aria-label="引导进度">
               {steps.map((item, index) => (
                 <button
-                  key={item.short}
+                  key={index}
                   type="button"
                   onClick={() => goTo(index)}
-                  aria-label={`第 ${index + 1} 步：${item.short}`}
+                  aria-label={`第 ${index + 1} 步：${item.title}`}
                   aria-current={index === active ? "step" : undefined}
-                  className="flex-1 py-1.5 -my-1.5 cursor-pointer"
+                  className="h-9 min-w-0 flex-1 cursor-pointer rounded-full focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
                 >
                   <span
                     className={`block h-1.5 rounded-full transition-colors duration-200 ${
@@ -239,20 +222,25 @@ export function OnboardingGuideWizard({
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              onClick={handleSkip}
+              className="h-9 shrink-0 cursor-pointer whitespace-nowrap rounded-full px-1.5 pf-fs-13 font-medium text-[var(--pf-i-60)] active:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+            >
+              跳过
+            </button>
           </div>
 
           <div className="my-auto w-full py-5">
             <div key={active} className="page-enter-anim flex flex-col items-center text-center">
-              <div className="w-full">
-                {active === 0 && (
-                  <StopFitnessAppIllustration appName={appName} stopped={fitness.stopped} />
-                )}
-                {active === 1 && <WatchPairIllustration devWord={devWord} pathText={pairPath} />}
-                {active === 2 && <AfdianSyncIllustration />}
-                {active === 3 && <InstallDialIllustration />}
-              </div>
+              {active === 0 && (
+                <StopFitnessAppIllustration appName={appName} stopped={fitness.stopped} />
+              )}
+              {active === 1 && <WatchPairIllustration devWord={devWord} pathText={pairPath} />}
+              {active === 2 && <AfdianSyncIllustration />}
+              {active === 3 && <InstallDialIllustration />}
 
-              <div className="mt-3 flex items-center justify-center gap-1.5">
+              <div className="mt-3 flex max-w-full items-center justify-center gap-1.5">
                 {step.done && (
                   <CheckCircle
                     weight="fill"
@@ -260,52 +248,30 @@ export function OnboardingGuideWizard({
                     aria-hidden="true"
                   />
                 )}
-                <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight leading-tight">
+                <h2 className="min-w-0 truncate pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight leading-tight">
                   {step.title}
                 </h2>
               </div>
 
-              {active === 1 ? (
-                <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
-                  {pairCrumbs.map((crumb, index) => {
-                    const isTarget = index === pairCrumbs.length - 1
-                    return (
-                      <Fragment key={`${crumb}-${index}`}>
-                        {index > 0 && (
-                          <span
-                            className="pf-fs-12 font-normal text-[var(--pf-i-35)]"
-                            aria-hidden="true"
-                          >
-                            ›
-                          </span>
-                        )}
-                        <span
-                          className={
-                            isTarget
-                              ? "pf-fs-12 font-semibold px-3 py-1 rounded-full bg-[var(--pf-primary-solid)] text-white"
-                              : "pf-fs-12 font-medium px-2.5 py-1 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-55)]"
-                          }
-                        >
-                          {crumb}
-                        </span>
-                      </Fragment>
-                    )
-                  })}
-                </div>
-              ) : (
-                step.desc && (
-                  <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-2 max-w-[304px] leading-relaxed">
-                    {step.desc}
-                  </p>
-                )
+              <p className="mt-2 max-w-[304px] pf-fs-13 leading-relaxed text-[var(--pf-i-60)]">
+                {step.desc}
+              </p>
+              {active === 1 && (
+                <button
+                  type="button"
+                  onClick={onOpenConnectHelp}
+                  className="mt-2.5 inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--pf-bg-5)] px-3 pf-fs-12 font-medium text-[var(--pf-i-60)] active:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+                >
+                  <Question size={14} aria-hidden="true" />
+                  连不上？看排查
+                </button>
               )}
             </div>
           </div>
         </div>
       </div>
 
-      {/* 底部：一个主按钮 + 一行极简操作 */}
-      <div className="relative shrink-0 bg-[var(--pf-page)] px-7 pt-3 pb-4 safe-bottom">
+      <div className="relative flex shrink-0 items-center gap-3 bg-[var(--pf-page)] px-7 pt-3 pb-4 safe-bottom">
         <div
           className="pointer-events-none absolute -top-6 left-0 right-0 h-6"
           style={{
@@ -314,46 +280,25 @@ export function OnboardingGuideWizard({
           }}
         />
 
-        <PfButton size="lg" fullWidth onClick={handlePrimary} disabled={openingSettings}>
+        {active > 0 && (
+          <button
+            type="button"
+            onClick={() => goTo(active - 1)}
+            aria-label="上一步"
+            className="flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] active:bg-[var(--pf-bg-10)] focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+          >
+            <CaretLeft size={20} weight="bold" aria-hidden="true" />
+          </button>
+        )}
+        <PfButton
+          size="lg"
+          fullWidth={active === 0}
+          className={active > 0 ? "flex-1" : undefined}
+          onClick={handlePrimary}
+          disabled={openingSettings}
+        >
           {openingSettings ? "正在打开…" : primaryLabel}
         </PfButton>
-
-        <div className="mt-2 flex items-center justify-between">
-          <div className="flex w-20 items-center justify-start">
-            {active > 0 && (
-              <button
-                type="button"
-                onClick={() => goTo(active - 1)}
-                className="h-9 inline-flex items-center gap-0.5 pf-fs-13 font-medium text-[var(--pf-i-45)] active:opacity-60 transition-opacity cursor-pointer"
-              >
-                <CaretLeft className="w-4 h-4 stroke-[2]" />
-                上一步
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center justify-center">
-            {active === 1 && (
-              <button
-                type="button"
-                onClick={onOpenConnectHelp}
-                className="h-9 pf-fs-12 font-medium text-[var(--pf-i-45)] whitespace-nowrap active:opacity-60 transition-opacity cursor-pointer"
-              >
-                连不上？看排查
-              </button>
-            )}
-          </div>
-
-          <div className="flex w-20 items-center justify-end">
-            <button
-              type="button"
-              onClick={handleSkip}
-              className="h-9 px-1 pf-fs-13 font-medium text-[var(--pf-i-45)] whitespace-nowrap active:opacity-60 transition-opacity cursor-pointer"
-            >
-              {active < 3 ? "跳过" : "开始使用"}
-            </button>
-          </div>
-        </div>
       </div>
     </div>
   )

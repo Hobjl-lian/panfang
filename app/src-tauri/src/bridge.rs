@@ -2,6 +2,7 @@
 //! 并暴露连接 / 安装 / 表盘管理等 Tauri 命令。接线方式复刻 app_wasm 的公开实现。
 
 use bluetooth::btinterface::{self, ConnectType};
+use corelib::device::xiaomi::components::install::InstallComponent;
 use corelib::device::xiaomi::packet::dispatcher;
 use corelib::device::xiaomi::packet::mass::MassDataType;
 use corelib::device::xiaomi::resutils::{FileType, get_file_type};
@@ -471,10 +472,22 @@ pub(crate) async fn connect_inner(
     let packet_handle = core_handle.clone();
     let sub_addr = addr.clone();
     let sub_cb_addr = addr.clone();
+    type InstallDisconnect = Box<dyn Fn(String) + Send + Sync>;
+    let install_disconnect = Arc::new(parking_lot::Mutex::new(
+        None::<Result<InstallDisconnect, String>>,
+    ));
+    let sub_install_disconnect = install_disconnect.clone();
     let sub_cb: Arc<dyn Fn(Result<Vec<u8>, String>) + Send + Sync> = Arc::new(move |res| match res {
         Ok(data) => dispatcher::on_packet(packet_handle.clone(), sub_addr.clone(), data),
         Err(err) => {
             log::warn!("[ble] notify error: {err}");
+            {
+                let mut disconnect = sub_install_disconnect.lock();
+                match disconnect.as_ref() {
+                    Some(Ok(handler)) => handler(err.clone()),
+                    _ => *disconnect = Some(Err(err.clone())),
+                }
+            }
             // 通知通道报错 = 链路已死：立刻交给连接总管（界面马上如实显示 + 自动重连）
             if let Some(sup) = crate::conn::get() {
                 sup.note_lost(&sub_cb_addr, &format!("蓝牙通道断开: {err}"), true);
@@ -548,6 +561,19 @@ pub(crate) async fn connect_inner(
         "已连上蓝牙，但手环 15 秒内没有完成认证。请在手环上重新进入「连接新手机」后重试".to_string()
     })?
     .map_err(|e| format!("已连上蓝牙但认证失败：{e}"))?;
+    let install_disconnect_addr = addr.clone();
+    ecs::with_rt_mut(move |rt| {
+        let _ = rt.with_device_mut(&install_disconnect_addr, |world, entity| {
+            if let Some(comp) = world.get::<InstallComponent>(entity) {
+                let handler = comp.disconnect_handler();
+                let mut disconnect = install_disconnect.lock();
+                if let Some(Err(reason)) = disconnect.take() {
+                    handler(reason);
+                }
+                *disconnect = Some(Ok(Box::new(handler)));
+            }
+        });
+    }).await;
     log::info!("[device_connect] corelib device ready, auth done");
     Ok(info)
 }
@@ -911,7 +937,6 @@ async fn install_vivo_payload(
 /// vivo 安装进度事件（与小米同一条 `wf-install-progress`）。
 /// 节流：每 1% 或最后一条才发（vivo 分片多，不节流会把 WebView 淹掉）。
 fn vivo_progress_sink(app: &tauri::AppHandle) -> Option<Arc<dyn Fn(u64, u64) + Send + Sync>> {
-    use tauri::Emitter;
 
     let app_handle = app.clone();
     let last_emit = std::sync::atomic::AtomicU64::new(0);
@@ -925,7 +950,8 @@ fn vivo_progress_sink(app: &tauri::AppHandle) -> Option<Arc<dyn Fn(u64, u64) + S
         let prev = last_emit.load(std::sync::atomic::Ordering::Relaxed);
         if bucket > prev || sent >= total {
             last_emit.store(bucket, std::sync::atomic::Ordering::Relaxed);
-            let _ = app_handle.emit(
+            emit_install_event(
+                &app_handle,
                 "wf-install-progress",
                 serde_json::json!({ "progress": pct, "sent": sent, "total": total }),
             );
@@ -943,7 +969,6 @@ fn vivo_stage_sink(
     last_stage: Arc<std::sync::Mutex<Option<&'static str>>>,
 ) -> corelib::device::watchface::VivoStageCb {
     use corelib::device::watchface::VivoInstallStage;
-    use tauri::Emitter;
     let app = app.clone();
     Arc::new(move |stage| {
         let name = match stage {
@@ -961,7 +986,8 @@ fn vivo_stage_sink(
             obj.insert("phase".to_string(), serde_json::json!(name));
         }
         crate::diag::set_context("install", ctx);
-        let _ = app.emit(
+        emit_install_event(
+            &app,
             "wf-install-stage",
             serde_json::json!({ "stage": name }),
         );
@@ -1162,10 +1188,8 @@ pub(crate) async fn install_file_bytes_id(
     ext: String,
     rewrite_watchface_id: Option<String>,
 ) -> Result<Option<String>, String> {
-    use corelib::device::xiaomi::components::install::InstallSystem;
-    use corelib::device::xiaomi::components::mass::SendMassCallbackData;
-    use tauri::Emitter;
-
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _install = INSTALL.lock().await;
     let mut file_data = file_data;
     log::info!(
         "[install] addr={addr} ext={ext} len={} rewrite_id={:?}",
@@ -1173,7 +1197,7 @@ pub(crate) async fn install_file_bytes_id(
         rewrite_watchface_id
     );
     // 长任务开始：心跳让路（把「忙」当掉线会误报），自动重连也等它收尾
-    let _busy = crate::conn::busy_guard();
+    let mut busy = crate::conn::busy_guard();
 
     // vivo 走完全不同的一条安装链：rpk（manifest 里有 router.watchfaces）→ file_v2 + DialInstall。
     // 必须在下面「.rpk 一律当快应用」的判定之前拦掉，否则会被当小米快应用装。
@@ -1326,72 +1350,72 @@ pub(crate) async fn install_file_bytes_id(
         }
     }
 
-    // 传输层诊断：从 Prepare 开始记，直到安装结果回来。结束后自动汇总一行日志；
-    // 完整报告可用 `transport_profile_last` 取（判断「是不是 NAK/重传把大文件拖慢」靠它）。
-    let profile_file_len = file_data.len();
-    let transport_profiler = xiaomi_transport_profiler(addr).await;
-    if let Some(profiler) = transport_profiler.as_ref() {
-        profiler.start();
-    }
-
-    let (progress_tx, mut progress_rx) =
-        tokio::sync::mpsc::unbounded_channel::<SendMassCallbackData>();
-    let progress_cb: Arc<dyn Fn(SendMassCallbackData) + Send + Sync> = {
-        let tx = progress_tx.clone();
-        Arc::new(move |payload| {
-            let _ = tx.send(payload);
-        })
-    };
-
-    let addr_owned = addr.to_string();
-    let wf_id_for_install = watchface_id.clone();
-    let pkg_for_install = package_name.clone();
-    let request = with_device_system::<InstallSystem, _, _>(&addr_owned, move |sys| {
-        sys.send_install_request_with_progress(
-            data_type,
-            file_data,
-            pkg_for_install.as_deref(),
-            progress_cb,
-            wf_id_for_install.as_deref(),
-        )
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string());
-    let install_future = match request {
-        Ok(Ok(future)) => future,
-        Ok(Err(e)) => {
-            if let Some(profiler) = transport_profiler.as_ref() {
-                record_transport_profile(&profiler.stop(), profile_file_len, false);
+    let supervisor = crate::conn::get();
+    let generation = supervisor
+        .as_ref()
+        .and_then(|sup| sup.install_generation(addr));
+    let link_started_at = supervisor
+        .as_ref()
+        .and_then(|sup| sup.install_link_started_at());
+    // Keep the prepared bytes and selected ID for a retry of the transfer only.
+    let quick_app_retry = (generation.is_some() && package_name.is_some()).then(|| file_data.clone());
+    let mut result = send_xiaomi_install(
+        app,
+        addr,
+        data_type,
+        file_data,
+        package_name.as_deref(),
+        watchface_id.as_deref(),
+    )
+    .await;
+    if let (Err(reason), Some(sup), Some(generation), Some(bytes)) = (
+        &result,
+        supervisor.as_ref(),
+        generation,
+        archive_copy.as_ref().or(quick_app_retry.as_ref()),
+    ) {
+        if install_transfer_lost(reason)
+            || (reason.contains("timed out waiting for install prepare response")
+                && !sup.install_link_ready(addr, generation))
+        {
+            log::warn!("[install] transfer interrupted; waiting for reconnect: {reason}");
+            emit_install_event(app, "wf-install-stage", serde_json::json!({ "stage": "reconnecting" }));
+            if sup.install_generation(addr) == Some(generation)
+                && sup.install_link_started_at() == link_started_at
+            {
+                sup.note_lost(addr, reason, true);
             }
-            return Err(e);
-        }
-        Err(e) => {
-            if let Some(profiler) = transport_profiler.as_ref() {
-                record_transport_profile(&profiler.stop(), profile_file_len, false);
+            // Allow the supervisor to replace the socket while the install waits.
+            drop(busy.take());
+            result = Err(format!("dial_transfer_lost: {reason}"));
+            if sup.wait_for_install_reconnect(addr, generation).await {
+                // Let the supervisor finish publishing the restored connection before writing.
+                let connection = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    crate::conn::XIAOMI_CONNECTION.lock(),
+                )
+                .await;
+                if connection.is_ok()
+                    && sup.install_link_ready(addr, generation)
+                    && crate::conn::activity_available()
+                {
+                    busy = crate::conn::busy_guard();
+                    drop(connection);
+                    emit_install_event(app, "wf-install-stage", serde_json::json!({ "stage": "retrying" }));
+                    result = send_xiaomi_install(
+                        app,
+                        addr,
+                        data_type,
+                        bytes.clone(),
+                        package_name.as_deref(),
+                        watchface_id.as_deref(),
+                    )
+                    .await;
+                }
             }
-            return Err(e);
         }
-    };
-
-    // 进度通过全局事件上报（二进制 raw body 命令无法携带 Channel 参数）
-    let app_handle = app.clone();
-    let forward = tauri::async_runtime::spawn(async move {
-        while let Some(payload) = progress_rx.recv().await {
-            let js = serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null);
-            let _ = app_handle.emit("wf-install-progress", js);
-        }
-    });
-
-    let result = tokio::time::timeout(std::time::Duration::from_secs(600), install_future)
-        .await
-        .map_err(|_| "表盘传输超时，请确认手环电量与连接后重试".to_string())?;
-    if let Some(profiler) = transport_profiler.as_ref() {
-        let report = profiler.stop();
-        record_transport_profile(&report, profile_file_len, result.is_ok());
     }
-    drop(progress_tx);
-    let _ = forward.await;
+    let _busy = busy;
 
     // 失败现场：先记原始结果码（InstallFailed / VerifyFailed 就在这句里），
     // 再后台补一份「失败后手环还剩多少空间、这张表盘是不是其实已经落地」。
@@ -1403,7 +1427,7 @@ pub(crate) async fn install_file_bytes_id(
             "install",
             serde_json::json!({ "error": raw, "failed": true }),
         );
-        if is_watchface {
+        if is_watchface && !install_transfer_lost(&raw) {
             let addr_after = addr.to_string();
             let id_after = watchface_id.clone();
             tauri::async_runtime::spawn(async move {
@@ -1447,9 +1471,112 @@ pub(crate) async fn install_file_bytes_id(
             }
         }
     }
+    result.map(|()| resolved_id)
+}
+
+fn emit_install_event(app: &tauri::AppHandle, event: &str, payload: serde_json::Value) {
+    use tauri::Emitter;
+    if crate::conn::activity_available() {
+        let _ = app.emit(event, payload);
+    }
+}
+
+fn install_transfer_lost(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    [
+        "prepare response channel closed",
+        "install connection interrupted",
+        "failed to send mass payload",
+        "connection reset by peer",
+        "dial_transfer_lost",
+    ]
+    .iter()
+    .any(|marker| reason.contains(marker))
+}
+
+async fn send_xiaomi_install(
+    app: &tauri::AppHandle,
+    addr: &str,
+    data_type: MassDataType,
+    file_data: Vec<u8>,
+    package_name: Option<&str>,
+    watchface_id: Option<&str>,
+) -> Result<(), String> {
+    use corelib::device::xiaomi::components::install::InstallSystem;
+    use corelib::device::xiaomi::components::mass::SendMassCallbackData;
+
+    // 传输层诊断：从 Prepare 开始记，直到安装结果回来。结束后自动汇总一行日志；
+    // 完整报告可用 `transport_profile_last` 取（判断「是不是 NAK/重传把大文件拖慢」靠它）。
+    let profile_file_len = file_data.len();
+    let transport_profiler = xiaomi_transport_profiler(addr).await;
+    if let Some(profiler) = transport_profiler.as_ref() {
+        profiler.start();
+    }
+
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::unbounded_channel::<SendMassCallbackData>();
+    let progress_cb: Arc<dyn Fn(SendMassCallbackData) + Send + Sync> = Arc::new(move |payload| {
+        let _ = progress_tx.send(payload);
+    });
+
+    let addr_owned = addr.to_string();
+    let wf_id_for_install = watchface_id.map(str::to_owned);
+    let pkg_for_install = package_name.map(str::to_owned);
+    let request = with_device_system::<InstallSystem, _, _>(&addr_owned, move |sys| {
+        sys.send_install_request_with_progress(
+            data_type,
+            file_data,
+            pkg_for_install.as_deref(),
+            progress_cb,
+            wf_id_for_install.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string());
+    let install_future = match request {
+        Ok(Ok(future)) => future,
+        Ok(Err(e)) => {
+            if let Some(profiler) = transport_profiler.as_ref() {
+                record_transport_profile(&profiler.stop(), profile_file_len, false);
+            }
+            return Err(e);
+        }
+        Err(e) => {
+            if let Some(profiler) = transport_profiler.as_ref() {
+                record_transport_profile(&profiler.stop(), profile_file_len, false);
+            }
+            return Err(e);
+        }
+    };
+
+    let transfer = tokio::time::timeout(std::time::Duration::from_secs(600), install_future);
+    tokio::pin!(transfer);
+    let result = loop {
+        tokio::select! {
+            result = &mut transfer => {
+                break match result {
+                    Ok(result) => result.map_err(|e| format!("{e:#}")),
+                    Err(_) => Err("表盘传输超时，请确认手环电量与连接后重试".to_string()),
+                };
+            }
+            Some(payload) = progress_rx.recv() => {
+                if let Ok(payload) = serde_json::to_value(payload) {
+                    emit_install_event(app, "wf-install-progress", payload);
+                }
+            }
+        }
+    };
+    progress_rx.close();
+    while let Ok(payload) = progress_rx.try_recv() {
+        if let Ok(payload) = serde_json::to_value(payload) {
+            emit_install_event(app, "wf-install-progress", payload);
+        }
+    }
+    if let Some(profiler) = transport_profiler.as_ref() {
+        record_transport_profile(&profiler.stop(), profile_file_len, result.is_ok());
+    }
     result
-        .map(|_: ()| resolved_id)
-        .map_err(|e| format!("{e}"))
 }
 
 /// 设备上的表盘 id 列表（「复写 ID 前查占用」与「同 ID 先卸载」共用）。

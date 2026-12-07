@@ -14,26 +14,31 @@ export interface PfButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   fullWidth?: boolean
 }
 
+const CONTENT_CLASS = "inline-flex items-center justify-center gap-2"
+
+export const PF_LARGE_ACTION_CLASS =
+  `${CONTENT_CLASS} box-border min-h-[52px] min-w-0 rounded-full px-2 py-2 text-center pf-fs-16 font-semibold leading-tight whitespace-normal [overflow-wrap:anywhere] [&>svg]:size-4 [&>svg]:shrink-0`
+
 const SIZE_CLASS: Record<PfButtonSize, string> = {
-  lg: "h-[52px] rounded-full pf-fs-16",
+  lg: PF_LARGE_ACTION_CLASS,
   md: "h-12 rounded-2xl pf-fs-15",
   sm: "h-11 rounded-2xl pf-fs-14",
 }
 
 const VARIANT_CLASS: Record<PfButtonVariant, string> = {
-  primary: "bg-[var(--pf-primary-solid)] text-white font-semibold",
+  primary: "bg-[var(--pf-primary-solid)] text-white",
   secondary:
-    "bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-10)] font-medium",
-  danger: "bg-[var(--pf-danger-solid)] text-white font-semibold",
+    "bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-10)]",
+  danger: "bg-[var(--pf-danger-solid)] text-white",
   "danger-soft":
-    "bg-[var(--pf-danger-8)] text-[var(--pf-danger)] font-medium",
+    "bg-[var(--pf-danger-8)] text-[var(--pf-danger)]",
   "primary-soft":
-    "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] font-medium",
-  inverse: "bg-[var(--pf-inverse)] text-[var(--pf-inverse-ink)] font-semibold",
+    "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]",
+  inverse: "bg-[var(--pf-inverse)] text-[var(--pf-inverse-ink)]",
 }
 
 const BASE_CLASS =
-  "inline-flex items-center justify-center gap-2 select-none whitespace-nowrap transition-all active:scale-[0.98] cursor-pointer disabled:cursor-default disabled:bg-[var(--pf-bg-5)] disabled:text-[var(--pf-i-25)] disabled:shadow-none disabled:active:scale-100"
+  "select-none transition-all active:scale-[0.98] cursor-pointer disabled:cursor-default disabled:bg-[var(--pf-bg-5)] disabled:text-[var(--pf-i-25)] disabled:shadow-none disabled:active:scale-100"
 
 /** 统一主次按钮，默认块级中号 */
 export const PfButton = forwardRef<HTMLButtonElement, PfButtonProps>(
@@ -53,6 +58,14 @@ export const PfButton = forwardRef<HTMLButtonElement, PfButtonProps>(
         ref={ref}
         type={type}
         className={`${BASE_CLASS} ${SIZE_CLASS[size]} ${VARIANT_CLASS[variant]} ${
+          size === "lg"
+            ? ""
+            : `${CONTENT_CLASS} whitespace-nowrap ${
+                variant === "primary" || variant === "danger" || variant === "inverse"
+                  ? "font-semibold"
+                  : "font-medium"
+              }`
+        } ${
           fullWidth ? "w-full" : ""
         } ${className ?? ""}`}
         {...rest}

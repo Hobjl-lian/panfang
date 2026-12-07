@@ -46,6 +46,32 @@ const FLAP_LIMIT: u32 = 3;
 
 static SUPERVISOR: OnceLock<Arc<Supervisor>> = OnceLock::new();
 
+#[cfg(target_os = "android")]
+static ACTIVE_ACTIVITIES: AtomicUsize = AtomicUsize::new(0);
+
+// MainActivity stays registered while the app is backgrounded and clears this
+// before onDestroy hands control to Wry.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_wristry_app_MainActivity_setNativeActivityAvailable(
+    _env: *mut std::ffi::c_void,
+    _activity: *mut std::ffi::c_void,
+    available: u8,
+) {
+    if available != 0 {
+        ACTIVE_ACTIVITIES.fetch_add(1, Ordering::AcqRel);
+    } else {
+        ACTIVE_ACTIVITIES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn activity_available() -> bool {
+    #[cfg(target_os = "android")]
+    return ACTIVE_ACTIVITIES.load(Ordering::Acquire) > 0;
+    #[cfg(not(target_os = "android"))]
+    true
+}
+
 pub(crate) static XIAOMI_CONNECTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 设备品牌：决定重连走哪条握手路径
@@ -163,7 +189,9 @@ impl Supervisor {
     }
 
     fn emit<T: serde::Serialize + Clone>(&self, event: &str, payload: T) {
-        let _ = self.app.emit(event, payload);
+        if activity_available() {
+            let _ = self.app.emit(event, payload);
+        }
     }
 
     /// 保活前台服务：拉起 / 刷新（失败只记日志，不影响连接本身）
@@ -171,6 +199,10 @@ impl Supervisor {
         #[cfg(target_os = "android")]
         {
             use connkeep::ConnKeepExt;
+            if !activity_available() {
+                self.notif_ok.store(false, Ordering::SeqCst);
+                return;
+            }
             match self.app.conn_keep().start(name, addr) {
                 Ok(st) => {
                     let was = self.notif_ok.swap(st.notification_allowed, Ordering::SeqCst);
@@ -193,6 +225,9 @@ impl Supervisor {
         #[cfg(target_os = "android")]
         {
             use connkeep::ConnKeepExt;
+            if !activity_available() {
+                return;
+            }
             if let Err(e) = self.app.conn_keep().stop() {
                 log::warn!("[conn] 前台服务停止失败: {e}");
             }
@@ -218,6 +253,9 @@ impl Supervisor {
             // ⚠️ 必须换一条线程去调：Tauri 的插件命令会投回主线程执行，而 note_lost
             // 常常就在主线程（BLE 回调）里跑 —— 直接调就是自己等自己，整个连接总管卡死。
             tauri::async_runtime::spawn_blocking(move || {
+                if !activity_available() {
+                    return;
+                }
                 match app.conn_keep().set_status(&text) {
                     Ok(()) => log::info!("[conn] 保活通知 → {text}"),
                     Err(e) => log::warn!("[conn] 更新保活通知失败（不影响连接）: {e}"),
@@ -405,12 +443,46 @@ impl Supervisor {
         });
     }
 
+    pub(crate) fn install_generation(&self, addr: &str) -> Option<u64> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.is_desired(addr).then_some(generation)
+    }
+
+    pub(crate) fn install_link_ready(&self, addr: &str, generation: u64) -> bool {
+        self.install_generation(addr) == Some(generation)
+            && self.connected.load(Ordering::SeqCst)
+            && !self.retrying.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn install_link_started_at(&self) -> Option<Instant> {
+        *self.connected_at.lock()
+    }
+
+    pub(crate) async fn wait_for_install_reconnect(&self, addr: &str, generation: u64) -> bool {
+        // Bound the install's wait independently of the supervisor's full backoff.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if self.install_generation(addr) != Some(generation)
+                    || self.gave_up.load(Ordering::SeqCst)
+                {
+                    return false;
+                }
+                if self.install_link_ready(addr, generation) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     async fn retry_loop(self: Arc<Self>, hard: bool) {
         let gen_id = self.generation.load(Ordering::SeqCst);
         let mut last_err = String::new();
 
         // 软化掉线先复核一次：真的还活着就直接恢复，别把好链路拆了重连
-        if !hard {
+        if !hard && activity_available() {
             let snapshot = self.desired.lock().clone();
             if let Some(d) = snapshot {
                 let verified = matches!(
@@ -484,6 +556,10 @@ impl Supervisor {
             if self.generation.load(Ordering::SeqCst) != gen_id {
                 self.retrying.store(false, Ordering::SeqCst);
                 return;
+            }
+            if !activity_available() {
+                last_err = "Android Activity unavailable".to_string();
+                continue;
             }
 
             let attempt_result = match d.brand {
@@ -562,7 +638,7 @@ impl Supervisor {
 
     /// 心跳一轮：正连着、不忙，就查一次设备状态
     async fn tick(self: &Arc<Self>) {
-        if self.busy.load(Ordering::SeqCst) > 0 {
+        if self.busy.load(Ordering::SeqCst) > 0 || !activity_available() {
             return;
         }
         let Some(d) = self.desired.lock().clone() else {
