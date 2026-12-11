@@ -1,3 +1,5 @@
+import { isUnsupportedRedmiWatchName } from "../app/helpers"
+
 export type Kind = "video" | "depth"
 export type Screen = [number, number]
 
@@ -13,8 +15,9 @@ export function keyOf(screen: Screen) {
 }
 
 export function deviceIndex(name: string) {
+  if (isUnsupportedRedmiWatchName(name)) return -1
   const normalized = name.toLowerCase().replace(/[\s_\/-]+/g, "")
-  if (/(?:redmiwatch|红米手表|rw)[56]/.test(normalized)) return 0
+  if (/(?:redmiwatch|红米手表|xmrw|rw)[56](?!\d)|(?:o65m?|p65)(?:cn)?\b/.test(normalized)) return 0
   if (/(?:8|9|10)pro/.test(normalized) || normalized.includes("910pro"))
     return 1
   if (/(?:band|手环)(?:10|11)/.test(normalized)) return 2
@@ -196,6 +199,7 @@ export function readLaunch(): Launch {
   )
   const login = readSession() && !explicit ? takeLoginContext() : null
   if (login) {
+    if (isUnsupportedRedmiWatchName(login.device)) login.canvas = -1
     updateLaunchUrl(login)
     return login
   }
@@ -203,19 +207,22 @@ export function readLaunch(): Launch {
   const canvas = DEVICES.findIndex(
     ({ screen }) => keyOf(screen) === p.get("canvas"),
   )
+  const inferred = deviceIndex(device)
   return {
     pk: deviceKey(p.get("pk") ?? ""),
     device,
     ext: p.get("ext") === "1",
     tab: p.get("tab") === "depth" ? "depth" : "video",
-    canvas: canvas >= 0 ? canvas : deviceIndex(device),
+    canvas: inferred < 0 ? inferred : canvas >= 0 ? canvas : inferred,
   }
 }
 
 export function updateLaunchUrl(launch: Launch) {
   const url = new URL(location.href)
   url.searchParams.set("tab", launch.tab)
-  url.searchParams.set("canvas", keyOf(DEVICES[launch.canvas].screen))
+  const screen = DEVICES[launch.canvas]?.screen
+  if (screen) url.searchParams.set("canvas", keyOf(screen))
+  else url.searchParams.delete("canvas")
   if (launch.pk) url.searchParams.set("pk", launch.pk)
   if (launch.device) url.searchParams.set("device", launch.device)
   if (launch.ext) url.searchParams.set("ext", "1")

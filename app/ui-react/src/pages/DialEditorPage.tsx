@@ -1,10 +1,12 @@
-import React from "react";
-import DialPreviewFrame from "../DialPreviewFrame";
-import { invoke, b64ToDataUrl } from "../tauri";
-import { CaretRight, Check, CircleNotch, X, Flame, Heart, Footprints, CaretDown, Plus, VideoCamera, Stack } from "@phosphor-icons/react";
-import type { AccordionSection } from "../app/types";
+import React, { useEffect, useMemo, useState } from "react";
+import DialPreviewFrame, { previewCornerRadius } from "../DialPreviewFrame";
+import { invoke, b64ToDataUrl, frameSizeFor } from "../tauri";
+import { CaretRight, Check, CircleNotch, X, Flame, Heart, Footprints, Plus, VideoCamera, Stack, SlidersHorizontal } from "@phosphor-icons/react";
 import { SubPageTopBar } from "../components/AppSubComponents";
+import { SlotCanvasOverlay, type PreviewSlot } from "../components/SlotPreviewPicker";
 import { useAppCtx } from "../app/AppContext";
+
+type ParamTab = "style" | "color" | "components";
 
 export function DialEditorPage() {
   const {
@@ -27,8 +29,6 @@ export function DialEditorPage() {
     selectedColorName,
     setSelectedColorName,
     dialSessionState,
-    openSection,
-    setOpenSection,
     wallpapers,
     currentWallpaperIndex,
     setCurrentWallpaperIndex,
@@ -69,12 +69,474 @@ export function DialEditorPage() {
     visibleContainers,
     wallCacheKeyOf,
     dialPoppedHistoryRef,
-    toggleSection,
     selectContainerAt,
     handleRemoveWallpaper,
     handleAddWallpaper,
     handleApplyDialConfig,
   } = useAppCtx();
+
+  const [activeParamTab, setActiveParamTab] = useState<ParamTab>("style");
+  const [activeSlotIndex, setActiveSlotIndex] = useState<number>(0);
+
+  const model = binSession.current?.model ?? null;
+  const currentTheme = useMemo(() => {
+    if (!model?.themes?.length) return null;
+    const ti = themeIndexOf(selectedStyle);
+    return (
+      model.themes.find(t => t.kind === "normal" && t.index === ti) ??
+      model.themes.find(t => t.kind === "normal") ??
+      null
+    );
+  }, [model, selectedStyle, themeIndexOf]);
+
+  /** 样式缩略图映射（后端 parse_model 已附带 previewPngBase64） */
+  const stylePreviewMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!model?.themes?.length) return map;
+    for (const st of styleOptions) {
+      const ti = themeIndexOf(st);
+      const th = model.themes.find(t => t.kind === "normal" && t.index === ti);
+      if (th?.previewPngBase64) {
+        map.set(st, b64ToDataUrl(th.previewPngBase64, "image/png"));
+      }
+    }
+    return map;
+  }, [model, styleOptions, themeIndexOf]);
+
+  /** 配色色样图映射（后端 parse_model 已附带 swatchPngBase64） */
+  const colorSwatchMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const opt = dialOptions.current;
+    if (!model?.colorGroups?.length || !opt) return map;
+    opt.colorNames.forEach((name, idx) => {
+      const cid = opt.colorIds[idx];
+      const cg = model.colorGroups.find(g => g.index === cid);
+      if (cg?.swatchPngBase64) {
+        map.set(name, b64ToDataUrl(cg.swatchPngBase64, "image/png"));
+      }
+    });
+    return map;
+  }, [model, dialOptions, visibleColors]);
+
+  /** 把当前样式的可见容器槽位转换为与景深/视频表盘统一的 PreviewSlot[]，用于画布高亮框 */
+  const previewSlots: PreviewSlot[] = useMemo(() => {
+    const actionsByIndex = new Map(
+      (model?.actions ?? []).map(a => [a.index, a])
+    );
+    const slotLayers = (currentTheme?.layers ?? []).filter(l => l.kind === "slot");
+    return visibleContainers.map((card, idx) => {
+      const slotIndex = card.slot ?? idx;
+      let bounds: [number, number, number, number] = [0, 0, 0, 0];
+      if (card.slot != null) {
+        const layer = slotLayers.find(l => l.r === card.slot);
+        if (layer) {
+          const pickedAction =
+            card.selectedId != null ? actionsByIndex.get(card.selectedId) : undefined;
+          let bw = pickedAction?.width ?? 0;
+          let bh = pickedAction?.height ?? 0;
+          if (!(bw > 0 && bh > 0)) {
+            for (const aid of card.ids) {
+              const act = actionsByIndex.get(aid);
+              if (act && (act.width ?? 0) > 0 && (act.height ?? 0) > 0) {
+                bw = Math.max(bw, act.width ?? 0);
+                bh = Math.max(bh, act.height ?? 0);
+              }
+            }
+          }
+          if (bw > 0 && bh > 0) {
+            bounds = [layer.x, layer.y, bw, bh];
+          }
+        }
+      } else if (!invoke && canvasScreen.width > 0 && canvasScreen.height > 0) {
+        // 浏览器演示模式：模拟顶部与底部两个槽位坐标，方便直点体验
+        bounds =
+          idx === 0
+            ? [16, 14, canvasScreen.width - 32, Math.round(canvasScreen.height * 0.14)]
+            : [16, Math.round(canvasScreen.height * 0.78), canvasScreen.width - 32, Math.round(canvasScreen.height * 0.16)];
+      }
+      return {
+        slot_index: slotIndex,
+        name: card.label,
+        layer: "above_fg" as const,
+        bounds,
+        variants: card.options.map((name, oi) => ({
+          index: card.ids[oi] ?? oi,
+          name,
+          is_empty: false,
+          overlay_url: null,
+        })),
+      };
+    });
+  }, [visibleContainers, model, currentTheme, canvasScreen.width, canvasScreen.height]);
+
+  const hasMultiStyles = styleOptions.length >= 2;
+  const hasMultiColors = visibleColors.length >= 2;
+  const hasComponents = visibleContainers.length > 0;
+  const hasAnyParam = hasMultiStyles || hasMultiColors || hasComponents || styleOptions.length > 0;
+
+  const availableTabs: Array<{ id: ParamTab; label: string; count?: number }> = useMemo(() => {
+    const tabs: Array<{ id: ParamTab; label: string; count?: number }> = [];
+    if (hasMultiStyles || (!hasMultiColors && !hasComponents && styleOptions.length > 0)) {
+      tabs.push({ id: "style", label: "样式" });
+    }
+    if (hasMultiColors) {
+      tabs.push({ id: "color", label: "配色" });
+    }
+    if (hasComponents) {
+      tabs.push({ id: "components", label: "组件", count: visibleContainers.length });
+    }
+    return tabs;
+  }, [hasMultiStyles, hasMultiColors, hasComponents, styleOptions.length, visibleContainers.length]);
+
+  useEffect(() => {
+    if (availableTabs.length > 0 && !availableTabs.some(t => t.id === activeParamTab)) {
+      setActiveParamTab(availableTabs[0].id);
+    }
+  }, [availableTabs, activeParamTab]);
+
+  useEffect(() => {
+    if (previewSlots.length === 0) return;
+    if (!previewSlots.some(s => s.slot_index === activeSlotIndex)) {
+      setActiveSlotIndex(previewSlots[0].slot_index);
+    }
+  }, [previewSlots, activeSlotIndex]);
+
+  const isPhotoMainMode = !!(editingDial?.isPhotoDial && !editingVideoProject);
+  const showParamWorkbench = isPhotoMainMode ? editParamsExpanded : hasAnyParam;
+  const showSlotOverlay =
+    showParamWorkbench && activeParamTab === "components" && previewSlots.length > 0;
+
+  const activeContainerIdx = useMemo(() => {
+    const hit = visibleContainers.findIndex((c, idx) => (c.slot ?? idx) === activeSlotIndex);
+    return hit >= 0 ? hit : 0;
+  }, [visibleContainers, activeSlotIndex]);
+  const activeContainer = visibleContainers[activeContainerIdx] ?? null;
+
+  /** 照片表盘主界面里「样式与组件」摘要卡的轻摘要文本（禁用圆点分隔符） */
+  const paramSummaryText = useMemo(() => {
+    const parts: string[] = [];
+    if (hasMultiStyles && selectedStyle) parts.push(selectedStyle);
+    if (hasMultiColors && selectedColorName) parts.push(selectedColorName);
+    if (hasComponents) parts.push(`${visibleContainers.length} 个小组件`);
+    if (parts.length === 0 && selectedStyle) parts.push(selectedStyle);
+    return parts.join("，");
+  }, [hasMultiStyles, hasMultiColors, hasComponents, selectedStyle, selectedColorName, visibleContainers.length]);
+
+  const handleSelectStyle = (st: string) => {
+    setDialEditDirty(true);
+    setSelectedStyle(st);
+    // 配色跟随样式：新样式没有当前选中的配色时，回落到它的第一个可用配色
+    const th = (binSession.current?.model?.themes || []).find(
+      t => t.kind === "normal" && t.index === themeIndexOf(st)
+    );
+    const opt = dialOptions.current;
+    if (th?.colorGroups?.length && opt) {
+      const avail = opt.colorNames.filter((_, i) => {
+        const cid = opt.colorIds[i];
+        return cid != null && th.colorGroups.includes(cid);
+      });
+      if (avail.length && !avail.includes(selectedColorName)) {
+        setSelectedColorName(avail[0]);
+      }
+    }
+  };
+
+  /** 样式与组件工作台内容：照片表盘半屏浮层 & 普通表盘内嵌共用同一套 UI */
+  const renderWorkbench = (asSheet: boolean) => {
+    const hasStyleThumbs = styleOptions.some(st => stylePreviewMap.has(st));
+    const styleThumbFrame = frameSizeFor(canvasScreen, 64, 96);
+    const styleThumbRadius = previewCornerRadius(
+      [canvasScreen.width, canvasScreen.height],
+      styleThumbFrame.w
+    );
+    return (
+      <section
+        data-no-rb="1"
+        aria-label="样式与组件"
+        className={
+          asSheet
+            ? "w-full bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] rounded-t-3xl pt-3.5 pb-5 safe-bottom-bar shadow-[0_-10px_32px_rgba(15,23,42,0.08)] flex flex-col overflow-hidden"
+            : "w-full bg-[var(--pf-card)] pf-card-border rounded-3xl py-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex flex-col overflow-hidden"
+        }
+      >
+        {/* 顶栏：分段胶囊 Tab（与 SlotPreviewPanel 统一风格）+ 完成按钮 */}
+        <div className="flex items-center justify-between gap-2 px-4 shrink-0">
+          <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar">
+            {availableTabs.length > 1 ? (
+              availableTabs.map(tab => {
+                const active = activeParamTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setActiveParamTab(tab.id)}
+                    className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 transition-colors duration-150 active:scale-[0.97] ${
+                      active
+                        ? "bg-[var(--pf-primary-solid)] font-semibold text-white"
+                        : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
+                    }`}
+                  >
+                    <span className="pf-fs-12 leading-none whitespace-nowrap">{tab.label}</span>
+                    {tab.count != null && tab.count > 0 && (
+                      <span
+                        className={`tabular-nums pf-fs-10 leading-none ${
+                          active ? "text-white/75" : "text-[var(--pf-i-45)]"
+                        }`}
+                      >
+                        {tab.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            ) : (
+              <span className="pf-fs-14 font-semibold text-[var(--pf-ink)] px-1">
+                {availableTabs[0]?.label ?? "样式与组件"}
+              </span>
+            )}
+          </div>
+
+          {asSheet && (
+            <button
+              type="button"
+              onClick={() => setEditParamsExpanded(false)}
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[var(--pf-primary-solid)] px-3 font-semibold text-white transition-transform active:scale-[0.97]"
+            >
+              <Check className="h-3.5 w-3.5" weight="bold" />
+              <span className="pf-fs-11 leading-none">完成</span>
+            </button>
+          )}
+        </div>
+
+        {/* 内容区：半屏托盘固定稳定高度（切 Tab 不跳动），且容器全宽无水平 padding，彻底消除两边裁切 */}
+        <div
+          key={activeParamTab}
+          className={`mt-3 w-full pf-tab-fade ${
+            asSheet ? "h-[188px] overflow-y-auto no-scrollbar" : "min-h-[156px]"
+          }`}
+        >
+          {/* 1. 样式：复用 DialPreviewFrame 贴合设备真实圆角，全宽通栏滚动无裁切 */}
+          {activeParamTab === "style" && (
+            hasStyleThumbs ? (
+              <div
+                className={`w-full overflow-x-auto overflow-y-hidden no-scrollbar px-4 py-2 ${
+                  asSheet ? "h-full flex items-center" : ""
+                }`}
+                style={{ touchAction: "pan-x" }}
+              >
+                <div className="flex w-max items-start gap-3.5">
+                  {styleOptions.map(st => {
+                    const isSelected = selectedStyle === st;
+                    const thumb = stylePreviewMap.get(st);
+                    return (
+                      <button
+                        key={st}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => handleSelectStyle(st)}
+                        className="flex shrink-0 flex-col items-center gap-1.5 cursor-pointer active:scale-95 transition-transform"
+                        style={{ width: Math.max(styleThumbFrame.w + 10, 58) }}
+                      >
+                        <div
+                          style={{ borderRadius: styleThumbRadius + 3 }}
+                          className={`p-[2.5px] transition-all ${
+                            isSelected ? "ring-2 ring-[var(--pf-primary)]" : ""
+                          }`}
+                        >
+                          <DialPreviewFrame
+                            screen={[canvasScreen.width, canvasScreen.height]}
+                            width={styleThumbFrame.w}
+                            height={styleThumbFrame.h}
+                            innerClassName="bg-black"
+                          >
+                            {thumb ? (
+                              <img
+                                src={thumb}
+                                alt={st}
+                                draggable={false}
+                                className="absolute inset-0 w-full h-full object-contain"
+                                style={
+                                  canvasImgScale > 1
+                                    ? { transform: `scale(${canvasImgScale})` }
+                                    : undefined
+                                }
+                              />
+                            ) : (
+                              <div className="absolute inset-0 flex items-center justify-center px-1 text-center pf-fs-10 font-medium text-white/55">
+                                {st}
+                              </div>
+                            )}
+                          </DialPreviewFrame>
+                        </div>
+                        <span
+                          className={`w-full truncate text-center pf-fs-11 leading-tight ${
+                            isSelected
+                              ? "text-[var(--pf-primary)] font-semibold"
+                              : "text-[var(--pf-i-55)] font-medium"
+                          }`}
+                        >
+                          {st}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2 px-4 py-1">
+                {styleOptions.map(st => {
+                  const isSelected = selectedStyle === st;
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => handleSelectStyle(st)}
+                      className={`h-10 px-3 rounded-xl text-left flex items-center justify-between gap-2 pf-fs-13 transition-all cursor-pointer active:scale-[0.98] ${
+                        isSelected
+                          ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-1.5 ring-[var(--pf-primary)] font-semibold"
+                          : "bg-[var(--pf-bg-4)] hover:bg-[var(--pf-bg-6)] text-[var(--pf-i-80)] font-medium"
+                      }`}
+                    >
+                      <span className="truncate">{st}</span>
+                      {isSelected && <Check className="w-3.5 h-3.5 shrink-0" weight="bold" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          )}
+
+          {/* 2. 配色（全宽通栏色点 / 色样缩略图，无裁切） */}
+          {activeParamTab === "color" && (
+            <div
+              className={`w-full overflow-x-auto overflow-y-hidden no-scrollbar px-4 py-2 ${
+                asSheet ? "h-full flex items-center" : ""
+              }`}
+              style={{ touchAction: "pan-x" }}
+            >
+              <div className="flex w-max items-start gap-3.5">
+                {visibleColors.map(col => {
+                  const isSelected = selectedColorName === col.name;
+                  const swatchUrl = colorSwatchMap.get(col.name);
+                  return (
+                    <button
+                      key={col.name}
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => {
+                        setDialEditDirty(true);
+                        setSelectedColorName(col.name);
+                      }}
+                      className="flex w-[56px] shrink-0 flex-col items-center gap-1.5 cursor-pointer active:scale-95 transition-transform"
+                    >
+                      <span
+                        className={`relative w-11 h-11 rounded-full overflow-hidden flex items-center justify-center transition-all ${
+                          isSelected
+                            ? "ring-2 ring-[var(--pf-primary)] ring-offset-2 ring-offset-[var(--pf-card)]"
+                            : "ring-1 ring-[var(--pf-bd-10)]"
+                        }`}
+                        style={!swatchUrl ? { backgroundColor: col.hex } : undefined}
+                      >
+                        {swatchUrl ? (
+                          <img
+                            src={swatchUrl}
+                            alt={col.name}
+                            draggable={false}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : null}
+                        {isSelected && (
+                          <span className="absolute inset-0 bg-black/20 flex items-center justify-center">
+                            <Check className="w-4 h-4 text-white drop-shadow-sm" weight="bold" />
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        className={`w-full truncate text-center pf-fs-11 leading-tight ${
+                          isSelected
+                            ? "text-[var(--pf-primary)] font-semibold"
+                            : "text-[var(--pf-i-55)] font-medium"
+                        }`}
+                      >
+                        {col.name}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 3. 组件（全宽槽位胶囊与画布高亮框双向联动 + 2 列紧凑选项网格） */}
+          {activeParamTab === "components" && activeContainer && (
+            <div className="flex flex-col gap-2.5 pb-1">
+              {visibleContainers.length > 1 && (
+                <div
+                  className="w-full overflow-x-auto overflow-y-hidden no-scrollbar px-4 py-0.5"
+                  style={{ touchAction: "pan-x" }}
+                >
+                  <div className="flex w-max items-center gap-1.5">
+                    {visibleContainers.map((card, idx) => {
+                      const slotIdx = card.slot ?? idx;
+                      const active = slotIdx === (activeContainer.slot ?? activeContainerIdx);
+                      return (
+                        <button
+                          key={`slot-pill-${slotIdx}`}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setActiveSlotIndex(slotIdx)}
+                          className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 transition-colors duration-150 active:scale-[0.97] ${
+                            active
+                              ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-1 ring-[var(--pf-primary)] font-semibold"
+                              : "bg-[var(--pf-bg-4)] text-[var(--pf-i-65)] font-medium"
+                          }`}
+                        >
+                          <span className="max-w-[140px] truncate pf-fs-11 leading-none">
+                            {card.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2 px-4">
+                {activeContainer.options.map((con, oi) => {
+                  const isSelected =
+                    activeContainer.selectedId != null
+                      ? activeContainer.ids[oi] === activeContainer.selectedId
+                      : activeContainer.selected === con;
+                  return (
+                    <button
+                      key={
+                        activeContainer.slot != null
+                          ? `${activeContainer.slot}:${activeContainer.ids[oi] ?? oi}`
+                          : `${activeContainer.label}:${oi}`
+                      }
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => selectContainerAt(activeContainer.slot, activeContainer.label, oi)}
+                      className={`h-10 px-3 rounded-xl text-left flex items-center justify-between gap-2 pf-fs-13 transition-all cursor-pointer active:scale-[0.98] ${
+                        isSelected
+                          ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-1.5 ring-[var(--pf-primary)] font-semibold"
+                          : "bg-[var(--pf-bg-4)] hover:bg-[var(--pf-bg-6)] text-[var(--pf-i-80)] font-medium"
+                      }`}
+                    >
+                      <span className="truncate">{con}</span>
+                      {isSelected && <Check className="w-3.5 h-3.5 shrink-0" weight="bold" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  };
 
   return (
     <>
@@ -129,7 +591,7 @@ export function DialEditorPage() {
                         onClick={() => pushRoute("paid/dials")}
                         className="w-full mt-4 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
                       >
-                        去我的表盘
+                        去我的资源
                       </button>
                     </>
                   )}
@@ -282,6 +744,16 @@ export function DialEditorPage() {
                       </>
                     )}
 
+                    {/* 组件 Tab 激活时在画布上叠放与景深/视频表盘统一的槽位高亮框 */}
+                    {showSlotOverlay && (
+                      <SlotCanvasOverlay
+                        slots={previewSlots}
+                        activeSlotIndex={activeContainer?.slot ?? activeContainerIdx}
+                        canvasW={canvasScreen.width}
+                        canvasH={canvasScreen.height}
+                        onSelectSlot={setActiveSlotIndex}
+                      />
+                    )}
                   </DialPreviewFrame>
 
                   {/* 表盘与当前设备规格不一致时才给告警（正常情况不占位置） */}
@@ -292,105 +764,13 @@ export function DialEditorPage() {
                   )}
               </div>
 
-              {/* 可滑动编辑主体区：只滚下面的配置卡片 */}
+              {/* 可滑动编辑主体区：按 ① 壁纸（照片表盘最顶上）→ ② 视频/景深 → ③ 样式与组件 严格排序 */}
               <div className="flex-1 min-h-0 overflow-hidden relative">
                 <div data-rb="y" data-rb-always="1" className="h-full overflow-y-auto no-scrollbar px-3.5 pb-32">
-                {/* 2. 手风琴式展开配置区（收紧版间距） */}
                 <div className="flex flex-col gap-2.5">
                   
-                  {/* 视频表盘：本机作品直达作品详情；已购模板直达视频表盘模板列表 */}
-                  {editingVideoProject ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setVideoOpenTemplateId("");
-                        setVideoOpenId(editingVideoProject.id);
-                        pushRoute("video");
-                      }}
-                      className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 active:scale-[0.99] transition-all cursor-pointer"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
-                          <VideoCamera className="w-5 h-5" weight="bold" />
-                        </span>
-                        <div className="min-w-0">
-                          <div className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">
-                            视频表盘编辑
-                          </div>
-                          {editingVideoProject.title && (
-                            <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
-                              {editingVideoProject.title}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                      <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
-                    </button>
-                  ) : (
-                    <>
-                      {editingDialFeature?.videoTemplateId && deviceVendor() !== "vivo" && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openVideoFlow({ templateId: editingDialFeature.videoTemplateId })
-                          }
-                          className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 active:scale-[0.99] transition-all cursor-pointer"
-                        >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
-                              <VideoCamera className="w-5 h-5" weight="bold" />
-                            </span>
-                            <span className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight truncate">
-                              视频表盘
-                            </span>
-                          </div>
-                          <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
-                        </button>
-                      )}
-
-                      {deviceVendor() !== "vivo" &&
-                        (editingDepthProject ? (
-                          <button
-                            type="button"
-                            onClick={() => openDepthFlow({ projectId: editingDepthProject.id })}
-                            className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 active:scale-[0.99] transition-all cursor-pointer"
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
-                                <Stack className="w-5 h-5" weight="bold" />
-                              </span>
-                              <div className="min-w-0">
-                                <div className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">
-                                  景深表盘编辑
-                                </div>
-                                {editingDepthProject.title && (
-                                  <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
-                                    {editingDepthProject.title}
-                                  </p>
-                                )}
-                              </div>
-                            </div>
-                            <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
-                          </button>
-                        ) : editingDialFeature?.supportsDepth ? (
-                          <button
-                            type="button"
-                            onClick={() => openDepthFlow()}
-                            className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 active:scale-[0.99] transition-all cursor-pointer"
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
-                                <Stack className="w-5 h-5" weight="bold" />
-                              </span>
-                              <span className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight truncate">
-                                景深表盘
-                              </span>
-                            </div>
-                            <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
-                          </button>
-                        ) : null)}
-
-                      {editingDial.isPhotoDial && (
+                  {/* ① 照片表盘最显眼第一区：壁纸墙（非本机视频作品时独占顶部 C 位） */}
+                  {isPhotoMainMode && (
                     <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-3 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex flex-col gap-3.5">
                       <div className="flex items-center justify-between px-0.5">
                         <div className="flex items-baseline gap-2">
@@ -645,281 +1025,168 @@ export function DialEditorPage() {
                         </button>
                       </div>
                     </div>
-                      )}
-                    </>
                   )}
 
-                  {editingDial.isPhotoDial && !editingVideoProject && (
-                    <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.02)] overflow-hidden">
-                      <button
-                        type="button"
-                        onClick={() => setEditParamsExpanded(v => !v)}
-                        className="w-full text-left p-3.5 flex items-center justify-between cursor-pointer"
-                      >
-                        <span className="pf-fs-15 font-semibold text-[var(--pf-ink)]">样式与组件</span>
-                        <div className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform duration-300 ${
-                          editParamsExpanded ? "rotate-180 text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                        }`}>
-                          <CaretDown className="w-4 h-4 stroke-[2.2]" />
-                        </div>
-                      </button>
-                    </div>
-                  )}
-
-                  {(!editingDial.isPhotoDial || editingVideoProject || editParamsExpanded) && (
-                    <>
-                  {/* 卡片 1：表盘样式 */}
-                  <div
-                    id="acc-style"
-                    className={`pf-card-border rounded-2xl transition-all duration-300 overflow-hidden ${
-                      openSection === "style"
-                        ? "bg-[var(--pf-card)] ring-2 ring-[var(--pf-primary)]"
-                        : "bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.02)] hover:bg-[var(--pf-sheet)]"
-                    }`}
-                  >
+                  {/* ② 第二优先级：视频表盘 / 景深表盘（上下合成一张白卡，中间一条细线分开） */}
+                  {editingVideoProject ? (
                     <button
                       type="button"
-                      onClick={() => toggleSection("style")}
-                      className="w-full text-left p-3.5 flex items-center justify-between cursor-pointer"
+                      onClick={() => {
+                        setVideoOpenTemplateId("");
+                        setVideoOpenId(editingVideoProject.id);
+                        pushRoute("video");
+                      }}
+                      className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 active:scale-[0.99] transition-all cursor-pointer"
                     >
-                      <div>
-                        <span className={`pf-fs-12 font-medium block transition-colors ${
-                          openSection === "style" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-45)]"
-                        }`}>
-                          表盘样式
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
+                          <VideoCamera className="w-5 h-5" weight="bold" />
                         </span>
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-0.5">
-                          {selectedStyle}
-                        </h4>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className={`pf-fs-12 font-medium px-2 py-0.5 rounded-full transition-colors ${
-                          openSection === "style" ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "text-[var(--pf-i-35)]"
-                        }`}>
-                          {`${styleOptions.length} 种样式`}
-                        </span>
-                        <div className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform duration-300 ${
-                          openSection === "style" ? "rotate-180 text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                        }`}>
-                          <CaretDown className="w-4 h-4 stroke-[2.2]" />
+                        <div className="min-w-0">
+                          <div className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">
+                            视频表盘编辑
+                          </div>
+                          {editingVideoProject.title && (
+                            <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                              {editingVideoProject.title}
+                            </p>
+                          )}
                         </div>
                       </div>
+                      <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
                     </button>
-
-                    {openSection === "style" && (
-                      <div className="px-4.5 pb-4 pt-1 border-t border-[var(--pf-bd-5)] animate-in fade-in slide-in-from-top-2 duration-200">
-                        <div data-rb="y" className="max-h-[200px] overflow-y-auto no-scrollbar flex flex-col gap-1 py-1">
-                          {styleOptions.map((st) => {
-                            const isSelected = selectedStyle === st;
-                            return (
-                              <button
-                                key={st}
-                                type="button"
-                                onClick={() => {
-                                  setDialEditDirty(true);
-                                  setSelectedStyle(st);
-                                  // 配色跟随样式：新样式没有当前选中的配色时，回落到它的第一个可用配色
-                                  const th = (binSession.current?.model?.themes || []).find(
-                                    t => t.kind === "normal" && t.index === themeIndexOf(st)
-                                  );
-                                  const opt = dialOptions.current;
-                                  if (th?.colorGroups?.length && opt) {
-                                    const avail = opt.colorNames.filter((_, i) => {
-                                      const cid = opt.colorIds[i];
-                                      return cid != null && th.colorGroups.includes(cid);
-                                    });
-                                    if (avail.length && !avail.includes(selectedColorName)) {
-                                      setSelectedColorName(avail[0]);
-                                    }
-                                  }
-                                }}
-                                className={`w-full py-2 px-3 rounded-xl text-left flex items-center justify-between pf-fs-13 transition-all cursor-pointer ${
-                                  isSelected
-                                    ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                                    : "bg-[var(--pf-page)] hover:bg-[var(--pf-elev)] text-[var(--pf-i-80)] font-medium"
-                                }`}
-                              >
-                                <span>{st}</span>
-                                {isSelected && <Check className="w-4 h-4 stroke-[2.5]" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setOpenSection(null)}
-                          className="w-full mt-1.5 py-1.5 text-center pf-fs-12 font-medium text-[var(--pf-primary)] hover:bg-[var(--pf-primary-5)] rounded-lg transition-colors cursor-pointer"
-                        >
-                          收起选项
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 卡片 2：主题配色 —— 只有一种配色的表盘/样式不显示这张卡 */}
-                  {visibleColors.length >= 2 && (
-                  <div
-                    id="acc-color"
-                    className={`pf-card-border rounded-2xl transition-all duration-300 overflow-hidden ${
-                      openSection === "color"
-                        ? "bg-[var(--pf-card)] ring-2 ring-[var(--pf-primary)]"
-                        : "bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.02)] hover:bg-[var(--pf-sheet)]"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleSection("color")}
-                      className="w-full text-left p-3.5 flex items-center justify-between cursor-pointer"
-                    >
-                      <div>
-                        <span className={`pf-fs-12 font-medium block transition-colors ${
-                          openSection === "color" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-45)]"
-                        }`}>
-                          主题配色
-                        </span>
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-0.5">
-                          {selectedColorName}
-                        </h4>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className={`pf-fs-12 font-medium px-2 py-0.5 rounded-full transition-colors ${
-                          openSection === "color" ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "text-[var(--pf-i-35)]"
-                        }`}>
-                          {`${visibleColors.length} 种配色`}
-                        </span>
-                        <div className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform duration-300 ${
-                          openSection === "color" ? "rotate-180 text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                        }`}>
-                          <CaretDown className="w-4 h-4 stroke-[2.2]" />
-                        </div>
-                      </div>
-                    </button>
-
-                    {openSection === "color" && (
-                      <div className="px-4.5 pb-4 pt-1 border-t border-[var(--pf-bd-5)] animate-in fade-in slide-in-from-top-2 duration-200">
-                        <div data-rb="y" className="max-h-[200px] overflow-y-auto no-scrollbar flex flex-col gap-1 py-1">
-                          {visibleColors.map((col) => {
-                            const isSelected = selectedColorName === col.name;
-                            return (
-                              <button
-                                key={col.name}
-                                type="button"
-                                onClick={() => {
-                                  setDialEditDirty(true);
-                                  setSelectedColorName(col.name);
-                                }}
-                                className={`w-full py-2 px-3 rounded-xl text-left flex items-center justify-between pf-fs-13 transition-all cursor-pointer ${
-                                  isSelected
-                                    ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                                    : "bg-[var(--pf-page)] hover:bg-[var(--pf-elev)] text-[var(--pf-i-80)] font-medium"
-                                }`}
-                              >
-                                <span>{col.name}</span>
-                                {isSelected && <Check className="w-4 h-4 stroke-[2.5]" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setOpenSection(null)}
-                          className="w-full mt-1.5 py-1.5 text-center pf-fs-12 font-medium text-[var(--pf-primary)] hover:bg-[var(--pf-primary-5)] rounded-lg transition-colors cursor-pointer"
-                        >
-                          收起选项
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  )}
-
-                  {/* 卡片 3..N：容器卡片 —— 只渲染当前样式引用的槽位（每个样式有自己的容器集合），下滑可见数量不写死 */}
-                  {visibleContainers.map((card, idx) => {
-                    // 手风琴 id / key 按槽位定位：切换样式后列表成员变化，按可见下标会串卡
-                    const section: AccordionSection = `container-${card.slot ?? idx}`;
-                    const isOpen = openSection === section;
+                  ) : (() => {
+                    const showVideoEntry = !!(editingDialFeature?.videoTemplateId && deviceVendor() !== "vivo");
+                    const showDepthEntry = !!(deviceVendor() !== "vivo" && (editingDepthProject || editingDialFeature?.supportsDepth));
+                    if (!showVideoEntry && !showDepthEntry) return null;
                     return (
-                      <div
-                        key={`container-${card.slot ?? idx}`}
-                        id={`acc-container-${card.slot ?? idx}`}
-                        className={`pf-card-border rounded-2xl transition-all duration-300 overflow-hidden ${
-                          isOpen
-                            ? "bg-[var(--pf-card)] ring-2 ring-[var(--pf-primary)]"
-                            : "bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.02)] hover:bg-[var(--pf-sheet)]"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => toggleSection(section)}
-                          className="w-full text-left p-3.5 flex items-center justify-between cursor-pointer"
-                        >
-                          <div>
-                            <span className={`pf-fs-12 font-medium block transition-colors ${
-                              isOpen ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-45)]"
-                            }`}>
-                              {`小组件 ${idx + 1}｜${card.label}`}
-                            </span>
-                            <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-0.5">
-                              {card.selected}
-                            </h4>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <span className={`pf-fs-12 font-medium px-2 py-0.5 rounded-full transition-colors ${
-                              isOpen ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "text-[var(--pf-i-35)]"
-                            }`}>
-                              {`${card.options.length} 种小组件`}
-                            </span>
-                            <div className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform duration-300 ${
-                              isOpen ? "rotate-180 text-[var(--pf-primary)]" : "text-[var(--pf-i-30)]"
-                            }`}>
-                              <CaretDown className="w-4 h-4 stroke-[2.2]" />
+                      <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+                        {showVideoEntry && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openVideoFlow({ templateId: editingDialFeature!.videoTemplateId })
+                            }
+                            className="w-full text-left px-4 py-3.5 flex items-center justify-between gap-3 active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
+                                <VideoCamera className="w-5 h-5" weight="bold" />
+                              </span>
+                              <span className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight truncate">
+                                视频表盘
+                              </span>
                             </div>
-                          </div>
-                        </button>
+                            <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
+                          </button>
+                        )}
 
-                        {isOpen && (
-                          <div className="px-4.5 pb-4 pt-1 border-t border-[var(--pf-bd-5)] animate-in fade-in slide-in-from-top-2 duration-200">
-                            <div data-rb="y" className="max-h-[200px] overflow-y-auto no-scrollbar flex flex-col gap-1 py-1">
-                              {card.options.map((con, oi) => {
-                                // 选中判定按**动作序号**：两个候选同名时也能各自独立高亮
-                                const isSelected =
-                                  card.selectedId != null
-                                    ? card.ids[oi] === card.selectedId
-                                    : card.selected === con;
-                                return (
-                                  <button
-                                    key={card.slot != null ? `${card.slot}:${card.ids[oi] ?? oi}` : `${card.label}:${oi}`}
-                                    type="button"
-                                    onClick={() => selectContainerAt(card.slot, card.label, oi)}
-                                    className={`w-full py-2 px-3 rounded-xl text-left flex items-center justify-between pf-fs-13 transition-all cursor-pointer ${
-                                      isSelected
-                                        ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                                        : "bg-[var(--pf-page)] hover:bg-[var(--pf-elev)] text-[var(--pf-i-80)] font-medium"
-                                    }`}
-                                  >
-                                    <span>{con}</span>
-                                    {isSelected && <Check className="w-4 h-4 stroke-[2.5]" />}
-                                  </button>
-                                );
-                              })}
-                            </div>
+                        {showDepthEntry && (
+                          editingDepthProject ? (
                             <button
                               type="button"
-                              onClick={() => setOpenSection(null)}
-                              className="w-full mt-1.5 py-1.5 text-center pf-fs-12 font-medium text-[var(--pf-primary)] hover:bg-[var(--pf-primary-5)] rounded-lg transition-colors cursor-pointer"
+                              onClick={() => openDepthFlow({ projectId: editingDepthProject.id })}
+                              className={`w-full text-left px-4 py-3.5 flex items-center justify-between gap-3 active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer ${
+                                showVideoEntry ? "border-t border-[var(--pf-bd-5)]" : ""
+                              }`}
                             >
-                              收起选项
+                              <div className="flex items-center gap-3 min-w-0">
+                                <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
+                                  <Stack className="w-5 h-5" weight="bold" />
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight truncate">
+                                    景深表盘编辑
+                                  </div>
+                                  {editingDepthProject.title && (
+                                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                                      {editingDepthProject.title}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                              <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
                             </button>
-                          </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openDepthFlow({ openTemplates: true })}
+                              className={`w-full text-left px-4 py-3.5 flex items-center justify-between gap-3 active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer ${
+                                showVideoEntry ? "border-t border-[var(--pf-bd-5)]" : ""
+                              }`}
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
+                                  <Stack className="w-5 h-5" weight="bold" />
+                                </span>
+                                <span className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight truncate">
+                                  景深表盘
+                                </span>
+                              </div>
+                              <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
+                            </button>
+                          )
                         )}
                       </div>
                     );
-                  })}
-                    </>
+                  })()}
+
+                  {/* ③ 次要优先级：样式与组件（照片表盘收敛为摘要卡→唤起半屏工作台；普通表盘直接展示分段工作台） */}
+                  {hasAnyParam && (
+                    isPhotoMainMode ? (
+                      <button
+                        type="button"
+                        onClick={() => setEditParamsExpanded(true)}
+                        className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 active:scale-[0.99] transition-all cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
+                            <SlidersHorizontal className="w-5 h-5" weight="bold" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="pf-fs-15 font-semibold text-[var(--pf-ink)] tracking-tight">
+                              样式与组件
+                            </div>
+                            {paramSummaryText && (
+                              <p className="pf-fs-12 font-normal text-[var(--pf-i-45)] mt-0.5 truncate">
+                                {paramSummaryText}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                        <span className="shrink-0 h-7 px-3 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-12 font-medium inline-flex items-center">
+                          调整
+                        </span>
+                      </button>
+                    ) : (
+                      renderWorkbench(false)
+                    )
                   )}
 
                 </div>
               </div>
               </div>
+
+              {/* 照片表盘的半屏无遮挡工作台：常驻挂载 + GPU 双向滑入滑出动效，不盖住上方表盘画布 */}
+              {isPhotoMainMode && hasAnyParam && (
+                <div
+                  aria-hidden={!editParamsExpanded}
+                  className={`absolute inset-x-0 bottom-0 z-40 will-change-transform ${
+                    editParamsExpanded ? "pointer-events-auto" : "pointer-events-none"
+                  }`}
+                  style={{
+                    transform: editParamsExpanded
+                      ? "translate3d(0, 0, 0)"
+                      : "translate3d(0, 100%, 0)",
+                    opacity: editParamsExpanded ? 1 : 0,
+                    transition: editParamsExpanded
+                      ? "transform 300ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms ease-out"
+                      : "transform 220ms cubic-bezier(0.4, 0, 1, 1), opacity 180ms ease-in",
+                  }}
+                >
+                  {renderWorkbench(true)}
+                </div>
+              )}
 
               {/* 3. 底部固定主按钮「应用」（不透明纯色底 + 原有分隔线） */}
               <div data-pf-bottombar className="absolute bottom-0 left-0 right-0 p-5 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col pt-3 z-30">

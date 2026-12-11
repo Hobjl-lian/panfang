@@ -8,6 +8,7 @@
 //! 播放时长 = 帧数 / fps ≤ 5 秒（服务端与 worker 都会再校验）。
 
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -103,11 +104,11 @@ fn project_dir(state: &AppState, id: &str) -> Result<PathBuf, String> {
     safe_under(&root, root.join(id))
 }
 
-fn temp_frames_dir(state: &AppState, id: &str) -> Result<PathBuf, String> {
+fn temp_project_dir(state: &AppState, id: &str) -> Result<PathBuf, String> {
     safe_id(id)?;
     let root = app_data(state)?.join("video_tmp");
     std::fs::create_dir_all(&root).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    safe_under(&root, root.join(id).join("frames"))
+    safe_under(&root, root.join(id))
 }
 
 static PROJECT_META: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -126,21 +127,38 @@ fn file_size(p: &Path) -> i64 {
     std::fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0)
 }
 
+fn archive_path(dir: &Path, meta: &Value, file: &str) -> PathBuf {
+    if matches!(file, "frames.enc" | "bg.enc") {
+        if let Some(id) = meta["job_archive_request_id"].as_str().filter(|id| safe_id(id).is_ok()) {
+            return dir.join("submissions").join(id).join(file);
+        }
+    }
+    dir.join(file)
+}
+
 fn summary(dir: &Path, meta: &Value) -> Value {
     let mut v = meta.clone();
     if let Some(obj) = v.as_object_mut() {
         obj.insert("video_size".into(), json!(file_size(&dir.join("video.enc"))));
-        obj.insert("frames_size".into(), json!(file_size(&dir.join("frames.enc"))));
+        obj.insert("frames_size".into(), json!(file_size(&archive_path(dir, meta, "frames.enc"))));
         obj.insert("bin_size".into(), json!(file_size(&dir.join("bin.enc"))));
         obj.insert("has_video".into(), json!(dir.join("video.enc").exists()));
-        obj.insert("has_frames".into(), json!(dir.join("frames.enc").exists()));
+        obj.insert("has_frames".into(), json!(archive_path(dir, meta, "frames.enc").exists()));
         obj.insert("has_bin".into(), json!(bin_ready(dir, meta)));
         obj.remove("editor_preview_b64");
+        obj.remove("source_revision");
+        obj.remove("draft_revision");
+        obj.remove("bg_photo_revision");
+        obj.remove("job_archive_request_id");
+        obj.remove("job_account");
+        obj.remove("cloud_job_accounts");
+        obj.remove("pending_submission");
+        obj.insert("pending_submit".into(), json!(meta["pending_submission"]["ready"] == true));
         obj.insert(
             "has_bg_photo".into(),
             json!(dir.join("bg_photo.enc").exists()),
         );
-        obj.insert("has_bg".into(), json!(dir.join("bg.enc").exists()));
+        obj.insert("has_bg".into(), json!(archive_path(dir, meta, "bg.enc").exists()));
         if let Some(preview) = meta["editor_preview_b64"].as_str().filter(|s| !s.is_empty()) {
             obj.insert("preview_b64".into(), json!(preview));
             obj.insert("preview_composited".into(), json!(true));
@@ -188,21 +206,54 @@ fn auth_token(state: &AppState) -> Option<String> {
     paid::license_token(state).ok().flatten()
 }
 
-async fn json_or_err(resp: reqwest::Response) -> Result<Value, String> {
-    let status = resp.status();
-    let text = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
-    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    if !status.is_success() {
-        let msg = v["message"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&text);
-        return Err(msg.to_string());
-    }
-    Ok(v)
+#[derive(Debug, Serialize)]
+struct VideoError {
+    status: Option<u16>,
+    error_code: Option<String>,
+    error: Option<String>,
+    message: String,
 }
 
-/// 帧包/成品都是几十 MB，手机上行慢时 120 秒不够；任务接口单独用长超时。
+impl VideoError {
+    fn http(status: u16, text: &str) -> Self {
+        let body: Value = serde_json::from_str(text).unwrap_or_default();
+        Self {
+            status: Some(status),
+            error_code: body["error_code"].as_str().map(str::to_owned),
+            error: body["error"].as_str().map(str::to_owned),
+            message: body["message"].as_str().unwrap_or(text).to_owned(),
+        }
+    }
+
+    fn local(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            status: None, error_code: Some(code.to_owned()), error: None, message: message.into(),
+        }
+    }
+
+    fn code(&self) -> Option<&str> {
+        self.error_code.as_deref()
+    }
+
+    fn ipc(self) -> String {
+        json!(self).to_string()
+    }
+}
+
+async fn json_or_err(resp: reqwest::Response) -> Result<Value, VideoError> {
+    let status = resp.status();
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(e) if !status.is_success() => return Err(VideoError::http(status.as_u16(), &e.to_string())),
+        Err(e) => return Err(VideoError::local("NETWORK", format!("读取响应失败: {e}"))),
+    };
+    if !status.is_success() {
+        return Err(VideoError::http(status.as_u16(), &text));
+    }
+    serde_json::from_str(&text).map_err(|e| VideoError::local("INVALID_RESPONSE", format!("服务端响应无效: {e}")))
+}
+
+/// 帧包/成品都是几十 MB，手机上行慢时 120 秒不够。
 fn http_long() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("Panfang/0.2 (watchface-installer)")
@@ -211,17 +262,46 @@ fn http_long() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
-async fn get_json(state: &AppState, path: &str) -> Result<Value, String> {
+struct VideoAccount {
+    base: String,
+    token: String,
+    id: String,
+}
+
+async fn video_account(state: &AppState) -> Result<VideoAccount, String> {
     let base = paid::service_base(state)?;
-    let t = token(state)?;
-    let resp = paid::http()
-        .map_err(|e| e.to_string())?
-        .get(format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/')))
-        .bearer_auth(t)
-        .send()
-        .await
-        .map_err(|e| format!("网络请求失败: {e}"))?;
-    json_or_err(resp).await
+    let token = token(state)?;
+    // /v1/me 返回账号标识。令牌仅作为缓存键的哈希输入，作品归属不随续签改变。
+    type AccountCache = Option<(String, String, std::time::Instant)>;
+    static CACHE: tokio::sync::Mutex<AccountCache> = tokio::sync::Mutex::const_new(None);
+    let key = paid::sha256_hex(format!("{base}\n{token}").as_bytes());
+    let mut cache = CACHE.lock().await;
+    let id = if let Some((_, id, _)) = cache.as_ref().filter(|(k, _, at)| {
+        *k == key && at.elapsed().as_secs() < 60
+    }) {
+        id.clone()
+    } else {
+        let resp = paid::http().map_err(|e| e.to_string())?
+            .get(format!("{}/v1/me", base.trim_end_matches('/')))
+            .bearer_auth(&token)
+            .send().await
+            .map_err(|e| VideoError::local("NETWORK", format!("读取账号失败: {e}")).ipc())?;
+        let me = json_or_err(resp).await.map_err(VideoError::ipc)?;
+        let mi = me["subject"]["mi_user_id"].as_str().filter(|s| !s.is_empty())
+            .ok_or_else(|| "授权服务未返回账号标识".to_string())?;
+        let afdian = me["afdian"]["user_id"].as_str().unwrap_or_default();
+        let id = paid::sha256_hex(json!([base.trim_end_matches('/'), mi, afdian]).to_string().as_bytes());
+        *cache = Some((key, id.clone(), std::time::Instant::now()));
+        id
+    };
+    Ok(VideoAccount { base, token, id })
+}
+
+fn check_owner(meta: &Value, account: &VideoAccount) -> Result<(), VideoError> {
+    if meta["job_account"].as_str().is_some_and(|id| id != account.id) {
+        return Err(VideoError::local("ACCOUNT_MISMATCH", "请切换回提交这个作品时使用的账号"));
+    }
+    Ok(())
 }
 
 /// 模板列表允许未绑定访问：没 token 也照发（服务端按未解锁返回）。
@@ -237,7 +317,7 @@ async fn get_json_optional(state: &AppState, path: &str) -> Result<Value, String
         .send()
         .await
         .map_err(|e| format!("网络请求失败: {e}"))?;
-    json_or_err(resp).await
+    json_or_err(resp).await.map_err(VideoError::ipc)
 }
 
 // ---------------------------------------------------------------- 模板
@@ -336,6 +416,8 @@ pub async fn video_project_create(
             obj.remove("editor_preview_b64");
             obj.insert("draft_changed".into(), json!(dir.join("bin.enc").is_file()));
             obj.insert("video_bytes".into(), json!(raw.len()));
+            obj.insert("source_revision".into(), json!(paid::sha256_hex(&raw)));
+            obj.insert("draft_revision".into(), json!(new_request_id()));
         }
     }
     touch(&mut meta);
@@ -374,59 +456,106 @@ fn cleanup_temp(state: &AppState) {
 pub async fn video_project_list(state: tauri::State<'_, AppState>) -> Result<Value, String> {
     cleanup_temp(&state);
     let app = app_data(&state)?;
-    let paid_dir = paid::paid_dir(&app);
-    let root = app.join("video_projects");
-    let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for e in entries.flatten() {
-            if !e.path().is_dir() {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paid_dir = paid::paid_dir(&app);
+        let root = app.join("video_projects");
+        let mut out = Vec::new();
+        let mut errors = Vec::new();
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({ "items": [] })),
+            Err(e) => return Err(format!("读取作品目录失败: {e}")),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => { errors.push(format!("读取作品目录失败: {e}")); continue; }
+            };
+            let dir = entry.path();
+            if !dir.is_dir() {
                 continue;
             }
-            let dir = e.path();
-            // 旧版本下载的成品没有 preview.png：列表时补一次。
-            // 失败写 preview.bad，避免每 4 秒轮询都重复解密 20MB 的成品。
-            let Ok(meta) = read_meta(&dir) else { continue };
+            let _guard = PROJECT_META.lock();
+            let mut meta = match read_meta(&dir) {
+                Ok(meta) if meta.is_object() => meta,
+                Ok(_) => { errors.push("作品数据损坏".to_string()); continue; }
+                Err(e) => { errors.push(e); continue; }
+            };
+            if let Some(id) = dir.file_name().and_then(|name| name.to_str()) {
+                let lock = project_lock(id, ProjectOperation::Download);
+                if let Ok(_download) = lock.try_lock() {
+                    cleanup_parts(&dir, meta["job_id"].as_str());
+                };
+            }
+            // 旧版作品没有预览图时补一次。无法解密的成品会移除并重新下载。
             if meta["editor_preview_b64"].as_str().is_none()
                 && !dir.join("preview.png").exists()
                 && bin_ready(&dir, &meta)
                 && !dir.join("preview.bad").exists()
             {
-                let backfill = || -> Result<(), String> {
-                    let blob =
-                        std::fs::read(dir.join("bin.enc")).map_err(|e| e.to_string())?;
-                    let plain = paid::open_archive(&paid_dir, &blob)
-                        .map_err(|e| format!("{e:#}"))?;
-                    let sum = crate::watchface_bin::inspect(&plain)
-                        .map_err(|e| format!("{e:#}"))?;
-                    let p = sum.preview.ok_or_else(|| "成品里没有预览图".to_string())?;
+                let backfill = (|| -> Result<(), String> {
+                    let plain = open_project_bin(&dir, &paid_dir, &mut meta)?;
+                    let info = crate::watchface_bin::inspect(&plain).map_err(|e| e.to_string())?;
+                    let p = info.preview.ok_or_else(|| "成品里没有预览图".to_string())?;
                     let png = b64d(&p.png_base64)?;
-                    std::fs::write(dir.join("preview.png"), png)
-                        .map_err(|e| e.to_string())?;
-                    Ok(())
-                };
-                if backfill().is_err() {
+                    paid::atomic_write(&dir.join("preview.png"), &png).map_err(|e| e.to_string())
+                })();
+                if backfill.is_err() && bin_ready(&dir, &meta) {
                     let _ = std::fs::write(dir.join("preview.bad"), b"");
                 }
             }
             out.push(summary(&dir, &meta));
         }
-    }
-    out.sort_by(|a, b| {
-        b["updated_at"]
-            .as_i64()
-            .unwrap_or(0)
-            .cmp(&a["updated_at"].as_i64().unwrap_or(0))
-    });
-    Ok(json!({ "items": out }))
+        out.sort_by_key(|item| std::cmp::Reverse(item["updated_at"].as_i64().unwrap_or(0)));
+        if out.is_empty() && !errors.is_empty() {
+            return Err(errors.remove(0));
+        }
+        Ok(json!({ "items": out, "read_errors": errors.len() }))
+    }).await.map_err(|e| format!("读取作品列表失败: {e}"))?
 }
 
-fn read_current_bin(dir: &Path, expected_job: Option<&str>) -> Result<Vec<u8>, String> {
+fn open_project_bin(dir: &Path, paid_dir: &Path, meta: &mut Value) -> Result<Vec<u8>, String> {
+    let path = dir.join("bin.enc");
+    let raw = std::fs::read(&path).map_err(|e| format!("读取成品失败: {e}"))?;
+    let decoded = paid::open_archive_owned(paid_dir, raw).map_err(|e| e.to_string());
+    let result = decoded.and_then(|bytes| {
+        if let Some(sha) = meta["bin_sha256"].as_str() {
+            if !paid::sha256_hex(&bytes).eq_ignore_ascii_case(sha) {
+                return Err("成品校验失败".into());
+            }
+        } else {
+            crate::watchface_bin::inspect(&bytes).map_err(|e| e.to_string())?;
+        }
+        Ok(bytes)
+    });
+    result.map_err(|e| {
+        log::warn!("本地视频成品损坏: {e}");
+        if let Err(remove) = std::fs::remove_file(&path) {
+            return format!("成品损坏且清理失败，请在作品详情清理成品后重试（{remove}）");
+        }
+        let _ = std::fs::remove_file(dir.join("preview.bad"));
+        if meta["job_error_code"] == "EXPIRED" {
+            meta["job_status"] = json!("expired");
+            meta["job_error_http_status"] = json!(404);
+        } else if meta["job_id"].is_string() {
+            meta["job_status"] = json!("done");
+        }
+        meta.as_object_mut().unwrap().remove("bin_job_id");
+        meta.as_object_mut().unwrap().remove("bin_sha256");
+        if let Err(save) = write_meta(dir, meta) {
+            log::warn!("保存本地成品已清理状态失败: {save}");
+        }
+        "本地成品已损坏并清理，请返回作品详情重新下载".to_string()
+    })
+}
+
+fn read_current_bin(dir: &Path, paid_dir: &Path, expected_job: Option<&str>) -> Result<Vec<u8>, String> {
     let _guard = PROJECT_META.lock();
-    let meta = read_meta(dir)?;
+    let mut meta = read_meta(dir)?;
     if expected_job.is_some_and(|id| meta["job_id"].as_str() != Some(id)) || !bin_ready(dir, &meta) {
-        return Err("当前版本成品还没准备好，请等待下载完成或重新生成".to_string());
+        return Err("当前版本成品还没准备好，请等待下载完成或重新生成".into());
     }
-    std::fs::read(dir.join("bin.enc")).map_err(|e| format!("读取成品失败: {e}"))
+    open_project_bin(dir, paid_dir, &mut meta)
 }
 
 /// Rust 内部读取视频项目解密后的成品 `.bin`（不跨 IPC 吐给 WebView）。
@@ -436,9 +565,11 @@ pub(crate) fn read_video_project_bin(state: &AppState, project_id: &str) -> Resu
 
 pub(crate) fn read_video_job_bin(state: &AppState, project_id: &str, job_id: Option<&str>) -> Result<Vec<u8>, String> {
     let dir = project_dir(state, project_id)?;
-    let raw = read_current_bin(&dir, job_id)?;
-    paid::open_archive(&paid::paid_dir(&app_data(state)?), &raw)
-        .map_err(|e| format!("成品留档解密失败: {e:#}"))
+    let result = read_current_bin(&dir, &paid::paid_dir(&app_data(state)?), job_id);
+    if result.is_err() {
+        crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}"));
+    }
+    result
 }
 
 #[tauri::command]
@@ -460,8 +591,9 @@ pub async fn video_project_get(
         _ => "video.enc",
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let raw = std::fs::read(dir.join(file_name)).map_err(|_| "本地没有这份留档".to_string())?;
-        let mut plain = paid::open_archive(&paid_dir, &raw)
+        let path = archive_path(&dir, &read_meta(&dir)?, file_name);
+        let raw = std::fs::read(path).map_err(|_| "本地没有这份留档".to_string())?;
+        let mut plain = paid::open_archive_owned(&paid_dir, raw)
             .map_err(|e| format!("留档解密失败: {e:#}"))?;
         if kind == "preview_frame" {
             let mut zip = zip::ZipArchive::new(std::io::Cursor::new(plain))
@@ -483,6 +615,19 @@ pub async fn video_project_get(
     .map_err(|e| format!("读取留档失败: {e}"))?
 }
 
+#[tauri::command]
+pub async fn video_project_recovery_available(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    addr: String,
+    project_id: String,
+) -> Result<bool, String> {
+    let dir = project_dir(&state, &project_id)?;
+    let meta = read_meta(&dir)?;
+    Ok(meta["watchface_id"].as_str()
+        .is_some_and(|id| crate::bridge::replacement_backup(&app, &addr, id).is_some()))
+}
+
 /// 在 Rust 侧直接解密成品 `.bin` 并安装到设备（不经 JS 中转明文）。
 #[tauri::command]
 pub async fn video_project_install(
@@ -491,16 +636,23 @@ pub async fn video_project_install(
     addr: String,
     project_id: String,
     job_id: Option<String>,
+    recover_previous: Option<bool>,
 ) -> Result<String, String> {
-    let st_dir = app_data(&state)?;
-    let paid_dir = paid::paid_dir(&st_dir);
+    let paid_dir = paid::paid_dir(&app_data(&state)?);
     let dir = project_dir(&state, &project_id)?;
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let raw = read_current_bin(&dir, job_id.as_deref())?;
-        paid::open_archive(&paid_dir, &raw).map_err(|e| format!("成品解密失败: {e:#}"))
+    let recovery_app = app.clone();
+    let recovery_addr = addr.clone();
+    let (bytes, ext) = tauri::async_runtime::spawn_blocking(move || {
+        if recover_previous == Some(true) {
+            let meta = read_meta(&dir)?;
+            let id = meta["watchface_id"].as_str().ok_or_else(|| "作品没有可恢复的旧版".to_string())?;
+            return crate::bridge::read_replacement_backup(&recovery_app, &recovery_addr, id);
+        }
+        read_current_bin(&dir, &paid_dir, job_id.as_deref()).map(|bytes| (bytes, "bin".to_string()))
     })
     .await
-    .map_err(|e| format!("读取成品失败: {e}"))??;
+    .map_err(|e| format!("读取成品失败: {e}"))?
+    .inspect_err(|_| crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}")))?;
     // 视频作品的成品 .bin 也走同一条安装通道：留下作品 id，失败时才对得上是哪一支
     crate::diag::set_context(
         "install",
@@ -511,7 +663,7 @@ pub async fn video_project_install(
             "mb": bytes.len() / 1_048_576,
         }),
     );
-    crate::bridge::install_file_bytes_id(&app, &addr, bytes, "bin".to_string(), None)
+    crate::bridge::install_file_bytes_with_recovery(&app, &addr, bytes, ext, None, true)
         .await
         .map(|_| "安装完成".to_string())
 }
@@ -524,6 +676,7 @@ pub async fn video_project_clear(
 ) -> Result<Value, String> {
     let dir = project_dir(&state, &project_id)?;
     let _guard = PROJECT_META.lock();
+    let mut meta = read_meta(&dir)?;
     let mut clear_bin = false;
     for k in &kinds {
         let file = match k.as_str() {
@@ -537,9 +690,8 @@ pub async fn video_project_clear(
             }
             _ => continue,
         };
-        let _ = std::fs::remove_file(dir.join(file));
+        let _ = std::fs::remove_file(archive_path(&dir, &meta, file));
     }
-    let mut meta = read_meta(&dir)?;
     if clear_bin {
         crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}"));
         if let Some(obj) = meta.as_object_mut() {
@@ -564,10 +716,8 @@ pub async fn video_project_delete(
     let _guard = PROJECT_META.lock();
     std::fs::remove_dir_all(dir).map_err(|e| format!("删除项目失败: {e}"))?;
     crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}"));
-    if let Ok(tmp) = temp_frames_dir(&state, &project_id) {
-        if let Some(parent) = tmp.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
+    if let Ok(tmp) = temp_project_dir(&state, &project_id) {
+        let _ = std::fs::remove_dir_all(tmp);
     }
     Ok(())
 }
@@ -597,6 +747,7 @@ pub async fn video_project_update_meta(
     } else {
         if let (Some(dst), Some(src)) = (meta.as_object_mut(), patch.as_object()) {
             dst.extend(src.clone());
+            dst.insert("draft_revision".into(), json!(new_request_id()));
         }
         touch(&mut meta);
     }
@@ -615,7 +766,8 @@ pub async fn video_bg_photo_put(
     photo_b64: Option<String>,
 ) -> Result<Value, String> {
     let dir = project_dir(&state, &project_id)?;
-    let meta = read_meta(&dir)?;
+    let _guard = PROJECT_META.lock();
+    let mut meta = read_meta(&dir)?;
     let dst = dir.join("bg_photo.enc");
     if let Some(b) = photo_b64.filter(|s| !s.trim().is_empty()) {
         let raw = b64d(&b)?;
@@ -632,10 +784,14 @@ pub async fn video_bg_photo_put(
         }
         let sealed = paid::seal_archive(&paid::paid_dir(&app_data(&state)?), &raw)
             .map_err(|e| e.to_string())?;
-        std::fs::write(&dst, sealed).map_err(|e| format!("保存底图照片失败: {e}"))?;
+        paid::atomic_write(&dst, &sealed).map_err(|e| format!("保存底图照片失败: {e}"))?;
+        meta["bg_photo_revision"] = json!(paid::sha256_hex(&raw));
     } else {
         let _ = std::fs::remove_file(&dst);
+        meta["bg_photo_revision"] = Value::Null;
     }
+    meta["draft_revision"] = json!(new_request_id());
+    write_meta(&dir, &meta)?;
     Ok(summary(&dir, &meta))
 }
 
@@ -648,6 +804,7 @@ pub async fn video_compose_bg(
     canvas_h: u32,
     photo_b64: Option<String>,
     params_json: String,
+    request_id: Option<String>,
 ) -> Result<Value, String> {
     use crate::wallpaper_gen as wgen;
     if canvas_w < 16 || canvas_h < 16 || canvas_w > 4096 || canvas_h > 4096 {
@@ -658,6 +815,13 @@ pub async fn video_compose_bg(
         serde_json::from_str(&params_json).map_err(|e| format!("底图参数损坏: {e}"))?;
     let paid_dir = paid::paid_dir(&app_data(&state)?);
 
+    let lock = project_lock(&project_id, ProjectOperation::Write);
+    let _operation = lock.lock().await;
+    let dst = match request_id {
+        Some(id) => submission_dir(&state, &project_id, &id)?.join("bg.enc"),
+        None => dir.join("bg.enc"),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
     let decoded_photo: Option<(Vec<u8>, u32, u32)> = if params.fill.is_some() {
         None
     } else {
@@ -700,36 +864,126 @@ pub async fn video_compose_bg(
         solid_colors: vec![],
     };
 
-    let png_b64 = tauri::async_runtime::spawn_blocking(move || {
-        let inputs = vec![wgen::PhotoInput {
-            rgba: decoded_photo
-                .as_ref()
-                .map(|(d, w, h)| (d.as_slice(), *w, *h)),
-            params,
-        }];
-        let (rgba, w, h) = wgen::compose(&cfg, &inputs, None)?;
-        crate::watchface_bin::encode_png_pub(&rgba, w, h)
-    })
-    .await
-    .map_err(|e| format!("底图合成任务失败: {e}"))?
-    .map_err(|e| format!("底图合成失败: {e:#}"))?;
-
+    let inputs = vec![wgen::PhotoInput {
+        rgba: decoded_photo.as_ref().map(|(d, w, h)| (d.as_slice(), *w, *h)),
+        params,
+    }];
+    let (rgba, w, h) = wgen::compose(&cfg, &inputs, None)
+        .map_err(|e| format!("底图合成失败: {e:#}"))?;
+    let png_b64 = crate::watchface_bin::encode_png_pub(&rgba, w, h)
+        .map_err(|e| format!("底图编码失败: {e:#}"))?;
     let png_bytes = b64d(&png_b64)?;
     let size = png_bytes.len();
-    let sealed = paid::seal_archive(&paid_dir, &png_bytes).map_err(|e| e.to_string())?;
-    paid::atomic_write(&dir.join("bg.enc"), &sealed)
-        .map_err(|e| format!("保存底图成品失败: {e}"))?;
+    let sealed = paid::seal_archive_owned(&paid_dir, png_bytes).map_err(|e| e.to_string())?;
+    paid::atomic_write(&dst, &sealed).map_err(|e| format!("保存底图成品失败: {e}"))?;
     Ok(json!({ "ok": true, "size": size }))
+    }).await.map_err(|e| format!("底图合成任务失败: {e}"))?
 }
 
-// ---------------------------------------------------------------- 抽帧临时目录
+// ---------------------------------------------------------------- 提交快照与抽帧
+
+fn new_request_id() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+#[derive(Deserialize, Serialize)]
+struct Submission {
+    id: String,
+    account: String,
+    snapshot: Value,
+    source_revision: Value,
+    bg_photo_revision: Value,
+    draft_revision: Value,
+    watchface_id: Option<String>,
+    ready: bool,
+    #[serde(default)]
+    rejected: bool,
+    preview: Option<String>,
+}
+
+fn pending_submission(meta: &Value) -> Result<Option<Submission>, String> {
+    serde_json::from_value(meta["pending_submission"].clone())
+        .map_err(|e| format!("读取待提交作品失败: {e}"))
+}
+
+fn round_dir(dir: &Path, id: &str) -> Result<PathBuf, String> {
+    safe_id(id)?;
+    Ok(dir.join("submissions").join(id))
+}
+
+fn submission_dir(state: &AppState, project_id: &str, id: &str) -> Result<PathBuf, String> {
+    let dir = project_dir(state, project_id)?;
+    let pending = pending_submission(&read_meta(&dir)?)?;
+    if !pending.is_some_and(|p| p.id == id && !p.ready) {
+        return Err("抽帧轮次已结束，请重新打开作品".into());
+    }
+    round_dir(&dir, id)
+}
+
+fn prepare_submission(meta: &mut Value, account: &str, snapshot: Value) -> Result<(Submission, Option<String>), String> {
+    let pending = pending_submission(meta)?;
+    if let Some(p) = pending.as_ref() {
+        if p.account == account && p.snapshot == snapshot
+            && p.source_revision == meta["source_revision"] && p.bg_photo_revision == meta["bg_photo_revision"]
+        {
+            return Ok((serde_json::from_value(meta["pending_submission"].clone()).map_err(|e| e.to_string())?, None));
+        }
+        if p.ready && !p.rejected {
+            return Err(VideoError::local("PENDING_SUBMISSION",
+                "这个作品还有一笔待确认的提交，请在作品详情恢复上次提交").ipc());
+        }
+    }
+    let submission = Submission {
+        id: new_request_id(),
+        account: account.to_owned(),
+        snapshot,
+        source_revision: meta["source_revision"].clone(),
+        bg_photo_revision: meta["bg_photo_revision"].clone(),
+        draft_revision: meta["draft_revision"].clone(),
+        watchface_id: meta["watchface_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
+        ready: false,
+        rejected: false,
+        preview: None,
+    };
+    meta["pending_submission"] = json!(&submission);
+    Ok((submission, pending.map(|p| p.id)))
+}
+
+/// 网络请求之前保存完整快照。相同输入重复进入时复用请求 ID 和已准备好的密文。
+#[tauri::command]
+pub async fn video_job_prepare(
+    state: tauri::State<'_, AppState>,
+    project_id: String,
+    snapshot: Value,
+) -> Result<Value, String> {
+    let account = video_account(&state).await?;
+    let dir = project_dir(&state, &project_id)?;
+    let lock = project_lock(&project_id, ProjectOperation::Write);
+    let _operation = lock.lock().await;
+    let (submission, replaced) = {
+        let _guard = PROJECT_META.lock();
+        let mut meta = read_meta(&dir)?;
+        let result = prepare_submission(&mut meta, &account.id, snapshot)?;
+        write_meta(&dir, &meta)?;
+        result
+    };
+    std::fs::create_dir_all(round_dir(&dir, &submission.id)?)
+        .map_err(|e| format!("创建抽帧目录失败: {e}"))?;
+    if let Some(id) = replaced {
+        let _ = std::fs::remove_dir_all(round_dir(&dir, &id)?);
+    }
+    Ok(json!({"request_id": submission.id, "ready": submission.ready}))
+}
 
 #[tauri::command]
 pub async fn video_frame_reset(
     state: tauri::State<'_, AppState>,
     project_id: String,
+    request_id: String,
 ) -> Result<(), String> {
-    let dir = temp_frames_dir(&state, &project_id)?;
+    let lock = project_lock(&project_id, ProjectOperation::Write);
+    let _operation = lock.lock().await;
+    let dir = submission_dir(&state, &project_id, &request_id)?.join("frames");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时帧目录失败: {e}"))
 }
@@ -738,263 +992,251 @@ pub async fn video_frame_reset(
 pub async fn video_frame_put(
     state: tauri::State<'_, AppState>,
     project_id: String,
+    request_id: String,
     start_index: usize,
     frames_b64: Vec<String>,
 ) -> Result<usize, String> {
-    let dir = temp_frames_dir(&state, &project_id)?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时帧目录失败: {e}"))?;
+    let lock = project_lock(&project_id, ProjectOperation::Write);
+    let _operation = lock.lock().await;
+    let dir = submission_dir(&state, &project_id, &request_id)?.join("frames");
     let pdir = project_dir(&state, &project_id)?;
     let meta = read_meta(&pdir)?;
-    let cw = meta["canvas_w"].as_u64().unwrap_or(0) as u32;
-    let ch = meta["canvas_h"].as_u64().unwrap_or(0) as u32;
-    let fw = meta["sprite_w"]
-        .as_u64()
-        .filter(|&v| v > 0)
-        .unwrap_or(cw as u64) as u32;
-    let fh = meta["sprite_h"]
-        .as_u64()
-        .filter(|&v| v > 0)
-        .unwrap_or(ch as u64) as u32;
+    let snapshot = &meta["pending_submission"]["snapshot"];
+    let fw = snapshot["sprite_w"].as_u64().unwrap_or(0) as u32;
+    let fh = snapshot["sprite_h"].as_u64().unwrap_or(0) as u32;
     let paid_dir = paid::paid_dir(&app_data(&state)?);
-    for (i, s) in frames_b64.iter().enumerate() {
-        let idx = start_index + i;
-        if idx >= MAX_FRAMES {
-            return Err(format!("帧数超过 {MAX_FRAMES} 上限"));
-        }
-        let bytes = b64d(s)?;
-        if bytes.len() > MAX_TEMP_PNG {
-            return Err("单帧图片过大".into());
-        }
-        let (w, h) = png_size(&bytes).ok_or_else(|| "帧不是有效 PNG".to_string())?;
-        if fw > 0 && fh > 0 && (w != fw || h != fh) {
-            return Err(format!("帧尺寸 {w}×{h} 与模板 {fw}×{fh} 不一致"));
-        }
-        // 临时帧也不落明文：每帧单独用设备密钥加密，提交时在内存里解开再打 zip。
-        let sealed = paid::seal_archive(&paid_dir, &bytes).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(format!("f{idx:03}.png.enc")), sealed)
-            .map_err(|e| format!("写入帧失败: {e}"))?;
+    if start_index >= MAX_FRAMES || frames_b64.len() > MAX_FRAMES - start_index {
+        return Err(format!("帧数超过 {MAX_FRAMES} 上限"));
     }
-    let count = std::fs::read_dir(&dir)
-        .map(|it| {
-            it.flatten()
-                .filter(|e| {
-                    let n = e.file_name();
-                    let n = n.to_string_lossy();
-                    n.starts_with('f') && n.ends_with(".png.enc")
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    Ok(count)
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = frames_b64.len();
+        for (i, s) in frames_b64.into_iter().enumerate() {
+            let bytes = b64d(&s)?;
+            if bytes.len() > MAX_TEMP_PNG {
+                return Err("单帧图片过大".into());
+            }
+            let (w, h) = png_size(&bytes).ok_or_else(|| "帧不是有效 PNG".to_string())?;
+            if (w, h) != (fw, fh) {
+                return Err(format!("帧尺寸 {w}×{h} 与模板 {fw}×{fh} 不一致"));
+            }
+            let sealed = paid::seal_archive_owned(&paid_dir, bytes).map_err(|e| e.to_string())?;
+            let idx = start_index + i;
+            std::fs::write(dir.join(format!("f{idx:03}.png.enc")), sealed)
+                .map_err(|e| format!("写入帧失败: {e}"))?;
+        }
+        Ok(start_index + count)
+    }).await.map_err(|e| format!("抽帧落盘失败: {e}"))?
 }
 
-// ---------------------------------------------------------------- 提交任务
+fn pack_frames(round: &Path, paid_dir: &Path, count: usize, cw: u32, ch: u32) -> Result<(), String> {
+    let opts = zip::write::FileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored).unix_permissions(0o644);
+    let mut zip_size = 22;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..count {
+        let frame = round.join("frames").join(format!("f{i:03}.png.enc"));
+        let sealed = std::fs::read(frame).map_err(|e| format!("读取第 {} 帧失败: {e}", i + 1))?;
+        let bytes = paid::open_archive_owned(paid_dir, sealed).map_err(|e| format!("帧解密失败: {e:#}"))?;
+        zip_size += bytes.len() + 92; // local header + central directory + 文件名
+        if zip_size > MAX_FRAMES_ZIP {
+            return Err("帧包超过 80MB，请减少帧数或缩短素材后重试".into());
+        }
+        if zip_size / 2 + 1024 * 1024 > max_bin_for_canvas(cw, ch) {
+            return Err("预计成品会超过本机型上限，请把流畅度调低一档，或缩短素材后重试。".into());
+        }
+        writer.start_file(format!("f{i:03}.png"), opts).map_err(|e| format!("打包帧失败: {e}"))?;
+        writer.write_all(&bytes).map_err(|e| format!("打包帧失败: {e}"))?;
+    }
+    let zip = writer.finish().map_err(|e| format!("打包帧失败: {e}"))?.into_inner();
+    let sealed = paid::seal_archive_owned(paid_dir, zip).map_err(|e| e.to_string())?;
+    paid::atomic_write(&round.join("frames.enc"), &sealed).map_err(|e| format!("保存帧包失败: {e}"))
+}
+
+fn apply_receipt(meta: &mut Value, submission: &Submission, job: &Value) -> Result<(), String> {
+    let id = job["id"].as_str().filter(|id| safe_id(id).is_ok())
+        .ok_or_else(|| "服务端未返回有效任务 ID，请在作品详情恢复上次提交".to_string())?;
+    if !matches!(job["status"].as_str(), Some("queued" | "running" | "done" | "failed")) {
+        return Err("服务端未返回有效任务状态，请在作品详情恢复上次提交".into());
+    }
+    let same_draft = submission.draft_revision == meta["draft_revision"];
+    // 首次重做旧作品时，把无标记的 bin 明确归到其上一份任务。
+    if meta["bin_job_id"].is_null() && meta["bin_job_id_required"] != true {
+        meta["bin_job_id"] = meta["job_id"].clone();
+    }
+    if same_draft {
+        let obj = meta.as_object_mut().ok_or_else(|| "作品元数据损坏".to_string())?;
+        if let Some(snapshot) = submission.snapshot.as_object() {
+            obj.extend(snapshot.clone());
+        }
+        meta["draft_changed"] = json!(false);
+        meta["editor_preview_b64"] = json!(&submission.preview);
+    }
+    meta["job_slot_picks"] = submission.snapshot["slot_picks"].clone();
+    meta["job_canvas_w"] = submission.snapshot["canvas_w"].clone();
+    meta["job_canvas_h"] = submission.snapshot["canvas_h"].clone();
+    meta["job_archive_request_id"] = json!(&submission.id);
+    meta["bin_job_id_required"] = json!(true);
+    meta["job_id"] = json!(id);
+    meta["job_account"] = json!(&submission.account);
+    if !meta["cloud_job_accounts"].is_object() {
+        meta["cloud_job_accounts"] = json!({});
+    }
+    meta["cloud_job_accounts"][id] = json!(&submission.account);
+    meta["job_created_at"] = job["created_at"].clone();
+    update_job_meta(meta, job);
+    meta["watchface_id"] = job["watchface_id"].clone();
+    for (key, value) in [("cloud_job_ids", id), ("watchface_ids", job["watchface_id"].as_str().unwrap_or_default())] {
+        let mut ids = meta[key].as_array().cloned().unwrap_or_default();
+        if !value.is_empty() && !ids.iter().any(|v| v == value) {
+            ids.push(json!(value));
+        }
+        meta[key] = json!(ids);
+    }
+    meta.as_object_mut().unwrap().remove("pending_submission");
+    touch(meta);
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn video_job_create(
     state: tauri::State<'_, AppState>,
     project_id: String,
-    style_id: String,
-    count: usize,
-    fps: f64,
-    mode: String,
-    frame_color: Option<String>,
-    dual_slot: Option<bool>,
-    slot_picks: Option<Value>,
+    request_id: Option<String>,
     editor_preview_b64: Option<String>,
 ) -> Result<Value, String> {
-    if count == 0 || count > MAX_FRAMES {
+    let account = video_account(&state).await?;
+    let pdir = project_dir(&state, &project_id)?;
+    let lock = project_lock(&project_id, ProjectOperation::Write);
+    let _operation = lock.lock().await;
+    let mut pending = pending_submission(&read_meta(&pdir)?)?
+        .ok_or_else(|| "这个作品没有待确认的提交".to_string())?;
+    if request_id.as_ref().is_some_and(|id| *id != pending.id) {
+        return Err("提交轮次已变化，请重新打开作品".into());
+    }
+    if pending.account != account.id {
+        return Err(VideoError::local("ACCOUNT_MISMATCH", "请切换回上次提交时使用的账号").ipc());
+    }
+    if !pending.ready && request_id.is_none() {
+        return Err("抽帧尚未完成，请回到编辑页重新生成".into());
+    }
+    let snapshot = &pending.snapshot;
+    let count = snapshot["frame_count"].as_u64().unwrap_or(0) as usize;
+    let fps = snapshot["fps"].as_f64().unwrap_or(0.0);
+    if !(1..=MAX_FRAMES).contains(&count) {
         return Err(format!("帧数需在 1~{MAX_FRAMES}"));
     }
-    if !(fps >= 1.0 && fps <= 60.0) {
+    if !(1.0..=60.0).contains(&fps) {
         return Err("帧率需在 1~60".into());
     }
     if count as f64 / fps > 5.001 {
         return Err("素材时长不能超过 5 秒".into());
     }
-    let mode = if mode == "once" { "once" } else { "loop" };
-    let frame_color = frame_color
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(c) = &frame_color {
-        if c.len() > 8 || !c.chars().all(|ch| ch.is_ascii_digit()) {
-            return Err("相框颜色非法".into());
-        }
+    let mode = if snapshot["mode"] == "once" { "once" } else { "loop" };
+    let style_id = snapshot["style_id"].as_str().filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少模板样式".to_string())?.to_owned();
+    let frame_color = snapshot["frame_color"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    if frame_color.as_ref().is_some_and(|c| c.len() > 8 || !c.bytes().all(|ch| ch.is_ascii_digit())) {
+        return Err("相框颜色非法".into());
     }
-    let pdir = project_dir(&state, &project_id)?;
-    let lock = project_lock(&project_id, ProjectOperation::Write);
-    let _operation = lock.lock().await;
-    let mut meta = read_meta(&pdir)?;
-    let cw = meta["canvas_w"].as_u64().unwrap_or(0) as u32;
-    let ch = meta["canvas_h"].as_u64().unwrap_or(0) as u32;
-    let fdir = temp_frames_dir(&state, &project_id)?;
+    let cw = snapshot["canvas_w"].as_u64().unwrap_or(0) as u32;
+    let ch = snapshot["canvas_h"].as_u64().unwrap_or(0) as u32;
+    let dual = snapshot["has_slot"] == true;
+    let round = round_dir(&pdir, &pending.id)?;
     let paid_dir = paid::paid_dir(&app_data(&state)?);
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&fdir)
-        .map_err(|_| "还没抽帧（临时目录不存在）".to_string())?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|x| x.to_str())
-                .map(|x| x.starts_with('f') && x.ends_with(".png.enc"))
-                .unwrap_or(false)
-        })
-        .collect();
-    files.sort();
-    if files.len() < count {
-        return Err(format!("抽到的帧不够：需要 {count}，实际 {}", files.len()));
+    let round_files = round.clone();
+    let ready = pending.ready;
+    let (zip, bg) = tauri::async_runtime::spawn_blocking(move || {
+        if !ready {
+            pack_frames(&round_files, &paid_dir, count, cw, ch)?;
+        }
+        let zip = std::fs::read(round_files.join("frames.enc")).map_err(|e| format!("读取帧包失败: {e}"))?;
+        let zip = paid::open_archive_owned(&paid_dir, zip).map_err(|e| format!("帧包解密失败: {e:#}"))?;
+        let bg = if dual {
+            let enc = std::fs::read(round_files.join("bg.enc")).map_err(|e| format!("读取底图失败: {e}"))?;
+            let bytes = paid::open_archive_owned(&paid_dir, enc).map_err(|e| format!("底图解密失败: {e:#}"))?;
+            if png_size(&bytes) != Some((cw, ch)) {
+                return Err("底图尺寸与画布不一致".into());
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        Ok::<_, String>((zip, bg))
+    }).await.map_err(|e| format!("准备上传帧包失败: {e}"))??;
+    // ready 标记和完整快照先于网络写入。上传或回执落盘失败时可原样重试。
+    if !pending.ready {
+        pending.preview = editor_preview_b64.filter(|s| !s.is_empty());
+        pending.ready = true;
+        let _guard = PROJECT_META.lock();
+        let mut meta = read_meta(&pdir)?;
+        meta["pending_submission"] = json!(&pending);
+        write_meta(&pdir, &meta)?;
     }
-
-    // 原生打 zip（PNG 已压缩，用 store 模式；不打乱文件名顺序）。
-    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let opts = zip::write::FileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored)
-        .unix_permissions(0o644);
-    for (i, p) in files.iter().take(count).enumerate() {
-        let sealed = std::fs::read(p).map_err(|e| format!("读取帧失败: {e}"))?;
-        let bytes = paid::open_archive(&paid_dir, &sealed)
-            .map_err(|e| format!("帧解密失败: {e:#}"))?;
-        zw.start_file(format!("f{i:03}.png"), opts)
-            .map_err(|e| format!("打包帧失败: {e}"))?;
-        zw.write_all(&bytes)
-            .map_err(|e| format!("打包帧失败: {e}"))?;
-    }
-    let zip_bytes = zw
-        .finish()
-        .map_err(|e| format!("打包帧失败: {e}"))?
-        .into_inner();
-    if zip_bytes.len() > MAX_FRAMES_ZIP {
-        return Err(format!(
-            "帧包 {:.1}MB，超过 {}MB 上限。请减少帧数或缩短素材后重试",
-            zip_bytes.len() as f64 / 1048576.0,
-            MAX_FRAMES_ZIP / 1024 / 1024
-        ));
-    }
-    // 成品体积预检：等 worker 导出完再报「超过上限」要白等 2~5 分钟。
-    // 实测成品 ≈ 0.5 × 帧包（同一批 PNG 的 RLE 压缩比），超限直接拦在提交前。
-    let limit = max_bin_for_canvas(cw, ch);
-    let est = (zip_bytes.len() as f64 * 0.5) as usize + 1024 * 1024;
-    if cw > 0 && ch > 0 && est > limit {
-        return Err("预计成品会超过本机型上限，请把流畅度调低一档，或缩短素材后重试。".into());
-    }
-
-    // 帧包留档（密文）先落盘：即使上传失败，用户重试/重新制作也不用再抽一次。
-    let sealed_frames =
-        paid::seal_archive(&paid::paid_dir(&app_data(&state)?), &zip_bytes).map_err(|e| e.to_string())?;
-    // 帧包等任务提交成功后再留档，以免失败的上传替换上一版首帧。
-
-    let base = paid::service_base(&state)?;
-    let t = token(&state)?;
-    // 成品只给创建任务的这台手机解：公钥随任务落库，服务端下载时用它包裹 CEK。
-    let (_, _, device_pub) =
-        paid::device_identity(&state).map_err(|e| format!("读取设备密钥失败: {e}"))?;
+    let _ = std::fs::remove_dir_all(round.join("frames"));
+    let (_, _, device_pub) = paid::device_identity(&state).map_err(|e| format!("读取设备密钥失败: {e}"))?;
     let mut form = reqwest::multipart::Form::new()
-        .text("style_id", style_id.clone())
+        .text("style_id", style_id)
         .text("count", count.to_string())
         .text("fps", fps.to_string())
-        .text("mode", mode.to_string())
+        .text("mode", mode.to_owned())
         .text("device_pubkey", device_pub);
-    // 同一个作品继续制作：复用原来的表盘 ID，装到表上会顶掉旧版而不是新增一张
-    if let Some(wid) = meta["watchface_id"].as_str().filter(|s| !s.trim().is_empty()) {
-        form = form.text("watchface_id", wid.trim().to_string());
+    if let Some(wid) = &pending.watchface_id {
+        form = form.text("watchface_id", wid.clone());
     }
-    if let Some(c) = &frame_color {
-        form = form.text("frame_color", c.clone());
+    if let Some(c) = frame_color {
+        form = form.text("frame_color", c);
     }
-    let is_dual = dual_slot.unwrap_or_else(|| meta["has_slot"].as_bool().unwrap_or(false));
-    if is_dual {
-        let enc_bg = std::fs::read(pdir.join("bg.enc"))
-            .map_err(|_| "还没有合成底层背景，请先在编辑页选择背景".to_string())?;
-        let bg_bytes = paid::open_archive(&paid_dir, &enc_bg)
-            .map_err(|e| format!("读取底层背景失败: {e:#}"))?;
-        let (bw, bh) = png_size(&bg_bytes).ok_or_else(|| "底图不是有效 PNG".to_string())?;
-        if cw > 0 && ch > 0 && (bw != cw || bh != ch) {
-            return Err(format!("底图尺寸 {bw}×{bh} 与画布 {cw}×{ch} 不一致"));
-        }
-        form = form.part(
-            "bg_image",
-            reqwest::multipart::Part::bytes(bg_bytes)
-                .file_name("bg.png")
-                .mime_str("image/png")
-                .map_err(|e| e.to_string())?,
-        );
+    if let Some(bg) = bg {
+        form = form.part("bg_image", reqwest::multipart::Part::bytes(bg)
+            .file_name("bg.png").mime_str("image/png").map_err(|e| e.to_string())?);
     }
-    let form = form.part(
-            "file",
-            reqwest::multipart::Part::bytes(zip_bytes)
-                .file_name("frames.zip")
-                .mime_str("application/zip")
-                .map_err(|e| e.to_string())?,
-        );
+    let form = form.part("file", reqwest::multipart::Part::bytes(zip)
+        .file_name("frames.zip").mime_str("application/zip").map_err(|e| e.to_string())?);
     let resp = http_long()?
-        .post(format!("{}/v1/video/jobs", base.trim_end_matches('/')))
-        .bearer_auth(t)
+        .post(format!("{}/v1/video/jobs", account.base.trim_end_matches('/')))
+        .bearer_auth(&account.token)
+        .header("X-Client-Request-Id", &pending.id)
         .multipart(form)
         .send()
         .await
-        .map_err(|e| format!("上传帧包失败: {e}"))?;
-    let v = json_or_err(resp).await?;
-    let job = &v["job"];
-    let _guard = PROJECT_META.lock();
-    meta = read_meta(&pdir)?;
-    if let Err(err) = paid::atomic_write(&pdir.join("frames.enc"), &sealed_frames) {
-        log::warn!("任务已提交，保存本机帧包失败: {err}");
+        .map_err(|e| VideoError::local("NETWORK", format!("上传帧包失败: {e}")).ipc())?;
+    let result = match json_or_err(resp).await {
+        Ok(result) => result,
+        Err(error) => {
+            if matches!(error.status, Some(400 | 403 | 413 | 422 | 429))
+                || matches!(error.code(), Some("TEMPLATE_ERROR" | "QUOTA_EXCEEDED"))
+            {
+                let _guard = PROJECT_META.lock();
+                let mut meta = read_meta(&pdir)?;
+                meta["pending_submission"]["rejected"] = json!(true);
+                if let Err(e) = write_meta(&pdir, &meta) {
+                    log::warn!("保存提交被拒状态失败: {e}");
+                }
+            }
+            return Err(error.ipc());
+        }
+    };
+    let previous = {
+        let _guard = PROJECT_META.lock();
+        let mut meta = read_meta(&pdir)?;
+        let previous = meta["job_archive_request_id"].as_str().map(str::to_owned);
+        apply_receipt(&mut meta, &pending, &result["job"])?;
+        write_meta(&pdir, &meta).map_err(|e| VideoError::local("PENDING_SUBMISSION",
+            format!("已收到任务回执，本机保存失败。请在作品详情恢复上次提交（{e}）")).ipc())?;
+        let _ = std::fs::remove_file(pdir.join("preview.png"));
+        let _ = std::fs::remove_file(pdir.join("preview.bad"));
+        previous
+    };
+    if let Some(id) = previous.filter(|id| id != &pending.id) {
+        if let Ok(previous) = round_dir(&pdir, &id) {
+            let _ = std::fs::remove_dir_all(previous);
+        }
+    } else {
         let _ = std::fs::remove_file(pdir.join("frames.enc"));
+        let _ = std::fs::remove_file(pdir.join("bg.enc"));
     }
-    if let Some(obj) = meta.as_object_mut() {
-        if let Some(picks) = slot_picks {
-            obj.insert("job_slot_picks".into(), picks.clone());
-            obj.insert("slot_picks".into(), picks);
-        } else {
-            obj.remove("job_slot_picks");
-        }
-        obj.insert("bin_job_id_required".into(), json!(true));
-        obj.insert("draft_changed".into(), json!(false));
-        obj.remove("editor_preview_b64");
-        if let Some(preview) = editor_preview_b64.filter(|s| !s.is_empty()) {
-            obj.insert("editor_preview_b64".into(), json!(preview));
-        }
-        let mut jobs = obj.get("cloud_job_ids").and_then(Value::as_array).cloned().unwrap_or_default();
-        for id in [obj.get("job_id").and_then(Value::as_str), job["id"].as_str()].into_iter().flatten() {
-            if !id.is_empty() && !jobs.iter().any(|value| value.as_str() == Some(id)) {
-                jobs.push(json!(id));
-            }
-        }
-        obj.insert("cloud_job_ids".into(), json!(jobs));
-        obj.insert("job_id".into(), job["id"].clone());
-        obj.insert("job_status".into(), job["status"].clone());
-        obj.insert("job_created_at".into(), job["created_at"].clone());
-        obj.remove("job_error");
-        obj.insert("watchface_id".into(), job["watchface_id"].clone());
-        // 历史成品 ID 全部保留：老版本重做会生成新 ID，旧 ID 可能已经装在表上，
-        // 管理页还要靠它把这张表盘认回这个作品。
-        if let Some(wid) = job["watchface_id"].as_str() {
-            let mut ids = obj
-                .get("watchface_ids")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            if !ids.iter().any(|v| v.as_str() == Some(wid)) {
-                ids.push(json!(wid));
-            }
-            obj.insert("watchface_ids".into(), json!(ids));
-        }
-        obj.insert("frame_count".into(), json!(count));
-        obj.insert("fps".into(), json!(fps));
-        obj.insert("mode".into(), json!(mode));
-        obj.insert("style_id".into(), json!(style_id));
-        if let Some(c) = &frame_color {
-            obj.insert("frame_color".into(), json!(c));
-        }
-    }
-    touch(&mut meta);
-    write_meta(&pdir, &meta)?;
     crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}"));
-    let _ = std::fs::remove_file(pdir.join("preview.png"));
-    let _ = std::fs::remove_file(pdir.join("preview.bad"));
-    // 临时帧已进密文留档，删掉明文临时目录。
-    let _ = std::fs::remove_dir_all(&fdir);
-    Ok(v)
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1004,65 +1246,89 @@ pub async fn video_job_status(
     expected_job_id: Option<String>,
 ) -> Result<Value, String> {
     let pdir = project_dir(&state, &project_id)?;
-    let job_id = read_meta(&pdir)?["job_id"].as_str().unwrap_or("").to_string();
-    if job_id.is_empty() {
-        return Err("这个项目还没有提交过任务".into());
-    }
+    let old_meta = read_meta(&pdir)?;
+    let job_id = old_meta["job_id"].as_str().filter(|s| !s.is_empty())
+        .ok_or_else(|| "这个项目还没有提交过任务".to_string())?;
+    safe_id(job_id)?;
     if expected_job_id.as_deref().is_some_and(|expected| expected != job_id) {
         return Err("作品任务已变化，请刷新后再试".into());
     }
-    let v = match get_json(&state, &format!("/v1/video/jobs/{job_id}")).await {
+    let account = video_account(&state).await?;
+    check_owner(&old_meta, &account).map_err(VideoError::ipc)?;
+    let resp = paid::http().map_err(|e| e.to_string())?
+        .get(format!("{}/v1/video/jobs/{job_id}", account.base.trim_end_matches('/')))
+        .bearer_auth(&account.token)
+        .send().await
+        .map_err(|e| VideoError::local("NETWORK", format!("查询任务失败: {e}")).ipc())?;
+    let mut result = match json_or_err(resp).await {
         Ok(v) => v,
-        Err(e) => {
-            if e.contains("任务不存在") {
-                let _guard = PROJECT_META.lock();
-                let mut meta = current_job_meta(&pdir, &job_id)?;
-                if bin_ready(&pdir, &meta) {
-                    return Err(e);
-                }
-                if let Some(obj) = meta.as_object_mut() {
-                    obj.insert("job_status".into(), json!("failed"));
-                    obj.insert(
-                        "job_error".into(),
-                        json!("成品已过期（服务端保留 48 小时），请重新生成"),
-                    );
-                }
-                touch(&mut meta);
-                write_meta(&pdir, &meta)?;
-            }
-            return Err(e);
+        Err(error) => {
+            persist_download_error(&pdir, job_id, &account, &error)?;
+            return Err(error.ipc());
         }
     };
-    let mut v = v;
     let _guard = PROJECT_META.lock();
-    let mut meta = current_job_meta(&pdir, &job_id)?;
-    let job = &mut v["job"];
-    if matches!(meta["job_status"].as_str(), Some("done" | "failed"))
+    let mut meta = current_job_meta(&pdir, job_id)?;
+    check_owner(&meta, &account).map_err(VideoError::ipc)?;
+    let job = &mut result["job"];
+    if job["id"] != job_id {
+        return Err("服务端返回了其他任务，请重试".into());
+    }
+    if matches!(meta["job_status"].as_str(), Some("done" | "failed" | "expired"))
         && matches!(job["status"].as_str(), Some("queued" | "running"))
+        && job["error_code"] != "EXPIRED"
     {
         job["status"] = meta["job_status"].clone();
         job["error"] = meta["job_error"].clone();
+        job["error_code"] = meta["job_error_code"].clone();
         job["result_size"] = meta["result_size"].clone();
-        return Ok(v);
+        return Ok(result);
     }
-    if let Some(obj) = meta.as_object_mut() {
-        obj.insert(
-            "job_status".into(),
-            job["status"].clone(),
-        );
-        if let Some(created) = job["created_at"].as_i64() {
-            obj.insert("job_created_at".into(), json!(created));
-        }
-        if let Some(sz) = job["result_size"].as_i64() {
-            obj.insert("result_size".into(), json!(sz));
-        }
-        if let Some(err) = job["error"].as_str() {
-            obj.insert("job_error".into(), json!(err));
-        }
+    update_job_meta(&mut meta, job);
+    if bin_ready(&pdir, &meta) && meta["job_status"] == "expired" {
+        meta["job_status"] = json!("done");
     }
-    touch(&mut meta);
+    job["status"] = meta["job_status"].clone();
+    meta["job_account"] = json!(&account.id);
     write_meta(&pdir, &meta)?;
-    Ok(v)
+    Ok(result)
+}
+
+fn update_job_meta(meta: &mut Value, job: &Value) {
+    meta["job_status"] = if job["error_code"] == "EXPIRED" { json!("expired") } else { job["status"].clone() };
+    meta["job_error"] = job["error"].clone();
+    meta["job_error_code"] = job["error_code"].clone();
+    meta["job_error_http_status"] = Value::Null;
+    meta["job_error_message"] = Value::Null;
+    meta["result_size"] = job["result_size"].clone();
+}
+
+fn terminal_job_error(meta: &Value, account: &VideoAccount, error: &VideoError) -> Option<&'static str> {
+    // 相同的 404 也可能来自另一个账号，旧版本没有归属的项目要等一次成功查询再补记。
+    if meta["job_account"].as_str() != Some(account.id.as_str()) {
+        return None;
+    }
+    match error.code() {
+        Some("EXPIRED") => Some("expired"),
+        Some("EXPORT_FAILED" | "TEMPLATE_ERROR" | "TIMEOUT") => Some("failed"),
+        _ => None,
+    }
+}
+
+fn persist_download_error(dir: &Path, job_id: &str, account: &VideoAccount, error: &VideoError) -> Result<(), String> {
+    let _guard = PROJECT_META.lock();
+    let mut meta = current_job_meta(dir, job_id)?;
+    if let Some(status) = terminal_job_error(&meta, account, error) {
+        if !bin_ready(dir, &meta) {
+            meta["job_status"] = json!(status);
+        }
+        meta["job_error"] = json!(&error.error);
+        meta["job_error_code"] = json!(&error.error_code);
+        meta["job_error_message"] = json!(&error.message);
+        meta["job_error_http_status"] = json!(error.status);
+        write_meta(dir, &meta).map_err(|e| log::warn!("保存任务终态失败: {e}")).ok();
+    }
+    Ok(())
 }
 
 /// 同一个项目同一时刻只允许一个下载在跑。
@@ -1087,7 +1353,7 @@ fn project_lock(project_id: &str, operation: ProjectOperation) -> Arc<tokio::syn
 
 /// 已下载的成品必须属于当前任务。允许从没有任务标记的旧已完成作品安装。
 fn bin_ready(dir: &Path, meta: &Value) -> bool {
-    if !dir.join("bin.enc").is_file() || meta["draft_changed"] == true
+    if !dir.join("bin.enc").is_file()
         || matches!(meta["job_status"].as_str(), Some("cleared" | "deleted"))
     {
         return false;
@@ -1115,71 +1381,123 @@ struct DlHead {
     key_wrap: Value,
 }
 
-/// 拉一次密文到 `part`（半截文件）。
-///
-/// - 有半截就发 `Range: bytes=N-`，服务端 206 只补缺的那段；
-/// - 服务端回 200（不带 Range）时从头覆盖写；
-/// - 拿到的长度必须等于响应头 `x-wf-size`，否则算失败，留给上层重试。
-async fn fetch_cipher(url: &str, token: &str, part: &Path) -> Result<DlHead, String> {
+fn part_etag(part: &Path) -> PathBuf {
+    part.with_extension("part.etag")
+}
+
+fn strong_etag(value: &str) -> bool {
+    value.len() > 2 && value.starts_with('"') && value.ends_with('"')
+        && value[1..value.len() - 1].bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'"')
+}
+
+fn discard_part(part: &Path) {
+    let _ = std::fs::remove_file(part);
+    let _ = std::fs::remove_file(part_etag(part));
+}
+
+fn cleanup_parts(dir: &Path, current: Option<&str>) {
+    let keep = current.map(|id| format!("bin-{id}.part"));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            let name_without_etag = name.strip_suffix(".etag").unwrap_or(name);
+            if name_without_etag.starts_with("bin-") && name_without_etag.ends_with(".part")
+                && keep.as_deref() != Some(name_without_etag)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn download_request(client: &reqwest::Client, url: &str, token: &str, part: &Path) -> (reqwest::RequestBuilder, u64, Option<String>) {
+    let req = client.get(url).bearer_auth(token);
     let offset = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-    let mut req = http_long()?.get(url).bearer_auth(token);
-    if offset > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    let etag = std::fs::read_to_string(part_etag(part)).ok().filter(|v| strong_etag(v));
+    if let Some(etag) = etag.filter(|_| offset > 0) {
+        (req.header(reqwest::header::RANGE, format!("bytes={offset}-"))
+            .header(reqwest::header::IF_RANGE, &etag), offset, Some(etag))
+    } else {
+        (req, 0, None)
     }
-    let resp = req.send().await.map_err(|e| format!("{e}"))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        let _ = std::fs::remove_file(part);
-        return Err("续传位置已失效，已从头重试".into());
-    }
-    if !status.is_success() {
-        let v = json_or_err(resp).await.unwrap_or(Value::Null);
-        return Err(v["message"]
-            .as_str()
-            .unwrap_or("成品还没准备好")
-            .to_string());
-    }
-    let hdr = |k: &str| -> String {
-        resp.headers()
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string()
+}
+
+fn open_download_part(part: &Path, status: reqwest::StatusCode, size: u64, offset: u64,
+    requested_etag: Option<&str>, etag: &str, content_range: &str) -> Result<std::fs::File, VideoError>
+{
+    let opened = match status {
+        reqwest::StatusCode::PARTIAL_CONTENT if offset > 0 && offset < size
+            && requested_etag == Some(etag)
+            && content_range == format!("bytes {offset}-{}/{size}", size - 1) =>
+                std::fs::OpenOptions::new().append(true).open(part),
+        reqwest::StatusCode::OK => {
+            // 先移除旧版验证器，再截断。中途退出只会丢失续传机会，不会拼接两代。
+            match std::fs::remove_file(part_etag(part)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(VideoError::local("DISK", format!("清除旧续传标记失败: {e}"))),
+            }
+            let file = std::fs::File::create(part);
+            if file.is_ok() && strong_etag(etag) {
+                paid::atomic_write(&part_etag(part), etag.as_bytes())
+                    .map_err(|e| VideoError::local("DISK", format!("保存续传标记失败: {e}")))?;
+            }
+            file
+        }
+        _ => {
+            discard_part(part);
+            return Err(VideoError::local("RESTART_DOWNLOAD", "下载版本已变化，正在从头重试"));
+        }
     };
+    opened.map_err(|e| VideoError::local("DISK", format!("打开临时文件失败: {e}")))
+}
+
+async fn fetch_cipher(url: &str, token: &str, part: &Path, limit: usize) -> Result<DlHead, VideoError> {
+    use tokio::io::AsyncWriteExt;
+
+    let client = http_long().map_err(|e| VideoError::local("NETWORK", e))?;
+    let (req, offset, requested_etag) = download_request(&client, url, token, part);
+    let mut resp = req.send().await.map_err(|e| VideoError::local("NETWORK", format!("下载连接失败: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            discard_part(part);
+        }
+        return Err(json_or_err(resp).await.unwrap_err());
+    }
+    let hdr = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let head = DlHead {
         size: hdr("x-wf-size").parse().unwrap_or(0),
-        sha256: hdr("x-wf-sha256"),
-        file_nonce: hdr("x-wf-file-nonce"),
+        sha256: hdr("x-wf-sha256").to_owned(),
+        file_nonce: hdr("x-wf-file-nonce").to_owned(),
         key_wrap: json!({
-            "epk": hdr("x-wf-key-epk"),
-            "salt": hdr("x-wf-key-salt"),
-            "wrap_nonce": hdr("x-wf-key-wrap-nonce"),
-            "cipher": hdr("x-wf-key-wrap"),
+            "epk": hdr("x-wf-key-epk"), "salt": hdr("x-wf-key-salt"),
+            "wrap_nonce": hdr("x-wf-key-wrap-nonce"), "cipher": hdr("x-wf-key-wrap"),
         }),
     };
-    let resume = status == reqwest::StatusCode::PARTIAL_CONTENT && offset > 0;
-    let mut f = if resume {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(part)
-            .map_err(|e| format!("打开临时文件失败: {e}"))?
-    } else {
-        std::fs::File::create(part).map_err(|e| format!("创建临时文件失败: {e}"))?
-    };
-    let mut got = if resume { offset } else { 0 };
-    let mut resp = resp;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("接收数据中断: {e}"))?
-    {
-        f.write_all(&chunk)
-            .map_err(|e| format!("写入临时文件失败: {e}"))?;
-        got += chunk.len() as u64;
+    if head.size <= 16 || head.size > limit as u64 + 16 {
+        discard_part(part);
+        return Err(VideoError::local("INVALID_RESPONSE", "服务端返回的成品大小无效"));
     }
-    drop(f);
-    if head.size > 0 && got != head.size {
-        return Err(format!("下载不完整（{got}/{}），继续重试", head.size));
+    let file = open_download_part(part, status, head.size, offset,
+        requested_etag.as_deref(), hdr("etag"), hdr("content-range"))?;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut got = if status == reqwest::StatusCode::PARTIAL_CONTENT { offset } else { 0 };
+    while let Some(chunk) = resp.chunk().await
+        .map_err(|e| VideoError::local("NETWORK", format!("接收数据中断: {e}")))?
+    {
+        got += chunk.len() as u64;
+        if got > head.size {
+            drop(file);
+            discard_part(part);
+            return Err(VideoError::local("INVALID_RESPONSE", "下载长度超出服务端声明"));
+        }
+        file.write_all(&chunk).await.map_err(|e| VideoError::local("DISK", format!("写入临时文件失败: {e}")))?;
+    }
+    file.flush().await.map_err(|e| VideoError::local("DISK", format!("写入临时文件失败: {e}")))?;
+    if got != head.size {
+        return Err(VideoError::local("NETWORK", format!("下载不完整（{got}/{}），继续重试", head.size)));
     }
     Ok(head)
 }
@@ -1195,72 +1513,65 @@ pub async fn video_job_fetch(
     let _guard = lock.lock().await;
     let meta = read_meta(&pdir)?;
     let job_id = meta["job_id"].as_str().filter(|s| !s.is_empty())
-        .ok_or_else(|| "这个项目还没有提交过任务".to_string())?.to_string();
+        .ok_or_else(|| "这个项目还没有提交过任务".to_string())?;
+    safe_id(job_id)?;
     if expected_job_id.as_deref().is_some_and(|expected| expected != job_id) {
         return Err("作品任务已变化，请刷新后再试".into());
     }
+    cleanup_parts(&pdir, Some(job_id));
     if bin_ready(&pdir, &meta) {
         return Ok(json!({ "ok": true, "cached": true }));
     }
-    if meta["draft_changed"] == true || meta["job_status"] == "cleared" {
-        return Err("请先重新生成作品成品".into());
-    }
-
-    let base = paid::service_base(&state)?;
-    let t = token(&state)?;
-    let url = format!(
-        "{}/v1/video/jobs/{job_id}/download",
-        base.trim_end_matches('/')
-    );
-    // 半截密文留在项目目录：断网/切后台后重新进来接着下，不用从 0 开始
-    safe_id(&job_id)?;
+    current_job_meta(&pdir, job_id)?;
+    let account = video_account(&state).await?;
+    check_owner(&meta, &account).map_err(VideoError::ipc)?;
+    let url = format!("{}/v1/video/jobs/{job_id}/download", account.base.trim_end_matches('/'));
     let part = pdir.join(format!("bin-{job_id}.part"));
-    let mut last_err = String::new();
-    let mut head: Option<DlHead> = None;
-    for attempt in 0..3u32 {
-        if attempt > 0 {
-            let wait = if attempt == 1 { 2 } else { 5 };
-            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-        }
-        match fetch_cipher(&url, &t, &part).await {
-            Ok(h) => {
-                head = Some(h);
-                break;
-            }
-            Err(e) => last_err = e,
-        }
-    }
-    let head = head.ok_or_else(|| format!("下载成品失败（已重试 3 次）：{last_err}"))?;
-    let cipher = std::fs::read(&part).map_err(|e| format!("读取下载文件失败: {e}"))?;
-
-    // 服务端只回「密文 + 设备公钥包裹的 CEK」，私钥不出本机。
-    let (secret, _, _) =
-        paid::device_identity(&state).map_err(|e| format!("读取设备密钥失败: {e}"))?;
-    let bytes = paid::unwrap_and_decrypt(&secret, &head.key_wrap, &head.file_nonce, &cipher)
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            format!("解密成品失败: {e:#}")
-        })?;
     let limit = max_bin_for_canvas(
-        meta["canvas_w"].as_u64().unwrap_or(0) as u32,
-        meta["canvas_h"].as_u64().unwrap_or(0) as u32,
+        meta["job_canvas_w"].as_u64().or_else(|| meta["canvas_w"].as_u64()).unwrap_or(0) as u32,
+        meta["job_canvas_h"].as_u64().or_else(|| meta["canvas_h"].as_u64()).unwrap_or(0) as u32,
     );
-    if bytes.len() > limit {
-        let _ = std::fs::remove_file(&part);
-        return Err("成品超出本机型上限，已拒绝保存。".into());
-    }
-    if !head.sha256.is_empty() && paid::sha256_hex(&bytes) != head.sha256 {
-        let _ = std::fs::remove_file(&part);
-        return Err("成品校验失败（内容与服务端不一致）".into());
-    }
-    let _ = std::fs::remove_file(&part);
-    let mut preview = crate::watchface_bin::inspect(&bytes).ok()
-        .and_then(|s| s.preview)
-        .and_then(|p| b64d(&p.png_base64).ok());
+    let mut attempts = 0;
+    let head = loop {
+        attempts += 1;
+        match fetch_cipher(&url, &account.token, &part, limit).await {
+            Ok(head) => break head,
+            Err(error) if attempts < 3 &&
+                (matches!(error.code(), Some("NETWORK" | "RESTART_DOWNLOAD"))
+                    || matches!(error.status, Some(416 | 500..=599))) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(if attempts == 1 { 2 } else { 5 })).await;
+            }
+            Err(error) => {
+                persist_download_error(&pdir, job_id, &account, &error)?;
+                return Err(error.ipc());
+            }
+        }
+    };
+    let (secret, _, _) = paid::device_identity(&state).map_err(|e| format!("读取设备密钥失败: {e}"))?;
+    let paid_dir = paid::paid_dir(&app_data(&state)?);
+    let (sealed, size, sha, mut preview) = tauri::async_runtime::spawn_blocking(move || {
+        let cipher = std::fs::read(&part).map_err(|e| format!("读取下载文件失败: {e}"))?;
+        let decoded = paid::unwrap_and_decrypt_owned(&secret, &head.key_wrap, &head.file_nonce, cipher);
+        discard_part(&part);
+        let bytes = decoded.map_err(|e| format!("解密成品失败: {e:#}"))?;
+        let size = bytes.len();
+        if size > limit {
+            return Err("成品超出本机型上限，已拒绝保存。".into());
+        }
+        let sha = paid::sha256_hex(&bytes);
+        if !head.sha256.is_empty() && !sha.eq_ignore_ascii_case(&head.sha256) {
+            return Err("成品校验失败（内容与服务端不一致）".into());
+        }
+        let preview = crate::watchface_bin::inspect(&bytes).ok()
+            .and_then(|s| s.preview).and_then(|p| b64d(&p.png_base64).ok());
+        let sealed = paid::seal_archive_owned(&paid_dir, bytes).map_err(|e| e.to_string())?;
+        Ok::<_, String>((sealed, size, sha, preview))
+    }).await.map_err(|e| format!("校验成品失败: {e}"))??;
     if meta["editor_preview_b64"].as_str().is_none() {
         if let Ok(r) = paid::http().map_err(|e| e.to_string())?
-            .get(format!("{}/v1/video/jobs/{job_id}/preview", base.trim_end_matches('/')))
-            .bearer_auth(&t)
+            .get(format!("{}/v1/video/jobs/{job_id}/preview", account.base.trim_end_matches('/')))
+            .bearer_auth(&account.token)
             .timeout(std::time::Duration::from_secs(8))
             .send().await
         {
@@ -1271,27 +1582,25 @@ pub async fn video_job_fetch(
             }
         }
     }
-    let sealed =
-        paid::seal_archive(&paid::paid_dir(&app_data(&state)?), &bytes).map_err(|e| e.to_string())?;
-    let _commit = PROJECT_META.lock();
-    let mut meta = current_job_meta(&pdir, &job_id)?;
-    if meta["draft_changed"] == true {
-        return Err("作品已经重新编辑，请重新生成".into());
-    }
-    paid::atomic_write(&pdir.join("bin.enc"), &sealed).map_err(|e| format!("保存成品失败: {e}"))?;
-    if let Some(png) = preview {
-        let _ = paid::atomic_write(&pdir.join("preview.png"), &png);
-    }
-    crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}"));
-    if let Some(obj) = meta.as_object_mut() {
-        obj.insert("job_status".into(), json!("done"));
-        obj.insert("result_size".into(), json!(bytes.len()));
-        // 记下「bin.enc 对应哪个任务」：这是本地判断成品是否已下载的唯一依据
-        obj.insert("bin_job_id".into(), json!(job_id));
-    }
-    touch(&mut meta);
-    write_meta(&pdir, &meta)?;
-    Ok(json!({ "ok": true, "size": bytes.len() }))
+    let job_id = job_id.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _commit = PROJECT_META.lock();
+        let mut meta = current_job_meta(&pdir, &job_id)?;
+        check_owner(&meta, &account).map_err(VideoError::ipc)?;
+        paid::atomic_write(&pdir.join("bin.enc"), &sealed).map_err(|e| format!("保存成品失败: {e}"))?;
+        if let Some(png) = preview {
+            let _ = paid::atomic_write(&pdir.join("preview.png"), &png);
+        }
+        crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}"));
+        meta["job_status"] = json!("done");
+        meta["job_account"] = json!(&account.id);
+        meta["result_size"] = json!(size);
+        meta["bin_job_id"] = json!(&job_id);
+        meta["bin_sha256"] = json!(sha);
+        touch(&mut meta);
+        write_meta(&pdir, &meta)?;
+        Ok(json!({ "ok": true, "size": size }))
+    }).await.map_err(|e| format!("保存成品失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1325,18 +1634,21 @@ async fn delete_project_jobs(state: &AppState, meta: &Value) -> Result<(), Strin
     if jobs.is_empty() {
         return Ok(());
     }
-    let base = paid::service_base(state)?;
-    let token = token(state)?;
+    let account = video_account(state).await?;
+    check_owner(meta, &account).map_err(VideoError::ipc)?;
+    if meta["cloud_job_accounts"].as_object().is_some_and(|accounts| accounts.values().any(|id| id != &account.id)) {
+        return Err(VideoError::local("ACCOUNT_MISMATCH", "这个作品关联了其他账号的任务，请切换回原账号处理").ipc());
+    }
     let http = paid::http().map_err(|e| e.to_string())?;
     for id in jobs {
         let response = http
-            .delete(format!("{}/v1/video/jobs/{id}", base.trim_end_matches('/')))
-            .bearer_auth(&token)
+            .delete(format!("{}/v1/video/jobs/{id}", account.base.trim_end_matches('/')))
+            .bearer_auth(&account.token)
             .send()
             .await
             .map_err(|e| format!("删除云端任务失败: {e}"))?;
         if response.status() != reqwest::StatusCode::NOT_FOUND
-            && json_or_err(response).await?["ok"] != true
+            && json_or_err(response).await.map_err(VideoError::ipc)?["ok"] != true
         {
             return Err("云端未确认删除，请稍后重试".into());
         }
@@ -1349,7 +1661,7 @@ mod project_tests {
     use super::*;
 
     #[test]
-    fn old_video_bin_cannot_install_for_a_new_job_or_changed_draft() {
+    fn old_video_bin_cannot_install_for_a_new_job_but_survives_unsent_draft() {
         let dir = std::env::temp_dir().join(format!(
             "panfang-video-job-test-{}-{}",
             std::process::id(),
@@ -1366,9 +1678,21 @@ mod project_tests {
         assert!(!bin_ready(&dir, &meta));
         meta["bin_job_id"] = json!("new");
         assert!(bin_ready(&dir, &meta));
+        // 草稿修改但新任务尚未提交受理前，旧成品仍保留可安装
         meta["draft_changed"] = json!(true);
+        assert!(bin_ready(&dir, &meta));
+        meta["job_status"] = json!("cleared");
         assert!(!bin_ready(&dir, &meta));
         std::fs::remove_file(dir.join("bin.enc")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn strong_etag_rejects_weak_or_malformed_values() {
+        assert!(strong_etag("\"abc-123\""));
+        assert!(!strong_etag("W/\"abc-123\""));
+        assert!(!strong_etag("abc-123"));
+        assert!(!strong_etag("\"\""));
+        assert!(!strong_etag("\"a b\""));
     }
 }

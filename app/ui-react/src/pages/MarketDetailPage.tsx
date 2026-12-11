@@ -1,12 +1,13 @@
 import React from "react";
 import afdianIcon from "../assets/afdian-icon.svg";
 import DialPreviewFrame, { AppIconFrame, previewImageScale } from "../DialPreviewFrame";
+import { isMarketQuickApp, isPaidMarketFace, isFirmwareBound, resourceCreator } from "../app/firmwareResources";
 import { isValidWatchfaceId, formatBytes } from "../tauri";
 import { PfButton } from "../components";
 import { PF_LARGE_ACTION_CLASS } from "../components/Button";
 import { Watch, ArrowsClockwise, Info, FileText } from "@phosphor-icons/react";
 import { deviceCodeLabel } from "../app/constants";
-import { findOwnedPaidForMarketFace } from "../app/marketUtils";
+import { findOwnedPaidForMarketFace, isOwnMarketFace, marketPriceLabel, visibleMarketTags } from "../app/marketUtils";
 import { useRubberBand } from "../hooks/useRubberBand";
 import { useAppCtx } from "../app/AppContext";
 
@@ -19,7 +20,6 @@ export function MarketDetailPage() {
     memberTier,
     paidProducts,
     marketDetail,
-    marketScreen,
     marketNinePro,
     marketDeviceCode,
     marketBlockedForDevice,
@@ -45,6 +45,10 @@ export function MarketDetailPage() {
     deviceVendor,
     variantMatchesVendor,
     runPaidInstall,
+    paidFirmwareMatch,
+    marketFirmwareMatch,
+    marketMatchesDevice,
+    matchPaidVariant,
     nextFreeRandomId,
     confirmLocalInstall,
   } = useAppCtx();
@@ -54,61 +58,38 @@ export function MarketDetailPage() {
           {/* 4.85 集市表盘详情：预览 → 名称/标签/简介 → 底部安装（已购的付费表盘也能直接装） */}
           {currentStep === "market_detail" && marketDetail && (() => {
             const face = marketDetail;
-            const isApp = face.restype === "quickapp";
-            const isPaid = face.kind === "paid";
-            const buyUrl = (face.buyUrl || "").trim() || "https://afdian.com/a/Hobjl";
-            // 已购判断：付费集市条目对上「已购表盘」里的同一个付费资源 = 已买过
+            const isApp = isMarketQuickApp(face) && !isFirmwareBound(face);
+            const isPaid = isPaidMarketFace(face);
+            const ownFace = isOwnMarketFace(face);
+            const buyUrl = (face.buyUrl || "").trim();
+            const tags = visibleMarketTags(face);
+            // 已购判断：付费集市条目对上「已购资源」里的同一个付费资源 = 已买过
             const ownedPaid = findOwnedPaidForMarketFace(face, paidProducts);
-            const ownedVariant = ownedPaid
-              ? ownedPaid.variants.find(
-                  v =>
-                    v.screen?.[0] === face.screen[0] &&
-                    v.screen?.[1] === face.screen[1] &&
-                    variantMatchesVendor(v, deviceVendor())
-                )
-              : undefined;
+            const paidFirmware = ownedPaid ? paidFirmwareMatch(ownedPaid) : null;
+            const marketFirmware = marketFirmwareMatch(face);
+            const firmwareReason = paidFirmware ? paidFirmware.reason
+              : isPaid && ownedPaid && marketFirmware
+                ? marketFirmware.reason ?? "暂无当前固件的已购安装包"
+                : marketFirmware?.reason;
+            const ownedVariant = paidFirmware ? paidFirmware.variant : ownedPaid && (isDeviceConnected
+              ? matchPaidVariant(ownedPaid).variant
+              : ownedPaid.variants.find(v =>
+                  v.screen?.[0] === face.screen[0] && v.screen?.[1] === face.screen[1] &&
+                  variantMatchesVendor(v, deviceVendor())
+                ));
             const canInstall = !!ownedPaid && !!ownedVariant;
             // 认不出本机屏幕（新型号不在型号表里）：连着设备时就按「不适配」拦下；
             // 没连设备时仍允许点（点了会提示先连接）。
-            const compatible = marketScreen
-              ? face.screen[0] === marketScreen[0] && face.screen[1] === marketScreen[1]
-              : !isDeviceConnected;
+            const compatible = (paidFirmware || marketFirmware) ? !firmwareReason : marketMatchesDevice(face);
             // 后台勾了「屏蔽小米手环 9 Pro」/ 按型号屏蔽（红米手表 5）：
             // 列表里本来就不出现，这里兜住「详情页开着时换了设备」的情况，别让按钮还能点
             const blockedHere = (!!face.block9Pro && marketNinePro) || marketBlockedForDevice(face);
-            const canPreview = isPaid && !ownedPaid && !isApp && !blockedHere && compatible &&
+            const canPreview = isPaid && !ownedPaid && !isApp && !marketFirmware && !blockedHere && compatible &&
               deviceVendor() === "xiaomi" && !!face.previewPackages?.length;
             // 已购但当前状态不是「可更新 / 已安装」时，补一枚「已解锁」胶囊
             const showUpdate = face.has_update || !!ownedVariant?.has_update;
             const showUnlocked =
               isPaid && !!ownedPaid && !showUpdate && !face.installed;
-            // 会员规则（只影响文案与价格行，真正扣款按爱发电那边配置的会员价）
-            const priceText = (face.price || "").trim();
-            const listPriceText = (face.listPrice || "").trim();
-            // 详情页价格：会员专享表盘对轻悦会员按原价展示；其余直接用服务端价格
-            const basicMemberOnly = memberTier === "basic" && !!face.memberOnly;
-            const detailPrice = basicMemberOnly
-              ? listPriceText || priceText
-              : priceText || listPriceText;
-            const detailListPrice =
-              !basicMemberOnly && !!priceText && !!listPriceText && listPriceText !== priceText
-                ? listPriceText
-                : "";
-            const isTopFree =
-              isPaid && !ownedPaid && memberTier === "top" && !!face.memberOnly && priceText === "0";
-            const isMemberDiscount =
-              isPaid &&
-              !ownedPaid &&
-              (memberTier === "top" || memberTier === "basic") &&
-              !face.memberOnly &&
-              priceText !== "" &&
-              listPriceText !== "" &&
-              priceText !== listPriceText;
-            const buyBtnLabel = isTopFree
-              ? "尊享免费获取"
-              : isMemberDiscount
-                ? `会员 ${priceText} 元购买`
-                : "去爱发电";
             const previewH = 200;
             const previewW = Math.max(
               1,
@@ -117,14 +98,15 @@ export function MarketDetailPage() {
             const detailScale = previewImageScale(face.screen);
             // 作者：快应用有 author 字段；第三方表盘从来源署名里取；自家表盘就是开发者
             const authorName =
-              (face.author || "").trim() ||
+              resourceCreator(face) || (face.author || "").trim() ||
               (face.source === "ext" && face.sourceLabel
                 ? (face.sourceLabel.split(/[｜\u00B7]/)[0] || "").trim()
                 : "") ||
-              "Hobjl";
+              (ownFace ? "Hobjl" : "");
             // 历史数据里简介里有「表盘作者为…」整行：统一去掉，作者只在名称下面展示
-            const descriptionText = (face.description || "")
-              .replace(/^[ \t]*(?:表盘|应用)?作者(?:为|：|:)[^\n]*$/gm, "")
+            const descriptionText = (authorName
+              ? (face.description || "").replace(/^[ \t]*(?:表盘|应用)?作者(?:为|：|:)[^\n]*$/gm, "")
+              : face.description || "")
               .replace(/\n{3,}/g, "\n\n")
               .trim();
             return (
@@ -160,7 +142,7 @@ export function MarketDetailPage() {
                               ? { transform: `scale(${detailScale})` }
                               : undefined
                           }
-                          className="w-full h-full block"
+                          className="w-full h-full block object-cover"
                         />
                       </DialPreviewFrame>
                     )}
@@ -171,14 +153,9 @@ export function MarketDetailPage() {
                   </h1>
 
                   {/* 作者：表盘和快应用同一位置、同一字号，单独成行；第三方来源轻标 */}
-                  <div className="mt-2 flex items-center justify-center gap-2 flex-wrap">
-                    <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">{authorName}</span>
-                    {face.source === "ext" && (
-                      <span className="h-5 px-2 rounded-full bg-[var(--pf-bg-5)] pf-fs-11 font-medium text-[var(--pf-i-45)] flex items-center">
-                        第三方作品
-                      </span>
-                    )}
-                  </div>
+                  {authorName && (
+                    <div className="mt-2 text-center pf-fs-13 font-normal text-[var(--pf-i-40)]">作者：{authorName}</div>
+                  )}
 
                   {(showUpdate || face.installed || showUnlocked) && (
                     <div className="flex items-center justify-center gap-2 mt-3">
@@ -198,38 +175,15 @@ export function MarketDetailPage() {
                     </div>
                   )}
 
-                  {/* 价格：会员折扣与尊享免费单独成行，其余保持原价展示 */}
-                  {isPaid && !ownedPaid && isMemberDiscount ? (
-                    <div className="flex items-center justify-center gap-2 mt-2.5">
-                      <span className="pf-fs-14 font-medium text-[var(--pf-amber)]">会员价 ¥{priceText}</span>
-                      <span className="pf-fs-12 font-normal text-[var(--pf-i-30)] line-through">¥{listPriceText}</span>
+                  {isPaid && !ownedPaid && (
+                    <div className="mt-2.5 text-center pf-fs-17 font-semibold text-[var(--pf-ink)]">
+                      {marketPriceLabel(face, memberTier)}
                     </div>
-                  ) : isPaid && !ownedPaid && isTopFree ? (
-                    <div className="mt-2 text-center pf-fs-13 font-medium text-[var(--pf-amber)]">
-                      尊享会员免费获取
-                    </div>
-                  ) : isPaid && !ownedPaid && !!detailPrice ? (
-                    <div className="flex items-center justify-center gap-2 mt-2.5">
-                      {detailPrice === "0" ? (
-                        <span className="pf-fs-15 font-medium text-[var(--pf-ink)]">
-                          {face.memberOnly && memberTier !== "top" ? "会员免费" : "免费"}
-                        </span>
-                      ) : (
-                        <>
-                          <span className="pf-fs-17 font-semibold text-[var(--pf-ink)]">¥{detailPrice}</span>
-                          {!!detailListPrice && (
-                            <span className="pf-fs-12 font-normal text-[var(--pf-i-30)] line-through">
-                              ¥{detailListPrice}
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  ) : null}
+                  )}
 
-                  {!isApp && (face.tags?.length ?? 0) > 0 && (
+                  {!isApp && tags.length > 0 && (
                     <div className="flex flex-wrap justify-center gap-2 mt-4">
-                      {face.tags.map(tag => (
+                      {tags.map(tag => (
                         <span
                           key={tag}
                           className="h-7 px-3 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-i-45)] flex items-center"
@@ -251,7 +205,14 @@ export function MarketDetailPage() {
                   data-pf-bottombar
                   className="absolute bottom-0 left-0 right-0 bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] px-6 pt-3 safe-bottom-panel z-20"
                 >
-                  {isApp ? (
+                  {firmwareReason && (!isPaid || ownedPaid) ? (
+                    <>
+                      <p className="mb-2 pf-fs-13 text-[var(--pf-i-55)] text-center break-words">
+                        {firmwareReason}
+                      </p>
+                      <PfButton fullWidth size="lg" disabled>安装</PfButton>
+                    </>
+                  ) : isApp && !isPaid ? (
                     // 快应用：安装 / 更新 / 卸载（装过显示灰色卸载）；按钮尺寸固定，文案变化不改大小
                     (() => {
                       const uninstalling = uninstallingId === face.id;
@@ -299,7 +260,7 @@ export function MarketDetailPage() {
                       已购买，暂未适配当前设备
                     </button>
                   ) : isPaid && !canInstall ? (
-                    <div className="grid grid-cols-2 gap-2.5">
+                    <div className={buyUrl ? "grid grid-cols-2 gap-2.5" : "grid gap-2.5"}>
                       {canPreview ? (
                         <PfButton
                           type="button"
@@ -329,14 +290,16 @@ export function MarketDetailPage() {
                           我已购买
                         </PfButton>
                       )}
-                      <a
-                        href={buyUrl}
-                        onClick={e => openLink(e, buyUrl)}
-                        className={`${PF_LARGE_ACTION_CLASS} bg-[var(--pf-primary-solid)] text-white transition-all active:scale-[0.98]`}
-                      >
-                        <img src={afdianIcon} alt="" className="size-4 shrink-0 rounded" />
-                        <span className="min-w-0">{buyBtnLabel}</span>
-                      </a>
+                      {buyUrl && (
+                        <a
+                          href={buyUrl}
+                          onClick={e => openLink(e, buyUrl)}
+                          className={`${PF_LARGE_ACTION_CLASS} bg-[var(--pf-primary-solid)] text-white transition-all active:scale-[0.98]`}
+                        >
+                          <img src={afdianIcon} alt="" className="size-4 shrink-0 rounded" />
+                          <span className="min-w-0">去爱发电</span>
+                        </a>
+                      )}
                     </div>
                   ) : (
                     <button
@@ -344,7 +307,7 @@ export function MarketDetailPage() {
                       disabled={!compatible}
                       onClick={() => {
                         if (isPaid && ownedPaid && ownedVariant) {
-                          // 走「安装已购表盘」同一条流程：多包弹勾选、更新只装变化的包
+                          // 走「安装已购资源」同一条流程：多包弹勾选、更新只装变化的包
                           runPaidInstall(ownedPaid, ownedVariant);
                           return;
                         }

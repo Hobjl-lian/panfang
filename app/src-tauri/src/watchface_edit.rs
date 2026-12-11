@@ -84,24 +84,10 @@ const SCREEN_RULES: &[ScreenRule] = &[
         not: &[],
         screen: (212, 520),
     },
-    ScreenRule { hit: &["xmrw5", "xmrw6"], need: &[], not: &[], screen: (432, 514) },
-    // 中文商品名：红米手表 5 / 6 同屏；「青春版」是另一块屏（410×502），不能并进来
-    ScreenRule {
-        hit: &[
-            "红米手表5",
-            "红米手表 5",
-            "红米手表6",
-            "红米手表 6",
-            "redmi watch 5",
-            "redmi watch 6",
-        ],
-        need: &[],
-        not: &["青春"],
-        screen: (432, 514),
-    },
     ScreenRule { hit: &["xmrw4"], need: &[], not: &[], screen: (390, 450) },
     ScreenRule { hit: &["xms5", "xmws5"], need: &[], not: &[], screen: (480, 480) },
-    ScreenRule { hit: &["xmh1", "xmws3", "xmws4"], need: &[], not: &[], screen: (466, 466) },
+    ScreenRule { hit: &["xmws3", "xmws4", "watch s3", "watch s4"], need: &[], not: &[], screen: (464, 464) },
+    ScreenRule { hit: &["xmh1"], need: &[], not: &[], screen: (466, 466) },
 ];
 
 /// 设备型号/代号 → (宽, 高)。
@@ -110,6 +96,24 @@ const SCREEN_RULES: &[ScreenRule] = &[
 /// 手表 S3/S4 系列实际为 **464×464**（旧表误写 466）。
 pub fn device_screen(model: &str) -> Option<(u32, u32)> {
     let m = model.to_ascii_lowercase();
+    if is_redmi_watch_6_active(model) {
+        return None;
+    }
+    let compact = compact_device_name(&m);
+    if ["红米手表", "redmiwatch", "xmrw"].iter().any(|prefix| {
+        compact.match_indices(prefix).any(|(i, _)| {
+            let suffix = &compact[i + prefix.len()..];
+            suffix.strip_prefix(['5', '6']).is_some_and(|rest| {
+                let variant = rest.trim_start_matches(['(', '（', '[', '【']);
+                !rest.starts_with(|c: char| c.is_ascii_digit())
+                    && !["青春", "活力", "lite", "active", "pro"]
+                        .iter()
+                        .any(|suffix| variant.starts_with(suffix))
+            })
+        })
+    }) {
+        return Some((432, 514));
+    }
     SCREEN_RULES
         .iter()
         .find(|r| {
@@ -118,6 +122,34 @@ pub fn device_screen(model: &str) -> Option<(u32, u32)> {
                 && !r.not.iter().any(|id| m.contains(*id))
         })
         .map(|r| r.screen)
+}
+
+fn compact_device_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .replace(|c: char| c.is_whitespace() || matches!(c, '_' | '-'), "")
+}
+
+pub(crate) fn is_redmi_watch_6_active(name: &str) -> bool {
+    let name = compact_device_name(name);
+    name.contains("q65acn")
+        || ["红米手表6", "红米6", "redmiwatch6", "redmi6"]
+            .iter()
+            .any(|prefix| {
+                name.match_indices(prefix).any(|(i, _)| {
+                    let suffix = name[i + prefix.len()..].trim_start_matches(['(', '（', '[', '【']);
+                    suffix.starts_with("活力") || suffix.starts_with("active")
+                })
+            })
+}
+
+pub(crate) fn is_non_vivo_device(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["miwear", "xiaomi", "redmi", "q65", "小米", "红米", "华为", "荣耀", "三星"]
+        .iter()
+        .any(|brand| name.contains(brand))
+        || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+            matches!(word, "huawei" | "honor" | "galaxy" | "samsung" | "apple" | "oppo" | "oneplus" | "amazfit" | "garmin")
+        })
 }
 
 /// vivo 蓝河手表型号 → (宽, 高)。
@@ -129,12 +161,23 @@ pub fn device_screen(model: &str) -> Option<(u32, u32)> {
 /// - WATCH 3 / 5 / 6、iQOO WATCH：466×466（圆表）
 ///
 /// 认不出就返回 None，前端会让用户手动选屏幕，**不猜**。
-pub fn vivo_device_screen(model: &str) -> Option<(u32, u32)> {
-    let m = model.to_ascii_lowercase().replace([' ', '_', '-'], "");
-    if m.is_empty() {
+pub fn vivo_device_screen(name: &str) -> Option<(u32, u32)> {
+    let lowercase = name.to_ascii_lowercase();
+    let branded = lowercase.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        matches!(word, "vivo" | "iqoo")
+            || word.starts_with("vivowatch")
+            || word.starts_with("iqoowatch")
+    });
+    if !branded || is_non_vivo_device(&lowercase) {
         return None;
     }
-    if m.contains("gt2") {
+    vivo_model_screen(name)
+}
+
+/// 匹配品牌已确认的设备名或由 vivo 协议读到的内部型号。
+pub(crate) fn vivo_model_screen(model: &str) -> Option<(u32, u32)> {
+    let m = compact_device_name(model);
+    if m.contains("watchgt2") || m == "gt2" {
         return Some((432, 514));
     }
     // 官方设备型号：vivo WATCH GT 2 = WA2536B（iQOO 版形如 iWA2536B）。
@@ -142,7 +185,7 @@ pub fn vivo_device_screen(model: &str) -> Option<(u32, u32)> {
     if m.contains("wa2536") {
         return Some((432, 514));
     }
-    if m.contains("watchgt") && !m.contains("gt2") {
+    if m.contains("watchgt") {
         return Some((390, 450));
     }
     if m.contains("watch3")
@@ -435,7 +478,7 @@ fn unused(_: &BlockRecord) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{device_screen, vivo_device_screen};
+    use super::{device_screen, vivo_device_screen, vivo_model_screen};
 
     #[test]
     fn vivo_gt2_and_iqoo_gt2_share_the_same_screen() {
@@ -444,10 +487,12 @@ mod tests {
             "vivo WATCH GT2",
             "iQOO WATCH GT 2",
             "iQOO WATCH GT2",
-            "WA2536B",
-            "iWA2536B",
         ] {
             assert_eq!(vivo_device_screen(model), Some((432, 514)), "{model}");
+        }
+        for model in ["WA2536B", "iWA2536B", "WATCH GT 2"] {
+            assert_eq!(vivo_model_screen(model), Some((432, 514)), "{model}");
+            assert_eq!(vivo_device_screen(model), None, "{model}");
         }
     }
 
@@ -457,6 +502,18 @@ mod tests {
         assert_eq!(vivo_device_screen("iQOO WATCH GT"), Some((390, 450)));
         assert_eq!(vivo_device_screen("vivo WATCH 5"), Some((466, 466)));
         assert_eq!(vivo_device_screen("iQOO WATCH"), Some((466, 466)));
+        assert_eq!(vivo_model_screen("WATCH 6"), Some((466, 466)));
+        for name in [
+            "REDMI Watch 6 活力版   ",
+            "REDMI Watch 5 Lite",
+            "REDMI Watch 5 Active",
+            "HUAWEI WATCH 5",
+            "Galaxy Watch 6",
+            "AVIVO WATCH 5",
+            "Huawei Watch GT2 vivo",
+        ] {
+            assert_eq!(vivo_device_screen(name), None, "{name}");
+        }
     }
 
     /// 画布匹配的回归网：改 `SCREEN_RULES` 时跑一遍。
@@ -486,8 +543,19 @@ mod tests {
             ("小米手环10", Some((212, 520))),
             ("小米手环11", Some((212, 520))),
             ("红米手表 5", Some((432, 514))),
+            ("Redmi Watch 5", Some((432, 514))),
+            ("Redmi Watch 5 eSIM", Some((432, 514))),
+            ("Redmi Watch 6", Some((432, 514))),
             // 青春版是另一块屏，不能并进红米 5
             ("红米手表 5 青春版", None),
+            ("miwear.watch.q65acn", None),
+            ("REDMI Watch 6 活力版   ", None),
+            ("REDMI Watch 6 (Active)", None),
+            ("REDMI Watch 5 Lite", None),
+            ("REDMI Watch 5 (Lite)", None),
+            ("REDMI Watch 5 Active", None),
+            ("HUAWEI WATCH 5", None),
+            ("Galaxy Watch 6", None),
             // 认不出返回 None（前端让用户手选，不猜）
             ("某台不认识的设备", None),
         ];

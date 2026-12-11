@@ -1,10 +1,10 @@
 import React from "react";
 import afdianIcon from "../assets/afdian-icon.svg";
-import { invoke, type CloudDevice } from "../tauri";
+import { invoke } from "../tauri";
 import { PfButton } from "../components";
 import { OnboardingGuideWizard } from "../components/OnboardingGuideWizard";
 import { CaretRight, Check, Watch, MagnifyingGlass, User } from "@phosphor-icons/react";
-import { DIALOG_ACTION_PAIR, DIAG_CONNECT_BUTTON, MOCK_DEVICES } from "../app/constants";
+import { DIALOG_ACTION_PAIR, DIAG_CONNECT_BUTTON } from "../app/constants";
 import { storeFlag, readOnboarding } from "../app/storage";
 import { useAppCtx } from "../app/AppContext";
 
@@ -22,9 +22,11 @@ export function SettingsSubPages() {
     linkRetrying,
     vivoBindState,
     vivoDeviceInfo,
+    xiaomiDeviceInfo,
     enableLocalInstall,
     setEnableLocalInstall,
     paidBound,
+    paidAfdianBound,
     paidDisplay,
     paidAfdianId,
     paidAfdianName,
@@ -39,14 +41,14 @@ export function SettingsSubPages() {
     helpRetried,
     setHelpRetried,
     failedDevice,
-    setMockDevicesList,
+    needsXiaomiReimport,
+    reimportXiaomiDevices,
+    xiaomiReimporting,
     switchTab,
     pushRoute,
     openDeviceDrawer,
     resetStackTo,
     showToast,
-    applyCloudDevices,
-    clearHiddenDevices,
     openLink,
     startSmartDiag,
     handleSelectDevice,
@@ -164,7 +166,7 @@ export function SettingsSubPages() {
                       />
                       <p className="pf-fs-13 font-medium text-[var(--pf-i-40)]">爱发电账号</p>
                     </div>
-                    {paidBound ? (
+                    {paidAfdianBound ? (
                       <>
                         <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3 truncate">
                           {paidAfdianName || "已绑定"}
@@ -176,14 +178,21 @@ export function SettingsSubPages() {
                           </p>
                         )}
                         <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1">
-                          买过的表盘都会同步到这里
+                          已购资源会自动同步
+                        </p>
+                      </>
+                    ) : paidBound ? (
+                      <>
+                        <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3">仅订单号激活</p>
+                        <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1">
+                          尚未绑定爱发电，绑定后可将已认领资源合并同步
                         </p>
                       </>
                     ) : (
                       <>
                         <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3">未绑定</p>
                         <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1">
-                          绑定后同步你在爱发电买过的表盘
+                          绑定后同步已购资源
                         </p>
                       </>
                     )}
@@ -191,7 +200,7 @@ export function SettingsSubPages() {
                   <div
                     className={`grid gap-2.5 border-t border-[var(--pf-bd-5)] p-3 ${paidBound ? "grid-cols-2" : ""}`}
                   >
-                    {paidBound ? (
+                    {paidAfdianBound ? (
                       <>
                         <PfButton
                           type="button"
@@ -208,6 +217,24 @@ export function SettingsSubPages() {
                           variant="danger-soft"
                         >
                           退出绑定
+                        </PfButton>
+                      </>
+                    ) : paidBound ? (
+                      <>
+                        <PfButton
+                          type="button"
+                          onClick={() => goPaidBindPage()}
+                          size="lg"
+                        >
+                          绑定爱发电
+                        </PfButton>
+                        <PfButton
+                          type="button"
+                          onClick={() => setPaidAccountConfirm("logout")}
+                          size="lg"
+                          variant="danger-soft"
+                        >
+                          退出临时激活
                         </PfButton>
                       </>
                     ) : (
@@ -236,7 +263,7 @@ export function SettingsSubPages() {
                     <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-2 truncate">
                       {userProfile.nickname || "未登录"}
                     </p>
-                    {/* 小米 ID：卖家在订单表里就是按这个（miUserId）认人的 */}
+                    {/* 小米 ID 仅用于本机设备连接排障，不再引导向第三方作者核单 */}
                     {miUserId && (
                       <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-0.5 break-all">
                         小米 ID {miUserId}
@@ -341,6 +368,15 @@ export function SettingsSubPages() {
                     <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
                   </button>
 
+                  {xiaomiDeviceInfo?.firmwareVersion && (
+                    <div className="px-5 py-3.5 flex items-center justify-between gap-3">
+                      <span className="pf-fs-13 text-[var(--pf-i-40)]">固件版本</span>
+                      <span className="pf-fs-13 font-medium text-[var(--pf-i-70)]">
+                        {xiaomiDeviceInfo.firmwareVersion}
+                      </span>
+                    </div>
+                  )}
+
                   {/* vivo 绑定状态：型号/固件、绑到哪台手机、上次成功通道（失败静默，不占页面） */}
                   {deviceVendor() === "vivo" && (vivoBindState || vivoDeviceInfo) && (
                     <div className="px-5 py-3.5 space-y-1.5">
@@ -376,29 +412,13 @@ export function SettingsSubPages() {
                   {userProfile.nickname && (
                     <button
                       type="button"
-                      onClick={() => {
-                        clearHiddenDevices();
-                        if (invoke) {
-                          void (async () => {
-                            try {
-                              const devices = (await invoke("xiaomi_restore")) as CloudDevice[] | null;
-                              applyCloudDevices(devices);
-                              openDeviceDrawer();
-                            } catch (err) {
-                              console.error("[xiaomi_restore] 重新导入失败：", err);
-                              showToast("重新导入失败，请稍后重试", "error");
-                            }
-                          })();
-                          return;
-                        }
-                        setMockDevicesList(MOCK_DEVICES);
-                        openDeviceDrawer();
-                      }}
+                      disabled={xiaomiReimporting}
+                      onClick={() => void reimportXiaomiDevices(true)}
                       className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
                     >
                       <div className="pr-3">
                         <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          重新导入小米设备
+                          {xiaomiReimporting ? "正在重新导入…" : "重新导入小米设备"}
                         </h4>
                         <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1">
                           从小米账号重新拉取设备列表
@@ -511,7 +531,11 @@ export function SettingsSubPages() {
                   className="flex-1 overflow-y-auto no-scrollbar px-7 subpage-top"
                 >
                   <div className="min-h-full flex flex-col justify-center py-4">
-                    <div className="space-y-3">
+                    {needsXiaomiReimport ? (
+                      <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4">
+                        <p role="status" className="pf-fs-14 text-[var(--pf-i-75)] leading-relaxed">{connectError}</p>
+                      </div>
+                    ) : <div className="space-y-3">
                       {steps.map((s, i) => (
                         <div
                           key={i}
@@ -556,15 +580,17 @@ export function SettingsSubPages() {
                           </div>
                         </div>
                       ))}
-                    </div>
+                    </div>}
 
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-4 leading-snug">
-                      不同系统版本的菜单名称可能略有差异，找到「连接新手机」即可。
-                    </p>
+                    {!needsXiaomiReimport && (
+                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-4 leading-snug">
+                        不同系统版本的菜单名称可能略有差异，找到「连接新手机」即可。
+                      </p>
+                    )}
 
-                    {helpRetried && connectError && !connecting && (
+                    {!needsXiaomiReimport && helpRetried && connectError && !connecting && (
                       <p className="pf-fs-13 font-medium text-[var(--pf-danger)] mt-4">
-                        还是没连上，请确认{devWord}正处于「连接新手机」界面
+                        {connectError}
                       </p>
                     )}
                   </div>
@@ -579,7 +605,7 @@ export function SettingsSubPages() {
                       }}
                       className="pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
                     >
-                      联系开发者
+                      联系盘坊技术支持
                     </button>
                   </div>
                   <PfButton fullWidth size="sm" className={DIAG_CONNECT_BUTTON} onClick={() => startSmartDiag("connect")}>
@@ -590,8 +616,12 @@ export function SettingsSubPages() {
                     size="sm"
                     variant="secondary"
                     className={`mt-2.5 ${DIAG_CONNECT_BUTTON}`}
-                    disabled={connecting}
+                    disabled={connecting || xiaomiReimporting}
                     onClick={() => {
+                      if (needsXiaomiReimport) {
+                        void reimportXiaomiDevices(true);
+                        return;
+                      }
                       if (failedDevice) {
                         setHelpRetried(true);
                         handleSelectDevice(failedDevice);
@@ -600,10 +630,12 @@ export function SettingsSubPages() {
                       openDeviceDrawer();
                     }}
                   >
-                    {connecting
+                    {needsXiaomiReimport
+                      ? xiaomiReimporting ? "正在重新导入…" : "重新导入小米设备"
+                      : connecting
                       ? "正在连接…"
                       : failedDevice
-                        ? "我已设置好，重新连接"
+                        ? "重新连接"
                         : "去选择设备"}
                   </PfButton>
                 </div>

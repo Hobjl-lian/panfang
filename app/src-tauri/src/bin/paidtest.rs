@@ -96,6 +96,8 @@ async fn main() -> anyhow::Result<()> {
         &ctx.pub_b64,
         "paidtest",
         file_id,
+        None,
+        None,
         |sent, total| {
             if sent >= total || sent % (512 * 1024) < 8192 {
                 print!("\r    下载 {sent}/{total} 字节");

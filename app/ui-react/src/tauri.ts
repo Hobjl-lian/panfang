@@ -227,6 +227,12 @@ export interface ScreenInfo {
 }
 
 /** watchface_render.rs `LayerModelDoc` 里前端用到的部分 */
+export interface LayerModel {
+  kind: string;
+  r: number;
+  x: number;
+  y: number;
+}
 export interface LayerTheme {
   index: number;
   name: string;
@@ -235,6 +241,10 @@ export interface LayerTheme {
   slots: number[];
   /** 该样式图片/精灵记录里出现过的配色组（编辑页按样式过滤配色选项） */
   colorGroups: number[];
+  /** 该样式的图层列表（kind === "slot" 时 r 为槽位序号，x/y 为画布左上角坐标） */
+  layers?: LayerModel[];
+  /** 该样式的预览缩略图（PNG base64） */
+  previewPngBase64?: string | null;
 }
 export interface LayerSlot {
   index: number;
@@ -243,6 +253,8 @@ export interface LayerSlot {
 export interface LayerAction {
   index: number;
   name: string;
+  width?: number;
+  height?: number;
 }
 export interface LayerColorGroup {
   index: number;
@@ -664,7 +676,25 @@ export interface MarketPreviewPackage {
 }
 
 /** `market_list` 返回的一个表盘 */
-export interface MarketFace {
+export type ResourceKind = "watchface" | "quickapp" | "native_bin" | "canopus_module";
+
+export interface FirmwareResource {
+  kind?: ResourceKind | "free" | "paid" | null;
+  resource_kind?: ResourceKind | null;
+  resourceKind?: ResourceKind | null;
+  creator_name?: string | null;
+  creatorName?: string | null;
+  package_name?: string | null;
+  packageName?: string | null;
+  version_code?: number | string | null;
+  versionCode?: number | string | null;
+  deviceCode?: string | null;
+  device_code?: string | null;
+  firmware_version?: string | null;
+  supported_firmwares?: string[] | Record<string, string[]> | null;
+}
+
+export interface MarketFace extends FirmwareResource {
   /** 资源 id（一个表盘；列表里一个资源只出现一次） */
   id: string;
   /** 当前设备对应的设备行 id（下载/封面/更新都按它） */
@@ -693,7 +723,6 @@ export interface MarketFace {
   /** 快应用可用型号白名单（服务端已按当前设备过滤，这里只做展示兜底） */
   onlyModels?: string | null;
   /** free = 集市上传的免费表盘；paid = 从付费资源同步来的（已购走授权通道安装，否则跳爱发电） */
-  kind?: "free" | "paid";
   /** kind=paid 时的爱发电商品页 */
   buyUrl?: string | null;
   /** kind=paid 时对应的付费资源 id（与 paid_list 的 product_id 对上 = 已购买） */

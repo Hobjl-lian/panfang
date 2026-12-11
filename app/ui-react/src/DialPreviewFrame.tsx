@@ -1,11 +1,14 @@
 import {
+  useEffect,
   useId,
+  useState,
   type CSSProperties,
   type MouseEventHandler,
   type PointerEventHandler,
   type ReactNode,
   type Ref,
 } from "react";
+import { Package } from "@phosphor-icons/react";
 
 /**
  * 表盘预览外壳：统一的「屏面裁剪 + Squircle 圆角 + 钢化玻璃反光」质感。
@@ -49,6 +52,7 @@ export function previewCornerRadius(screen: [number, number], displayW: number):
  * 解包预览图在上下半圆弧边会带一圈细黑边，等比微放大 3% 裁掉黑边且不变形。
  */
 export function previewImageScale(screen: [number, number]): number {
+  if (screen[0] === screen[1]) return 1.02;
   const key = `${screen[0]}x${screen[1]}`;
   return key === "212x520" || key === "192x490" ? 1.03 : 1;
 }
@@ -121,23 +125,36 @@ export function AppIconFrame({
   size,
   className,
 }: {
-  src: string;
+  src?: string | null;
   size: number;
   className?: string;
 }) {
+  const cleanSrc = (src || "").trim();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [cleanSrc]);
+  const showImage = !!cleanSrc && !failed;
   return (
     <div
       className={`pf-market-dial shrink-0 ${className ?? ""}`}
       style={{ width: size, height: size, borderRadius: "50%" }}
     >
-      <div className="relative w-full h-full overflow-hidden rounded-full">
-        <img
-          src={src}
-          alt=""
-          loading="lazy"
-          decoding="async"
-          className="w-full h-full block object-cover"
-        />
+      <div className="relative w-full h-full overflow-hidden rounded-full bg-[var(--pf-bg-5)]">
+        {showImage ? (
+          <img
+            src={cleanSrc}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailed(true)}
+            className="w-full h-full block object-cover"
+          />
+        ) : (
+          <div className="w-full h-full flex items-center justify-center text-[var(--pf-i-25)]">
+            <Package style={{ width: Math.round(size * 0.44), height: Math.round(size * 0.44) }} />
+          </div>
+        )}
         {/* 盖板玻璃：斜向反光（与表盘预览同一条 CSS 变量） */}
         <span
           aria-hidden="true"

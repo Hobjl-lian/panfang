@@ -68,7 +68,7 @@ export const MOCK_DEVICES: DeviceItem[] = [
 
 /** 管理页的「视频表盘 ID → 本地作品」映射（一个作品可能对应多个历史成品 ID） */
 
-/** 已购表盘 ID → 景深 / 视频模板功能映射缓存（离线进编辑页也能认出） */
+/** 已购资源 ID → 景深 / 视频模板功能映射缓存（离线进编辑页也能认出） */
 export const DIAL_FEATURE_MAP_KEY = "pf_dial_feature_map_v1";
 
 export const LARGE_STYLES = [
@@ -219,19 +219,18 @@ export const TITLE_SWITCH_AT = 44;
 
 export const SECONDARY_PAGES: Record<string, { title: string; back: string }> = {
   vivo_scan: { title: "连接 VIVO 手表", back: "welcome" },
-  login: { title: "连接小米设备", back: "welcome" },
+  login: { title: "", back: "welcome" },
   settings_appearance: { title: "个性化", back: "main/settings" },
   settings_account: { title: "账号", back: "main/settings" },
   settings_device: { title: "设备与连接", back: "main/settings" },
   connect_help: { title: "怎么连上手环", back: "main/home" },
   onboarding_guide: { title: "使用指引", back: "main/home" },
   paid_bind: { title: "绑定爱发电", back: "main/home" },
-  paid_dials: { title: "我的表盘", back: "main/home" },
+  paid_dials: { title: "我的资源", back: "main/home" },
   photo_templates: { title: "照片表盘", back: "main/home" },
-  market_detail: { title: "表盘详情", back: "main/market" },
+  market_detail: { title: "资源详情", back: "main/market" },
   install_confirm: { title: "确认安装", back: "main/home" },
   about_app: { title: "关于应用", back: "main/settings" },
-  about_developer: { title: "关于开发者", back: "about" },
   open_source_licenses: { title: "开源许可与致谢", back: "about" }
 };
 
@@ -279,7 +278,6 @@ export const ROUTES = {
   video: { step: "video_watchface", tab: "home", persist: true },
   "depth-watchface": { step: "depth_watchface", tab: "home", persist: true },
   about: { step: "about_app", tab: "settings", persist: true },
-  "about/developer": { step: "about_developer", tab: "settings", persist: true },
   "about/licenses": { step: "open_source_licenses", tab: "settings", persist: true },
   // 集市表盘详情：从集市列表进来，重启后回集市列表
   "market/item": { step: "market_detail", tab: "market", persist: false },
@@ -334,8 +332,8 @@ export const SPOTLIGHT_STEPS: SpotlightStep[] = [
   {
     id: "paid",
     selector: '[data-tour="paid"]',
-    title: "已购表盘从这里装",
-    desc: "绑定爱发电后，买过的表盘会自动同步，一键装进手表。"
+    title: "已购资源从这里装",
+    desc: "绑定爱发电后同步已购资源。"
   },
   {
     id: "creative",

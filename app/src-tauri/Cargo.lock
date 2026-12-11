@@ -6611,7 +6611,7 @@ dependencies = [
 
 [[package]]
 name = "wf_installer"
-version = "0.4.43"
+version = "0.4.44"
 dependencies = [
  "account",
  "aes-gcm",

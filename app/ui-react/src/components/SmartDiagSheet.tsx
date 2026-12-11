@@ -9,12 +9,12 @@ import { BottomSheet } from "./ModalSheet"
 
 const PROGRESS_STEPS = ["正在检查设备状态", "正在分析失败原因", "正在生成解决步骤"]
 const TICKET_STATUSES = {
-  waiting_human: { label: "已转交开发者，等待排查", Icon: Clock },
-  human_replied: { label: "开发者已回复", Icon: ChatCircleText },
+  waiting_human: { label: "已转交盘坊技术支持，等待排查", Icon: Clock },
+  human_replied: { label: "技术支持已回复", Icon: ChatCircleText },
   solved: { label: "该排查单已标记解决", Icon: Check },
   ignored: { label: "该排查单已关闭", Icon: XCircle },
 }
-const TRANSFERRING_STATUS = { label: "正在转交开发者…", Icon: CircleNotch }
+const TRANSFERRING_STATUS = { label: "正在转交技术支持…", Icon: CircleNotch }
 const DEFAULT_AFDIAN_URL = "https://afdian.com/a/Hobjl"
 const ACTION_LABELS = {
   check_update: "检查更新",
@@ -33,6 +33,7 @@ interface SmartDiagSheetProps {
   savedTicket?: SavedDiagTicket
   /** 后台已经拿到的结果（顶部横幅点进来时带过来）：直接展示，不再 await result 重复请求 */
   initialTicket?: DiagTicket | null
+  xiaomiRecovery?: { hint: string; busy: boolean; onReimport: () => void }
   actions: Partial<Record<Action, () => void>>
   onOpenLink: (url: string) => Promise<void>
   onCopyOffline: () => void
@@ -49,6 +50,7 @@ export default function SmartDiagSheet({
   startedAt,
   savedTicket,
   initialTicket,
+  xiaomiRecovery,
   actions,
   onOpenLink,
   onCopyOffline,
@@ -206,6 +208,14 @@ export default function SmartDiagSheet({
           </button>
         </header>
         <div className="min-h-0 overflow-y-auto overscroll-contain px-5 pb-5 pf-fs-14 leading-relaxed text-[var(--pf-ink)] [scrollbar-gutter:stable_both-edges]">
+          {xiaomiRecovery && (
+            <div className="mb-3 grid gap-2 rounded-2xl bg-[var(--pf-bg-5)] p-3">
+              <p>{xiaomiRecovery.hint}</p>
+              <PfButton fullWidth variant="primary-soft" disabled={xiaomiRecovery.busy} onClick={xiaomiRecovery.onReimport}>
+                {xiaomiRecovery.busy ? "正在重新导入…" : "重新导入小米设备"}
+              </PfButton>
+            </div>
+          )}
           {loading && !offline && (
             savedCode ? (
               <p role="status" className="flex flex-col items-center gap-3 px-4 py-7 text-center font-medium text-[var(--pf-i-75)]">
@@ -254,7 +264,7 @@ export default function SmartDiagSheet({
                 <p role="status" className="pf-fs-16 font-semibold leading-snug">
                   {offline ? "离线排查" : "暂时连不上智能排查服务"}
                 </p>
-                <p className="text-[var(--pf-i-70)]">你还可以把排查信息发给开发者。</p>
+                <p className="text-[var(--pf-i-70)]">你还可以把排查信息发给盘坊技术支持。</p>
               </div>
               <PfButton fullWidth ref={copyOfflineButton} onClick={onCopyOffline}>
                 <CopySimple aria-hidden="true" className="size-4 shrink-0" />复制排查信息
@@ -349,7 +359,7 @@ export default function SmartDiagSheet({
                 >
                   <h3 className="flex items-center gap-2 pf-fs-15 font-semibold">
                     <ChatCircleText aria-hidden="true" className="size-4 shrink-0 text-[var(--pf-primary)]" weight="bold" />
-                    开发者回复
+                    技术支持回复
                   </h3>
                   <p className="mt-2 whitespace-pre-wrap break-words">{ticket.human_reply}</p>
                 </section>

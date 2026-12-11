@@ -1,12 +1,12 @@
 import React from "react";
-import { invoke, type CloudDevice } from "../tauri";
+import { invoke } from "../tauri";
 import { BottomSheet, InstallSheet, PfButton } from "./index";
 import { FlapRescueSheet } from "./FlapRescueSheet";
 import { MarketPreviewPicker } from "./MarketPreviewPicker";
 import SmartDiagSheet from "./SmartDiagSheet";
 import SpotlightTour from "../SpotlightTour";
-import { Check, House, SlidersHorizontal, Watch, X, ArrowsClockwise, GearSix, Info, LockSimple, User, Storefront, CrownSimple } from "@phosphor-icons/react";
-import { DIALOG_ACTION_PAIR, MOCK_DEVICES, SECONDARY_PAGES, SPOTLIGHT_STEPS } from "../app/constants";
+import { Check, House, SlidersHorizontal, Watch, X, ArrowsClockwise, GearSix, Info, LockSimple, User, Storefront } from "@phosphor-icons/react";
+import { DIALOG_ACTION_PAIR, SECONDARY_PAGES, SPOTLIGHT_STEPS } from "../app/constants";
 import { snoozeUpdate } from "../app/storage";
 import { formatEta, profileFromAccount, fmtSize, orderDevicesForSwitch } from "../app/helpers";
 import { useRubberBand } from "../hooks/useRubberBand";
@@ -35,8 +35,6 @@ export function AppOverlays() {
     bottomBarH,
     spotlightOpen,
     closeSpotlight,
-    memberTier,
-    memberTitle,
     installPicker,
     installSheetPhase,
     setInstallSheetPhase,
@@ -49,10 +47,7 @@ export function AppOverlays() {
     marketDetail,
     marketOwnedAsk,
     setMarketOwnedAsk,
-    memberBenefitOpen,
-    setMemberBenefitOpen,
     marketOwnedAskTitleId,
-    memberBenefitTitleId,
     previewPicker,
     setPreviewPicker,
     setDials,
@@ -84,6 +79,11 @@ export function AppOverlays() {
     startAppUpdate,
     ackVideoNotice,
     failedDevice,
+    connectError,
+    needsXiaomiReimport,
+    reimportXiaomiDevices,
+    xiaomiReimporting,
+    invalidateXiaomiSession,
     showConnectHelpPrompt,
     setShowConnectHelpPrompt,
     installError,
@@ -126,9 +126,7 @@ export function AppOverlays() {
     setPhotoInstallAsk,
     photoInstallTargetRef,
     showToast,
-    applyCloudDevices,
     removeDeviceFromList,
-    clearHiddenDevices,
     handleSetCurrentDial,
     requestUninstallDial,
     handleConfirmUninstallQuickApp,
@@ -461,31 +459,16 @@ export function AppOverlays() {
                   const xiaomiButton = userProfile.nickname ? (
                     <button
                       type="button"
+                      disabled={xiaomiReimporting}
                       onClick={() => {
-                        // 重新导入 = 把小米账号下的设备**全拉回来**：先清掉「已移除」名单，再拉一次
-                        clearHiddenDevices();
-                        // App 内：重新拉一次账号设备 / 已连接设备则刷新表盘列表
-                        if (invoke) {
-                          const addr = connected.current.addr;
-                          void (async () => {
-                            try {
-                              if (addr) await refreshDials(addr);
-                              const devices = (await invoke("xiaomi_restore")) as CloudDevice[] | null;
-                              applyCloudDevices(devices);
-                            } catch (err) {
-                              console.error("[xiaomi_restore] 重新导入失败：", err);
-                              showToast("重新导入失败，请稍后重试", "error");
-                            }
-                          })();
-                          return;
-                        }
-                        // 浏览器预览：把演示列表恢复原样（删除过的设备一并回来）
-                        setMockDevicesList(MOCK_DEVICES);
+                        const addr = connected.current.addr;
+                        if (invoke && addr && isDeviceConnected) void refreshDials(addr);
+                        void reimportXiaomiDevices();
                       }}
                       className="w-full h-[44px] rounded-full bg-[var(--pf-xiaomi-10)] hover:bg-[var(--pf-xiaomi-15)] text-[var(--pf-xiaomi-ink)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2"
                     >
                       <ArrowsClockwise className="w-4 h-4 stroke-[2]" />
-                      <span>重新导入小米设备</span>
+                      <span>{xiaomiReimporting ? "正在重新导入…" : "重新导入小米设备"}</span>
                     </button>
                   ) : null;
                   return drawerXiaomiFirst ? (
@@ -736,7 +719,7 @@ export function AppOverlays() {
                 <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
                   {paidAccountConfirm === "switch"
                     ? "将退出当前账号，并打开爱发电授权页，用新账号重新登录"
-                    : "退出后需重新绑定，才能查看已购表盘"}
+                    : "退出后需重新绑定，才能查看已购资源"}
                 </p>
               </div>
 
@@ -1024,7 +1007,7 @@ export function AppOverlays() {
               openVideoFlow({ templateId });
             } else if (installedFeatureAction?.kind === "depth") {
               setInstalledFeatureAction(null);
-              openDepthFlow();
+              openDepthFlow({ openTemplates: true });
             } else {
               goMakeWallpaper();
             }
@@ -1043,6 +1026,11 @@ export function AppOverlays() {
             startedAt={smartDiag.startedAt}
             savedTicket={smartDiag.savedTicket}
             initialTicket={smartDiag.initialTicket}
+            xiaomiRecovery={smartDiag.scene === "connect" && needsXiaomiReimport && connectError ? {
+              hint: connectError,
+              busy: xiaomiReimporting,
+              onReimport: () => void reimportXiaomiDevices(),
+            } : undefined}
             actions={{
               check_update: () => {
                 if (installSheetPhase === "error") {
@@ -1052,7 +1040,7 @@ export function AppOverlays() {
               },
               open_bt_settings: () => void openDiagSettings("diag_open_bt_settings", "请确认手机系统蓝牙已开启"),
               open_app_settings: () => void openDiagSettings("diag_open_app_settings", "请在应用权限页开启蓝牙与定位权限"),
-              retry_connect: smartDiag.scene === "connect" && failedDevice
+              retry_connect: smartDiag.scene === "connect" && failedDevice && !needsXiaomiReimport
                 ? () => handleSelectDevice(failedDevice)
                 : smartDiag.scene === "install" && installRecovery?.kind === "connect"
                   ? installRecovery.run
@@ -1170,7 +1158,7 @@ export function AppOverlays() {
                   退出当前小米账号？
                 </h3>
                 <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  退出后将断开当前小米设备，已绑定的爱发电账号和已购表盘不受影响
+                  退出后将断开当前小米设备，已绑定的爱发电账号和已购资源不受影响
                 </p>
               </div>
 
@@ -1188,6 +1176,7 @@ export function AppOverlays() {
                   disabled={xiaomiLoggingOut}
                   onClick={async () => {
                     setXiaomiLoggingOut(true);
+                    if (invoke) invalidateXiaomiSession();
                     try {
                       const keepVivo = invoke ? (await invoke("xiaomi_logout")) === true : false;
                       if (invoke) {
@@ -1397,7 +1386,7 @@ export function AppOverlays() {
               绑定爱发电账号
             </h3>
             <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal mt-1.5 leading-relaxed text-center">
-              绑定购买该表盘的爱发电账号后，系统会自动识别你已购的全部表盘并直接安装。
+              绑定购买时使用的爱发电账号，同步已购资源。
             </p>
           </div>
           <div className={DIALOG_ACTION_PAIR}>
@@ -1421,36 +1410,6 @@ export function AppOverlays() {
               去绑定爱发电
             </PfButton>
           </div>
-        </BottomSheet>
-
-        {/* 会员权益说明：点集市标题右侧的会员微章打开 */}
-        <BottomSheet
-          open={memberBenefitOpen}
-          onClose={() => setMemberBenefitOpen(false)}
-          zIndexClass="z-50"
-          cardClassName="text-center"
-          labelledBy={memberBenefitTitleId}
-        >
-          <div className="pt-6 px-6 pb-5">
-            <div className="mx-auto w-11 h-11 rounded-full bg-[var(--pf-amber-10)] flex items-center justify-center mb-3">
-              <CrownSimple className="w-5 h-5 text-[var(--pf-amber)]" weight="fill" />
-            </div>
-            <h3 id={memberBenefitTitleId} className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-              {memberTitle ?? "会员"}权益
-            </h3>
-            <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal mt-1.5 leading-relaxed">
-              {memberTier === "top"
-                ? "全场普通付费表盘享 1 元会员价，尊享会员免费表盘可免费获取。"
-                : "全场普通付费表盘享 1 元会员价，不含尊享会员免费表盘（尊享免费表盘按原价计费）。"}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setMemberBenefitOpen(false)}
-            className="w-full py-3.5 border-t border-[var(--pf-bd-5)] pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-          >
-            知道了
-          </button>
         </BottomSheet>
 
         {/* 反复断开：先确认官方健康 App 状态，再给「强停 → 重连」的最短路径 */}

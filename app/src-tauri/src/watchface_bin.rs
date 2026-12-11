@@ -140,38 +140,46 @@ pub struct DecodedImage {
 /// - `ctrl >= 0x80`：字面量段 —— 顺序复制 `(ctrl & 0x7F)` 组 `unit` 字节
 ///
 /// 以 `out_len` 为输出目标（与设备端一致），不按记录声明长度截断输入。
-pub fn uncompress_rle_v10(src: &[u8], out_len: usize, unit: usize) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(out_len);
-    if unit == 0 {
+pub fn uncompress_rle_v10(mut src: &[u8], out_len: usize, unit: usize) -> Vec<u8> {
+    // 单张表盘贴图上限 32 MiB，防异常头字段触发 OOM abort
+    let safe_out_len = out_len.min(32 * 1024 * 1024);
+    let mut out: Vec<u8> = Vec::with_capacity(safe_out_len);
+    if unit == 0 || safe_out_len == 0 {
         return out;
     }
-    let n = src.len();
-    let mut pos = 0usize;
-    while pos < n && out.len() < out_len {
-        let ctrl = src[pos];
-        pos += 1;
+    while let Some((&ctrl, rest)) = src.split_first() {
+        if out.len() == safe_out_len {
+            break;
+        }
+        src = rest;
         if ctrl & 0x80 == 0 {
             // 重复段
-            if pos + unit > n {
+            let Some((pat, rest)) = src.split_at_checked(unit) else {
                 break;
-            }
-            let pat = &src[pos..pos + unit];
+            };
             for _ in 0..ctrl {
-                out.extend_from_slice(pat);
+                let remaining = safe_out_len - out.len();
+                if remaining == 0 {
+                    break;
+                }
+                out.extend_from_slice(&pat[..pat.len().min(remaining)]);
             }
-            pos += unit;
+            src = rest;
         } else {
             // 字面量段
             for _ in 0..(ctrl & 0x7F) {
-                if pos + unit > n {
+                let Some((literal, rest)) = src.split_at_checked(unit) else {
+                    return out;
+                };
+                let remaining = safe_out_len - out.len();
+                out.extend_from_slice(&literal[..literal.len().min(remaining)]);
+                if out.len() == safe_out_len {
                     return out;
                 }
-                out.extend_from_slice(&src[pos..pos + unit]);
-                pos += unit;
+                src = rest;
             }
         }
     }
-    out.truncate(out_len);
     out
 }
 
@@ -351,22 +359,23 @@ pub struct ImageRecordHead {
 }
 
 pub fn parse_image_head(d: &[u8], offset: usize) -> Result<ImageRecordHead> {
-    if offset + 0x14 > d.len() {
-        bail!("图片记录头越界 (0x{offset:x})");
-    }
-    let data_len = u32le(d, offset + 8)?;
-    let magic = u32le(d, offset + 0x0C)?;
+    let record = d
+        .get(offset..)
+        .and_then(|tail| tail.first_chunk::<0x14>())
+        .ok_or_else(|| anyhow!("图片记录头越界 (0x{offset:x})"))?;
+    let data_len = u32le(record, 8)?;
+    let magic = u32le(record, 0x0C)?;
     let (is_rle, unit, out_len) = if magic == MAGIC_RLE {
-        let hdr = u32le(d, offset + 0x10)?;
+        let hdr = u32le(record, 0x10)?;
         (true, (hdr & 0xF) as usize, (hdr >> 4) as usize)
     } else {
         (false, 0, data_len as usize)
     };
     Ok(ImageRecordHead {
-        format_byte: d[offset],
-        flags: d[offset + 1],
-        width: u16le(d, offset + 4)?,
-        height: u16le(d, offset + 6)?,
+        format_byte: record[0],
+        flags: record[1],
+        width: u16le(record, 4)?,
+        height: u16le(record, 6)?,
         data_len,
         is_rle,
         unit,
@@ -375,16 +384,44 @@ pub fn parse_image_head(d: &[u8], offset: usize) -> Result<ImageRecordHead> {
 }
 
 pub fn raw_payload<'a>(d: &'a [u8], offset: usize, head: &ImageRecordHead) -> Result<&'a [u8]> {
+    let record = d
+        .get(offset..)
+        .ok_or_else(|| anyhow!("图片记录偏移越界 (0x{offset:x})"))?;
     if head.is_rle {
-        let start = offset + 0x14;
-        let end = d.len();
-        d.get(start..end)
-            .ok_or_else(|| anyhow!("RLE 流越界 (0x{start:x})"))
+        record
+            .get(0x14..)
+            .ok_or_else(|| anyhow!("RLE 流越界 (0x{offset:x})"))
     } else {
-        let start = offset + 0x0C;
-        let end = start + head.data_len as usize;
-        d.get(start..end)
-            .ok_or_else(|| anyhow!("原始负载越界 (0x{start:x}+{})", head.data_len))
+        record
+            .get(0x0C..)
+            .and_then(|payload| payload.get(..head.data_len as usize))
+            .ok_or_else(|| anyhow!("原始负载越界 (图片记录 0x{offset:x}，长度 {})", head.data_len))
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_rle_stops_on_a_complete_unit() {
+        assert!(uncompress_rle_v10(&[], 8, 2).is_empty());
+        assert!(uncompress_rle_v10(&[1, 7], 8, usize::MAX).is_empty());
+        assert!(uncompress_rle_v10(&[1, 7], 8, 2).is_empty());
+        assert_eq!(uncompress_rle_v10(&[0x82, 7, 8, 9], 8, 2), [7, 8]);
+        assert_eq!(uncompress_rle_v10(&[2, 7, 8], 3, 2), [7, 8, 7]);
+    }
+
+    #[test]
+    fn image_record_offsets_and_declared_payload_are_checked() {
+        let mut data = [0; 0x14];
+        assert!(parse_image_head(&data, data.len()).is_err());
+        assert!(parse_image_head(&data, usize::MAX).is_err());
+        assert!(parse_image_head(&data[..data.len() - 1], 0).is_err());
+        data[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let head = parse_image_head(&data, 0).unwrap();
+        assert!(raw_payload(&data, usize::MAX, &head).is_err());
+        assert!(raw_payload(&data, 0, &head).is_err());
     }
 }
 

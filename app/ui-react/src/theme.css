@@ -91,9 +91,9 @@
   --pf-primary-60: rgba(67, 97, 238, 0.6);
   --pf-primary-80: rgba(67, 97, 238, 0.8);
 
-  /* 状态色 */
-  --pf-danger: #ff3b30;
-  --pf-danger-solid: #ff3b30;
+  /* 状态色（浅色错误红调至 #d92d20 以满足白底 4.5:1 可读对比度） */
+  --pf-danger: #d92d20;
+  --pf-danger-solid: #d92d20;
   --pf-danger-8: rgba(255, 59, 48, 0.08);
   --pf-danger-10: rgba(255, 59, 48, 0.1);
   --pf-ok: #34c759;
@@ -202,7 +202,7 @@
   --pf-bar-fill: rgba(25, 28, 33, 0.82);
 
   --pf-primary: #7b90ff;
-  --pf-primary-solid: #4f6bf0;
+  --pf-primary-solid: #4661e6;
   --pf-primary-strong: #6a83ff;
   --pf-primary-5: rgba(123, 144, 255, 0.12);
   --pf-primary-7: rgba(123, 144, 255, 0.15);

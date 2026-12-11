@@ -1,4 +1,4 @@
-import type { GenPhoto } from "../tauri";
+import type { GenPhoto, ScreenInfo } from "../tauri";
 import type { DeviceItem } from "./types";
 
 export function formatShortDeviceLabel(raw: string): string {
@@ -64,10 +64,29 @@ export function formatShortDeviceLabel(raw: string): string {
   return Array.from(new Set(parts.map(shortenOne))).join("/");
 }
 
-/** 归类为整洁简短的标准设备名（去掉蓝牙后缀如 NFC版 / 陶瓷版 / (2)，避免管理页被截出省略号） */
+const REDMI_WATCH_VARIANT = /(?:红米(?:手表)?|redmi(?:watch)?|xmrw|rw)([56])(?:[()（）【】]*)(活力(?:版)?|青春(?:版)?|lite|active)/i;
+const REDMI_WATCH_STANDARD = /(?:红米(?:手表)?|redmi(?:watch)?|xmrw|rw)[56](?!\d)/i;
+
+function compactDeviceIdentity(raw: string): string {
+  return raw.toLowerCase().replace(/[\s_\/-]+/g, "");
+}
+
+export function isUnsupportedRedmiWatchName(raw: string): boolean {
+  const normalized = compactDeviceIdentity(raw);
+  return normalized.includes("q65acn") || REDMI_WATCH_VARIANT.test(normalized);
+}
+
+/** 归类为简短的标准设备名，保留会改变兼容性或用于区分机型的后缀。 */
 export function formatCleanDeviceName(name?: string | null, model?: string | null): string {
   const src = `${name || ""} ${model || ""}`.replace(/\s+/g, " ").trim();
   if (!src) return "未知设备";
+  const normalized = compactDeviceIdentity(src);
+  if (normalized.includes("q65acn")) return "红米手表 6 活力版";
+  const variant = normalized.match(REDMI_WATCH_VARIANT);
+  if (variant) {
+    const suffix = /^(?:活力|active)/.test(variant[2]) ? "活力版" : "青春版";
+    return `红米手表 ${variant[1]} ${suffix}`;
+  }
   const rules: Array<[RegExp, string]> = [
     [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*10\s*pro/i, "小米手环 10 Pro"],
     [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\s*pro|\bm2402|\bn67\b/i, "小米手环 9 Pro"],
@@ -76,7 +95,7 @@ export function formatCleanDeviceName(name?: string | null, model?: string | nul
     [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\b|\bm2345|\bn62\b/i, "小米手环 9"],
     [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*8\b|\bm2239/i, "小米手环 8"],
     [/(?:红米|redmi)\s*(?:手表|watch)\s*6\b|\bm2445|\bxmrw6\b/i, "红米手表 6"],
-    [/(?:红米|redmi)\s*(?:手表|watch)\s*5\s*(?:青春版|lite)/i, "红米手表 5 青春版"],
+    [/(?:红米|redmi)\s*(?:手表|watch)\s*5\s*esim|\bo65m(?:cn)?\b|\bxmrw5xring\b/i, "红米手表 5 eSIM"],
     [/(?:红米|redmi)\s*(?:手表|watch)\s*5\b|\bm2428|\bxmrw5\b/i, "红米手表 5"],
     [/(?:红米|redmi)\s*(?:手表|watch)\s*4\b|\bm2315/i, "红米手表 4"],
     [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s4\b/i, "小米手表 S4"],
@@ -94,6 +113,41 @@ export function formatCleanDeviceName(name?: string | null, model?: string | nul
     .replace(/\s*[（(]\d+[)）]\s*$/g, "")
     .trim();
   return cleaned || (name || model || "未知设备");
+}
+
+/** 连接设备的型号和名称用于编辑页的即时预览，安装前由 Rust 确认尺寸。 */
+export function inferDeviceScreen(
+  device: { model?: string; name?: string } | null | undefined,
+): ScreenInfo | null {
+  const raw = `${device?.model ?? ""} ${device?.name ?? ""}`.toLowerCase();
+  const normalized = compactDeviceIdentity(raw);
+  const variant = normalized.match(REDMI_WATCH_VARIANT);
+  if (normalized.includes("q65acn") || (variant?.[1] === "6" && /^(?:活力|active)/.test(variant[2]))) {
+    return null;
+  }
+  if (/n65b/i.test(device?.model ?? "")) {
+    return { width: 410, height: 502, radius: 116, shape: "square" };
+  }
+  if (variant) return null;
+  if (REDMI_WATCH_STANDARD.test(normalized) || /m2428|m2445|o65m?|p65|(?:vivo|iqoo) watch/.test(raw)) {
+    return { width: 432, height: 514, radius: 112, shape: "square" };
+  }
+  if (/redmi watch 4|红米手表\s*4|m2315/.test(raw)) {
+    return { width: 390, height: 450, radius: 90, shape: "square" };
+  }
+  if (/band\s*(8|9|10)\s*pro|手环\s*(8|9|10)\s*pro|m2333|m2402|n67|m67/.test(raw)) {
+    return { width: 336, height: 480, radius: 52, shape: "square" };
+  }
+  if (/band\s*(9|10)|手环\s*(9|10)|m2345|m2457|n62|o62/.test(raw)) {
+    return { width: 212, height: 520, radius: 106, shape: "square" };
+  }
+  if (/band\s*8|手环\s*8|m2239/.test(raw)) {
+    return { width: 192, height: 490, radius: 96, shape: "square" };
+  }
+  if (/watch\s*s[34]|手表\s*s[34]/.test(raw)) {
+    return { width: 466, height: 466, radius: 233, shape: "circle" };
+  }
+  return null;
 }
 
 /**

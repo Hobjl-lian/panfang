@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 
 use crate::watchface_bin;
@@ -353,33 +353,26 @@ fn parse_array_frames(
     data_off: usize,
     data_len: usize,
 ) -> Option<(u32, u32, Vec<(usize, usize)>)> {
-    let head_end = data_off.checked_add(12)?;
-    if data_len < 12 || head_end > d.len() {
+    let record = d.get(data_off..data_off.checked_add(data_len)?)?;
+    let w = read_u16le(record, 4)? as u32;
+    let h = read_u16le(record, 6)? as u32;
+    let total = read_u32le(record, 8)? as usize;
+    let table_bytes = data_len.checked_sub(12)?.checked_sub(total)?;
+    let sizes = record.get(12..12 + table_bytes)?.as_chunks::<4>().0;
+    if sizes.is_empty() || w == 0 || h == 0 {
         return None;
     }
-    let w = read_u16le(d, data_off + 4)? as u32;
-    let h = read_u16le(d, data_off + 6)? as u32;
-    let total = read_u32le(d, data_off + 8)? as usize;
-    if total.checked_add(12)? > data_len {
-        return None;
-    }
-    let n = (data_len - total - 12) / 4;
-    if n == 0 || w == 0 || h == 0 {
-        return None;
-    }
-    let table_bytes = n.checked_mul(4)?;
-    let mut pos = head_end.checked_add(table_bytes)?;
-    if pos > d.len() {
-        return None;
-    }
-    let mut frames = Vec::with_capacity(n.min(4096));
-    for i in 0..n {
-        let size = read_u32le(d, data_off + 12 + i * 4)? as usize;
+
+    let mut pos = 12 + sizes.len() * 4;
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(sizes.len()).ok()?;
+    for size in sizes {
+        let size = u32::from_le_bytes(*size) as usize;
         let end = pos.checked_add(size)?;
-        if end > d.len() {
+        if end > record.len() {
             return None;
         }
-        frames.push((pos, size));
+        frames.push((data_off + pos, size));
         pos = end;
     }
     Some((w, h, frames))
@@ -416,6 +409,22 @@ fn action_name(field: &[u8], translations: &HashMap<u32, &str>) -> String {
     field.split(|b| *b == 0).next()
         .map(|s| String::from_utf8_lossy(s).to_string())
         .unwrap_or_default()
+}
+
+fn parse_slot_actions(record: &[u8]) -> Result<Vec<u32>> {
+    let (count, entries) = record
+        .split_first_chunk::<4>()
+        .context("表盘槽位缺少动作数量")?;
+    let count = u32::from_le_bytes(*count) as usize;
+    let entries = entries.as_chunks::<4>().0;
+    if count > entries.len() {
+        bail!("表盘槽位声明 {count} 个动作，记录内仅有 {} 个", entries.len());
+    }
+    let count = count.min(256);
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(count).context("无法为表盘槽位分配动作列表")?;
+    ids.extend(entries.iter().take(count).map(|bytes| u32::from_le_bytes(*bytes) & 0x00FF_FFFF));
+    Ok(ids)
 }
 
 impl Tables {
@@ -576,20 +585,16 @@ impl Tables {
                     if t.slots.contains_key(&idx) {
                         continue;
                     }
-                    let o = rec.data_offset as usize;
-                    if o + 4 > d.len() {
-                        continue;
-                    }
-                    let n = u32le(d, o) as usize;
-                    let mut ids = Vec::with_capacity(n);
-                    for i in 0..n {
-                        let p = o + 4 + i * 4;
-                        if p + 4 > d.len() {
-                            break;
+                    let record = d
+                        .get(rec.data_offset as usize..)
+                        .and_then(|tail| tail.get(..rec.data_len as usize))
+                        .ok_or_else(|| anyhow!("表盘槽位 {idx} 记录越界"));
+                    match record.and_then(parse_slot_actions) {
+                        Ok(ids) => {
+                            t.slots.insert(idx, ids);
                         }
-                        ids.push(u32le(d, p) & 0x00FF_FFFF);
+                        Err(err) => log::warn!("[watchface] 忽略槽位 {idx}: {err}"),
                     }
-                    t.slots.insert(idx, ids);
                 }
             }
             if let Some(b) = block(9) {
@@ -1926,8 +1931,44 @@ pub fn compose_photo_canvas(
 }
 
 #[cfg(test)]
-mod action_name_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn array_with_a_frame_size_word_truncated_at_file_end_is_ignored() {
+        let mut data = vec![0; 1_203_669];
+        data[..4].copy_from_slice(&watchface_bin::MAGIC_BIN.to_le_bytes());
+        data[0x1c] = 1;
+        let table = watchface_bin::HEADER_SIZE + 8 + 3 * 8;
+        data[table..table + 4].copy_from_slice(&1u32.to_le_bytes());
+        let entry = 0x200;
+        data[table + 4..table + 8].copy_from_slice(&(entry as u32).to_le_bytes());
+        let offset = data.len() - 13;
+        data[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_le_bytes());
+        data[entry + 12..entry + 16].copy_from_slice(&16u32.to_le_bytes());
+        data[offset + 4..offset + 8].copy_from_slice(&[1, 0, 1, 0]);
+
+        // 只剩帧长度 u32 的第一个字节，旧版读取第二个字节时恰好访问 data[len]。
+        let tables = Tables::build(&data).unwrap();
+        assert!(tables.array(0).is_none());
+        assert!(parse_array_frames(&[], 0, 16).is_none());
+
+        data.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(parse_array_frames(&data, offset, 16), Some((1, 1, vec![(offset + 16, 0)])));
+    }
+
+    #[test]
+    fn slot_actions_reject_truncated_and_oversized_counts() {
+        assert!(parse_slot_actions(&[]).is_err());
+        assert!(parse_slot_actions(&[1, 0, 0]).is_err());
+        assert!(parse_slot_actions(&[1, 0, 0, 0, 0xaa, 0xbb, 0xcc]).is_err());
+        // 0.4.43 的分配点将这个数量乘以 4，尝试申请 14.7 GB。
+        assert!(parse_slot_actions(&0xdb47_314fu32.to_le_bytes()).is_err());
+        assert_eq!(
+            parse_slot_actions(&[1, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd]).unwrap(),
+            vec![0x00cc_bbaa]
+        );
+    }
 
     #[test]
     fn action_uses_its_translation_reference_instead_of_displaying_binary_bytes() {

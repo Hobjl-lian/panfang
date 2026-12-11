@@ -1,7 +1,9 @@
 package com.wristry.app.connkeep
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -10,12 +12,19 @@ import android.net.Uri
 import android.os.Build
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.Settings
+import androidx.activity.result.ActivityResult
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.Executors
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
@@ -36,6 +45,11 @@ class StatusArg {
 @InvokeArg
 class PackageArg {
     lateinit var packageName: String
+}
+
+@InvokeArg
+class ReadLogArg {
+    var forcePick: Boolean = false
 }
 
 /**
@@ -307,6 +321,307 @@ class ConnKeepPlugin(private val activity: Activity) : Plugin(activity) {
         if (Looper.myLooper() == Looper.getMainLooper()) launch() else activity.runOnUiThread(launch)
     }
 
+    /** 拉起小米运动健康（主包 com.mi.health，未装则尝试 com.xiaomi.wearable） */
+    @Command
+    fun openMiFitness(invoke: Invoke) {
+        val launch = {
+            val pm = activity.packageManager
+            val intent = listOf("com.mi.health", "com.xiaomi.wearable")
+                .firstNotNullOfOrNull { pkg -> pm.getLaunchIntentForPackage(pkg) }
+            if (intent != null && startActivitySafely(intent)) {
+                invoke.resolve()
+            } else {
+                invoke.reject("MI_FITNESS_NOT_FOUND", "未检测到小米运动健康，请先安装并连接手环")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) launch() else activity.runOnUiThread(launch)
+    }
+
+    private val logExecutor = Executors.newSingleThreadExecutor()
+
+    private sealed class ExtractOutcome {
+        data class Ok(val obj: JSObject) : ExtractOutcome()
+        data object NotFound : ExtractOutcome()
+        data object TooLarge : ExtractOutcome()
+        data class ReadFailed(val reason: String) : ExtractOutcome()
+    }
+
+    /** 清理本插件遗留的临时日志副本（含明文密钥，不长期留盘） */
+    private fun purgeStaleLogTempFiles() {
+        runCatching {
+            activity.cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("mi_fitness_log_")) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
+    /** 返回系统已配对的经典/双模蓝牙设备（日志缺 MAC 时直接补全真实 SPP 地址） */
+    @SuppressLint("MissingPermission")
+    @Command
+    fun listBondedBluetoothDevices(invoke: Invoke) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            invoke.reject("BT_PERMISSION_MISSING", "缺少蓝牙连接权限，请先允许「附近的设备」权限")
+            return
+        }
+        try {
+            val mgr = activity.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = mgr?.adapter
+            if (adapter == null) {
+                invoke.reject("BT_UNAVAILABLE", "当前设备不支持蓝牙")
+                return
+            }
+            if (!adapter.isEnabled) {
+                invoke.reject("BT_DISABLED", "系统蓝牙未开启，请先打开蓝牙")
+                return
+            }
+            val arr = JSArray()
+            val bonded = adapter.bondedDevices ?: emptySet()
+            for (dev in bonded) {
+                val addr = dev.address?.trim().orEmpty()
+                if (addr.isEmpty()) continue
+                val item = JSObject()
+                item.put("name", runCatching { dev.name }.getOrNull().orEmpty())
+                item.put("addr", addr)
+                arr.put(item)
+            }
+            val ret = JSObject()
+            ret.put("devices", arr)
+            invoke.resolve(ret)
+        } catch (e: SecurityException) {
+            invoke.reject("BT_PERMISSION_MISSING", "缺少蓝牙权限，请在系统设置开启「附近的设备」")
+        } catch (e: Exception) {
+            invoke.reject("BT_LIST_FAILED", e.message ?: "读取已配对蓝牙设备失败")
+        }
+    }
+
+    /**
+     * 读取小米运动健康导出的日志（固定目录 Download/wearablelog）。
+     *
+     * 首次调用通过 ACTION_OPEN_DOCUMENT_TREE 并设置 EXTRA_INITIAL_URI 直达该目录；
+     * 仅在所选目录实际提取到合法日志后才持久化该目录，避免选错目录后卡死。
+     * 传入 forcePick=true 可随时强制重新选择目录。
+     */
+    @Command
+    fun readMiFitnessLog(invoke: Invoke) {
+        val forcePick = runCatching { invoke.parseArgs(ReadLogArg::class.java).forcePick }.getOrDefault(false)
+        if (!forcePick) {
+            val saved = prefs.getString(LOG_TREE_URI_KEY, null)?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            if (saved != null && hasPersistedReadPermission(saved)) {
+                logExecutor.execute {
+                    purgeStaleLogTempFiles()
+                    when (val outcome = extractLatestLogFromTree(saved)) {
+                        is ExtractOutcome.Ok -> invoke.resolve(outcome.obj)
+                        is ExtractOutcome.TooLarge -> invoke.reject(
+                            "LOG_TOO_LARGE",
+                            "最新导出日志超过 40 MB，请重新在小米运动健康导出一次新日志或重选目录"
+                        )
+                        is ExtractOutcome.ReadFailed -> invoke.reject(
+                            "LOG_READ_FAILED",
+                            "无法读取日志文件（${outcome.reason}），可点击「重选目录」重新授权"
+                        )
+                        is ExtractOutcome.NotFound -> {
+                            if (isTreeAccessible(saved)) {
+                                invoke.reject(
+                                    "LOG_NOT_FOUND",
+                                    "这个文件夹里没找到日志，请先在小米运动健康导出日志，或点击下方「重新选择日志文件夹」选「下载 / wearablelog」"
+                                )
+                            } else {
+                                openLogTreePicker(invoke)
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+        openLogTreePicker(invoke)
+    }
+
+    private fun openLogTreePicker(invoke: Invoke) {
+        val launch = {
+            try {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(WEARABLE_LOG_INITIAL_URI))
+                    }
+                }
+                startActivityForResult(invoke, intent, "onLogTreePicked")
+            } catch (e: Exception) {
+                invoke.reject("LOG_PICKER_FAILED", e.message ?: "无法打开文件夹授权")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) launch() else activity.runOnUiThread(launch)
+    }
+
+    @ActivityCallback
+    fun onLogTreePicked(invoke: Invoke, result: ActivityResult) {
+        if (result.resultCode != Activity.RESULT_OK) {
+            invoke.reject("LOG_PICKER_CANCELLED", "已取消文件夹授权")
+            return
+        }
+        val treeUri = result.data?.data
+        if (treeUri == null) {
+            invoke.reject("LOG_PICKER_EMPTY", "未获取到日志目录")
+            return
+        }
+        val takeFlags = (result.data?.flags ?: 0) and
+            (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        logExecutor.execute {
+            purgeStaleLogTempFiles()
+            when (val outcome = extractLatestLogFromTree(treeUri)) {
+                is ExtractOutcome.Ok -> {
+                    // 只有真正提取到有效日志后才持久化该目录，防止选错目录被锁死
+                    runCatching {
+                        activity.contentResolver.takePersistableUriPermission(
+                            treeUri,
+                            if (takeFlags != 0) takeFlags else Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                        prefs.edit().putString(LOG_TREE_URI_KEY, treeUri.toString()).apply()
+                    }.onFailure { e ->
+                        android.util.Log.w("ConnKeep", "持久化日志目录权限失败: ${e.message}")
+                    }
+                    invoke.resolve(outcome.obj)
+                }
+                is ExtractOutcome.TooLarge -> invoke.reject(
+                    "LOG_TOO_LARGE",
+                    "所选目录中的最新日志超过 40 MB，无法解析"
+                )
+                is ExtractOutcome.ReadFailed -> invoke.reject(
+                    "LOG_READ_FAILED",
+                    "无法读取所选目录中的日志（${outcome.reason}）"
+                )
+                is ExtractOutcome.NotFound -> invoke.reject(
+                    "LOG_NOT_FOUND",
+                    "所选文件夹里没找到日志，请确认选的是「下载 / wearablelog」且刚在小米运动健康导出过日志"
+                )
+            }
+        }
+    }
+
+    private fun hasPersistedReadPermission(uri: Uri): Boolean =
+        activity.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+
+    private fun isTreeAccessible(treeUri: Uri): Boolean = try {
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        activity.contentResolver.query(
+            childrenUri,
+            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+            null,
+            null,
+            null
+        )?.use { true } ?: false
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun extractLatestLogFromTree(treeUri: Uri): ExtractOutcome {
+        val resolver = activity.contentResolver
+        val rootDocId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (e: Exception) {
+            return ExtractOutcome.ReadFailed(e.message ?: "无效目录")
+        }
+
+        data class Candidate(val docId: String, val name: String, val modified: Long, val size: Long)
+
+        fun collect(parentDocId: String, depth: Int, out: MutableList<Candidate>) {
+            if (depth > 2 || out.size >= 256) return
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            val cursor = try {
+                resolver.query(childrenUri, projection, null, null, null)
+            } catch (_: Exception) {
+                null
+            } ?: return
+            cursor.use { c ->
+                val idxId = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val idxName = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val idxMime = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val idxMod = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                val idxSize = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                while (c.moveToNext() && out.size < 256) {
+                    val id = if (idxId >= 0) c.getString(idxId) else continue
+                    val name = (if (idxName >= 0) c.getString(idxName) else null) ?: continue
+                    val mime = (if (idxMime >= 0) c.getString(idxMime) else null) ?: ""
+                    val mod = if (idxMod >= 0 && !c.isNull(idxMod)) c.getLong(idxMod) else 0L
+                    val size = if (idxSize >= 0 && !c.isNull(idxSize)) c.getLong(idxSize) else 0L
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        collect(id, depth + 1, out)
+                    } else {
+                        val lower = name.lowercase()
+                        if (lower.endsWith(".zip") || lower.endsWith(".log") || lower.endsWith(".txt")) {
+                            out.add(Candidate(id, name, mod, size))
+                        }
+                    }
+                }
+            }
+        }
+
+        val candidates = mutableListOf<Candidate>()
+        collect(rootDocId, 0, candidates)
+        if (candidates.isEmpty()) {
+            return ExtractOutcome.NotFound
+        }
+        val withinLimit = candidates.filter { it.size in 1..MAX_LOG_FILE_BYTES }
+        val latest = withinLimit.maxByOrNull { it.modified }
+            ?: return if (candidates.any { it.size > MAX_LOG_FILE_BYTES }) {
+                ExtractOutcome.TooLarge
+            } else {
+                ExtractOutcome.NotFound
+            }
+
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, latest.docId)
+        val outFile = File(activity.cacheDir, "mi_fitness_log_${UUID.randomUUID()}.tmp")
+        try {
+            val stream = resolver.openInputStream(docUri)
+                ?: return ExtractOutcome.ReadFailed("系统拒绝打开该文件")
+            stream.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_LOG_FILE_BYTES) {
+                            outFile.delete()
+                            return ExtractOutcome.TooLarge
+                        }
+                        output.write(buf, 0, n)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ConnKeep", "读取日志文件失败: ${e.message}")
+            outFile.delete()
+            return ExtractOutcome.ReadFailed(e.message ?: "读取中断")
+        }
+
+        return ExtractOutcome.Ok(
+            JSObject().apply {
+                put("path", outFile.absolutePath)
+                put("fileName", latest.name)
+            }
+        )
+    }
+
     private fun isIgnoringBatteryOptimizations(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
@@ -362,6 +677,10 @@ class ConnKeepPlugin(private val activity: Activity) : Plugin(activity) {
         const val REQ_NOTIFICATION = 1002
         /** 「电池优化对话框已经弹过」的本地标记（见 batteryHelp 的判定顺序第 3 步） */
         const val ASKED_DIALOG_KEY = "asked_battery_dialog"
+        const val LOG_TREE_URI_KEY = "mi_fitness_log_tree_uri"
+        const val WEARABLE_LOG_INITIAL_URI =
+            "content://com.android.externalstorage.documents/document/primary%3ADownload%2Fwearablelog"
+        const val MAX_LOG_FILE_BYTES = 40L * 1024L * 1024L
 
         /** 中国版小米运动健康（com.mi.health）、国际版 Mi Fitness、Zepp Life、旧版小米穿戴、vivo 健康 */
         val FITNESS_PACKAGES = listOf(

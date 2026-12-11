@@ -1,5 +1,5 @@
 import type { DiagScene, DiagTicket } from "../smartDiag";
-import type { MarketFace } from "../tauri";
+import type { FirmwareResource, MarketFace } from "../tauri";
 
 export type SmartDiagRequest = {
   scene: DiagScene;
@@ -8,7 +8,7 @@ export type SmartDiagRequest = {
 };
 
 
-export type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "about_developer" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_templates";
+export type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_templates";
 
 /** 逐包更新状态（服务端 packages + App 安装快照逐包比较后补上 needs_update/new） */
 export interface PaidPackageStatus {
@@ -23,10 +23,12 @@ export interface PaidPackageStatus {
 }
 
 /** 付费资源（服务端 /v1/me 的返回，只含有包体的设备行） */
-export interface PaidVariant {
+export interface PaidVariant extends FirmwareResource {
   variant_id: string;
   name: string;
   device_models: string[];
+  coverUrl?: string | null;
+  cover_url?: string | null;
   screen: [number | null, number | null];
   /** xiaomi / vivo（老服务端没有这个字段，按包体扩展名兜底） */
   vendor?: "xiaomi" | "vivo" | string;
@@ -42,15 +44,17 @@ export interface PaidVariant {
   installed_version?: string | null;
   has_update?: boolean;
 }
-export interface PaidProduct {
+export interface PaidProduct extends FirmwareResource {
   product_id: string;
   name: string;
   variants: PaidVariant[];
+  coverUrl?: string | null;
+  cover_url?: string | null;
   supports_depth?: boolean;
   video_template_id?: string | null;
 }
 
-/** 表盘 ID 对应的创作功能入口（由已购表盘同步并缓存，供编辑页与安装浮层直达） */
+/** 表盘 ID 对应的创作功能入口（由已购资源同步并缓存，供编辑页与安装浮层直达） */
 export type DialFeatureEntry = {
   supportsDepth?: boolean;
   videoTemplateId?: string;
@@ -74,6 +78,8 @@ export type DepthDialProject = {
 export interface PaidListResponse {
   products?: PaidProduct[];
   afdian?: { user_id?: string; name?: string } | null;
+  afdian_bound?: boolean;
+  auth_kind?: string;
   /** 会员档位（老服务端没有这段）：top = 尊享/金主，basic = 轻悦；口径是历史上买过就算
    *  `name` 是具体称呼（尊享 / 金主 / 轻悦）；老服务端没有，按 tier 兜底 */
   member?: { is_member?: boolean; tier?: "top" | "basic" | null; name?: string | null } | null;
@@ -119,6 +125,7 @@ export interface InstalledQuickApp {
   packageName: string;
   name: string;
   version?: string;
+  versionCode?: number;
   /** 集市快应用条目：带上它就按集市卸载，顺带清掉本机安装记录 */
   marketApp?: MarketFace;
 }

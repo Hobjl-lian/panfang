@@ -147,6 +147,26 @@ pub fn report(step: &str, code: &str, message: &str, device_model: Option<&str>)
     report_kind("fail", step, code, message, device_model)
 }
 
+pub(crate) fn report_authkey_preflight(
+    code: &str,
+    phase: &str,
+    shape: crate::authkey::AuthkeyShape,
+    model: Option<&str>,
+) {
+    // 使用现有事件结构。消息只含阶段和形态统计，机型走既有字段。
+    log::warn!("[connect] phase={phase} model={model:?} {shape}");
+    report("connect", code, &format!("phase:{phase} {shape}"), model);
+}
+
+pub(crate) fn report_authkey_hmac_mismatch(phase: &str, model: Option<&str>) {
+    report(
+        "connect",
+        "authkey_hmac_mismatch",
+        &format!("phase:{phase} class:hmac_mismatch"),
+        model,
+    );
+}
+
 /// 上报一条信息（不是失败，但值得知道，如「留档已升级为密文」）。
 pub fn info(step: &str, code: &str, message: &str, device_model: Option<&str>) {
     report_kind("info", step, code, message, device_model)
@@ -207,6 +227,28 @@ fn scrub_secretish(s: &str) -> String {
 }
 
 pub fn report_kind(kind: &str, step: &str, code: &str, message: &str, device_model: Option<&str>) {
+    report_with_delivery(kind, step, code, message, device_model, None);
+}
+
+pub(crate) fn report_panic(message: &str, delivered: Box<dyn FnOnce() + Send>) {
+    report_with_delivery(
+        "fail",
+        "crash",
+        "panic",
+        message,
+        None,
+        Some(delivered),
+    );
+}
+
+fn report_with_delivery(
+    kind: &str,
+    step: &str,
+    code: &str,
+    message: &str,
+    device_model: Option<&str>,
+    delivered: Option<Box<dyn FnOnce() + Send>>,
+) {
     let ts = unix_now();
     let scrubbed = scrub_secretish(message);
     let message: &str = &scrubbed;
@@ -267,7 +309,11 @@ pub fn report_kind(kind: &str, step: &str, code: &str, message: &str, device_mod
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
-        let _ = req.send().await; // 失败就算了：上报本身不该有任何存在感
+        if req.send().await.is_ok_and(|response| response.status().is_success()) {
+            if let Some(delivered) = delivered {
+                delivered();
+            }
+        }
     });
 }
 
@@ -324,13 +370,23 @@ pub fn set_context(key: &str, value: Value) {
 pub fn update_context(key: &str, patch: Value) {
     let Ok(mut m) = context_buf().lock() else { return };
     let entry = m.entry(key.to_string()).or_insert_with(|| Value::Object(Default::default()));
-    match (entry.as_object_mut(), patch.as_object()) {
-        (Some(obj), Some(p)) => {
-            for (k, v) in p {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-        _ => *entry = patch,
+    merge_context(entry, patch);
+}
+
+/// 后台安装采样只补到启动它的那次安装。
+pub(crate) fn update_install_failure_context(attempt: u64, patch: Value) {
+    let Ok(mut m) = context_buf().lock() else { return };
+    if let Some(entry) = m.get_mut("install").filter(|entry| {
+        entry.get("attempt").and_then(Value::as_u64) == Some(attempt)
+    }) {
+        merge_context(entry, patch);
+    }
+}
+
+fn merge_context(entry: &mut Value, patch: Value) {
+    match (entry.as_object_mut(), patch) {
+        (Some(obj), Value::Object(patch)) => obj.extend(patch),
+        (_, patch) => *entry = patch,
     }
 }
 
@@ -391,7 +447,9 @@ fn collect_redacted_bundle(app: &tauri::AppHandle, extra: Option<Value>) -> Diag
         "vivo": ctx.get("vivo").cloned().unwrap_or(Value::Null),
         // 上次 Rust panic 的位置与消息（见 crash.rs）。release 包的系统崩溃弹窗只有地址，
         // 这一条才是能直接定位到源文件行号的现场。
-        "last_panic": ctx.get("last_panic").cloned().unwrap_or(Value::Null),
+        "last_panic": DIR.get()
+            .and_then(|dir| crate::crash::last_panic(dir))
+            .map(|text| json!({ "text": text })),
         "ui": extra.unwrap_or(Value::Null),
         "session": { "recent_events": events.len() },
     });
@@ -895,6 +953,31 @@ fn redact_phones(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authkey_preflight_keeps_redacted_shape_in_recent_events() {
+        let shape = crate::authkey::analyze(&"x".repeat(64));
+        report_authkey_preflight("authkey_invalid", "reconnect_preflight", shape, Some("o65"));
+        let events = recent();
+        let event = events
+            .iter()
+            .find(|event| event["code"] == "authkey_invalid")
+            .unwrap();
+        assert_eq!(event["device_model"], "o65");
+        assert_eq!(
+            event["message"],
+            "phase:reconnect_preflight class:bad_len byte_len:64 trimmed_byte_len:64 ascii_only:true base64_like:true"
+        );
+    }
+
+    #[test]
+    fn authkey_hmac_mismatch_reports_phase_and_model() {
+        report_authkey_hmac_mismatch("reconnect_after_key_refresh", Some("o65"));
+        let events = recent();
+        let event = events.iter().find(|event| event["code"] == "authkey_hmac_mismatch").unwrap();
+        assert_eq!(event["device_model"], "o65");
+        assert_eq!(event["message"], "phase:reconnect_after_key_refresh class:hmac_mismatch");
+    }
 
     #[test]
     fn report_redaction_preserves_escaped_text_and_json_types() {

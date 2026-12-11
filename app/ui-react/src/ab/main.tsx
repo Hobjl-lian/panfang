@@ -219,8 +219,8 @@ function App() {
   const [jobsRefresh, setJobsRefresh] = useState(0)
   const [completed, setCompleted] = useState<Handoff>()
   const pending = useRef(new Set<string>())
-  const screen = DEVICES[launch.canvas].screen
-  const catalogKey = launch.tab + ":" + (token ?? "") + ":" + keyOf(screen)
+  const screen = DEVICES[launch.canvas]?.screen
+  const catalogKey = screen && launch.tab + ":" + (token ?? "") + ":" + keyOf(screen)
   const loadedKey = useRef("")
 
   function updateLaunch(next: Launch) {
@@ -233,7 +233,7 @@ function App() {
 
   const install = useRef<(job: Handoff) => void>(() => {})
   install.current = (job) => {
-    if (!token || !launch.pk) return
+    if (!token || !launch.pk || !screen) return
     if (launch.ext) setCompleted(job)
     else location.href = installHref(job, token, false)
   }
@@ -273,7 +273,7 @@ function App() {
   useEffect(() => {
     const task = new AbortController()
     setLoadError("")
-    if (launch.tab === "video" && !token) {
+    if (!screen || (launch.tab === "video" && !token)) {
       setCatalog(undefined)
       return
     }
@@ -301,7 +301,7 @@ function App() {
   }, [catalogKey, catalogRefresh, launch.tab, screen, token])
 
   useEffect(() => {
-    if (!launch.pk) return
+    if (!launch.pk || !screen) return
     const task = new AbortController()
     const path = "/v1/ab/jobs?" + new URLSearchParams({ pk: launch.pk })
     void (async () => {
@@ -336,7 +336,7 @@ function App() {
       }
     })().catch(() => {})
     return () => task.abort()
-  }, [launch.pk, token, jobsRefresh, editor, completed, access])
+  }, [launch.pk, screen, token, jobsRefresh, editor, completed, access])
 
   async function login() {
     setMessage("")
@@ -381,7 +381,7 @@ function App() {
 
   const visible = loadedKey.current === catalogKey ? catalog : undefined
   const matching =
-    visible?.tab === "video"
+    screen && visible?.tab === "video"
       ? visible.items.filter((template) =>
           template.styles.some(
             (style) =>
@@ -427,27 +427,29 @@ function App() {
         >
           {token ? "退出登录" : loginBusy ? "正在打开…" : "爱发电登录"}
         </button>
-        <label className="ab-device" title={launch.device || "适配设备"}>
-          <WatchIcon size={17} />
-          <span>{DEVICES[launch.canvas].name}</span>
-          <span className="ab-device-size">
-            {screen[0]}×{screen[1]}
-          </span>
-          <CaretDownIcon size={13} />
-          <select
-            value={launch.canvas}
-            aria-label="适配设备和画布"
-            onChange={(event) =>
-              updateLaunch({ ...launch, canvas: Number(event.target.value) })
-            }
-          >
-            {DEVICES.map(({ name, screen }, i) => (
-              <option key={keyOf(screen)} value={i}>
-                {name} {screen[0]}×{screen[1]}
-              </option>
-            ))}
-          </select>
-        </label>
+        {screen && (
+          <label className="ab-device" title={launch.device || "适配设备"}>
+            <WatchIcon size={17} />
+            <span>{DEVICES[launch.canvas].name}</span>
+            <span className="ab-device-size">
+              {screen[0]}×{screen[1]}
+            </span>
+            <CaretDownIcon size={13} />
+            <select
+              value={launch.canvas}
+              aria-label="适配设备和画布"
+              onChange={(event) =>
+                updateLaunch({ ...launch, canvas: Number(event.target.value) })
+              }
+            >
+              {DEVICES.map(({ name, screen }, i) => (
+                <option key={keyOf(screen)} value={i}>
+                  {name} {screen[0]}×{screen[1]}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
       </header>
 
       <nav className="ab-tabs" aria-label="表盘类型">
@@ -475,7 +477,14 @@ function App() {
         </p>
       )}
 
-      {editor && token ? (
+      {!screen ? (
+        <main className="ab-home">
+          <div className="ab-card ab-empty" role="status">
+            <p>{launch.device}</p>
+            <p>当前机型暂未适配</p>
+          </div>
+        </main>
+      ) : editor && token ? (
         <main>
           <div className="ab-editor-header">
             <button

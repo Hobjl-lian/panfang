@@ -68,6 +68,22 @@ pub struct MiFitnessStatus {
     pub apps: Vec<FitnessApp>,
 }
 
+/// 从小米运动健康固定导出目录读取出的临时日志文件信息。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MiFitnessLogFile {
+    pub path: String,
+    pub file_name: String,
+}
+
+/// 系统已配对的经典/双模蓝牙设备。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BondedBtDevice {
+    pub name: String,
+    pub addr: String,
+}
+
 /// 插件句柄（主 crate 通过 `app.conn_keep()` 拿到它）。
 pub struct ConnKeep<R: Runtime> {
     handle: PluginHandle<R>,
@@ -188,6 +204,38 @@ impl<R: Runtime> ConnKeep<R> {
             .run_mobile_plugin::<()>("openPackageSettings", Arg { package_name })
             .map_err(|e| e.to_string())
     }
+
+    /// 拉起小米运动健康 App。
+    pub fn open_mi_fitness(&self) -> Result<(), String> {
+        self.handle
+            .run_mobile_plugin::<()>("openMiFitness", ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// 授权/读取 Download/wearablelog 下最新导出日志，拷贝到应用私有缓存目录后返回路径。
+    pub fn read_mi_fitness_log(&self, force_pick: bool) -> Result<MiFitnessLogFile, String> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Arg {
+            force_pick: bool,
+        }
+        self.handle
+            .run_mobile_plugin::<MiFitnessLogFile>("readMiFitnessLog", Arg { force_pick })
+            .map_err(|e| e.to_string())
+    }
+
+    /// 列出系统已配对蓝牙设备（日志缺 MAC 时匹配经典蓝牙 SPP 地址）。
+    pub fn list_bonded_bluetooth_devices(&self) -> Result<Vec<BondedBtDevice>, String> {
+        #[derive(serde::Deserialize)]
+        struct P {
+            #[serde(default)]
+            devices: Vec<BondedBtDevice>,
+        }
+        self.handle
+            .run_mobile_plugin::<P>("listBondedBluetoothDevices", ())
+            .map(|p| p.devices)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// 取插件句柄：`app.conn_keep()`（仅安卓）。
@@ -226,6 +274,15 @@ impl<R: Runtime> ConnKeep<R> {
     }
     pub fn open_package_settings(&self, _package_name: &str) -> Result<(), String> {
         Err("连接保活仅安卓可用".into())
+    }
+    pub fn open_mi_fitness(&self) -> Result<(), String> {
+        Err("仅安卓端支持直接打开小米运动健康".into())
+    }
+    pub fn read_mi_fitness_log(&self, _force_pick: bool) -> Result<MiFitnessLogFile, String> {
+        Err("仅安卓端支持自动读取小米运动健康导出日志".into())
+    }
+    pub fn list_bonded_bluetooth_devices(&self) -> Result<Vec<BondedBtDevice>, String> {
+        Err("仅安卓端支持读取系统已配对蓝牙设备".into())
     }
 }
 

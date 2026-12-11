@@ -189,39 +189,7 @@ export function MarketCardPrice(props: {
   if (ownedPaid) {
     return <div className="pf-fs-13 font-medium text-[var(--pf-ok)]">已解锁</div>;
   }
-  if (face.kind === "paid") {
-    const price = (face.price || "").trim();
-    const listPrice = (face.listPrice || "").trim();
-    // 尊享 + 尊享免费表盘：0 元直接可获取
-    if (memberTier === "top" && face.memberOnly && price === "0") {
-      return <div className="pf-fs-13 font-medium text-[var(--pf-amber)]">尊享免费</div>;
-    }
-    // 会员价：服务端已把 price 换成会员价，原价不同才划线
-    if (
-      (memberTier === "top" || memberTier === "basic") &&
-      !face.memberOnly &&
-      price !== "" &&
-      listPrice !== "" &&
-      price !== listPrice
-    ) {
-      return (
-        <div className="pf-fs-13 font-medium text-[var(--pf-amber)]">
-          ¥{price}
-          <span className="ml-1 pf-fs-12 font-normal text-[var(--pf-i-30)] line-through">¥{listPrice}</span>
-        </div>
-      );
-    }
-    // 轻悦会员看尊享免费表盘：按普通原价计费，不亮暖金、不划线
-    if (memberTier === "basic" && face.memberOnly) {
-      const original = listPrice || price;
-      return (
-        <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">
-          {original ? `¥${original}` : "付费"}
-        </div>
-      );
-    }
-  }
-  return <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">{marketPriceLabel(face)}</div>;
+  return <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">{marketPriceLabel(face, memberTier)}</div>;
 }
 
 /**

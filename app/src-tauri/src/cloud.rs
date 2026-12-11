@@ -2,6 +2,7 @@
 //! 登录与加密调用框架来自 AstroBox-NG account 模块（AGPL-3.0，署名要求见 README）；
 //! get_source_list 调用形态参照环表工具箱的实现。
 
+use crate::authkey::{self, AuthkeyClass};
 use account::xiaomi::MiAccountToken;
 use anyhow::Context;
 use serde::Serialize;
@@ -9,10 +10,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tauri::State;
 
+mod xiaomi_session;
+use xiaomi_session::{AccountCookies, Failure};
+
 pub const LOGIN_UA: &str =
     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct CloudDevice {
     pub name: String,
     pub model: String,
@@ -28,12 +32,18 @@ pub struct CloudDevice {
 
 impl CloudDevice {
     fn from_info(info: account::xiaomi::DeviceInfo) -> Option<Self> {
-        let mac = info.detail.mac.trim().to_string();
-        if mac.is_empty() {
-            return None;
+        let mac = normalize_mac(&info.detail.mac);
+        let authkey = info.detail.token.trim().to_owned();
+        let shape = authkey::analyze(&authkey);
+        let skip = mac.is_empty();
+        if skip || shape.class != AuthkeyClass::ValidHex32 {
+            log::warn!(
+                "[get_source_list] phase=cloud_device model={:?} mac_missing={} skipped={skip} {shape}",
+                info.model,
+                mac.is_empty()
+            );
         }
-        let authkey = info.detail.token.trim().to_string();
-        if authkey.is_empty() {
+        if skip {
             return None;
         }
         Some(Self {
@@ -47,6 +57,69 @@ impl CloudDevice {
             status: info.status,
         })
     }
+}
+
+pub(crate) fn normalize_mac(mac: &str) -> String {
+    mac.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_ascii_uppercase())
+        .collect()
+}
+
+pub(crate) fn replacement_authkey<'a>(
+    devices: &'a [CloudDevice],
+    address: &str,
+    previous_key: &str,
+) -> Result<&'a CloudDevice, &'static str> {
+    let mac = normalize_mac(address);
+    let device = devices
+        .iter()
+        .find(|device| normalize_mac(&device.mac) == mac)
+        .ok_or("device_not_in_list")?;
+    if authkey::analyze(&device.authkey).class != AuthkeyClass::ValidHex32 {
+        return Err("invalid_key");
+    }
+    if device.authkey.eq_ignore_ascii_case(previous_key) {
+        return Err("same_key");
+    }
+    Ok(device)
+}
+
+struct DeviceGroup {
+    preferred: CloudDevice,
+    count: usize,
+    has_valid_key: bool,
+    valid_conflict: bool,
+}
+
+fn deduplicate_devices(devices: impl IntoIterator<Item = CloudDevice>) -> Vec<DeviceGroup> {
+    let mut group_indices: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<DeviceGroup> = Vec::new();
+    for device in devices {
+        let mac = normalize_mac(&device.mac);
+        let valid = authkey::analyze(&device.authkey).class == AuthkeyClass::ValidHex32;
+        if let Some(&index) = group_indices.get(&mac) {
+            let group = &mut groups[index];
+            group.count += 1;
+            // 接口查询已带 status=1，响应的 status 没有已知的新旧优先级。
+            // 保留组在列表里的原位置，组内选第一条合法记录；都不合法时保留第一条。
+            if valid && !group.has_valid_key {
+                group.preferred = device;
+                group.has_valid_key = true;
+            } else if valid && !device.authkey.eq_ignore_ascii_case(&group.preferred.authkey) {
+                group.valid_conflict = true;
+            }
+        } else {
+            group_indices.insert(mac, groups.len());
+            groups.push(DeviceGroup {
+                preferred: device,
+                count: 1,
+                has_valid_key: valid,
+                valid_conflict: false,
+            });
+        }
+    }
+    groups
 }
 
 // ---------- 小米云端加密原语（与 account 模块实现一致，AGPL） ----------
@@ -134,15 +207,13 @@ mod mi_crypto {
 struct LenientDeviceList {
     code: u64,
     #[serde(default)]
-    message: String,
-    #[serde(default)]
     result: Option<LenientDeviceListResult>,
 }
 
 #[derive(serde::Deserialize)]
 struct LenientDeviceListResult {
     #[serde(default)]
-    list: Option<Vec<account::xiaomi::DeviceInfo>>,
+    list: Option<Vec<serde_json::Value>>,
 }
 
 /// get_source_list 调用——逐字节对齐环表工具箱的可行实现：
@@ -151,6 +222,16 @@ async fn get_source_list_call(token: &MiAccountToken) -> anyhow::Result<LenientD
     use base64::Engine as _;
     const PATH: &str = "/app/v1/source/get_source_list";
 
+    if !xiaomi_session::valid_cookie_value(&token.c_user_id) {
+        return Err(Failure::new("device_list", "invalid_c_user_id").into());
+    }
+    if !xiaomi_session::valid_cookie_value(&token.service_token) {
+        return Err(Failure::new("device_list", "invalid_service_token").into());
+    }
+    if token.ssecurity.is_empty() {
+        return Err(Failure::new("device_list", "missing_ssecurity").into());
+    }
+
     let mut plain: HashMap<String, String> = HashMap::new();
     plain.insert("data".to_string(), r#"{"page_size":50,"status":1}"#.to_string());
 
@@ -158,7 +239,8 @@ async fn get_source_list_call(token: &MiAccountToken) -> anyhow::Result<LenientD
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
     let nonce = mi_crypto::generate_nonce(millis);
-    let signed_nonce = mi_crypto::calc_signed_nonce(&token.ssecurity, &nonce)?;
+    let signed_nonce = mi_crypto::calc_signed_nonce(&token.ssecurity, &nonce)
+        .map_err(|_| Failure::new("device_list", "invalid_ssecurity"))?;
 
     let mut form = plain.clone();
     form.insert(
@@ -172,10 +254,12 @@ async fn get_source_list_call(token: &MiAccountToken) -> anyhow::Result<LenientD
     );
     encrypted.insert("_nonce".to_string(), nonce);
 
-    let cookie_header = format!(
+    let mut cookie_header = reqwest::header::HeaderValue::from_str(&format!(
         "cUserId={}; serviceToken={}; locale=en_us;",
         token.c_user_id, token.service_token
-    );
+    ))
+    .map_err(|_| Failure::new("device_list", "invalid_cookie_header"))?;
+    cookie_header.set_sensitive(true);
 
     static MI_HTTP: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
         std::sync::OnceLock::new();
@@ -184,6 +268,7 @@ async fn get_source_list_call(token: &MiAccountToken) -> anyhow::Result<LenientD
             reqwest::Client::builder()
                 .user_agent(LOGIN_UA)
                 .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
         })
@@ -191,28 +276,38 @@ async fn get_source_list_call(token: &MiAccountToken) -> anyhow::Result<LenientD
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .clone();
     let resp = client
-        .post(format!("https://hlth.io.mi.com{PATH}"))
+        .post(xiaomi_session::DEVICE_LIST_URL)
         .header("Cookie", cookie_header)
         .form(&encrypted)
         .send()
         .await
         .context("get_source_list 网络请求失败")?;
 
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    anyhow::ensure!(
-        status.is_success(),
-        "Mi API call failed: {status}, body: {body}"
-    );
+    let resp = resp.error_for_status().context("设备列表请求失败")?;
+    if !resp.status().is_success() {
+        return Err(Failure::new("device_list", "http_status")
+            .with_number("status", resp.status().as_u16().into())
+            .into());
+    }
+    let body = resp.text().await.context("读取设备列表响应失败")?;
 
-    let decrypted = mi_crypto::rc4_drop(
-        &signed_nonce,
-        &base64::engine::general_purpose::STANDARD.decode(body.trim_matches('"'))?,
-    )?;
+    // 小米有时直接返回未加密的业务错误，保留错误码供登录诊断。
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(code) = value["code"].as_u64().filter(|code| *code != 0) {
+            return Err(Failure::new("device_list", "xiaomi_rejected")
+                .with_number("code", code)
+                .into());
+        }
+    }
+    let encrypted = base64::engine::general_purpose::STANDARD
+        .decode(body.trim().trim_matches('"'))
+        .map_err(|_| Failure::new("device_list", "invalid_base64_response"))?;
+    let decrypted = mi_crypto::rc4_drop(&signed_nonce, &encrypted)
+        .map_err(|_| Failure::new("device_list", "decrypt_response"))?;
     let json = String::from_utf8_lossy(&decrypted).into_owned();
 
     let parsed: LenientDeviceList = serde_json::from_str(&json)
-        .context("解析设备列表失败（服务端返回格式异常）")?;
+        .map_err(|_| Failure::new("device_list", "invalid_json_response"))?;
     Ok(parsed)
 }
 
@@ -228,28 +323,58 @@ pub async fn fetch_device_list(token: MiAccountToken) -> anyhow::Result<Vec<Clou
     );
 
     let resp = get_source_list_call(&token).await?;
-    anyhow::ensure!(
-        resp.code == 0,
-        "设备列表接口返回错误: code={}, msg={}",
-        resp.code,
-        resp.message
-    );
+    if resp.code != 0 {
+        return Err(Failure::new("device_list", "xiaomi_rejected")
+            .with_number("code", resp.code)
+            .into());
+    }
 
-    Ok(resp
+    let devices = resp
         .result
         .and_then(|r| r.list)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(CloudDevice::from_info)
+        .filter_map(|entry| {
+            // 某一台设备的字段类型异常时，继续处理列表中的其余设备。
+            match serde::Deserialize::deserialize(&entry) {
+                Ok(info) => CloudDevice::from_info(info),
+                Err(_) => {
+                    let model = entry.get("model").and_then(serde_json::Value::as_str);
+                    log::warn!(
+                        "[get_source_list] phase=cloud_device model={model:?} class=invalid_device_entry skipped=true"
+                    );
+                    None
+                }
+            }
+        });
+    Ok(deduplicate_devices(devices)
+        .into_iter()
+        .map(|group| {
+            let class = if group.valid_conflict {
+                Some("duplicate_mac_valid_conflict")
+            } else if group.count > 1 && !group.has_valid_key {
+                Some("duplicate_mac_no_valid_key")
+            } else {
+                None
+            };
+            if let Some(class) = class {
+                log::warn!(
+                    "[get_source_list] phase=cloud_device class={class} model={:?} count={}",
+                    group.preferred.model,
+                    group.count
+                );
+            }
+            group.preferred
+        })
         .collect())
 }
 
 /// 小米账号密码登录；返回 None 表示需要 2FA（状态已存入应用状态，等待完成验证）。
-pub async fn login(
+async fn login(
     state: &State<'_, crate::bridge::AppState>,
     username: String,
     password: String,
-) -> anyhow::Result<Option<Vec<CloudDevice>>> {
+) -> Result<Option<Vec<CloudDevice>>, Failure> {
     // 持久化 deviceId：同一"设备"重复登录可显著降低触发短信验证的概率
     let device_id = load_or_create_device_id(state);
     let token = match account::xiaomi::login_mi_account_with_options(
@@ -266,13 +391,31 @@ pub async fn login(
             // account 模块把 2FA 中间态打包进错误消息（"2-f-a=..." 多行载荷）
             let text = format!("{err:#}");
             if let Some(twofa) = TwoFaState::parse(&text) {
-                *state.mi_2fa.lock() = Some(twofa.clone());
+                *state.mi_2fa.lock() = Some(twofa);
                 return Ok(None);
             }
-            return Err(err);
+            // 账号模块的错误消息可能包含响应正文，只传递已识别的错误分类。
+            let failure = if let Some(http) = err.downcast_ref::<reqwest::Error>() {
+                Failure::request("password_login", http)
+            } else if text.contains("87001")
+                || text.contains("manMachine")
+                || text.contains("验证码输入错误")
+            {
+                Failure::new("password_login", "verification_required")
+            } else if text.contains("70016")
+                || text.contains("credential challenge again")
+                || text.contains("用户名或密码错误")
+            {
+                Failure::new("password_login", "invalid_credentials")
+            } else {
+                Failure::new("password_login", "xiaomi_rejected")
+            };
+            return Err(failure);
         }
     };
-    let devices = finish_with_token(state, token).await?;
+    let devices = finish_with_token(state, token)
+        .await
+        .map_err(login_device_list_failure)?;
     Ok(Some(devices))
 }
 
@@ -314,32 +457,38 @@ pub async fn finish_with_token(
 
 // ---------- 2FA：应用内 webview 完成流程（两种验证类型通用） ----------
 
-const XIAOMI_SDK_VERSION: &str = "accountsdk-18.8.15";
+const XIAOMI_WEB_LOGIN_URL: &str = "https://account.xiaomi.com/pass/serviceLogin?sid=miothealth&callback=https%3A%2F%2Fsts-hlth.io.mi.com%2Fhealthapp%2Fsts";
 
-fn insert_cookie_header_replica(
-    store: &mut reqwest_cookie_store::CookieStore,
-    url: &url::Url,
-    cookie_header: &str,
-) -> anyhow::Result<()> {
-    for raw_pair in cookie_header.split(';') {
-        let pair = raw_pair.trim();
-        if pair.is_empty() {
-            continue;
+/// 手机验证码 / 小米官方网页安全登录：
+/// 直接借用受控内置浏览器打开小米健康官方登录页（支持短信验证码/密码/扫码），
+/// 登录成功后命中 STS 跳转自动关窗，走与 2FA 相同的 cookie 换凭证与拉设备链路。
+#[tauri::command]
+pub async fn xiaomi_web_login_start(
+    app: tauri::AppHandle,
+    state: State<'_, crate::bridge::AppState>,
+) -> Result<Option<u32>, String> {
+    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        if let Some(window) = app.get_webview_window("2fa") {
+            let _ = window.set_focus();
+            return Ok(None);
         }
-        let Some((name, value)) = pair.split_once('=') else {
-            continue;
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if name.is_empty() {
-            continue;
-        }
-        store.insert_raw(
-            &reqwest_cookie_store::RawCookie::new(name.to_string(), value.to_string()),
-            url,
-        )?;
     }
-    Ok(())
+    let device_id = load_or_create_device_id(&state);
+    *state.mi_2fa.lock() = Some(TwoFaState {
+        url: XIAOMI_WEB_LOGIN_URL.to_string(),
+        user_id: String::new(),
+        device_id,
+        ssecurity: String::new(),
+        c_user_id: String::new(),
+        location: String::new(),
+        nonce: 0,
+        psecurity: String::new(),
+        pass_token: String::new(),
+    });
+    open_2fa_browser(&app, &state).await
 }
 
 /// 打开应用内验证窗口/受控浏览器（验证会话的 cookie 会留在里面，供完成后读取）。
@@ -352,6 +501,14 @@ pub async fn xiaomi_2fa_open(
     app: tauri::AppHandle,
     state: State<'_, crate::bridge::AppState>,
 ) -> Result<Option<u32>, String> {
+    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    open_2fa_browser(&app, &state).await
+}
+
+async fn open_2fa_browser(
+    app: &tauri::AppHandle,
+    state: &State<'_, crate::bridge::AppState>,
+) -> Result<Option<u32>, String> {
     let Some(twofa) = state.mi_2fa.lock().clone() else {
         return Err("没有进行中的二次验证".to_string());
     };
@@ -360,13 +517,23 @@ pub async fn xiaomi_2fa_open(
     {
         use inappbrowser::InappbrowserExt;
         let browser = app.inappbrowser();
+        // 先关闭上一次未收尾的受控验证窗口，避免旧窗口迟到事件干扰新登录
+        close_2fa_browser(app, state).await;
+        let is_web_login = twofa.url == XIAOMI_WEB_LOGIN_URL;
         let request = inappbrowser::OpenControlledRequest {
             url: twofa.url.clone(),
-            title: Some("小米账号验证".to_string()),
-            user_agent: None,
-            // 验证完成后页面会跳转到 sts 链接，命中即上报并自动关窗（给用户明确的完成信号）
-            intercept_prefixes: vec!["https://sts-hlth.io.mi.com/healthapp/sts".to_string()],
-            close_on_intercept: true,
+            title: Some(
+                if is_web_login {
+                    "小米账号登录"
+                } else {
+                    "小米账号验证"
+                }
+                .to_string(),
+            ),
+            user_agent: Some(LOGIN_UA.to_string()),
+            intercept_prefixes: vec![xiaomi_session::STS_CALLBACK.to_string()],
+            // 读取当前 WebView 的会话后再关窗，兼容非持久化 Cookie 存储。
+            close_on_intercept: false,
             ephemeral: true,
             width: None,
             height: None,
@@ -374,364 +541,342 @@ pub async fn xiaomi_2fa_open(
         let id = browser
             .open_controlled(request)
             .await
-            .map_err(|e| format!("打开验证窗口失败: {e}"))?;
+            .map_err(|_| "打开小米登录窗口失败，请重试".to_string())?;
         *state.mi_2fa_browser.lock() = Some(id);
         // ★ 自动收尾：用户不需要点任何「我已完成验证」（2026-10-06 用户要求）
-        spawn_2fa_auto_complete(app.clone(), id);
+        spawn_2fa_auto_complete(app.clone(), id, is_web_login);
         Ok(Some(id))
     }
 
     #[cfg(desktop)]
     {
+        use std::sync::atomic::{AtomicU32, Ordering};
         use tauri::Manager;
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
         if let Some(existing) = app.get_webview_window("2fa") {
             let _ = existing.set_focus();
             return Ok(None);
         }
-        let url: url::Url = twofa
-            .url
-            .parse()
-            .map_err(|e| format!("notificationUrl 无效: {e}"))?;
-        tauri::webview::WebviewWindowBuilder::new(&app, "2fa", tauri::WebviewUrl::External(url))
+        let url = twofa.url.parse().map_err(|_| "小米登录页面地址无效")?;
+        tauri::webview::WebviewWindowBuilder::new(app, "2fa", tauri::WebviewUrl::External(url))
             .title("小米账号验证")
+            .user_agent(LOGIN_UA)
+            .incognito(true)
             .inner_size(430.0, 740.0)
             .build()
-            .map_err(|e| format!("打开验证窗口失败: {e}"))?;
+            .map_err(|_| "打开小米登录窗口失败，请重试".to_string())?;
         // 桌面端同理：轮询验证窗口里的会话 cookie，拿到就自动完成（不用点按钮）
-        spawn_2fa_auto_complete_desktop(app.clone());
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        *state.mi_2fa_browser.lock() = Some(id);
+        spawn_2fa_auto_complete_desktop(app.clone(), id);
         Ok(None)
     }
 }
 
-/// 2FA 进度事件（`wf-2fa`）：`phase = verifying | done | error`。
-///
-/// `browserId` 用来让前端丢弃过期事件（用户可能「重新验证」开了新窗口）。
-#[derive(Debug, Clone, Serialize)]
+/// 调用方持有 XIAOMI_CONNECTION。
+async fn close_2fa_browser(app: &tauri::AppHandle, state: &State<'_, crate::bridge::AppState>) {
+    let active_browser = state.mi_2fa_browser.lock().take();
+    #[cfg(mobile)]
+    {
+        use inappbrowser::InappbrowserExt;
+        if let Some(id) = active_browser {
+            let _ = app.inappbrowser().close_controlled(id).await;
+        }
+    }
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        let _ = active_browser;
+        if let Some(window) = app.get_webview_window("2fa") {
+            let _ = window.close();
+        }
+    }
+}
+
+/// 2FA 进度事件（`wf-2fa`）。诊断字段只包含阶段、原因和数字错误码。
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TwoFaProgress {
     pub phase: String,
     pub message: String,
     pub browser_id: Option<u32>,
-    /// 仅 `phase = done` 时带：已登录账号下的云端设备
     pub devices: Option<Vec<CloudDevice>>,
+    pub user_id: Option<String>,
+    pub diagnostic: Option<String>,
 }
 
-/// 2FA 自动收尾（移动端）：等受控浏览器命中拦截 → 换凭证 → 推事件给前端。
-///
-/// 插件语义（`inappbrowser/src/controlled.rs`）：命中拦截时 `wait_for_intercept` 返回
-/// `Ok(命中 URL)`（**即使窗口已 close_on_intercept 自动关闭**）；用户提前关窗且没命中
-/// 则返回 `Err("browser was closed")` —— 正好对应「成功」与「验证未完成」两条路径。
+impl TwoFaProgress {
+    fn emit(self, app: &tauri::AppHandle) {
+        use tauri::Emitter;
+        let _ = app.emit("wf-2fa", self);
+    }
+
+    fn done(
+        app: &tauri::AppHandle,
+        state: &State<'_, crate::bridge::AppState>,
+        browser_id: Option<u32>,
+        devices: Vec<CloudDevice>,
+    ) {
+        let user_id = state
+            .mi_token
+            .lock()
+            .as_ref()
+            .map(|token| token.user_id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        Self {
+            phase: "done".into(),
+            message: format!("已登录，找到 {} 台设备", devices.len()),
+            browser_id,
+            devices: Some(devices),
+            user_id,
+            diagnostic: None,
+        }
+        .emit(app);
+    }
+
+    fn failed(app: &tauri::AppHandle, browser_id: Option<u32>, error: Failure) {
+        log::warn!("[xiaomi_login] {error}");
+        Self {
+            phase: "error".into(),
+            message: error.message().into(),
+            browser_id,
+            devices: None,
+            user_id: None,
+            diagnostic: Some(error.to_string()),
+        }
+        .emit(app);
+    }
+}
+
 #[cfg(mobile)]
-fn spawn_2fa_auto_complete(app: tauri::AppHandle, browser_id: u32) {
-    use tauri::{Emitter, Manager};
+async fn wait_2fa_callback(app: &tauri::AppHandle, id: u32) -> Result<(), Failure> {
+    use inappbrowser::{Error, InappbrowserExt};
 
-    let bid = browser_id;
-    let emit = move |app: &tauri::AppHandle, phase: &str, message: &str, devices: Option<Vec<CloudDevice>>| {
-        let _ = app.emit(
-            "wf-2fa",
-            TwoFaProgress {
-                phase: phase.to_string(),
-                message: message.to_string(),
-                browser_id: Some(bid),
-                devices,
-            },
-        );
-    };
-
-    tauri::async_runtime::spawn(async move {
-        use inappbrowser::InappbrowserExt;
-        let hit = app.inappbrowser().wait_for_intercept(browser_id, None).await;
-        let _url = match hit {
-            Ok(url) => url,
-            Err(e) => {
-                log::warn!("[2fa] 未命中拦截（{e}）→ 提示用户重新验证");
-                emit(&app, "error", "请在验证窗口里走完小米账号验证，窗口会自动关闭", None);
-                return;
-            }
-        };
-        log::info!("[2fa] 拦截命中，自动收尾");
-        emit(&app, "verifying", "验证通过，正在完成登录…", None);
-        // close_on_intercept 会立刻关窗；给原生层一点时间把会话 cookie 落盘
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        let state = app.state::<crate::bridge::AppState>();
-        match xiaomi_complete_2fa(app.clone(), state).await {
-            Ok(devices) => {
-                log::info!("[2fa] 自动收尾成功，云端设备 {} 台", devices.len());
-                let msg = format!("已登录，找到 {} 台设备", devices.len());
-                emit(&app, "done", &msg, Some(devices));
-            }
-            Err(e) => {
-                log::warn!("[2fa] 自动收尾失败：{e}");
-                // 技术细节只进日志；浮窗/行内只给人话（铁律：报错只给一句操作指引）
-                emit(&app, "error", "请在验证窗口里走完小米账号验证，窗口会自动关闭", None);
-            }
-        }
-    });
-}
-
-/// 2FA 自动收尾（桌面端，仅自测用）：轮询验证窗口的 cookie，能换到凭证就自动完成并关窗。
-#[cfg(desktop)]
-fn spawn_2fa_auto_complete_desktop(app: tauri::AppHandle) {
-    use tauri::{Emitter, Manager};
-
-    tauri::async_runtime::spawn(async move {
-        let emit = |app: &tauri::AppHandle, phase: &str, message: &str, devices: Option<Vec<CloudDevice>>| {
-            let _ = app.emit(
-                "wf-2fa",
-                TwoFaProgress {
-                    phase: phase.to_string(),
-                    message: message.to_string(),
-                    browser_id: None,
-                    devices,
-                },
-            );
-        };
-        // 最多轮询 5 分钟（2s 一次）；窗口被关掉就停
-        for _ in 0..150 {
-            tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-            let Some(win) = app.get_webview_window("2fa") else {
-                return; // 用户自己关了窗口：不再自动收尾（前端会提示重新验证）
+    let hit = app
+        .inappbrowser()
+        .wait_for_intercept(id, Some(300_000))
+        .await
+        .map_err(|error| {
+            let reason = match error {
+                Error::Browser(ref msg) if msg == "timed out" => "wait_timeout",
+                Error::Browser(ref msg) if msg == "browser was closed" => "closed",
+                _ => "wait_failed",
             };
-            let state = app.state::<crate::bridge::AppState>();
-            if let Ok(devices) = xiaomi_complete_2fa(app.clone(), state).await {
-                log::info!("[2fa/desktop] 自动收尾成功，云端设备 {} 台", devices.len());
-                let msg = format!("已登录，找到 {} 台设备", devices.len());
-                let _ = win.close();
-                emit(&app, "done", &msg, Some(devices));
-                return;
-            }
+            Failure::new("browser", reason)
+        })?;
+    if !url::Url::parse(&hit).is_ok_and(|url| xiaomi_session::is_sts_callback(&url)) {
+        return Err(Failure::new("browser", "invalid_callback"));
+    }
+    Ok(())
+}
+
+/// 等待回调时不占用连接锁，命中后才读取 Cookie 并完成登录。
+#[cfg(mobile)]
+fn spawn_2fa_auto_complete(app: tauri::AppHandle, id: u32, is_web_login: bool) {
+    use tauri::Manager;
+
+    tauri::async_runtime::spawn(async move {
+        let callback = wait_2fa_callback(&app, id).await;
+        let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+        let state = app.state::<crate::bridge::AppState>();
+        if *state.mi_2fa_browser.lock() != Some(id) {
+            return;
         }
-        emit(&app, "error", "请在验证窗口里走完小米账号验证，窗口会自动关闭", None);
+        if callback.is_ok() {
+            TwoFaProgress {
+                phase: "verifying".into(),
+                message: if is_web_login {
+                    "登录成功，正在读取设备…"
+                } else {
+                    "验证通过，正在完成登录…"
+                }
+                .into(),
+                browser_id: Some(id),
+                devices: None,
+                user_id: None,
+                diagnostic: None,
+            }
+            .emit(&app);
+        }
+        let result = complete_mobile_2fa(&app, &state, id, callback).await;
+        match result {
+            Ok(devices) => TwoFaProgress::done(&app, &state, Some(id), devices),
+            Err(error) => TwoFaProgress::failed(&app, Some(id), error),
+        }
     });
 }
 
 #[cfg(desktop)]
-fn collect_webview_cookies(
-    window: &tauri::WebviewWindow,
-) -> Result<String, String> {
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for url_text in [
-        "https://account.xiaomi.com/pass/serviceLoginAuth2",
-        "https://account.xiaomi.com/",
-        "https://xiaomi.com/",
-    ] {
-        let Ok(url) = url::Url::parse(url_text) else { continue };
-        let Ok(cookies) = window.cookies_for_url(url) else {
+fn spawn_2fa_auto_complete_desktop(app: tauri::AppHandle, id: u32) {
+    use tauri::Manager;
+
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..150 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+            let state = app.state::<crate::bridge::AppState>();
+            if *state.mi_2fa_browser.lock() != Some(id) {
+                return;
+            }
+            let Some(window) = app.get_webview_window("2fa") else {
+                *state.mi_2fa_browser.lock() = None;
+                TwoFaProgress::failed(&app, None, Failure::new("browser", "closed"));
+                return;
+            };
+            let cookies = collect_webview_cookies(&window);
+            if cookies.validate().is_err() {
+                continue;
+            }
+            let result = complete_2fa_inner(&state, cookies).await;
+            *state.mi_2fa_browser.lock() = None;
+            let _ = window.close();
+            match result {
+                Ok(devices) => TwoFaProgress::done(&app, &state, None, devices),
+                Err(error) => TwoFaProgress::failed(&app, None, error),
+            }
+            return;
+        }
+        let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+        let state = app.state::<crate::bridge::AppState>();
+        if *state.mi_2fa_browser.lock() == Some(id) {
+            *state.mi_2fa_browser.lock() = None;
+            if let Some(window) = app.get_webview_window("2fa") {
+                let _ = window.close();
+            }
+            TwoFaProgress::failed(&app, None, Failure::new("browser", "wait_timeout"));
+        }
+    });
+}
+
+#[cfg(desktop)]
+fn collect_webview_cookies(window: &tauri::WebviewWindow) -> AccountCookies {
+    let mut cookies = AccountCookies::default();
+    for &address in xiaomi_session::ACCOUNT_COOKIE_URLS {
+        let Ok(url) = url::Url::parse(address) else {
             continue;
         };
-        for c in cookies {
-            if !pairs.iter().any(|(n, _)| *n == c.name()) {
-                pairs.push((c.name().to_string(), c.value().to_string()));
-            }
+        if let Ok(values) = window.cookies_for_url(url) {
+            cookies.extend_from_url(
+                address,
+                values
+                    .into_iter()
+                    .map(|cookie| (cookie.name().to_owned(), cookie.value().to_owned())),
+            );
         }
     }
-    if pairs.is_empty() {
-        return Err("验证窗口内没有读到任何会话 cookie（请确认验证已在弹出的窗口中完成）".to_string());
+    cookies
+}
+
+#[cfg(mobile)]
+async fn collect_verified_cookies(
+    app: &tauri::AppHandle,
+    id: u32,
+) -> Result<AccountCookies, Failure> {
+    use inappbrowser::InappbrowserExt;
+    let browser = app.inappbrowser();
+    let mut cookies = AccountCookies::default();
+    for &address in xiaomi_session::ACCOUNT_COOKIE_URLS {
+        let values = browser
+            .get_cookies(id, address.to_owned())
+            .await
+            .map_err(|_| Failure::new("browser", "read_cookies"))?;
+        cookies.extend_from_url(
+            address,
+            values.into_iter().map(|cookie| (cookie.name, cookie.value)),
+        );
     }
-    Ok(pairs
-        .into_iter()
-        .map(|(n, v)| format!("{n}={v}"))
-        .collect::<Vec<_>>()
-        .join("; "))
+    Ok(cookies)
 }
 
-/// 从 cookie 头里取单个值（复刻 account::extract_cookie_value 语义）。
-fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
-    cookie_header.split(';').find_map(|pair| {
-        let (key, value) = pair.trim().split_once('=')?;
-        (key.trim() == name).then(|| value.trim().to_string())
-    })
+#[cfg(mobile)]
+async fn complete_mobile_2fa(
+    app: &tauri::AppHandle,
+    state: &State<'_, crate::bridge::AppState>,
+    id: u32,
+    callback: Result<(), Failure>,
+) -> Result<Vec<CloudDevice>, Failure> {
+    use inappbrowser::InappbrowserExt;
+    if *state.mi_2fa_browser.lock() != Some(id) {
+        return Err(Failure::new("browser", "session_replaced"));
+    }
+    let result = match callback {
+        Ok(()) => collect_verified_cookies(app, id).await,
+        Err(error) => Err(error),
+    };
+    let _ = app.inappbrowser().close_controlled(id).await;
+    *state.mi_2fa_browser.lock() = None;
+    complete_2fa_inner(state, result?).await
 }
 
-/// 用户在验证窗口完成验证后调用：读取 webview cookie → 重跑 serviceLogin → 换取完整凭证。
+/// 手动收尾入口，和自动收尾共用凭证交换。
 #[tauri::command]
 pub async fn xiaomi_complete_2fa(
     app: tauri::AppHandle,
     state: State<'_, crate::bridge::AppState>,
 ) -> Result<Vec<CloudDevice>, String> {
-    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
-    let Some(twofa) = state.mi_2fa.lock().clone() else {
-        return Err("没有进行中的二次验证".to_string());
-    };
-
-    let cookie_header =
-        collect_verified_cookies(&app, &state).await.map_err(|e| e.to_string())?;
-
-    // 验证通过的会话属于验证窗口自己的 deviceId，后续请求必须沿用同一个，
-    // 否则 serviceToken 与请求头 deviceId 不一致会报 401 auth err
-    let browser_device_id = cookie_value(&cookie_header, "deviceId")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| twofa.device_id.clone());
-
-    // 用验证后的 cookie 重跑 serviceLogin，拿完整（含 ssecurity）的会话响应
-    let auth_resp = account::xiaomi::fetch_2fa_session_with_cookie(
-        LOGIN_UA.to_string(),
-        cookie_header.clone(),
-        Some(browser_device_id.clone()),
-    )
-    .await
-    .map_err(|e| format!("{e:#}"))?;
-
-    // 复刻 finish_service_login_with_auth_response：跟随 location 到 STS 取 serviceToken
-    let token = finalize_2fa_session(auth_resp, cookie_header, browser_device_id)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-
-    finish_with_token(&state, token)
-        .await
-        .map_err(|e| format!("{e:#}"))
+    #[cfg(mobile)]
+    {
+        let id =
+            (*state.mi_2fa_browser.lock()).ok_or_else(|| "请先打开小米登录窗口".to_string())?;
+        let callback = wait_2fa_callback(&app, id).await;
+        let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+        complete_mobile_2fa(&app, &state, id, callback)
+            .await
+            .map_err(report_login_error)
+    }
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+        let window = app
+            .get_webview_window("2fa")
+            .ok_or_else(|| "请先打开小米登录窗口".to_string())?;
+        let cookies = collect_webview_cookies(&window);
+        cookies.validate().map_err(report_login_error)?;
+        *state.mi_2fa_browser.lock() = None;
+        let _ = window.close();
+        complete_2fa_inner(&state, cookies)
+            .await
+            .map_err(report_login_error)
+    }
 }
 
-/// 按平台收集验证会话 cookie。
-#[cfg(desktop)]
-async fn collect_verified_cookies(
-    app: &tauri::AppHandle,
-    _state: &State<'_, crate::bridge::AppState>,
-) -> anyhow::Result<String> {
-    use tauri::Manager;
-    let window = app
-        .get_webview_window("2fa")
-        .ok_or_else(|| anyhow::anyhow!("验证窗口未打开，请先点「打开验证页面」"))?;
-    let header = collect_webview_cookies(&window).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let _ = window.close();
-    Ok(header)
-}
-
-#[cfg(mobile)]
-async fn collect_verified_cookies(
-    app: &tauri::AppHandle,
+/// 调用方持有 XIAOMI_CONNECTION，避免过期浏览器覆盖新会话。
+async fn complete_2fa_inner(
     state: &State<'_, crate::bridge::AppState>,
-) -> anyhow::Result<String> {
-    use inappbrowser::InappbrowserExt;
-    let browser = app.inappbrowser();
-    let id = state
-        .mi_2fa_browser
+    cookies: AccountCookies,
+) -> Result<Vec<CloudDevice>, Failure> {
+    let twofa = state
+        .mi_2fa
         .lock()
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("验证窗口未打开，请先点「打开验证页面」"))?;
-
-    // 等待验证完成：页面跳转到 sts 链接会被拦截上报（最多等 5 分钟）
-    let _intercepted = browser
-        .wait_for_intercept(id, Some(300_000))
+        .ok_or_else(|| Failure::new("browser", "no_pending_login"))?;
+    let token = xiaomi_session::exchange(cookies, &twofa.device_id).await?;
+    let devices = finish_with_token(state, token)
         .await
-        .map_err(|e| anyhow::anyhow!("等待验证完成失败: {e}"))?;
-
-    // 收集小米账号域的会话 cookie
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for url in [
-        "https://account.xiaomi.com/",
-        "https://account.xiaomi.com/pass/serviceLoginAuth2",
-        "https://xiaomi.com/",
-    ] {
-        let cookies = browser
-            .get_cookies(id, url.to_string())
-            .await
-            .map_err(|e| anyhow::anyhow!("读取验证 cookie 失败: {e}"))?;
-        for c in cookies {
-            if !pairs.iter().any(|(n, _)| *n == c.name) {
-                pairs.push((c.name, c.value));
-            }
-        }
-    }
-    let _ = browser.close_controlled(id).await;
-    *state.mi_2fa_browser.lock() = None;
-
-    anyhow::ensure!(!pairs.is_empty(), "验证会话里没有读到 cookie");
-    Ok(pairs
-        .into_iter()
-        .map(|(n, v)| format!("{n}={v}"))
-        .collect::<Vec<_>>()
-        .join("; "))
+        .map_err(login_device_list_failure)?;
+    *state.mi_2fa.lock() = None;
+    Ok(devices)
 }
 
-async fn finalize_2fa_session(
-    auth_resp: account::xiaomi::ServiceLoginAuthRespone,
-    cookie_header: String,
-    device_id: String,
-) -> anyhow::Result<account::xiaomi::MiAccountToken> {
-    // userId/cUserId 兜底：部分响应不回填时，用验证会话 cookie 里的值
-    let user_id_from_cookie = cookie_value(&cookie_header, "userId").unwrap_or_default();
-    let c_user_id_from_cookie = cookie_value(&cookie_header, "cUserId").unwrap_or_default();
-    anyhow::ensure!(
-        !auth_resp.ssecurity.trim().is_empty(),
-        "验证会话仍未返回 ssecurity（{}）",
-        auth_resp.description
-    );
-    anyhow::ensure!(
-        !auth_resp.location.trim().is_empty(),
-        "验证会话缺少 location 跳转"
-    );
-
-    let cookie_store = std::sync::Arc::new(reqwest_cookie_store::CookieStoreMutex::new(
-        reqwest_cookie_store::CookieStore::default(),
-    ));
-    let client = reqwest::Client::builder()
-        .user_agent(LOGIN_UA)
-        .timeout(std::time::Duration::from_secs(30))
-        .cookie_provider(cookie_store.clone())
-        .build()?;
-
-    for domain in [
-        "https://mi.com",
-        "https://xiaomi.com",
-        "https://account.xiaomi.com",
-        "https://sts-hlth.io.mi.com",
-    ] {
-        let url = url::Url::parse(domain)?;
-        let mut store = cookie_store.lock().unwrap();
-        store.insert_raw(
-            &reqwest_cookie_store::RawCookie::new("sdkVersion", XIAOMI_SDK_VERSION),
-            &url,
-        )?;
-        store.insert_raw(
-            &reqwest_cookie_store::RawCookie::new("deviceId", device_id.clone()),
-            &url,
-        )?;
-        if domain.contains("xiaomi.com") {
-            insert_cookie_header_replica(&mut store, &url, &cookie_header)?;
-        }
+fn login_device_list_failure(error: anyhow::Error) -> Failure {
+    if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+        return Failure::request("device_list", http);
     }
-
-    let step3 = client
-        .get(&auth_resp.location)
-        .header("User-Agent", LOGIN_UA)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .send()
-        .await?;
-    let status = step3.status();
-    if !status.is_success() {
-        let body = step3.text().await.unwrap_or_default();
-        anyhow::bail!("STS 跳转失败: {status}, body: {body}");
-    }
-
-    let store = cookie_store.lock().unwrap();
-    let service_token = store
-        .get("sts-hlth.io.mi.com", "/", "serviceToken")
-        .map(|ck| ck.value().to_string())
-        .ok_or_else(|| anyhow::anyhow!("STS 未返回 serviceToken cookie"))?;
-
-    Ok(account::xiaomi::MiAccountToken {
-        user_id: if auth_resp.user_id != 0 {
-            auth_resp.user_id.to_string()
-        } else {
-            user_id_from_cookie
-        },
-        device_id,
-        ssecurity: auth_resp.ssecurity,
-        service_token,
-        c_user_id: if !auth_resp.c_user_id.trim().is_empty() {
-            auth_resp.c_user_id
-        } else {
-            c_user_id_from_cookie
-        },
-        pass_token: auth_resp.pass_token,
-        psecurity: auth_resp.psecurity,
-    })
+    error
+        .downcast::<Failure>()
+        .unwrap_or_else(|_| Failure::new("device_list", "request_failed"))
 }
 
-/// 备用路径（推送确认型 2FA）：粘贴验证后浏览器地址栏的 sts 链接完成登录。
+fn report_login_error(error: Failure) -> String {
+    log::warn!("[xiaomi_login] {error}");
+    error.message().to_string()
+}
+
+/// 备用路径（推送确认型 2FA）：粘贴验证后浏览器地址栏的 STS 链接完成登录。
 #[tauri::command]
 pub async fn xiaomi_complete_2fa_sts(
+    app: tauri::AppHandle,
     state: State<'_, crate::bridge::AppState>,
     sts_url: String,
 ) -> Result<Vec<CloudDevice>, String> {
@@ -739,19 +884,16 @@ pub async fn xiaomi_complete_2fa_sts(
     let Some(twofa) = state.mi_2fa.lock().clone() else {
         return Err("没有进行中的二次验证".to_string());
     };
-    let token = account::xiaomi::complete_2fa_login_with_sts_url(
-        twofa.ssecurity,
-        twofa.c_user_id,
-        sts_url.trim().to_string(),
-        twofa.nonce,
-        LOGIN_UA.to_string(),
-        None,
-    )
-    .await
-    .map_err(|e| format!("{e:#}"))?;
-    finish_with_token(&state, token)
+    let token = xiaomi_session::complete_pasted_sts(twofa, &sts_url)
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(report_login_error)?;
+    let devices = finish_with_token(&state, token)
+        .await
+        .map_err(login_device_list_failure)
+        .map_err(report_login_error)?;
+    *state.mi_2fa.lock() = None;
+    close_2fa_browser(&app, &state).await;
+    Ok(devices)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -837,11 +979,14 @@ fn load_token_file(state: &State<'_, crate::bridge::AppState>) -> Option<MiAccou
 
 #[tauri::command]
 pub async fn xiaomi_login(
+    app: tauri::AppHandle,
     state: State<'_, crate::bridge::AppState>,
     username: String,
     password: String,
 ) -> Result<serde_json::Value, String> {
     let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    close_2fa_browser(&app, &state).await;
+    *state.mi_2fa.lock() = None;
     match login(&state, username, password).await {
         Ok(Some(devices)) => Ok(serde_json::json!({ "requires2fa": false, "devices": devices })),
         Ok(None) => {
@@ -852,7 +997,7 @@ pub async fn xiaomi_login(
                 .ok_or_else(|| "二次验证状态失效，请重新登录".to_string())?;
             Ok(serde_json::json!({ "requires2fa": true, "url": s.url }))
         }
-        Err(err) => Err(format!("{err:#}")),
+        Err(err) => Err(report_login_error(err)),
     }
 }
 
@@ -866,26 +1011,55 @@ pub fn xiaomi_2fa_url(state: State<'_, crate::bridge::AppState>) -> Result<Strin
         .ok_or_else(|| "没有进行中的二次验证".to_string())
 }
 
-/// 启动时尝试用本地保存的凭证续期（passToken → serviceToken），成功则免登录。
+/// 调用方持有 XIAOMI_CONNECTION。静默刷新用保存的 serviceToken 直接查询一次，
+/// 启动和用户主动重新导入则走原来的 passToken 续期流程。
+pub(crate) async fn refresh_saved_device_list(
+    state: &State<'_, crate::bridge::AppState>,
+    use_saved_session: bool,
+) -> Result<Vec<CloudDevice>, &'static str> {
+    let token = load_token_file(state).ok_or("XIAOMI_SESSION_MISSING: 无本地小米登录凭证")?;
+    if use_saved_session {
+        return fetch_device_list(token)
+            .await
+            .map_err(device_list_failure);
+    }
+    let fallback_device_id = if token.device_id.trim().is_empty() {
+        load_or_create_device_id(state)
+    } else {
+        String::new()
+    };
+    let refreshed = xiaomi_session::refresh(token, &fallback_device_id)
+        .await
+        .map_err(|err| {
+            log::warn!("[xiaomi_restore] {err}");
+            err.restore_message()
+        })?;
+    finish_with_token(state, refreshed).await.map_err(device_list_failure)
+}
+
+fn device_list_failure(err: anyhow::Error) -> &'static str {
+    let failure = login_device_list_failure(err);
+    log::warn!("[xiaomi_restore] {failure}");
+    failure.restore_message()
+}
+
+/// 用本地凭证拉取设备列表，成功则免登录。
 #[tauri::command]
 pub async fn xiaomi_restore(
     state: State<'_, crate::bridge::AppState>,
+    use_saved_session: Option<bool>,
 ) -> Result<Vec<CloudDevice>, String> {
     let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
-    let Some(token) = load_token_file(&state) else {
-        return Err("无本地凭证".to_string());
-    };
-    let refreshed = account::xiaomi::refresh_mi_account_token(token.clone(), LOGIN_UA.to_string())
+    refresh_saved_device_list(&state, use_saved_session.unwrap_or(false))
         .await
-        .map_err(|e| format!("{e:#}"))?;
-    let devices = finish_with_token(&state, refreshed)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    Ok(devices)
+        .map_err(str::to_owned)
 }
 
 #[tauri::command]
-pub async fn xiaomi_logout(state: State<'_, crate::bridge::AppState>) -> Result<bool, String> {
+pub async fn xiaomi_logout(
+    app: tauri::AppHandle,
+    state: State<'_, crate::bridge::AppState>,
+) -> Result<bool, String> {
     use crate::conn::DevBrand;
     let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
     let supervisor = crate::conn::get();
@@ -897,6 +1071,8 @@ pub async fn xiaomi_logout(state: State<'_, crate::bridge::AppState>) -> Result<
     }
     *state.mi_token.lock() = None;
     *state.mi_2fa.lock() = None;
+    crate::mi_log::clear_saved_log_devices(&state);
+    close_2fa_browser(&app, &state).await;
     if let Some(path) = token_file_path(&state) {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -905,4 +1081,96 @@ pub async fn xiaomi_logout(state: State<'_, crate::bridge::AppState>) -> Result<
         }
     }
     Ok(supervisor.is_some_and(|sup| sup.desired_addr(DevBrand::Vivo).is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAC: &str = "AA:BB:CC:DD:EE:FF";
+    const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const KEY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn device(mac: &str, key: &str) -> CloudDevice {
+        CloudDevice {
+            name: String::new(),
+            model: String::new(),
+            mac: mac.to_owned(),
+            authkey: key.to_owned(),
+            beacon_key: String::new(),
+            fw_ver: String::new(),
+            identifier: String::new(),
+            status: 1,
+        }
+    }
+
+    #[test]
+    fn prefers_valid_key_after_invalid_key() {
+        let groups = deduplicate_devices([device(MAC, "invalid"), device(MAC, KEY_A)]);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].preferred.authkey == KEY_A);
+        assert!(!groups[0].valid_conflict);
+    }
+
+    #[test]
+    fn keeps_valid_key_before_invalid_key() {
+        let groups = deduplicate_devices([device(MAC, KEY_A), device(MAC, "")]);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].preferred.authkey == KEY_A);
+    }
+
+    #[test]
+    fn merges_mac_case_and_whitespace_without_counting_key_case_as_conflict() {
+        let groups = deduplicate_devices([
+            device(MAC, KEY_A),
+            device(" aa:bb:cc: dd:ee:ff\t", &KEY_A.to_ascii_uppercase()),
+        ]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].count, 2);
+        assert!(!groups[0].valid_conflict);
+    }
+
+    #[test]
+    fn flags_different_valid_keys_and_keeps_first_valid_record() {
+        let mut second = device(MAC, KEY_B);
+        second.status = 2;
+        let groups = deduplicate_devices([device(MAC, ""), device(MAC, KEY_A), second]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].count, 3);
+        assert!(groups[0].valid_conflict);
+        assert!(groups[0].preferred.authkey == KEY_A);
+    }
+
+    #[test]
+    fn retains_one_invalid_record_in_its_original_list_position() {
+        let other_mac = "AA:BB:CC:DD:EE:01";
+        let groups = deduplicate_devices([
+            device(MAC, ""),
+            device(other_mac, KEY_A),
+            device(MAC, "invalid"),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].count, 2);
+        assert!(!groups[0].has_valid_key);
+        assert!(groups[0].preferred.authkey.is_empty());
+        assert_eq!(groups[1].preferred.mac, other_mac);
+    }
+
+    #[test]
+    fn reconnect_requires_a_changed_valid_key_for_the_matching_mac() {
+        let devices = [device(MAC, KEY_A)];
+        assert!(replacement_authkey(&devices, " aa:bb:cc:dd:ee:ff ", KEY_B).is_ok());
+        assert!(matches!(
+            replacement_authkey(&devices, MAC, &KEY_A.to_ascii_uppercase()),
+            Err("same_key")
+        ));
+        assert!(matches!(
+            replacement_authkey(&devices, "AA:BB:CC:DD:EE:01", KEY_B),
+            Err("device_not_in_list")
+        ));
+        assert!(matches!(
+            replacement_authkey(&[device(MAC, "invalid")], MAC, KEY_B),
+            Err("invalid_key")
+        ));
+    }
 }

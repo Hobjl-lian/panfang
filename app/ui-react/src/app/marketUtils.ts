@@ -1,3 +1,4 @@
+import { isPaidMarketFace, resourceCreator } from "./firmwareResources";
 import type { MarketFace } from "../tauri";
 import { MARKET_ROTATE_MS } from "./constants";
 import type { PaidProduct } from "./types";
@@ -16,7 +17,7 @@ export function marketAppBrief(desc?: string | null): string {
 export function marketTagOptions(faces: MarketFace[]): string[] {
   const counts = new Map<string, number>();
   for (const f of faces) {
-    for (const t of f.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
+    for (const t of visibleMarketTags(f)) counts.set(t, (counts.get(t) || 0) + 1);
   }
   // 前三颗固定：付费/免费是资源性质，照片表盘按用户要求紧跟其后
   const head = ["付费", "免费", "照片表盘"];
@@ -34,10 +35,21 @@ export function marketTagOptions(faces: MarketFace[]): string[] {
  * 列宽放不下就等比缩，所以 336/432 这种宽画布不会撑出列。
  */
 
-export function marketPriceLabel(face: MarketFace): string {
-  if (face.kind !== "paid") return "免费";
-  const p = (face.price || "").trim();
-  return p ? `¥${p}` : "付费";
+export const isOwnMarketFace = (face: MarketFace) =>
+  face.source === "own" && !resourceCreator(face);
+
+export const visibleMarketTags = (face: MarketFace) =>
+  (face.tags || []).filter(tag => tag.trim() !== "会员尊享");
+
+export function marketPriceLabel(face: MarketFace, memberTier: "top" | "basic" | null): string {
+  if (!isPaidMarketFace(face)) return "免费";
+  const price = (face.price || "").trim();
+  const listPrice = (face.listPrice || "").trim();
+  const useMemberPrice = isOwnMarketFace(face) && (memberTier === "top" || (memberTier === "basic" && !face.memberOnly));
+  const displayPrice = useMemberPrice
+    ? price || listPrice
+    : listPrice || (!memberTier && face.listPrice === undefined ? price : "");
+  return displayPrice === "0" ? "免费" : displayPrice ? `¥${displayPrice}` : "付费";
 }
 
 /**
@@ -49,17 +61,13 @@ export function findOwnedPaidForMarketFace(
   face: MarketFace,
   paidProducts: PaidProduct[]
 ): PaidProduct | undefined {
-  if (face.kind !== "paid") return undefined;
+  if (!isPaidMarketFace(face)) return undefined;
   const productId = (face.paidProductId || "").trim();
   if (productId) return paidProducts.find(p => p.product_id === productId);
+  if (resourceCreator(face) || (face.source && face.source !== "own")) return undefined;
   const name = face.name.trim();
-  return paidProducts.find(p => (p.name || "").trim() === name);
+  return paidProducts.find(p => !resourceCreator(p) && !p.variants.some(resourceCreator) && p.name?.trim() === name);
 }
-
-/**
- * 集市卡片名称下那一行：已购优先「已解锁」；会员价 / 尊享免费按档位展示；
- * 其余保持原来的浅灰价格文案。
- */
 
 export function marketDeviceSeed(): number {
   try {
@@ -157,7 +165,7 @@ export function interleaveRatio<T>(primary: T[], secondary: T[], ratio = 5): T[]
  */
 export function marketGroup(f: MarketFace): number {
   const isOwn = (f.source || "own") === "own";
-  if (isOwn && f.kind === "paid") return 0;
+  if (isOwn && isPaidMarketFace(f)) return 0;
   if (isOwn) return 1;
   return 2;
 }
@@ -176,9 +184,10 @@ export function filterMarketFaces(
 ): MarketFace[] {
   const q = query.trim().toLowerCase();
   const hit = faces.filter(f => {
-    if (selectedTags.length > 0 && !selectedTags.every(t => (f.tags || []).includes(t))) return false;
+    const tags = visibleMarketTags(f);
+    if (!selectedTags.every(t => tags.includes(t))) return false;
     if (!q) return true;
-    const hay = [f.name || "", ...(f.tags || [])].join(" ").toLowerCase();
+    const hay = [f.name || "", ...tags].join(" ").toLowerCase();
     return hay.includes(q);
   });
   const seed = marketRotateSeed();
@@ -193,7 +202,7 @@ export function filterMarketFaces(
       const isOwn = (f.source || "own") === "own";
       if (!isOwn) {
         extFree.push(f);
-      } else if (f.kind === "paid") {
+      } else if (isPaidMarketFace(f)) {
         if (findOwnedPaidForMarketFace(f, paidProducts)) ownOwnedPaid.push(f);
         else ownUnpaidPaid.push(f);
       } else {

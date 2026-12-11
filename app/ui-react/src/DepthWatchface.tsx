@@ -69,6 +69,7 @@ import DialPreviewFrame, { previewCornerRadius } from "./DialPreviewFrame"
 import { drawExtendedPhotoBackground } from "./canvasBlur"
 import { GenSlider } from "./Slider"
 import { invoke, listen } from "./tauri"
+import { useWatchfaceDeviceScreen } from "./app/useWatchfaceDeviceScreen"
 import {
   resetScroll,
   resetScrollGroup,
@@ -193,9 +194,10 @@ type Props = {
   deviceName?: string
   deviceModel?: string
   deviceConnected: boolean
-  deviceScreen?: [number, number] | null
   /** 从表盘管理页点某个已装的景深作品进来时，直接打开这个作品 */
   initialProjectId?: string
+  /** 从编辑页或安装完成浮层快捷进入时，直接落到「选择模板」页 */
+  initialScreen?: "home" | "templates"
   paidBound?: boolean
   onOpenPaid?: () => void
   onInstalled?: () => void
@@ -565,8 +567,8 @@ export default function DepthWatchface({
   deviceName,
   deviceModel,
   deviceConnected,
-  deviceScreen,
   initialProjectId,
+  initialScreen,
   paidBound,
   onOpenPaid,
   onInstalled,
@@ -575,18 +577,16 @@ export default function DepthWatchface({
   onInternalDepthChange,
   showToast,
 }: Props) {
-  const [resolvedScreen, setResolvedScreen] = useState<[number, number] | null>(
-    () =>
-      deviceScreen && deviceScreen[0] > 0 && deviceScreen[1] > 0
-        ? deviceScreen
-        : null,
-  )
-  const [resolvingScreen, setResolvingScreen] = useState(false)
-  const [screen, setScreen] = useState<Screen>(
-    initialProjectId ? "project" : "home",
-  )
+  const { screen: resolvedScreen, resolving: resolvingScreen, message: unsupportedDeviceMessage, ensureCurrentScreen } =
+    useWatchfaceDeviceScreen(deviceAddr, deviceModel ?? "", deviceName ?? "", deviceConnected)
+  const firstScreen: Screen = initialProjectId
+    ? "project"
+    : initialScreen === "templates"
+      ? "templates"
+      : "home"
+  const [screen, setScreen] = useState<Screen>(firstScreen)
   const [screenSeq, setScreenSeq] = useState(0)
-  const screensRef = useRef<Screen[]>([initialProjectId ? "project" : "home"])
+  const screensRef = useRef<Screen[]>([firstScreen])
   const openedFromDialRef = useRef("")
 
   const [booting, setBooting] = useState(true)
@@ -905,55 +905,6 @@ export default function DepthWatchface({
       setLoadingProjects(false)
     }
   }, [])
-
-  // 设备分辨率只认真实设备：在线用 deviceScreen，离线用上次连接记录解析，绝不用手机屏幕兜底
-  useEffect(() => {
-    let alive = true
-    if (deviceScreen && deviceScreen[0] > 0 && deviceScreen[1] > 0) {
-      setResolvedScreen(deviceScreen)
-      setResolvingScreen(false)
-      return () => {
-        alive = false
-      }
-    }
-    const inv = invoke
-    if ((deviceModel || deviceAddr || deviceName) && inv) {
-      setResolvingScreen(true)
-      void inv("paid_device_screen", {
-        model: deviceModel || null,
-        addr: deviceAddr || null,
-        device: deviceName || null,
-      })
-        .then((v: { screen?: number[] } | null) => {
-          if (!alive) return
-          const s = v?.screen
-          if (
-            Array.isArray(s) &&
-            s.length === 2 &&
-            Number(s[0]) > 0 &&
-            Number(s[1]) > 0
-          ) {
-            setResolvedScreen([Number(s[0]), Number(s[1])])
-          } else {
-            setResolvedScreen(null)
-          }
-        })
-        .catch(() => {
-          if (alive) setResolvedScreen(null)
-        })
-        .finally(() => {
-          if (alive) setResolvingScreen(false)
-        })
-      return () => {
-        alive = false
-      }
-    }
-    setResolvedScreen(null)
-    setResolvingScreen(false)
-    return () => {
-      alive = false
-    }
-  }, [deviceScreen, deviceModel, deviceAddr, deviceName])
 
   const loadTemplates = useCallback(async () => {
     const inv = invoke
@@ -2196,6 +2147,10 @@ export default function DepthWatchface({
   }
 
   const buildAndInstall = async () => {
+    if (deviceConnected && !resolvedScreen) {
+      showToast(unsupportedDeviceMessage, "error")
+      return
+    }
     if (!unlocked) {
       openUnlockAsk()
       return
@@ -2206,6 +2161,11 @@ export default function DepthWatchface({
     const g = geom
     if (!inv || !src || !g || !style) return
     if (saving || building || installing || segmenting || savingProjectRef.current) return
+    if (deviceConnected && resolvedScreen && style.screen &&
+        (style.screen[0] !== resolvedScreen[0] || style.screen[1] !== resolvedScreen[1])) {
+      showToast("该作品不适配当前设备尺寸，请重新制作", "error")
+      return
+    }
     savingProjectRef.current = true
     const displayName = currentProject?.title?.trim() || styleTitle
 
@@ -2247,7 +2207,9 @@ export default function DepthWatchface({
           name: displayName,
           kind: "watchface",
           run: async () => {
+            ensureCurrentScreen()
             const project = await renderAndBuild()
+            ensureCurrentScreen()
             await inv("depth_project_install", { addr: deviceAddr, projectId: project.id, name: displayName })
           },
           onSuccess: () => {
@@ -2261,6 +2223,7 @@ export default function DepthWatchface({
       }
 
       const project = await renderAndBuild()
+      ensureCurrentScreen()
       setBuilding(false)
       setInstalling(true)
       await inv("depth_project_install", { addr: deviceAddr, projectId: project.id, name: displayName })
@@ -2442,22 +2405,24 @@ export default function DepthWatchface({
     const inv = invoke
     const p = currentProject
     if (!inv || !p || installing) return
-    if (!p.has_bin && !unlocked) {
-      openUnlockAsk()
-      return
-    }
     if (!deviceConnected || !deviceAddr) {
       showToast("请先连接设备", "error")
       return
     }
-    const activeScreen = deviceScreen ?? resolvedScreen
+    if (!resolvedScreen) {
+      showToast(unsupportedDeviceMessage, "error")
+      return
+    }
+    if (!p.has_bin && !unlocked) {
+      openUnlockAsk()
+      return
+    }
     const pW = Number(p.canvas_w) || 0
     const pH = Number(p.canvas_h) || 0
     if (
-      activeScreen &&
       pW > 0 &&
       pH > 0 &&
-      (pW !== activeScreen[0] || pH !== activeScreen[1])
+      (pW !== resolvedScreen[0] || pH !== resolvedScreen[1])
     ) {
       showToast("该作品不适配当前设备尺寸，请重新制作", "error")
       return
@@ -2473,7 +2438,9 @@ export default function DepthWatchface({
     setInstalling(true)
     try {
       const install = async () => {
+        ensureCurrentScreen()
         const saved = p.has_bin ? p : await rebuildProjectBin(p)
+        ensureCurrentScreen()
         await inv("depth_project_install", { addr: deviceAddr, projectId: saved.id, name: displayName })
       }
       if (onInstallTask) {
@@ -2616,8 +2583,7 @@ export default function DepthWatchface({
   const detailFrame = fitSize(projectScreen[0], projectScreen[1], 196, 272)
   const detailBinBytes = Number(currentProject?.bin_bytes) || 0
 
-  // 当前设备优先：在线取 deviceScreen，离线用上次连接记录解析
-  const activeScreen = deviceScreen ?? resolvedScreen
+  const activeScreen = resolvedScreen
   const hasActiveScreen =
     !!activeScreen && activeScreen[0] > 0 && activeScreen[1] > 0
   const compatibleProjects =
@@ -2945,7 +2911,7 @@ export default function DepthWatchface({
                     weight="duotone"
                   />
                   <p className="pf-fs-14 font-normal text-[var(--pf-i-45)]">
-                    请先连接或选择设备
+                    {deviceConnected ? "当前设备暂未适配" : "请先连接或选择设备"}
                   </p>
                 </div>
               ) : galleryItems.length === 0 ? (
@@ -3148,7 +3114,7 @@ export default function DepthWatchface({
                 weight="duotone"
               />
               <p className="pf-fs-14 font-normal text-[var(--pf-i-45)]">
-                {resolvedScreen ? "当前机型暂未适配" : "请先连接设备"}
+                {resolvedScreen || deviceConnected ? "当前机型暂未适配" : "请先连接设备"}
               </p>
               {loadError && (
                 <button

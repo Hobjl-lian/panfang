@@ -1,4 +1,5 @@
 pub mod app_update;
+mod authkey;
 pub mod binface_cmd;
 pub mod bridge;
 pub mod cloud;
@@ -8,6 +9,7 @@ pub mod depth;
 pub mod diag;
 pub mod generator_cmd;
 pub mod market;
+pub mod mi_log;
 pub mod paid;
 pub mod video;
 pub mod watchface_bin;
@@ -48,8 +50,7 @@ async fn live_photo_pair(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 越早越好：setup 里任何一次 panic 也要留下位置与消息（此时日志器还没装，
-    // 但 hook 本身不会失败，之后 attach 到数据目录即可补写文件）。
+    // 在创建运行时前注册 hook，setup 一拿到应用私有目录就启用落盘。
     crash::install();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -61,6 +62,11 @@ pub fn run() {
         .plugin(connkeep::init())
         .setup(|app| {
             use tauri::Manager;
+
+            let app_data_dir = app.path().app_data_dir().ok();
+            if let Some(dir) = &app_data_dir {
+                crash::attach(dir);
+            }
 
             // 日志：安卓 → logcat（adb 实时可读）；桌面 → 应用数据目录文件
             #[cfg(all(target_os = "android", debug_assertions))]
@@ -115,8 +121,6 @@ pub fn run() {
                 bluetooth::btinterface::ConnectType::BLE,
             )));
 
-            let app_data_dir = app.path().app_data_dir().ok();
-
             // 失败打点：登记数据目录（之后任何一步失败都能上报，不需要再传路径）
             if let Some(dir) = app_data_dir.clone() {
                 diag::init(dir.clone());
@@ -127,8 +131,7 @@ pub fn run() {
                 // 设备指纹在这之前已经由 apkinstaller 插件的 Kotlin 侧写好
                 // （`paid/android_id`），Ctx 加载时直接读文件派生稳定指纹。
                 let _ = paid::ctx(&paid::paid_dir(&dir));
-                // 崩溃现场：登记目录 → 把上次 panic 上报（买家不用做任何操作）
-                crash::attach(&dir);
+                // 付费上下文就绪后，尝试投递上次 panic 的打点。
                 crash::report_pending(&dir);
                 // WebView 版本探测（Kotlin 在 super.onCreate 之前写好）：
                 // 低于界面门槛就上报一次，用来判断「老的系统 WebView」到底影响多少台手机。
@@ -182,6 +185,7 @@ pub fn run() {
             paid::paid_bind,
             paid::paid_bind_oauth_start,
             paid::paid_bind_oauth_poll,
+            paid::paid_claim_order,
             paid::paid_unbind,
             paid::paid_list,
             paid::paid_installs_get,
@@ -201,12 +205,19 @@ pub fn run() {
             bridge::quickapp_get_list,
             bridge::quickapp_uninstall,
             cloud::xiaomi_login,
+            cloud::xiaomi_web_login_start,
             cloud::xiaomi_2fa_url,
             cloud::xiaomi_2fa_open,
             cloud::xiaomi_complete_2fa,
             cloud::xiaomi_complete_2fa_sts,
             cloud::xiaomi_restore,
             cloud::xiaomi_logout,
+            mi_log::xiaomi_open_mi_fitness,
+            mi_log::xiaomi_read_log_keys,
+            mi_log::xiaomi_list_bonded_bt,
+            mi_log::xiaomi_log_devices_save,
+            mi_log::xiaomi_log_devices_load,
+            mi_log::xiaomi_log_devices_clear,
             binface_cmd::watchface_bin_inspect,
             binface_cmd::watchface_bin_style_thumbs,
             binface_cmd::watchface_bin_extract_style,
@@ -254,6 +265,7 @@ pub fn run() {
             video::video_project_list,
             video::video_project_get,
             video::video_project_install,
+            video::video_project_recovery_available,
             video::video_project_clear,
             video::video_project_delete,
             video::video_project_update_meta,
@@ -261,6 +273,7 @@ pub fn run() {
             video::video_compose_bg,
             video::video_frame_reset,
             video::video_frame_put,
+            video::video_job_prepare,
             video::video_job_create,
             video::video_job_status,
             video::video_job_fetch,
@@ -370,8 +383,18 @@ fn diag_recent() -> Result<serde_json::Value, String> {
 
 /// 前端上报一次失败（前端才是「所有错误都被翻译成一句操作指引」的地方）。
 #[tauri::command]
-fn diag_report(step: String, code: String, message: String, device_model: Option<String>) {
-    diag::report(&step, &code, &message, device_model.as_deref());
+fn diag_report(
+    step: String,
+    code: String,
+    message: String,
+    device_model: Option<String>,
+    info: Option<bool>,
+) {
+    if info == Some(true) {
+        diag::info(&step, &code, &message, device_model.as_deref());
+    } else {
+        diag::report(&step, &code, &message, device_model.as_deref());
+    }
 }
 
 /// **开发期命令门闩**：这些命令是设计流水线/联调用的（批量导出素材图、切测试服务器等），

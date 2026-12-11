@@ -96,10 +96,10 @@ export function WatchPairIllustration({
   )
 }
 
-/** 从爱发电同步到我的表盘。 */
+/** 从爱发电同步到我的资源。 */
 export function AfdianSyncIllustration() {
   return (
-    <div className={STAGE} role="img" aria-label="将爱发电已购表盘同步到我的表盘">
+    <div className={STAGE} role="img" aria-label="将爱发电已购资源同步到我的资源">
       <div className="flex w-full items-center rounded-3xl bg-[var(--pf-card)] pf-card-border p-3 shadow-sm">
         <div className="flex w-[68px] shrink-0 flex-col items-center gap-2">
           <div className="flex size-14 items-center justify-center rounded-2xl bg-[var(--pf-afdian)] text-[var(--pf-inverse-ink)] ring-4 ring-[var(--pf-afdian-10)]">
@@ -115,7 +115,7 @@ export function AfdianSyncIllustration() {
           <span className="min-w-0 flex-1 border-t border-dashed border-[var(--pf-primary-50)]" />
         </div>
         <div className="w-[130px] shrink-0 rounded-2xl bg-[var(--pf-bg-3)] pf-card-border p-2.5">
-          <div className="pf-fs-12 font-semibold text-[var(--pf-ink)]">我的表盘</div>
+          <div className="pf-fs-12 font-semibold text-[var(--pf-ink)]">我的资源</div>
           <div className="mt-2 grid grid-cols-2 gap-1.5">
             <div className="flex h-[66px] flex-col items-center justify-center gap-1.5 rounded-xl border border-[var(--pf-primary)] bg-[var(--pf-primary-10)] text-[var(--pf-ink)]">
               <span className="pf-fs-12 font-bold leading-none tracking-tight tabular-nums">09:41</span>
@@ -135,7 +135,7 @@ export function AfdianSyncIllustration() {
 /** 双表盘预览，突出当前款式与安装进度。 */
 export function InstallDialIllustration() {
   return (
-    <div className={STAGE} role="img" aria-label="选择表盘并安装到手表">
+    <div className={STAGE} role="img" aria-label="选择资源并安装到设备">
       <div className="grid w-full max-w-[254px] grid-cols-2 gap-3.5">
         <div className="rounded-[22px] bg-[var(--pf-card)] pf-card-border p-1.5 shadow-sm">
           <div className="flex h-[144px] flex-col items-center justify-center gap-2 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-75)]">

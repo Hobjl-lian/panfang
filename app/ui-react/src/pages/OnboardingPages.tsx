@@ -1,7 +1,6 @@
-import React from "react";
-import { invoke, type CloudDevice } from "../tauri";
+import React, { useEffect, useRef } from "react";
 import { CaretRight, Watch, CircleNotch, ArrowSquareOut } from "@phosphor-icons/react";
-import { LEGAL_BASE, APP_BEIAN_NO, BEIAN_URL, MOCK_DEVICES, TOPBAR_H } from "../app/constants";
+import { LEGAL_BASE, APP_BEIAN_NO, BEIAN_URL, TOPBAR_H, TITLE_END_TOP, TITLE_SWITCH_AT } from "../app/constants";
 import { storeOnboarding } from "../app/storage";
 import { orderDevicesForSwitch } from "../app/helpers";
 import { DeviceCard } from "../components/AppSubComponents";
@@ -11,39 +10,54 @@ export function OnboardingPages() {
   const {
     currentStep,
     userProfile,
-    account,
-    setAccount,
-    password,
-    setPassword,
     isLoggingIn,
-    setIsLoggingIn,
     connectingId,
     connectedId,
     deviceSelectScroll,
     loginButtonText,
-    setLoginButtonText,
-    showLoginFallback,
-    setShowLoginFallback,
     loginError,
-    setLoginError,
     mockDevicesList,
-    setMockDevicesList,
     vivoScanning,
     vivoSearched,
     vivoFound,
     pushRoute,
     resetStackTo,
-    showToast,
-    applyCloudDevices,
-    clearHiddenDevices,
+    reimportXiaomiDevices,
+    xiaomiReimporting,
     openLink,
     connectGuideCard,
-    handleLogin,
+    handleWebLogin,
+    setMiLogSheetOpen,
     openDeviceMenu,
     handleSelectDevice,
     startVivoScan,
     handlePickVivoDevice,
   } = useAppCtx();
+
+  // 「选择设备」页同款 Miuix 折叠大标题：上滑越过阈值时大标题淡出、顶栏居中标题平滑淡入
+  const deviceBigTitleRef = useRef<HTMLDivElement | null>(null);
+  const deviceSmallTitleRef = useRef<HTMLDivElement | null>(null);
+  const deviceTitleCollapsedRef = useRef(false);
+
+  const syncDeviceSelectHeader = (scrollTop: number, force = false) => {
+    const wasCollapsed = deviceTitleCollapsedRef.current;
+    const collapsed = wasCollapsed ? scrollTop > 32 : scrollTop > TITLE_SWITCH_AT;
+    if (!force && collapsed === wasCollapsed) return;
+    deviceTitleCollapsedRef.current = collapsed;
+    if (deviceBigTitleRef.current) {
+      deviceBigTitleRef.current.dataset.hide = collapsed ? "1" : "0";
+    }
+    if (deviceSmallTitleRef.current) {
+      deviceSmallTitleRef.current.dataset.show = collapsed ? "1" : "0";
+    }
+  };
+
+  useEffect(() => {
+    if (currentStep !== "device_select") return;
+    const top = deviceSelectScroll.ref.current?.scrollTop ?? 0;
+    syncDeviceSelectHeader(top, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentStep]);
 
   return (
     <>
@@ -247,206 +261,136 @@ export function OnboardingPages() {
             </div>
           )}
 
-          {/* 1. 登录页 */}
+          {/* 1. 登录页：上居中聚焦 + 下锚定操作区，唯一主行动「登录小米账号」 */}
           {currentStep === "login" && (
-            <div data-rb="y" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar px-7 pb-12 subpage-top">
-              <div>
-                <p className="pf-fs-17 font-normal text-[var(--pf-i-45)]">
-                  登录小米账号以连接手环
+            <div className="flex-1 flex flex-col justify-between px-6 pb-8 safe-bottom subpage-top">
+              {/* 上半区：大留白居中聚焦，一眼识别小米账号 */}
+              <div className="flex-1 flex flex-col items-center justify-center text-center pb-10">
+                <div
+                  aria-hidden="true"
+                  className="w-16 h-16 rounded-[20px] flex items-center justify-center shadow-[0_8px_22px_rgba(255,105,0,0.22)]"
+                  style={{ background: "var(--pf-xiaomi-ink)" }}
+                >
+                  <svg viewBox="0 0 28 20" className="w-8 h-6 text-white fill-current">
+                    <path d="M2 2h12.2c2.8 0 4.6 1.8 4.6 4.6V18h-3.6V7.2c0-1.1-.7-1.8-1.8-1.8H5.6V18H2V2zm6.8 6.4h3.4V18H8.8V8.4zM22.4 2H26v16h-3.6V2z" />
+                  </svg>
+                </div>
+
+                <h1 className="pf-fs-26 font-bold text-[var(--pf-ink)] tracking-tight leading-tight mt-6">
+                  登录小米账号
+                </h1>
+                <p className="pf-fs-14 font-normal text-[var(--pf-i-45)] mt-2">
+                  与「小米运动健康」同一账号
                 </p>
               </div>
 
-              <form onSubmit={handleLogin} className="flex flex-col my-auto">
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-2 flex flex-col divide-y divide-[var(--pf-bd-5)] shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                  <div className="px-5 py-4">
-                    <input
-                      type="text"
-                      value={account}
-                      onChange={(e) => {
-                        setAccount(e.target.value);
-                        if (loginError) setLoginError(null);
-                      }}
-                      placeholder="小米账号 / 手机号 / 邮箱"
-                      className="w-full pf-fs-17 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-i-25)] outline-none bg-transparent"
-                    />
-                  </div>
-                  <div className="px-5 py-4">
-                    <input
-                      type="password"
-                      value={password}
-                      onChange={(e) => {
-                        setPassword(e.target.value);
-                        if (loginError) setLoginError(null);
-                      }}
-                      placeholder="密码"
-                      className="w-full pf-fs-17 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-i-25)] outline-none bg-transparent"
-                    />
-                  </div>
-                </div>
-
-                {/* 登录按钮：高度 52，全圆角，白字 17/700，禁用 = black/10 底 + black/25 字 */}
+              {/* 底部区：稳稳沉在拇指热区，主次清晰 */}
+              <div className="shrink-0">
                 <button
-                  type="submit"
-                  disabled={!account.trim() || !password.trim() || isLoggingIn}
-                  className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 mt-5 tracking-tight"
+                  type="button"
+                  disabled={isLoggingIn}
+                  onClick={() => void handleWebLogin()}
+                  className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
                 >
-                  <span>{loginButtonText}</span>
+                  {isLoggingIn && <CircleNotch className="w-5 h-5 animate-spin shrink-0" />}
+                  <span>{isLoggingIn ? loginButtonText : "登录小米账号"}</span>
                 </button>
 
-                {/* 状态 C - 错误（行内提示，不弹窗，13px，#FF3B30） */}
                 {loginError && (
-                  <p className="pf-fs-13 text-[var(--pf-danger)] text-center font-medium mt-3 animate-in fade-in">
+                  <p role="alert" className="pf-fs-13 text-[var(--pf-danger)] text-center font-medium mt-3 leading-relaxed animate-in fade-in">
                     {loginError}
                   </p>
                 )}
 
-                {/* 状态 B - 异常兜底（平时不可见，只有异常才出现，一行行内次级动作） */}
-                {showLoginFallback && (
-                  <div className="flex items-center justify-center gap-3 mt-3.5 pf-fs-13 font-medium text-[var(--pf-i-80)] animate-in fade-in">
+                <div className="mt-2.5 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setMiLogSheetOpen(true)}
+                    className="min-h-[44px] px-4 inline-flex items-center justify-center pf-fs-14 font-medium text-[var(--pf-i-55)] whitespace-nowrap cursor-pointer active:opacity-60 transition-opacity"
+                  >
+                    从小米运动健康导入
+                  </button>
+                </div>
+
+                <div className="mt-3.5 text-center space-y-1">
+                  <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] leading-relaxed">
+                    仅在本机读取设备凭证，不保存密码
+                  </p>
+                  <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] leading-relaxed">
+                    登录即同意
                     <button
                       type="button"
-                      onClick={() => {
-                        setShowLoginFallback(false);
-                        setLoginError(null);
-                        setLoginButtonText("正在登录…");
-                        setIsLoggingIn(true);
-                        // App 内：重新拉起受控验证窗口，收尾交给 wf-2fa 事件
-                        if (invoke) {
-                          void (async () => {
-                            setLoginButtonText("正在完成安全验证…");
-                            try {
-                              await invoke("xiaomi_2fa_open");
-                            } catch (err) {
-                              setIsLoggingIn(false);
-                              setLoginButtonText("登录");
-                              setShowLoginFallback(true);
-                              console.error("[2fa]", err);
-                              setLoginError("请在验证窗口里走完小米账号验证，窗口会自动关闭");
-                            }
-                          })();
-                          return;
-                        }
-                        setTimeout(() => {
-                          setLoginButtonText("正在完成安全验证…");
-                          setTimeout(() => {
-                            setIsLoggingIn(false);
-                            setLoginButtonText("登录");
-                            pushRoute("devices");
-                          }, 1000);
-                        }, 800);
-                      }}
-                      className="text-[var(--pf-primary)] font-medium hover:underline cursor-pointer active:scale-95 transition-all"
+                      onClick={(e) => { openLink(e, `${LEGAL_BASE}/terms`); }}
+                      className="text-[var(--pf-primary)] font-medium cursor-pointer"
                     >
-                      重新验证
+                      《用户协议》
                     </button>
-                  </div>
-                )}
-                {/* 次要出口：vivo 用户不需要小米账号，别把人堵在登录页 */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    storeOnboarding("vivo");
-                    // 首屏 → 连接引导页（返回键回到首屏）
-                    resetStackTo("welcome", "vivo-scan");
-                  }}
-                  className="mt-5 pf-fs-13 font-medium text-[var(--pf-primary)] text-center cursor-pointer active:scale-95 transition-all"
-                >
-                  我是 VIVO 用户
-                </button>
-              </form>
-
-              <div className="text-center space-y-2">
-                {/* 白话说明账号用途：只读本机凭证，不上传密码 */}
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] leading-relaxed">
-                  仅用于读取本机设备连接凭证
-                </p>
-                {/* 取得同意的落点：登录前必须能看到协议与政策（也放进「关于应用」页） */}
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] leading-relaxed">
-                  登录即表示同意
-                  <button
-                    type="button"
-                    onClick={(e) => { openLink(e, `${LEGAL_BASE}/terms`); }}
-                    className="text-[var(--pf-primary)] font-medium cursor-pointer"
-                  >
-                    《用户协议》
-                  </button>
-                  与
-                  <button
-                    type="button"
-                    onClick={(e) => { openLink(e, `${LEGAL_BASE}/privacy`); }}
-                    className="text-[var(--pf-primary)] font-medium cursor-pointer"
-                  >
-                    《隐私政策》
-                  </button>
-                </p>
+                    与
+                    <button
+                      type="button"
+                      onClick={(e) => { openLink(e, `${LEGAL_BASE}/privacy`); }}
+                      className="text-[var(--pf-primary)] font-medium cursor-pointer"
+                    >
+                      《隐私政策》
+                    </button>
+                  </p>
+                </div>
               </div>
             </div>
           )}
 
-          {/* 2. 设备连接页 */}
+          {/* 2. 设备连接页：与盘坊正式 Tab 页同源的折叠大标题 + 渐进模糊顶栏 + 毛玻璃底栏 */}
           {currentStep === "device_select" && (
-            <div className="flex-1 flex flex-col min-h-0 px-7 pb-8 relative">
-              {/* 顶部悬浮渐进模糊：大标题随列表一起滚，设备列表滑过时不生硬裁切 */}
+            <div className="flex-1 flex flex-col overflow-hidden relative">
+              {/* 顶部渐进模糊顶栏 + 滚动后平滑出现的居中标题 */}
+              <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
+                <span className="pf-frost pf-frost-1" />
+                <span className="pf-frost pf-frost-2" />
+              </div>
               <div
-                className="absolute top-0 left-0 right-0 z-40 pointer-events-none"
-                style={{ height: TOPBAR_H }}
+                ref={deviceSmallTitleRef}
+                className="pf-title-small absolute z-[31] pointer-events-none whitespace-nowrap pf-fs-19 font-semibold text-[var(--pf-ink)] tracking-tight leading-none"
+                style={{ top: TITLE_END_TOP, left: 0, right: 0, textAlign: "center" }}
               >
-                <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
-                  <span className="pf-frost pf-frost-1" />
-                  <span className="pf-frost pf-frost-2" />
-                </div>
+                选择设备
               </div>
 
-              <div className="flex-1 min-h-0 overflow-hidden -mx-1">
-                <div
-                  ref={deviceSelectScroll.ref}
-                  onScroll={deviceSelectScroll.onScroll}
-                  data-rb="y" data-rb-always="1"
-                 
-                  className="h-full overflow-y-auto no-scrollbar subpage-top px-1"
-                >
-                  <div className="shrink-0">
-                    <h1 className="pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-tight">
-                      选择设备
-                    </h1>
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1.5">
-                      点按连接腕上设备
-                    </p>
-                  </div>
-                  <div className="flex flex-col gap-3 pb-6 mt-6">
+              {/* 全高滚动容器：卡片柔和滑过顶栏与底栏毛玻璃，无硬裁切 */}
+              <div
+                ref={deviceSelectScroll.ref}
+                onScroll={e => {
+                  deviceSelectScroll.onScroll(e);
+                  syncDeviceSelectHeader(e.currentTarget.scrollTop);
+                }}
+                data-rb="y"
+                data-rb-always="1"
+                className="flex-1 overflow-y-auto no-scrollbar safe-top-tab px-6 pb-40"
+              >
+                <div ref={deviceBigTitleRef} className="pf-title-big shrink-0 pl-2">
+                  <h1 className="pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-none">
+                    选择设备
+                  </h1>
+                  <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-2">
+                    点按连接腕上设备
+                  </p>
+                </div>
+
+                <div className="flex flex-col gap-2.5 mt-5">
                   {mockDevicesList.length === 0 ? (
-                    /* C5. 空态样例 1：无设备 */
                     <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 flex flex-col items-center text-center shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
                       <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] leading-relaxed mb-4">
                         {userProfile.nickname
                           ? "账号下暂无设备，可以重新导入小米账号设备"
                           : "还没有设备，点下方扫描附近的 vivo 手表即可连接"}
                       </p>
-                      {/* 重新导入是小米账号专属：没登录不出现（vivo 用户不需要小米账号） */}
                       {userProfile.nickname && (
                         <button
                           type="button"
-                          onClick={() => {
-                            // 重新导入 = 把账号下的设备全拉回来：先清掉「已移除」名单
-                            clearHiddenDevices();
-                            // App 内：重新拉一次账号下的设备（本地凭证续期）
-                            if (invoke) {
-                              void (async () => {
-                                try {
-                                  const devices = (await invoke("xiaomi_restore")) as CloudDevice[] | null;
-                                  applyCloudDevices(devices);
-                                } catch (err) {
-                                  console.error("[xiaomi_restore] 重新导入失败：", err);
-                                  showToast("重新导入失败，请稍后重试", "error");
-                                }
-                              })();
-                              return;
-                            }
-                            setMockDevicesList(MOCK_DEVICES);
-                          }}
-                          className="h-[44px] px-5 rounded-full bg-[var(--pf-xiaomi-10)] hover:bg-[var(--pf-xiaomi-15)] text-[var(--pf-xiaomi-ink)] font-medium pf-fs-16 cursor-pointer active:scale-95 transition-all"
+                          disabled={xiaomiReimporting}
+                          onClick={() => void reimportXiaomiDevices()}
+                          className="h-11 px-5 rounded-full bg-[var(--pf-xiaomi-10)] hover:bg-[var(--pf-xiaomi-15)] text-[var(--pf-xiaomi-ink)] font-medium pf-fs-15 cursor-pointer active:scale-95 transition-all"
                         >
-                          重新导入小米设备
+                          {xiaomiReimporting ? "正在重新导入…" : "重新导入小米设备"}
                         </button>
                       )}
                     </div>
@@ -468,12 +412,12 @@ export function OnboardingPages() {
                   {connectGuideCard}
 
                   {/* vivo 没有账号体系：附近的手表靠扫描发现（插件只上报 vivo / iQOO 广播）。
-                      小米账号用户这里不出现，避免和账号设备混在一起。 */}
-                  {!userProfile.nickname && (
+                      小米账号或日志导入的小米设备这里不出现，避免和小米设备混在一起。 */}
+                  {!userProfile.nickname && !mockDevicesList.some(d => d.brand === "xiaomi") && (
                     <button
                       type="button"
                       onClick={startVivoScan}
-                      className="w-full h-[52px] rounded-2xl border border-dashed border-[var(--pf-bd-15)] text-[var(--pf-i-60)] font-medium pf-fs-16 flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] transition-all"
+                      className="w-full h-[50px] rounded-2xl border border-dashed border-[var(--pf-bd-15)] text-[var(--pf-i-60)] font-medium pf-fs-15 flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] transition-all"
                     >
                       <Watch className="w-4 h-4" />
                       扫描附近的手表
@@ -481,23 +425,22 @@ export function OnboardingPages() {
                   )}
                 </div>
               </div>
-            </div>
 
-              {/* 「切换账号」只对小米账号有意义；底部始终留一条低权重出口，手环不在身边也能进首页 */}
-              <div className="shrink-0 pt-4 flex flex-col items-center gap-3">
-                {userProfile.nickname && (
+              {/* 底部 Miuix 毛玻璃浮栏：与主界面 Tab 栏同材质，消除底部生硬截断 */}
+              <div className="pf-bottombar pf-hairline-top absolute bottom-0 left-0 right-0 z-30 px-6 pt-3 pb-3 safe-bottom flex flex-col items-center gap-2">
+                {(userProfile.nickname || mockDevicesList.some(d => d.brand === "xiaomi")) && (
                   <button
                     type="button"
                     onClick={() => pushRoute("login")}
-                    className="h-11 px-5 rounded-full bg-[var(--pf-card)] border border-[var(--pf-bd-5)] pf-fs-16 font-medium text-[var(--pf-primary)] shadow-[0_1px_3px_rgba(0,0,0,0.02)] cursor-pointer active:scale-95 transition-all"
+                    className="w-full h-[46px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-fs-15 font-medium active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center"
                   >
-                    切换小米账号
+                    {userProfile.nickname ? "切换小米账号" : "登录小米账号"}
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => resetStackTo("main/home")}
-                  className="pf-fs-13 font-medium text-[var(--pf-i-35)] active:opacity-60 transition-opacity cursor-pointer"
+                  className="min-h-[36px] px-4 inline-flex items-center justify-center pf-fs-13 font-medium text-[var(--pf-i-40)] active:opacity-60 transition-opacity cursor-pointer"
                 >
                   暂不连接，先看看
                 </button>

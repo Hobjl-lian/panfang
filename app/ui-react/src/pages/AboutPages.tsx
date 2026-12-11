@@ -1,8 +1,7 @@
 import React from "react";
-import developerAvatar from "../assets/developer-avatar.png";
 import appIcon from "../assets/app-icon.png";
-import { Lightning, CaretRight, ArrowSquareOut, ShieldCheck, FileText, Scroll, Code, ArrowClockwise } from "@phosphor-icons/react";
-import { DIAG_SUPPORT_CARD, DIAG_SUPPORT_ROW, DIAG_SUPPORT_ICON, DIAG_SUPPORT_TITLE, DIAG_SUPPORT_TRAILING, LEGAL_BASE, APP_BEIAN_NO, BEIAN_URL } from "../app/constants";
+import { CaretRight, ArrowSquareOut, ShieldCheck, FileText, Scroll, Code, ArrowClockwise } from "@phosphor-icons/react";
+import { LEGAL_BASE, APP_BEIAN_NO, BEIAN_URL } from "../app/constants";
 import { useAppCtx } from "../app/AppContext";
 
 export function AboutPages() {
@@ -40,7 +39,7 @@ export function AboutPages() {
 
                 <div className="mb-4">{diagSupportActions}</div>
 
-                {/* 功能与详情列表组（包含关于开发者与开源许可） */}
+                {/* 功能与详情列表组 */}
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)]">
                   {/* 一级入口：检查更新（App 自更新通道；发现新版本时副标题变蓝） */}
                   <button
@@ -63,31 +62,7 @@ export function AboutPages() {
                         >
                           {appUpdateKnown
                             ? `有新版本 v${appUpdateKnown}`
-                            : `当前版本 v${appVersion ?? "0.4.43"}`}
-                        </p>
-                      </div>
-                    </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-
-                  {/* 二级入口：关于开发者 */}
-                  <button
-                    type="button"
-                    onClick={() => pushRoute("about/developer")}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <img
-                        src={developerAvatar}
-                        alt="Hobjl"
-                        className="w-9 h-9 shrink-0 rounded-full object-cover ring-2 ring-[var(--pf-primary-15)] shadow-sm"
-                      />
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          关于开发者
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          Hobjl，小米官方表盘设计师
+                            : `当前版本 v${appVersion ?? "0.4.44"}`}
                         </p>
                       </div>
                     </div>
@@ -197,61 +172,6 @@ export function AboutPages() {
                 <p className="pf-fs-12 font-normal text-[var(--pf-i-25)] mt-1.5">
                   Designed & Developed by Hobjl
                 </p>
-              </div>
-            </div>
-          )}
-
-          {/* 9. 关于开发者界面（二级页：克制、留白的 Apple 极简风格） */}
-          {currentStep === "about_developer" && (
-            <div className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar px-7 pb-12 select-none subpage-top">
-              {/* 顶部返回导航 */}
-
-              {/* 中间核心留白信息区 */}
-              <div className="flex flex-col items-center text-center my-auto px-2">
-                {/* 开发者头像 */}
-                <div className="mb-6">
-                  <img
-                    src={developerAvatar}
-                    alt="Hobjl"
-                    className="w-24 h-24 rounded-full object-cover shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
-                  />
-                </div>
-
-                {/* 名字 */}
-                <h2 className="pf-fs-26 font-bold text-[var(--pf-ink)] tracking-tight">
-                  Hobjl
-                </h2>
-
-                {/* 身份小标签 */}
-                <p className="pf-fs-13 font-medium text-[var(--pf-primary)] mt-1.5">
-                  开发者
-                </p>
-
-                {/* 简介文案：自然留白，纯净排版 */}
-                <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] leading-relaxed mt-6 max-w-[270px]">
-                  小米官方表盘设计师，米坛社区认证创作者。无论是否发电，希望你开心。
-                </p>
-              </div>
-
-              <div className="mt-6 grid w-full gap-4">
-                {diagSupportActions}
-                <div className={DIAG_SUPPORT_CARD}>
-                  <a
-                    href="https://afdian.com/a/Hobjl?utm_source=copylink&utm_medium=link"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => {
-                      openLink(e, "https://afdian.com/a/Hobjl?utm_source=copylink&utm_medium=link");
-                    }}
-                    className={DIAG_SUPPORT_ROW}
-                  >
-                    <span className={`${DIAG_SUPPORT_ICON} bg-[var(--pf-bg-5)] text-[var(--pf-i-70)]`}>
-                      <Lightning aria-hidden="true" className="size-5" weight="bold" />
-                    </span>
-                    <span className={DIAG_SUPPORT_TITLE}>前往爱发电</span>
-                    <ArrowSquareOut aria-hidden="true" className={DIAG_SUPPORT_TRAILING} weight="bold" />
-                  </a>
-                </div>
               </div>
             </div>
           )}

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use tauri::Emitter;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
@@ -96,6 +96,9 @@ pub struct Session {
     /// 爱发电昵称（只有走 OAuth 绑定时拿得到；老绑定是空串，页面退回显示 user_id）。
     #[serde(default)]
     pub afdian_name: String,
+    /// 会话来源：`"afdian"`（正式爱发电绑定，含老版本空串默认）或 `"order_claim"`（仅匿名订单号激活）。
+    #[serde(default)]
+    pub auth_kind: String,
 }
 
 // ---------------------------------------------------------------- 本机身份与状态
@@ -538,6 +541,15 @@ pub fn unwrap_and_decrypt(
     file_nonce_b64: &str,
     cipher: &[u8],
 ) -> Result<Vec<u8>> {
+    unwrap_and_decrypt_owned(secret, key_wrap, file_nonce_b64, cipher.to_vec())
+}
+
+pub(crate) fn unwrap_and_decrypt_owned(
+    secret: &StaticSecret,
+    key_wrap: &Value,
+    file_nonce_b64: &str,
+    mut cipher: Vec<u8>,
+) -> Result<Vec<u8>> {
     let epk: [u8; 32] = b64d(key_wrap["epk"].as_str().unwrap_or_default())?
         .try_into()
         .map_err(|_| anyhow!("设备公钥长度异常"))?;
@@ -567,11 +579,9 @@ pub fn unwrap_and_decrypt(
     }
     let cipher_file = Aes256Gcm::new_from_slice(&cek).map_err(|e| anyhow!("AES: {e}"))?;
     cipher_file
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload { msg: cipher, aad: b"wf-file-v1" },
-        )
-        .map_err(|_| anyhow!("文件解密失败"))
+        .decrypt_in_place(Nonce::from_slice(&nonce), b"wf-file-v1", &mut cipher)
+        .map_err(|_| anyhow!("文件解密失败"))?;
+    Ok(cipher)
 }
 
 /// 下载一个文件并解密（内存），返回明文 + 期望哈希
@@ -583,18 +593,33 @@ pub async fn fetch_decrypt(
     device_pub_b64: &str,
     device_name: &str,
     file_id: &str,
+    firmware_target: Option<&crate::bridge::FirmwareTarget>,
+    device_code: Option<&str>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>> {
     // 1) 换取直链 + 密钥包裹
+    let mut body = json!({
+        "file_id": file_id,
+        "device_fp": device_fp,
+        "device_pubkey": device_pub_b64,
+        "device_name": device_name,
+    });
+    if let Some(code) = device_code {
+        body["device_code"] = code.into();
+    }
+    if let Some(target) = firmware_target {
+        body["device_code"] = target.device_code.as_str().into();
+        body["device_firmware"] = target.firmware_version.as_str().into();
+        body["device_model"] = if target.model.is_empty() {
+            target.product_device.as_str().into()
+        } else {
+            target.model.as_str().into()
+        };
+    }
     let r = http()?
         .post(format!("{}/v1/download", base.trim_end_matches('/')))
         .bearer_auth(token)
-        .json(&json!({
-            "file_id": file_id,
-            "device_fp": device_fp,
-            "device_pubkey": device_pub_b64,
-            "device_name": device_name,
-        }))
+        .json(&body)
         .send()
         .await?;
     let status = r.status();
@@ -653,24 +678,30 @@ fn archive_key(secret: &StaticSecret) -> [u8; 32] {
 /// 留档落盘前加密：WFENC1\0 || nonce(12) || AES-256-GCM(明文)`。
 /// 密钥由**设备密钥**派生，所以留档只在装它的这台手机上能解开。
 pub fn seal_archive(paid_dir: &Path, plain: &[u8]) -> Result<Vec<u8>> {
-    let m = ctx(paid_dir);
-    let g = m.lock();
-    let c = g.as_ref().ok_or_else(|| anyhow!("付费模块未初始化"))?;
-    let key = archive_key(&c.secret);
+    seal_archive_owned(paid_dir, plain.to_vec())
+}
+
+pub(crate) fn seal_archive_owned(paid_dir: &Path, mut plain: Vec<u8>) -> Result<Vec<u8>> {
+    let key = archive_device_key(paid_dir)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("AES: {e}"))?;
     let mut nonce = [0u8; 12];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
-    let ct = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload { msg: plain, aad: ARCHIVE_MAGIC },
-        )
+    let prefix = ARCHIVE_MAGIC.len() + nonce.len();
+    plain.reserve(prefix + 16);
+    cipher.encrypt_in_place(Nonce::from_slice(&nonce), ARCHIVE_MAGIC, &mut plain)
         .map_err(|_| anyhow!("留档加密失败"))?;
-    let mut out = Vec::with_capacity(ARCHIVE_MAGIC.len() + 12 + ct.len());
-    out.extend_from_slice(ARCHIVE_MAGIC);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
+    let cipher_len = plain.len();
+    plain.resize(cipher_len + prefix, 0);
+    plain.copy_within(..cipher_len, prefix);
+    plain[..ARCHIVE_MAGIC.len()].copy_from_slice(ARCHIVE_MAGIC);
+    plain[ARCHIVE_MAGIC.len()..prefix].copy_from_slice(&nonce);
+    Ok(plain)
+}
+
+fn archive_device_key(paid_dir: &Path) -> Result<[u8; 32]> {
+    let g = ctx(paid_dir).lock();
+    let c = g.as_ref().ok_or_else(|| anyhow!("付费模块未初始化"))?;
+    Ok(archive_key(&c.secret))
 }
 
 /// 这段字节是不是「已加密的留档」（带 WFENC1 头）。用来顺手把老的明文留档升级成密文。
@@ -680,24 +711,25 @@ pub fn is_sealed(blob: &[u8]) -> bool {
 
 /// 读留档：带密文头 → 解密；没头（老版本明文留档）→ 原样返回。
 pub fn open_archive(paid_dir: &Path, blob: &[u8]) -> Result<Vec<u8>> {
-    if !blob.starts_with(ARCHIVE_MAGIC) {
-        return Ok(blob.to_vec());
+    open_archive_owned(paid_dir, blob.to_vec())
+}
+
+pub(crate) fn open_archive_owned(paid_dir: &Path, mut blob: Vec<u8>) -> Result<Vec<u8>> {
+    if !is_sealed(&blob) {
+        return Ok(blob);
     }
-    let body = &blob[ARCHIVE_MAGIC.len()..];
-    if body.len() < 13 {
+    let prefix = ARCHIVE_MAGIC.len() + 12;
+    if blob.len() < prefix + 16 {
         bail!("留档数据损坏");
     }
-    let m = ctx(paid_dir);
-    let g = m.lock();
-    let c = g.as_ref().ok_or_else(|| anyhow!("付费模块未初始化"))?;
-    let key = archive_key(&c.secret);
+    let key = archive_device_key(paid_dir)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("AES: {e}"))?;
-    cipher
-        .decrypt(
-            Nonce::from_slice(&body[..12]),
-            Payload { msg: &body[12..], aad: ARCHIVE_MAGIC },
-        )
-        .map_err(|_| anyhow!("留档无法解密（设备密钥已变化？）"))
+    let nonce: [u8; 12] = blob[ARCHIVE_MAGIC.len()..prefix].try_into()?;
+    blob.copy_within(prefix.., 0);
+    blob.truncate(blob.len() - prefix);
+    cipher.decrypt_in_place(Nonce::from_slice(&nonce), ARCHIVE_MAGIC, &mut blob)
+        .map_err(|_| anyhow!("留档无法解密（设备密钥已变化？）"))?;
+    Ok(blob)
 }
 
 #[tauri::command]
@@ -706,27 +738,18 @@ pub async fn paid_device_screen(
     addr: Option<String>,
     device: Option<String>,
 ) -> Result<Value, String> {
-    let mut scr = model
-        .as_deref()
-        .and_then(crate::watchface_edit::device_screen);
-    // 小米型号表认不出时，vivo 设备的**名字**里通常带型号（vivo WATCH GT2 BF5），
-    // 先按名字认；还认不出再向手表要 device_info.model。
-    if scr.is_none() {
-        if let Some(d) = device.as_deref() {
-            scr = crate::watchface_edit::vivo_device_screen(d);
-            if scr.is_some() {
-                log::info!("[paid] 按设备名认出 vivo 屏幕 {d:?} → {scr:?}");
-            }
-        }
-    }
-    if scr.is_none() {
+    use crate::watchface_edit::{is_non_vivo_device, vivo_model_screen};
+    let model = model.as_deref().unwrap_or_default();
+    let device = device.as_deref().unwrap_or_default();
+    let mut scr = screen_from_device_identity(model, device);
+    if scr.is_none() && ![model, device].into_iter().any(is_non_vivo_device) {
         if let Some(a) = addr.as_deref() {
             if crate::vivo::is_vivo(a).await {
                 match crate::vivo::device_info(a).await {
                     Ok(info) => {
                         let m = info.get("model").and_then(Value::as_str).unwrap_or("");
                         log::info!("[paid] vivo 设备型号 model={m}");
-                        scr = crate::watchface_edit::vivo_device_screen(m);
+                        scr = vivo_model_screen(m);
                     }
                     Err(e) => log::warn!("[paid] 读 vivo 设备信息失败：{e:#}"),
                 }
@@ -734,6 +757,60 @@ pub async fn paid_device_screen(
         }
     }
     Ok(json!({ "screen": scr.map(|(w, h)| vec![w, h]) }))
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn paid_screen_respects_device_identity() {
+        for (model, device) in [
+            ("miwear.watch.q65acn", "vivo WATCH 6"),
+            ("miwear.watch.unknown", "vivo WATCH 6"),
+            ("p65cn", "REDMI Watch 6 活力版   "),
+            ("", "REDMI Watch 5 Lite"),
+            ("", "REDMI Watch 5 Active"),
+            ("", "HUAWEI WATCH 5"),
+            ("", "Galaxy Watch 6"),
+        ] {
+            let answer = paid_device_screen(Some(model.into()), None, Some(device.into()))
+                .await
+                .unwrap();
+            assert_eq!(answer["screen"], Value::Null, "{model} / {device}");
+        }
+        for (model, device, screen) in [
+            ("", "Redmi Watch 5", [432, 514]),
+            ("", "Redmi Watch 5 eSIM", [432, 514]),
+            ("", "Redmi Watch 6", [432, 514]),
+            ("miwear.watch.n65bcn", "REDMI Watch 5 Lite", [410, 502]),
+            ("vivo WATCH 5", "", [466, 466]),
+            ("", "iQOO WATCH GT 2", [432, 514]),
+        ] {
+            let answer = paid_device_screen(Some(model.into()), None, Some(device.into()))
+                .await
+                .unwrap();
+            assert_eq!(answer["screen"], json!(screen), "{model} / {device}");
+        }
+    }
+}
+
+fn screen_from_device_identity(model: &str, device: &str) -> Option<(u32, u32)> {
+    use crate::watchface_edit::{
+        device_screen, is_non_vivo_device, is_redmi_watch_6_active, vivo_device_screen,
+    };
+    if [model, device].into_iter().any(is_redmi_watch_6_active) {
+        return None;
+    }
+    device_screen(model).or_else(|| {
+        if [model, device].into_iter().any(is_non_vivo_device) {
+            device_screen(device)
+        } else {
+            vivo_device_screen(model)
+                .or_else(|| vivo_device_screen(device))
+                .or_else(|| device_screen(device))
+        }
+    })
 }
 
 #[tauri::command]
@@ -750,10 +827,25 @@ pub async fn paid_status(state: tauri::State<'_, AppState>) -> Result<Value, Str
         } else {
             Some(mi_uid_live.clone())
         };
+        let has_token = c.token().is_some();
+        let auth_kind = c
+            .session
+            .as_ref()
+            .map(|s| {
+                if s.auth_kind == "order_claim" {
+                    "order_claim"
+                } else {
+                    "afdian"
+                }
+            })
+            .unwrap_or("");
+        let afdian_bound = has_token && auth_kind != "order_claim";
         Ok(json!({
             "base": c.base,
             "device_fp": c.fp,
-            "bound": c.token().is_some(),
+            "bound": has_token,
+            "afdian_bound": afdian_bound,
+            "auth_kind": auth_kind,
             "mi_user_id": mi_uid,
             "display": c.session.as_ref().map(|s| s.display.clone()),
             "afdian_user_id": c.session.as_ref().map(|s| s.afdian_user_id.clone()),
@@ -849,24 +941,28 @@ fn current_subject_id(state: &tauri::State<'_, AppState>) -> Result<String, Stri
     .map_err(|e| e.to_string())
 }
 
-/// POST /v1/afdian/oauth/start —— 发起爱发电授权：拿到让用户去点的授权页地址 + 会话号
+/// POST /v1/afdian/oauth/start —— 发起爱发电授权：拿到让用户去点的授权页地址 + 会话号。
+/// 若当前已有匿名订单认领令牌（existing_token），一并作为 Bearer 透传，供服务端在 OAuth 回调中事务合并资源。
 pub async fn bind_oauth_start(
     base: &str,
     mi_user_id: &str,
     fp: &str,
     pub_b64: &str,
     device_name: &str,
+    existing_token: Option<&str>,
 ) -> Result<Value> {
-    let r = http()?
+    let mut req = http()?
         .post(format!("{}/v1/afdian/oauth/start", base.trim_end_matches('/')))
         .json(&json!({
             "mi_user_id": mi_user_id,
             "device_fp": fp,
             "device_pubkey": pub_b64,
             "device_name": device_name,
-        }))
-        .send()
-        .await?;
+        }));
+    if let Some(tok) = existing_token {
+        req = req.bearer_auth(tok);
+    }
+    let r = req.send().await?;
     let status = r.status();
     let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
     if !status.is_success() {
@@ -895,6 +991,7 @@ pub fn save_oauth_session(state: &tauri::State<'_, AppState>, v: &Value) -> Resu
         display: v["display"].as_str().unwrap_or_default().to_string(),
         afdian_user_id: v["afdian_user_id"].as_str().unwrap_or_default().to_string(),
         afdian_name: v["afdian_name"].as_str().unwrap_or_default().to_string(),
+        auth_kind: "afdian".to_string(),
     };
     if s.license_token.is_empty() {
         bail!("授权结果不完整，请重试");
@@ -911,15 +1008,22 @@ pub async fn paid_bind_oauth_start(
     device_name: Option<String>,
 ) -> Result<Value, String> {
     let mi_uid = current_subject_id(&state)?;
-    let (base, fp, pub_b64) =
-        with_ctx(&state, |c| Ok((c.base.clone(), c.fp.clone(), c.pub_b64.clone())))
-            .map_err(|e| e.to_string())?;
+    let (base, fp, pub_b64, existing_token) = with_ctx(&state, |c| {
+        Ok((
+            c.base.clone(),
+            c.fp.clone(),
+            c.pub_b64.clone(),
+            c.token().map(|t| t.to_string()),
+        ))
+    })
+    .map_err(|e| e.to_string())?;
     let v = bind_oauth_start(
         &base,
         &mi_uid,
         &fp,
         &pub_b64,
         device_name.as_deref().unwrap_or("盘坊 App"),
+        existing_token.as_deref(),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -941,6 +1045,8 @@ pub async fn paid_bind_oauth_poll(
         return Ok(json!({
             "status": "ok",
             "bound": true,
+            "afdian_bound": true,
+            "auth_kind": "afdian",
             "display": s.display,
             "afdian_user_id": s.afdian_user_id,
             "afdian_name": s.afdian_name,
@@ -951,6 +1057,121 @@ pub async fn paid_bind_oauth_poll(
         "status": v["status"].as_str().unwrap_or("pending"),
         "message": v["message"].as_str().unwrap_or(""),
     }))
+}
+
+fn is_valid_uuid_v4(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[14] == b'4'
+        && matches!(b[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+        && b.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// 读取或生成独立的匿名认领标识（标准 UUID v4，不复用设备指纹），
+/// 并在联网前原子落盘；写入失败时直接返回错误，避免提交后凭据丢失导致下次冲突。
+fn load_or_create_claim_install_id(dir: &Path) -> Result<String> {
+    use rand::RngCore;
+    let path = dir.join("order_claim_install_id");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let trimmed = text.trim();
+        if is_valid_uuid_v4(trimmed) {
+            return Ok(trimmed.to_ascii_lowercase());
+        }
+    }
+    // 兼容上个版本写在 app_data_dir 根目录下的文件，迁移到 paid/ 目录
+    if let Some(parent) = dir.parent() {
+        let legacy = parent.join("order_claim_install_id");
+        if let Ok(text) = std::fs::read_to_string(&legacy) {
+            let trimmed = text.trim();
+            if is_valid_uuid_v4(trimmed) {
+                let normalized = trimmed.to_ascii_lowercase();
+                atomic_write(&path, normalized.as_bytes())?;
+                return Ok(normalized);
+            }
+        }
+    }
+    let mut b = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let id = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    );
+    atomic_write(&path, id.as_bytes())?;
+    Ok(id)
+}
+
+/// POST /v1/orders/claim —— 爱发电订单号激活兜底：
+/// 已绑爱发电时合并认领到当前账号；未绑爱发电时按独立 UUID v4 建立临时主体并严格落盘 token。
+#[tauri::command]
+pub async fn paid_claim_order(
+    state: tauri::State<'_, AppState>,
+    out_trade_no: String,
+) -> Result<Value, String> {
+    let trimmed = out_trade_no.trim();
+    if trimmed.is_empty() {
+        return Err("请输入爱发电订单号".to_string());
+    }
+    let (base, existing_token, install_id) = with_ctx(&state, |c| {
+        let id = load_or_create_claim_install_id(&c.dir)?;
+        Ok((c.base.clone(), c.token().map(|t| t.to_string()), id))
+    })
+    .map_err(|e| format!("初始化本机认领标识失败: {e}"))?;
+
+    let mut req = http()
+        .map_err(|e| e.to_string())?
+        .post(format!("{}/v1/orders/claim", base.trim_end_matches('/')))
+        .json(&json!({
+            "out_trade_no": trimmed,
+            "install_id": install_id,
+        }));
+    if let Some(tok) = existing_token.as_deref() {
+        req = req.bearer_auth(tok);
+    }
+
+    let r = req.send().await.map_err(|e| format!("网络请求失败: {e}"))?;
+    let status = r.status();
+    let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        return Err(api_error_text(&v, "订单激活失败，请核对订单号后重试"));
+    }
+
+    // 未绑定爱发电直接用订单号激活时，服务端会签发新的匿名客户端 token，必须确认落盘成功
+    if existing_token.is_none() {
+        if let Some(new_token) = v["token"].as_str().filter(|s| !s.trim().is_empty()) {
+            let s = Session {
+                license_token: new_token.to_string(),
+                expires_at: v["expires_at"].as_i64().unwrap_or(0),
+                mi_user_id: String::new(),
+                display: v["display"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("订单激活")
+                    .to_string(),
+                afdian_user_id: String::new(),
+                afdian_name: String::new(),
+                auth_kind: "order_claim".to_string(),
+            };
+            with_ctx(&state, |c| {
+                // 若在请求在途期间用户已经完成了正式绑定（已有有效令牌），不要用匿名令牌覆盖
+                if c.token().is_some() {
+                    return Ok(());
+                }
+                c.save_session(s)
+            })
+            .map_err(|e| format!("订单已认领但保存本地会话失败，请重试: {e}"))?;
+        }
+    }
+
+    Ok(v)
 }
 
 /// POST /v1/unbind —— 通知服务端把当前登录态作废（尽力而为：失败不报错，本地退出照常进行）。
@@ -985,12 +1206,11 @@ pub async fn paid_unbind(state: tauri::State<'_, AppState>) -> Result<(), String
 /// 只在值有变化时重写 session.enc，免得每次拉列表都落一次盘。
 fn sync_identity_from_me(state: &tauri::State<'_, AppState>, v: &Value) {
     let afdian = &v["afdian"];
-    if !afdian.is_object() {
-        return;
-    }
     let uid = afdian["user_id"].as_str().unwrap_or("").trim().to_string();
     let name = afdian["name"].as_str().unwrap_or("").trim().to_string();
-    if uid.is_empty() && name.is_empty() {
+    let server_auth_kind = v["auth_kind"].as_str().unwrap_or("").trim().to_string();
+    let server_afdian_bound = v["afdian_bound"].as_bool();
+    if uid.is_empty() && name.is_empty() && server_auth_kind.is_empty() && server_afdian_bound.is_none() {
         return;
     }
     let _ = with_ctx(state, |c| {
@@ -1006,6 +1226,21 @@ fn sync_identity_from_me(state: &tauri::State<'_, AppState>, v: &Value) {
             s.afdian_name = name.clone();
             changed = true;
         }
+        let target_kind = if !server_auth_kind.is_empty() {
+            Some(server_auth_kind.as_str())
+        } else if server_afdian_bound == Some(true) || !uid.is_empty() {
+            Some("afdian")
+        } else if server_afdian_bound == Some(false) {
+            Some("order_claim")
+        } else {
+            None
+        };
+        if let Some(kind) = target_kind {
+            if s.auth_kind != kind {
+                s.auth_kind = kind.to_string();
+                changed = true;
+            }
+        }
         if changed {
             c.save_session(s)?;
         }
@@ -1016,7 +1251,11 @@ fn sync_identity_from_me(state: &tauri::State<'_, AppState>, v: &Value) {
 /// 我买到的资源列表（App 列表页的数据源）。
 /// 顺手把**本机安装记录**贴到每个设备行上：界面据此显示「可更新 / 已装 vX」。
 #[tauri::command]
-pub async fn paid_list(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+pub async fn paid_list(
+    state: tauri::State<'_, AppState>,
+    device_code: Option<String>,
+    device_firmware: Option<String>,
+) -> Result<Value, String> {
     let (base, token) = with_ctx(&state, |c| {
         Ok((
             c.base.clone(),
@@ -1025,7 +1264,14 @@ pub async fn paid_list(state: tauri::State<'_, AppState>) -> Result<Value, Strin
     })
     .map_err(|e| e.to_string())?;
     let token = token.ok_or_else(|| "NOT_BOUND".to_string())?;
-    let mut v = me(&base, &token).await.map_err(|e| e.to_string())?;
+    let mut path = "/v1/me".to_string();
+    if let Some(code) = device_code.as_deref().filter(|s| !s.is_empty()) {
+        path.push_str(&format!("?device_code={}", urlencode(code)));
+        if let Some(firmware) = device_firmware.as_deref().filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&device_firmware={}", urlencode(firmware)));
+        }
+    }
+    let mut v = get_json(&base, &path, Some(&token)).await.map_err(|e| e.to_string())?;
     // 顺手把「我是谁」补进本机登录态：`/v1/me` 现在带 `afdian { user_id, name }`，
     // 这样 0.3.47 之前绑定的老登录态（里面只有尾号 4 位）也能在账号页显示爱发电 ID。
     sync_identity_from_me(&state, &v);
@@ -1408,7 +1654,18 @@ pub async fn paid_install(
     variant_id: String,
     device_name: Option<String>,
     file_ids: Option<Vec<String>>,
+    firmware_target: Option<crate::bridge::FirmwareTarget>,
+    device_code: Option<String>,
+    resource_kind: Option<String>,
+    package_name: Option<String>,
 ) -> Result<Value, String> {
+    let is_app = resource_kind.as_deref() == Some("quickapp");
+    if is_app && (firmware_target.is_some() || crate::vivo::is_vivo(&addr).await) {
+        return Err("该快应用仅支持适配的小米设备".to_string());
+    }
+    if let Some(target) = &firmware_target {
+        target.verify(&addr).await?;
+    }
     // 新一轮安装开始：清掉上一轮可能残留的中断请求与空间快照
     PAID_STOP_AFTER_CURRENT.store(false, Ordering::SeqCst);
     crate::diag::clear_context("vivo");
@@ -1433,6 +1690,24 @@ pub async fn paid_install(
             .ok_or_else(|| "该版本没有文件".to_string())?;
         if files.is_empty() {
             return Err("该版本没有文件".to_string());
+        }
+        if is_app
+            && (files.len() != 1
+                || !files[0]["file_name"]
+                    .as_str()
+                    .is_some_and(|name| name.to_ascii_lowercase().ends_with(".rpk")))
+        {
+            return Err("该版本应对应一个 .rpk 安装包".to_string());
+        }
+        if firmware_target.is_some()
+            && (files.len() != 1
+                || !files[0]["file_name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .ends_with(".bin"))
+        {
+            return Err("该固件应对应一个 .bin 安装包".to_string());
         }
         let version = latest["version"].as_str().unwrap_or("").to_string();
         (files, version)
@@ -1562,6 +1837,8 @@ pub async fn paid_install(
                 &pub_b64,
                 device_name.as_deref().unwrap_or("盘坊 App"),
                 &file_id,
+                firmware_target.as_ref(),
+                device_code.as_deref(),
                 |sent, total_bytes| {
                     if last_emit.elapsed().as_millis() >= 120 || sent == total_bytes {
                         last_emit = std::time::Instant::now();
@@ -1583,6 +1860,14 @@ pub async fn paid_install(
                 }
             }
         };
+        if is_app {
+            let actual = crate::bridge::rpk_package_name(&plain);
+            if actual.is_none()
+                || package_name.as_deref().is_some_and(|expected| actual.as_deref() != Some(expected))
+            {
+                return Err("快应用安装包的包名不匹配".to_string());
+            }
+        }
         // vivo：先看这张包的 dial_id/version，用于「同 ID 先删后装」和「超时后核实」。
         let mut vivo_expected: Option<(String, Option<u64>)> = None;
         if is_vivo {
@@ -1636,8 +1921,10 @@ pub async fn paid_install(
                 "tag": &tag,
             }),
         );
-        let install_result =
-            crate::bridge::install_file_bytes_id(&app, &addr, plain, ext, None).await;
+        let install_result = match &firmware_target {
+            Some(target) => crate::bridge::install_native_bin(&app, &addr, plain, target).await,
+            None => crate::bridge::install_file_bytes_id(&app, &addr, plain, ext, None).await,
+        };
         let installed_id: Option<String> = match install_result {
             Ok(id) => id,
             Err(e) => {
@@ -1715,6 +2002,11 @@ pub async fn paid_install(
                 vivo_dials = Some(dials);
             }
         }
+    }
+
+    if is_app {
+        emit_progress(&app, "done", "快应用安装完成", None, None);
+        return Ok(json!({ "installed": completed.len(), "doneIds": completed }));
     }
 
     // 记账：这个设备行现在装着的是哪个版本（更新提醒靠它）。

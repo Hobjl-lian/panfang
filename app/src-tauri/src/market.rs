@@ -30,6 +30,8 @@ pub async fn list(
     member: Option<&str>,
     vendor: Option<&str>,
     restype: Option<&str>,
+    device_code: Option<&str>,
+    device_firmware: Option<&str>,
 ) -> Result<Value> {
     let mut url = format!("{}/v1/market/list", base.trim_end_matches('/'));
     let mut sep = '?';
@@ -55,6 +57,11 @@ pub async fn list(
     // 会员档位：top = 尊享/金主，basic = 轻悦。服务端只拿它算「显示价」
     if let Some(m) = member.map(str::trim).filter(|s| !s.is_empty()) {
         url.push_str(&format!("&member={}", urlencode(m)));
+    }
+    for (key, value) in [("device_code", device_code), ("device_firmware", device_firmware)] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&{key}={}", urlencode(value)));
+        }
     }
     let r = http()?.get(url).send().await?;
     let status = r.status();
@@ -87,21 +94,31 @@ async fn fetch_decrypt(
     device_pub_b64: &str,
     device_name: &str,
     device_model: Option<&str>,
+    firmware_target: Option<&crate::bridge::FirmwareTarget>,
+    device_code: Option<&str>,
     variant_id: &str,
     preview_id: Option<&str>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(Vec<u8>, String)> {
     let path = if preview_id.is_some() { "market/preview/download" } else { "market/download" };
+    let mut body = json!({
+        "variant_id": variant_id,
+        "package_id": preview_id,
+        "device_fp": device_fp,
+        "device_pubkey": device_pub_b64,
+        "device_name": device_name,
+        "device_model": device_model,
+    });
+    if let Some(code) = device_code {
+        body["device_code"] = code.into();
+    }
+    if let Some(target) = firmware_target {
+        body["device_code"] = target.device_code.as_str().into();
+        body["device_firmware"] = target.firmware_version.as_str().into();
+    }
     let r = http()?
         .post(format!("{}/v1/{path}", base.trim_end_matches('/')))
-        .json(&json!({
-            "variant_id": variant_id,
-            "package_id": preview_id,
-            "device_fp": device_fp,
-            "device_pubkey": device_pub_b64,
-            "device_name": device_name,
-            "device_model": device_model,
-        }))
+        .json(&body)
         .send()
         .await?;
     let status = r.status();
@@ -257,6 +274,8 @@ pub async fn market_list(
     vendor: Option<String>,
     // 资源类型：watchface（缺省）/ quickapp
     restype: Option<String>,
+    device_code: Option<String>,
+    device_firmware: Option<String>,
 ) -> Result<Value, String> {
     let base = paid::service_base(&state)?;
     let version = app.package_info().version.to_string();
@@ -270,9 +289,34 @@ pub async fn market_list(
         member.as_deref(),
         vendor.as_deref(),
         restype.as_deref(),
+        device_code.as_deref(),
+        device_firmware.as_deref(),
     )
     .await
     .map_err(|e| e.to_string())?;
+    if vendor.as_deref() != Some("vivo") && matches!(device_code.as_deref(), Some("xmws3" | "xmws4")) {
+        let alternate = match (w, h) {
+            (Some(464), Some(464)) => Some(466),
+            (Some(466), Some(466)) => Some(464),
+            _ => None,
+        };
+        if let Some(size) = alternate {
+            if let Ok(other) = list(
+                &base, Some(size), Some(size), &version, model.as_deref(), device.as_deref(),
+                member.as_deref(), vendor.as_deref(), restype.as_deref(),
+                device_code.as_deref(), device_firmware.as_deref(),
+            ).await {
+                if let (Some(faces), Some(alternate_faces)) = (v["faces"].as_array_mut(), other["faces"].as_array()) {
+                    for face in alternate_faces {
+                        let code = face["device_code"].as_str().or_else(|| face["deviceCode"].as_str());
+                        if code == device_code.as_deref() && !faces.iter().any(|current| current["id"] == face["id"]) {
+                            faces.push(face.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
     annotate_installs(&mut v, &market_dir(&state));
     Ok(v)
 }
@@ -290,8 +334,13 @@ pub async fn market_install(
     face_name: Option<String>,
     // 资源类型：watchface（缺省）/ quickapp。快应用按 rpk 交给安装通道，没有表盘 id。
     restype: Option<String>,
+    firmware_target: Option<crate::bridge::FirmwareTarget>,
+    device_code: Option<String>,
 ) -> Result<Option<String>, String> {
     let is_app = restype.as_deref() == Some("quickapp");
+    if let Some(target) = &firmware_target {
+        target.verify(&addr).await?;
+    }
     let base = paid::service_base(&state)?;
     let (secret, fp, pub_b64) = paid::device_identity(&state).map_err(|e| e.to_string())?;
 
@@ -305,7 +354,13 @@ pub async fn market_install(
             &fp,
             &pub_b64,
             device_name.as_deref().unwrap_or("盘坊 App"),
-            device_model.as_deref(),
+            firmware_target
+                .as_ref()
+                .map(|target| target.model.as_str())
+                .filter(|model| !model.is_empty())
+                .or(device_model.as_deref()),
+            firmware_target.as_ref(),
+            device_code.as_deref(),
             &variant_id,
             None,
             |sent, total| {
@@ -368,13 +423,15 @@ pub async fn market_install(
 
     // 表盘传 "bin"；快应用传 "rpk"（安装通道按扩展名走快应用分支）
     let ext = if is_app { "rpk" } else { "bin" };
-    let id = crate::bridge::install_file_bytes_id(&app, &addr, plain, ext.to_string(), None)
-        .await
-        .map_err(|e| {
-            let msg = format!("安装失败：{e}");
-            paid::emit_progress(&app, "error", &msg, None, None);
-            msg
-        })?;
+    let installed = match &firmware_target {
+        Some(target) => crate::bridge::install_native_bin(&app, &addr, plain, target).await,
+        None => crate::bridge::install_file_bytes_id(&app, &addr, plain, ext.to_string(), None).await,
+    };
+    let id = installed.map_err(|e| {
+        let msg = format!("安装失败：{e}");
+        paid::emit_progress(&app, "error", &msg, None, None);
+        msg
+    })?;
 
     // 安装成功才记账：内容指纹用于「可更新」判断（与付费资源的 has_update 同一套语义）
     let at = std::time::SystemTime::now()
@@ -396,7 +453,7 @@ pub async fn market_install(
     paid::emit_progress(
         &app,
         "done",
-        if is_app {
+        if is_app || firmware_target.is_some() {
             "安装完成"
         } else {
             "安装完成，正在激活…"
@@ -455,7 +512,7 @@ pub async fn market_preview_install(
     let mut last_emit = std::time::Instant::now();
     let (plain, sha) = fetch_decrypt(
         &base, &secret, &fp, &pubkey, device_name.as_deref().unwrap_or("盘坊 App"),
-        device_model.as_deref(), &variant_id, Some(&package.id),
+        device_model.as_deref(), None, None, &variant_id, Some(&package.id),
         |sent, total| {
             if last_emit.elapsed().as_millis() >= 120 || sent == total {
                 last_emit = std::time::Instant::now();

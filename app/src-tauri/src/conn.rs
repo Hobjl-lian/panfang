@@ -15,15 +15,16 @@
 //!
 //! 状态一律内存态、不持久化（用户的铁律：瞬时状态不落盘）。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 
-use crate::bridge;
+use crate::{bridge, cloud, diag};
 
 /// 心跳间隔
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -82,12 +83,13 @@ pub enum DevBrand {
 }
 
 /// 期望保持的连接（连接成功后登记；用户主动断开/切换设备时清掉）
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DesiredConn {
     pub addr: String,
     pub name: String,
     pub authkey: String,
     pub brand: DevBrand,
+    pub model: Option<String>,
 }
 
 /// 连接总管对外暴露的状态快照（`device_link_state` 命令 / 前端重挂载用）
@@ -150,8 +152,9 @@ pub struct Supervisor {
     app: AppHandle,
     core: Handle,
     desired: Mutex<Option<DesiredConn>>,
-    /// 期望连接的代际：用户换设备 / 主动断开都会 +1，让在飞的重连尝试自觉作废
-    generation: AtomicU64,
+    /// 期望连接的代际：换设备、主动断开或手动接管重连时，让旧重连作废。
+    generation: watch::Sender<u64>,
+    manual_xiaomi: AtomicUsize,
     connected: AtomicBool,
     retrying: AtomicBool,
     gave_up: AtomicBool,
@@ -183,11 +186,42 @@ impl Drop for BusyGuard {
     }
 }
 
-impl Supervisor {
-    fn is_desired(&self, addr: &str) -> bool {
-        self.desired.lock().as_ref().is_some_and(|d| d.addr == addr)
+pub(crate) struct ManualXiaomiGuard(Arc<Supervisor>);
+
+impl Drop for ManualXiaomiGuard {
+    fn drop(&mut self) {
+        self.0.manual_xiaomi.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct ReconnectAttempt {
+    generation: watch::Receiver<u64>,
+    id: u64,
+}
+
+impl ReconnectAttempt {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.generation.borrow() != self.id
     }
 
+    pub(crate) async fn cancelled(&self) {
+        let mut generation = self.generation.clone();
+        let _ = generation.wait_for(|id| *id != self.id).await;
+    }
+}
+
+fn preempt_xiaomi_retry(
+    brand: Option<DevBrand>,
+    connected: bool,
+    retrying: &AtomicBool,
+    generation: &watch::Sender<u64>,
+) {
+    if brand == Some(DevBrand::Xiaomi) && !connected && retrying.swap(false, Ordering::SeqCst) {
+        generation.send_modify(|id| *id = id.wrapping_add(1));
+    }
+}
+
+impl Supervisor {
     fn emit<T: serde::Serialize + Clone>(&self, event: &str, payload: T) {
         if activity_available() {
             let _ = self.app.emit(event, payload);
@@ -269,27 +303,31 @@ impl Supervisor {
     }
 
     /// 连接成功：登记期望连接、开始保活（前端手动连接成功后调）
-    pub fn arm(&self, addr: &str, name: &str, authkey: &str) {
-        self.arm_with(addr, name, authkey, DevBrand::Xiaomi);
+    pub fn arm(&self, addr: &str, name: &str, authkey: &str, model: Option<String>) {
+        self.arm_with(addr, name, authkey, DevBrand::Xiaomi, model);
     }
 
     /// vivo 连接成功后登记（没有 authkey；重连时按地址重新读 openId）
     pub fn arm_vivo(&self, addr: &str, name: &str) {
-        self.arm_with(addr, name, "", DevBrand::Vivo);
+        self.arm_with(addr, name, "", DevBrand::Vivo, None);
     }
 
-    fn arm_with(&self, addr: &str, name: &str, authkey: &str, brand: DevBrand) {
-        *self.desired.lock() = Some(DesiredConn {
-            addr: addr.to_string(),
-            name: name.to_string(),
-            authkey: authkey.to_string(),
-            brand,
-        });
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.connected.store(true, Ordering::SeqCst);
+    fn arm_with(&self, addr: &str, name: &str, authkey: &str, brand: DevBrand, model: Option<String>) {
+        {
+            let mut desired = self.desired.lock();
+            *desired = Some(DesiredConn {
+                addr: addr.to_string(),
+                name: name.to_string(),
+                authkey: authkey.to_string(),
+                brand,
+                model,
+            });
+            self.generation.send_modify(|id| *id = id.wrapping_add(1));
+            self.connected.store(true, Ordering::SeqCst);
+            self.retrying.store(false, Ordering::SeqCst);
+        }
         *self.connected_at.lock() = Some(Instant::now());
         self.flap_count.store(0, Ordering::SeqCst);
-        self.retrying.store(false, Ordering::SeqCst);
         self.gave_up.store(false, Ordering::SeqCst);
         self.lost_notified.store(false, Ordering::SeqCst);
         self.probe_failures.store(0, Ordering::SeqCst);
@@ -303,6 +341,9 @@ impl Supervisor {
             let mut d = self.desired.lock();
             if d.as_ref().is_some_and(|x| x.addr == addr) {
                 *d = None;
+                self.generation.send_modify(|id| *id = id.wrapping_add(1));
+                self.connected.store(false, Ordering::SeqCst);
+                self.retrying.store(false, Ordering::SeqCst);
                 true
             } else {
                 false
@@ -311,11 +352,8 @@ impl Supervisor {
         if !hit {
             return;
         }
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.connected.store(false, Ordering::SeqCst);
         *self.connected_at.lock() = None;
         self.flap_count.store(0, Ordering::SeqCst);
-        self.retrying.store(false, Ordering::SeqCst);
         self.gave_up.store(false, Ordering::SeqCst);
         self.lost_notified.store(false, Ordering::SeqCst);
         self.probe_failures.store(0, Ordering::SeqCst);
@@ -329,22 +367,40 @@ impl Supervisor {
             .map(|device| device.addr.clone())
     }
 
+    /// 在手动请求等锁前交出后台重连；排队和建链期间也不再启动新一轮小米重连。
+    pub(crate) fn preempt_reconnect(self: &Arc<Self>) -> ManualXiaomiGuard {
+        let desired = self.desired.lock();
+        self.manual_xiaomi.fetch_add(1, Ordering::SeqCst);
+        preempt_xiaomi_retry(
+            desired.as_ref().map(|device| device.brand),
+            self.connected.load(Ordering::SeqCst),
+            &self.retrying,
+            &self.generation,
+        );
+        ManualXiaomiGuard(Arc::clone(self))
+    }
+
     /// 掉线上报（三条检测线都汇到这里）
     ///
     /// `hard = true`：链路确实死了（通知通道报错 / 发送失败）→ 重连时不必先验证；
     /// `hard = false`：心跳探测失败（可能是抖动）→ 重连前先复核一次，别误杀好链路。
     pub fn note_lost(self: &Arc<Self>, addr: &str, reason: &str, hard: bool) {
-        if !self.is_desired(addr) {
-            return; // 不是我们要保的连接（比如刚切走的那台）
-        }
-        if !self.connected.load(Ordering::SeqCst) && self.retrying.load(Ordering::SeqCst) {
-            return; // 已经在重连流程里了
-        }
-        if self.gave_up.load(Ordering::SeqCst) {
-            // 已放弃自动重连（等用户手动重连）：死 socket 上迟到的 read/write 报错不该把这一轮重新点着
-            return;
-        }
-        let was_connected = self.connected.swap(false, Ordering::SeqCst);
+        let was_connected = {
+            let desired = self.desired.lock();
+            let Some(device) = desired.as_ref().filter(|d| d.addr == addr) else {
+                return;
+            };
+            let manual = device.brand == DevBrand::Xiaomi
+                && self.manual_xiaomi.load(Ordering::SeqCst) > 0;
+            // 自动重连、手动接管或已放弃时，忽略旧 socket 的迟到报错。
+            if self.gave_up.load(Ordering::SeqCst)
+                || (!self.connected.load(Ordering::SeqCst)
+                    && (manual || self.retrying.load(Ordering::SeqCst)))
+            {
+                return;
+            }
+            self.connected.swap(false, Ordering::SeqCst)
+        };
         self.probe_failures.store(0, Ordering::SeqCst);
 
         // 短命连接熔断：只在「本来连着、且不是传输中」的空闲掉线上计数。
@@ -434,18 +490,33 @@ impl Supervisor {
     }
 
     fn start_retry(self: &Arc<Self>, hard: bool) {
-        if self.retrying.swap(true, Ordering::SeqCst) {
-            return; // 已经有一轮在跑
-        }
+        let reconnect = {
+            let desired = self.desired.lock();
+            let Some(device) = desired.as_ref() else {
+                return;
+            };
+            if (device.brand == DevBrand::Xiaomi && self.manual_xiaomi.load(Ordering::SeqCst) > 0)
+                || self.retrying.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+            ReconnectAttempt {
+                generation: self.generation.subscribe(),
+                id: *self.generation.borrow(),
+            }
+        };
         let sup = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            sup.retry_loop(hard).await;
+            sup.retry_loop(hard, reconnect).await;
         });
     }
 
     pub(crate) fn install_generation(&self, addr: &str) -> Option<u64> {
-        let generation = self.generation.load(Ordering::SeqCst);
-        self.is_desired(addr).then_some(generation)
+        let desired = self.desired.lock();
+        desired
+            .as_ref()
+            .filter(|d| d.addr == addr)
+            .map(|_| *self.generation.borrow())
     }
 
     pub(crate) fn install_link_ready(&self, addr: &str, generation: u64) -> bool {
@@ -477,9 +548,12 @@ impl Supervisor {
         .unwrap_or(false)
     }
 
-    async fn retry_loop(self: Arc<Self>, hard: bool) {
-        let gen_id = self.generation.load(Ordering::SeqCst);
+    async fn retry_loop(self: Arc<Self>, hard: bool, reconnect: ReconnectAttempt) {
         let mut last_err = String::new();
+        let mut authkey_refresh_attempted = false;
+        if reconnect.is_cancelled() {
+            return;
+        }
 
         // 软化掉线先复核一次：真的还活着就直接恢复，别把好链路拆了重连
         if !hard && activity_available() {
@@ -495,14 +569,17 @@ impl Supervisor {
                     } else {
                         None
                     };
-                    if self.generation.load(Ordering::SeqCst) != gen_id {
-                        return;
+                    {
+                        let _desired = self.desired.lock();
+                        if reconnect.is_cancelled() {
+                            return;
+                        }
+                        self.connected.store(true, Ordering::SeqCst);
+                        self.probe_failures.store(0, Ordering::SeqCst);
+                        self.lost_notified.store(false, Ordering::SeqCst);
+                        self.retrying.store(false, Ordering::SeqCst);
                     }
                     log::info!("[conn] 复核探测成功，链路仍在 → 不重连");
-                    self.connected.store(true, Ordering::SeqCst);
-                    self.probe_failures.store(0, Ordering::SeqCst);
-                    self.lost_notified.store(false, Ordering::SeqCst);
-                    self.retrying.store(false, Ordering::SeqCst);
                     self.set_keepalive_text("已连接");
                     self.emit("wf-link-restored", LinkRestoredPayload { addr: d.addr, name: d.name });
                     return;
@@ -512,15 +589,29 @@ impl Supervisor {
 
         for (i, delay) in BACKOFF_SECS.iter().enumerate() {
             let attempt = (i + 1) as u32;
-            if self.generation.load(Ordering::SeqCst) != gen_id {
+            if reconnect.is_cancelled() {
                 log::info!("[conn] 期望连接已变化，自动重连作废");
-                self.retrying.store(false, Ordering::SeqCst);
                 return;
             }
-            let Some(d) = self.desired.lock().clone() else {
-                self.retrying.store(false, Ordering::SeqCst);
-                return;
+            let mut d = {
+                let desired = self.desired.lock();
+                if reconnect.is_cancelled() {
+                    return;
+                }
+                let Some(device) = desired.clone() else { return };
+                device
             };
+            // 凭据问题无法靠退避修复，且此时还未预告或执行解配对。
+            if d.brand == DevBrand::Xiaomi
+                && let Err(err) = bridge::xiaomi_authkey_preflight(
+                    &d.authkey,
+                    d.model.as_deref(),
+                    "reconnect_preflight",
+                )
+            {
+                last_err = err;
+                break;
+            }
             // 短命掉线后的第一次重连先解配对：买家实测连上 6 秒就被手环掐断，
             // 多半是小米运动健康/另一台手机占着；解除系统配对能把占用方顶掉。
             // 同一轮里的后续重试改回保留配对，避免每轮都 removeBond 互相踩绑定。
@@ -538,23 +629,28 @@ impl Supervisor {
                 "[conn] 第 {attempt} 次重连将在 {delay}s 后尝试（{}，unpair={unpair_first}）",
                 d.addr
             );
-            tokio::time::sleep(Duration::from_secs(*delay)).await;
+            tokio::select! {
+                _ = reconnect.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(*delay)) => {}
+            }
 
             // 长任务收尾期间不动 socket（最多等 BUSY_WAIT_LIMIT）
             let wait_start = std::time::Instant::now();
             while self.busy.load(Ordering::SeqCst) > 0 {
-                if self.generation.load(Ordering::SeqCst) != gen_id || wait_start.elapsed() > BUSY_WAIT_LIMIT {
+                if reconnect.is_cancelled() || wait_start.elapsed() > BUSY_WAIT_LIMIT {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             let _connection = if d.brand == DevBrand::Xiaomi {
-                Some(XIAOMI_CONNECTION.lock().await)
+                Some(tokio::select! {
+                    _ = reconnect.cancelled() => return,
+                    connection = XIAOMI_CONNECTION.lock() => connection,
+                })
             } else {
                 None
             };
-            if self.generation.load(Ordering::SeqCst) != gen_id {
-                self.retrying.store(false, Ordering::SeqCst);
+            if reconnect.is_cancelled() {
                 return;
             }
             if !activity_available() {
@@ -562,7 +658,7 @@ impl Supervisor {
                 continue;
             }
 
-            let attempt_result = match d.brand {
+            let mut attempt_result = match d.brand {
                 DevBrand::Vivo => {
                     // vivo 没有 authkey：openId 由 vivo.rs 按地址读本地记录（必要时只读探测）
                     crate::vivo::connect(&self.app, &self.core, &d.name, &d.addr, None).await
@@ -579,28 +675,116 @@ impl Supervisor {
                         d.addr.clone(),
                         d.authkey.clone(),
                         bond,
+                        d.model.as_deref(),
+                        "reconnect_preflight",
+                        Some(&reconnect),
                     )
                     .await
                 }
             };
+            if d.brand == DevBrand::Xiaomi
+                && let Err(err) = &attempt_result
+                && bridge::is_xiaomi_authkey_mismatch(err)
+            {
+                last_err = err.clone();
+                if reconnect.is_cancelled() {
+                    return;
+                }
+                if authkey_refresh_attempted {
+                    break;
+                }
+                authkey_refresh_attempted = true;
+                let state = self.app.state::<bridge::AppState>();
+                let devices = tokio::select! {
+                    _ = reconnect.cancelled() => return,
+                    devices = cloud::refresh_saved_device_list(&state, true) => devices,
+                };
+                let replacement = devices.as_deref().map_err(|err| *err).and_then(|devices| {
+                    cloud::replacement_authkey(devices, &d.addr, &d.authkey)
+                });
+                let device = match replacement {
+                    Ok(device) => device,
+                    Err(reason) => {
+                        let class = reason.split_once(':').map_or(reason, |(code, _)| code);
+                        diag::report(
+                            "connect", "authkey_refresh_reconnect_stopped",
+                            &format!("phase:reconnect class:{class}"),
+                            d.model.as_deref(),
+                        );
+                        break;
+                    }
+                };
+                {
+                    let mut desired = self.desired.lock();
+                    if reconnect.is_cancelled() {
+                        return;
+                    }
+                    let Some(current) = desired.as_mut() else { return };
+                    current.authkey.clone_from(&device.authkey);
+                    if !device.model.trim().is_empty() {
+                        current.model = Some(device.model.clone());
+                    }
+                    d = current.clone();
+                }
+                diag::info(
+                    "connect", "authkey_refreshed_reconnect", "phase:reconnect class:changed_key",
+                    d.model.as_deref(),
+                );
+                if reconnect.is_cancelled() {
+                    return;
+                }
+                attempt_result = bridge::connect_inner(
+                    self.core.clone(),
+                    d.name.clone(),
+                    d.addr.clone(),
+                    d.authkey.clone(),
+                    bridge::BondPolicy::Keep,
+                    d.model.as_deref(),
+                    "reconnect_after_key_refresh",
+                    Some(&reconnect),
+                ).await;
+                if reconnect.is_cancelled() && attempt_result.is_err() {
+                    return;
+                }
+                if let Err(err) = &attempt_result {
+                    if bridge::is_xiaomi_authkey_mismatch(err) {
+                        last_err = err.clone();
+                        break;
+                    }
+                    diag::report(
+                        "connect", "authkey_retry_reconnect_failed",
+                        "phase:reconnect_after_key_refresh class:connect_failed",
+                        d.model.as_deref(),
+                    );
+                    last_err = "更新设备密钥后未能连接手表".into();
+                    continue;
+                }
+            }
             match attempt_result
             {
                 Ok(_) => {
-                    if self.generation.load(Ordering::SeqCst) != gen_id {
+                    let restored = {
+                        let _desired = self.desired.lock();
+                        if reconnect.is_cancelled() {
+                            false
+                        } else {
+                            self.connected.store(true, Ordering::SeqCst);
+                            *self.connected_at.lock() = Some(Instant::now());
+                            self.retrying.store(false, Ordering::SeqCst);
+                            self.gave_up.store(false, Ordering::SeqCst);
+                            self.lost_notified.store(false, Ordering::SeqCst);
+                            self.probe_failures.store(0, Ordering::SeqCst);
+                            true
+                        }
+                    };
+                    if !restored {
                         // 用户在这轮重连跑到一半时主动断开/切了设备：这条刚建立的连接不属于任何人，
                         // 拆掉它（否则会出现「界面显示未连接、其实 socket 还活着」的脏状态）
                         log::warn!("[conn] 重连成功但用户已不要这条连接，拆掉 {}", d.addr);
                         bridge::teardown_device(&d.addr).await;
-                        self.retrying.store(false, Ordering::SeqCst);
                         return;
                     }
                     log::info!("[conn] 自动重连成功（第 {attempt} 次）{}", d.addr);
-                    self.connected.store(true, Ordering::SeqCst);
-                    *self.connected_at.lock() = Some(Instant::now());
-                    self.retrying.store(false, Ordering::SeqCst);
-                    self.gave_up.store(false, Ordering::SeqCst);
-                    self.lost_notified.store(false, Ordering::SeqCst);
-                    self.probe_failures.store(0, Ordering::SeqCst);
                     self.start_keepalive(&d.name, &d.addr);
                     self.emit(
                         "wf-link-restored",
@@ -612,20 +796,29 @@ impl Supervisor {
                     return;
                 }
                 Err(e) => {
+                    if reconnect.is_cancelled() {
+                        return;
+                    }
                     log::warn!("[conn] 第 {attempt} 次重连失败: {e}");
                     last_err = e;
                 }
             }
         }
 
-        self.retrying.store(false, Ordering::SeqCst);
-        if self.generation.load(Ordering::SeqCst) != gen_id {
+        let addr = {
+            let desired = self.desired.lock();
+            if reconnect.is_cancelled() {
+                return;
+            }
+            self.gave_up.store(true, Ordering::SeqCst);
+            self.retrying.store(false, Ordering::SeqCst);
+            desired.as_ref().map(|d| d.addr.clone()).unwrap_or_default()
+        };
+        self.set_keepalive_text("已断开");
+        if reconnect.is_cancelled() {
             return;
         }
-        self.gave_up.store(true, Ordering::SeqCst);
-        self.set_keepalive_text("已断开");
-        let addr = self.desired.lock().as_ref().map(|d| d.addr.clone()).unwrap_or_default();
-        log::warn!("[conn] 自动重连放弃（{addr}）：{last_err}");
+        log::warn!("[conn] 自动重连放弃：{last_err}");
         self.emit(
             "wf-link-give-up",
             LinkGiveUpPayload {
@@ -719,7 +912,8 @@ pub fn init(app: AppHandle, core: Handle) {
         app,
         core,
         desired: Mutex::new(None),
-        generation: AtomicU64::new(0),
+        generation: watch::Sender::new(0),
+        manual_xiaomi: AtomicUsize::new(0),
         connected: AtomicBool::new(false),
         retrying: AtomicBool::new(false),
         gave_up: AtomicBool::new(false),
@@ -741,4 +935,54 @@ pub fn init(app: AppHandle, core: Handle) {
         }
     });
     log::info!("[conn] 连接总管就绪（心跳 {}s / 退避重连 / 前台服务保活）", HEARTBEAT.as_secs());
+}
+
+#[cfg(test)]
+mod manual_reconnect_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preemption_wakes_only_the_old_reconnect_generation() {
+        let generation = watch::Sender::new(7);
+        let retrying = AtomicBool::new(true);
+        let old = ReconnectAttempt {
+            generation: generation.subscribe(),
+            id: 7,
+        };
+        let cancelled = old.cancelled();
+        tokio::pin!(cancelled);
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => panic!("current generation was cancelled"),
+            _ = std::future::ready(()) => {}
+        }
+
+        preempt_xiaomi_retry(Some(DevBrand::Xiaomi), false, &retrying, &generation);
+        tokio::time::timeout(Duration::from_secs(1), cancelled)
+            .await
+            .unwrap();
+        assert!(old.is_cancelled());
+        assert!(!retrying.load(Ordering::SeqCst));
+
+        let next = ReconnectAttempt {
+            generation: generation.subscribe(),
+            id: 8,
+        };
+        assert!(!next.is_cancelled());
+    }
+
+    #[test]
+    fn preemption_preserves_connected_vivo_and_idle_states() {
+        for (brand, connected, retrying) in [
+            (DevBrand::Xiaomi, true, true),
+            (DevBrand::Vivo, false, true),
+            (DevBrand::Xiaomi, false, false),
+        ] {
+            let generation = watch::Sender::new(7);
+            let state = AtomicBool::new(retrying);
+            preempt_xiaomi_retry(Some(brand), connected, &state, &generation);
+            assert_eq!(*generation.borrow(), 7);
+            assert_eq!(state.load(Ordering::SeqCst), retrying);
+        }
+    }
 }

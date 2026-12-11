@@ -7,6 +7,7 @@
  * 界面上不出现任何模板工程文件：客户端只拿到模板封面和最终 .bin。
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useWatchfaceDeviceScreen } from "./app/useWatchfaceDeviceScreen";
 import {
   ArrowClockwise,
   ArrowCounterClockwise,
@@ -87,11 +88,13 @@ const resolveVideoAssetUrl = (u?: string | null) =>
 
 function videoOverlayUrls(style: Style | undefined, selection: Record<number, number>): string[] {
   if (!style?.slots?.length) return [resolveVideoAssetUrl(style?.overlay_url)].filter(Boolean);
-  return [
-    resolveVideoAssetUrl(style.static_overlay_url),
-    ...style.slots.map((slot) =>
-      resolveVideoAssetUrl(selectedVariantOf(slot, selection)?.overlay_url)),
-  ].filter(Boolean);
+  const behind: string[] = [];
+  const above: string[] = [];
+  for (const slot of style.slots) {
+    const url = resolveVideoAssetUrl(selectedVariantOf(slot, selection)?.overlay_url);
+    if (url) (slot.layer === "behind_fg" ? behind : above).push(url);
+  }
+  return [...behind, resolveVideoAssetUrl(style.static_overlay_url), ...above].filter(Boolean);
 }
 
 function previewImage(url: string): Promise<HTMLImageElement> {
@@ -252,6 +255,11 @@ type Project = {
   job_id?: string;
   job_status?: string;
   job_error?: string;
+  job_error_code?: string;
+  job_error_message?: string;
+  job_canvas_w?: number;
+  job_canvas_h?: number;
+  pending_submit?: boolean;
   job_created_at?: number;
   result_size?: number;
   trim_start?: number;
@@ -303,6 +311,7 @@ type VideoJobStatus = {
   id: string;
   status: string;
   error?: string | null;
+  error_code?: string | null;
   created_at?: number;
   result_size?: number | null;
 };
@@ -477,6 +486,8 @@ function statusLabel(s?: string): string {
       return "制作完成";
     case "failed":
       return "制作失败";
+    case "expired":
+      return "任务已过期";
     case "deleted":
       return "已取消";
     case "cleared":
@@ -491,22 +502,25 @@ function jobIsActive(status?: string): boolean {
 }
 
 function needsVideoBin(p: Project): boolean {
-  return !!p.job_id && p.job_status === "done" && !p.has_bin && !p.draft_changed;
+  return !!p.job_id && p.job_status === "done" && !p.has_bin;
 }
 
 function readyVideoJob(p: Project): string | undefined {
-  return p.has_bin && !p.draft_changed && p.job_status === "done" ? p.job_id : undefined;
+  return p.has_bin && p.job_status === "done" ? p.job_id : undefined;
 }
 
 function videoWorkStatus(p: Project, download: BinDownloadState | undefined, showCompletion: boolean) {
   if (jobIsActive(p.job_status)) {
     return { title: statusLabel(p.job_status), tone: "text-[var(--pf-primary)]" };
   }
-  if (p.draft_changed && p.job_id) {
-    return { title: "待重新生成", tone: "text-[var(--pf-i-55)]" };
+  if (p.pending_submit) {
+    return { title: "提交待确认", tone: "text-[var(--pf-i-55)]" };
   }
-  if (p.job_status === "failed") {
-    return { title: "制作失败", tone: "text-[var(--pf-danger)]" };
+  if (p.job_status === "failed" || p.job_status === "expired") {
+    return { title: statusLabel(p.job_status), tone: "text-[var(--pf-danger)]" };
+  }
+  if (p.draft_changed && p.job_id && !p.has_bin) {
+    return { title: "待重新生成", tone: "text-[var(--pf-i-55)]" };
   }
   if (p.has_bin) {
     return showCompletion && readyVideoJob(p)
@@ -523,42 +537,72 @@ function videoWorkStatus(p: Project, download: BinDownloadState | undefined, sho
   return null;
 }
 
-/** 底层异常 → 用户能看懂的下一步；原始报错留在控制台给开发排查 */
-function friendlyErr(e: unknown): string {
-  const original = String(e instanceof Error ? e.message : e);
-  const raw = original.replace(/^Error:\s*/i, "").trim();
-  console.error("[video]", e);
-  const low = raw.toLowerCase();
+type VideoRequestError = {
+  status?: number;
+  error_code?: string;
+  error?: string;
+  message?: string;
+};
 
-  if (/timeout|network|fetch|connection|dns|502|503|超时|网络/.test(low)) {
-    return "网络不太稳，请稍后再试";
+function videoRequestError(e: unknown): VideoRequestError {
+  const raw = String(e instanceof Error ? e.message : e).trim();
+  if (raw.startsWith("{")) {
+    try {
+      return JSON.parse(raw) as VideoRequestError;
+    } catch {
+      // 旧客户端或代理可能直接返回非 JSON 文本。
+    }
   }
-  if (/80\s*mb|too large|size limit|payload|文件.{0,6}(超|上限)/.test(low)) {
-    return "文件太大，请剪短后重试";
-  }
-  const hasCjk = /[\u4e00-\u9fff]/.test(raw);
-  if (!hasCjk || /error\s*:/i.test(original)) return "操作未完成，请重试";
-  return raw;
+  return { message: raw };
 }
 
-/** 服务端/worker 的原始错误 → 用户能看懂的下一步 */
-function friendlyJobError(err?: string): string {
-  const s = String(err || "").trim();
-  // 不向用户报具体体积/上限数字：他们看不懂，也反馈不了怎么减。
+function jobErrorHint(code?: string | null, raw?: string): string | undefined {
+  switch (code) {
+    case "EXPIRED":
+      return "云端成品已过期，请编辑作品并重新生成。";
+    case "TIMEOUT":
+      return "这次制作超时，请稍后重新生成。";
+    case "QUOTA_EXCEEDED":
+      return raw || "制作次数已达上限，等配额恢复后再提交。";
+    case "TEMPLATE_ERROR":
+      return "模板暂时无法制作，请换一个样式后重试。";
+    case "EXPORT_FAILED":
+      return "成品导出失败，请缩短片段或降低流畅度后重试。";
+    case "NOT_READY":
+      return "成品还在制作中，请稍后再下载。";
+    default:
+      return undefined;
+  }
+}
+
+/** 底层异常 → 用户能看懂的下一步；原始报错留在控制台给开发排查 */
+function friendlyErr(e: unknown): string {
+  const error = videoRequestError(e);
+  const raw = (error.message || "").replace(/^Error:\s*/i, "").trim();
+  console.error("[video]", e);
+  const hint = jobErrorHint(error.error_code, raw);
+  if (hint) return hint;
+  if (error.error_code === "NETWORK" || /network|fetch|connection|dns|502|503|网络/i.test(raw)) {
+    return "网络不太稳，请稍后再试";
+  }
+  if (/80\s*mb|too large|size limit|payload|文件.{0,6}(超|上限)/i.test(raw)) {
+    return "文件太大，请剪短后重试";
+  }
+  return /[\u4e00-\u9fff]/.test(raw) ? raw : "操作未完成，请重试";
+}
+
+function friendlyJobError(err?: string | null, code?: string | null, message?: string): string {
+  const s = String(message || err || "").trim();
   if (/成品[^0-9]{0,8}\d+\s*MB/i.test(s) || /成品超过.{0,12}上限/.test(s)) {
     return "成品超出本机型的安装上限，请把流畅度调低一档，或缩短视频后重试。";
   }
-  if (/timeout|network|fetch|connection|dns|502|503|超时|网络/i.test(s)) {
-    return "网络不太稳，请稍后再试";
-  }
+  const hint = jobErrorHint(code, s);
+  if (hint) return hint;
+  if (/timeout|超时/i.test(s)) return "这次制作超时，请稍后重新生成。";
   if (/帧包|frame\s*pack|80\s*mb|too large|payload/i.test(s)) {
     return "画面体积太大，请缩短时长或调低流畅度";
   }
-  const hasCjk = /[\u4e00-\u9fff]/.test(s);
-  if (!s || !hasCjk || /error\s*:/i.test(s)) {
-    return "这次没有制作成功，请稍后重试。";
-  }
-  return s;
+  return /[\u4e00-\u9fff]/.test(s) ? s : "这次没有制作成功，请稍后重试。";
 }
 
 function roundedRectPath(
@@ -649,16 +693,16 @@ function seek(video: HTMLVideoElement, t: number): Promise<void> {
       if (done) return;
       done = true;
       video.removeEventListener("seeked", finish);
+      window.clearTimeout(timer);
       resolve();
     };
+    const timer = window.setTimeout(finish, 1600);
     video.addEventListener("seeked", finish, { once: true });
     try {
       video.currentTime = Math.max(0, t);
     } catch {
       finish();
     }
-    // 某些机型 seek 到关键帧附近不触发事件：兜底放行，避免整页卡死
-    setTimeout(finish, 1600);
   });
 }
 
@@ -698,106 +742,131 @@ async function captureByPlaying(
   zoom: number,
   panX: number,
   panY: number,
-  onFrame: (b64: string) => void,
+  onFrame: (b64: string) => Promise<void>,
   onProgress: (n: number) => void,
   slotClip?: { win: SlotWindow; box: SpriteBox },
   flipX = false,
   flipY = false
 ): Promise<void> {
+  video.pause();
   await seek(video, start);
-  // 先让首帧真正解出来，避免抓到黑帧
-  await new Promise((r) => setTimeout(r, 60));
-  video.muted = true;
   const canvas = document.createElement("canvas");
   canvas.width = cw;
   canvas.height = ch;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("画布不可用");
   const step = duration / count;
+  const minFrames = Math.ceil(count * 0.8);
+  const useVideoClock = typeof video.requestVideoFrameCallback === "function"
+    && typeof video.cancelVideoFrameCallback === "function";
+  const wasMuted = video.muted;
+  video.muted = true;
 
   return new Promise<void>((resolve, reject) => {
-    let i = 0;
-    let done = false;
-    let lastProgress = Date.now();
-    const finish = () => {
-      if (done) return;
-      done = true;
-      window.clearInterval(guard);
+    let captured = 0;
+    let settled = false;
+    let working = false;
+    let timer: number | undefined;
+    let callback: number | undefined;
+    let lastFrame: string | undefined;
+
+    const clearCallbacks = () => {
+      window.clearTimeout(timer);
+      if (callback !== undefined) {
+        if (useVideoClock) video.cancelVideoFrameCallback(callback);
+        else cancelAnimationFrame(callback);
+        callback = undefined;
+      }
+    };
+    const finish = (error?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearCallbacks();
+      video.removeEventListener("ended", handleEnd);
+      video.removeEventListener("error", handleError);
       video.pause();
-      resolve();
+      video.muted = wasMuted;
+      if (error !== undefined) reject(error);
+      else resolve();
     };
-    const grab = () => {
-      drawCropped(
-        ctx,
-        video,
-        video.videoWidth || cw,
-        video.videoHeight || ch,
-        cw,
-        ch,
-        zoom,
-        panX,
-        panY,
-        slotClip,
-        flipX,
-        flipY
-      );
-      const data = canvas.toDataURL("image/png");
-      onFrame(data.slice(data.indexOf(",") + 1));
-      i++;
-      lastProgress = Date.now();
-      onProgress(i);
+    const emit = async (b64: string) => {
+      await onFrame(b64);
+      if (!settled) onProgress(++captured);
     };
-    const fillToEnd = () => {
-      while (i < count) grab();
-      finish();
-    };
-    // 片尾 / 播放被中断时 requestVideoFrameCallback 可能不再回调：
-    // 若已完成 >= 80% 则补齐余帧；否则判定为截帧超时，避免产出大段黑屏/静止帧。
-    const guard = window.setInterval(() => {
-      if (done) return;
-      if (Date.now() - lastProgress > 2500) {
-        const minOk = Math.max(1, Math.ceil(count * 0.8));
-        if (i >= minOk) {
-          fillToEnd();
-        } else {
-          done = true;
-          window.clearInterval(guard);
-          video.pause();
-          reject(new Error(`截帧超时（仅完成 ${i}/${count} 帧），请重试`));
+    const fillTail = async () => {
+      if (working || settled) return;
+      working = true;
+      clearCallbacks();
+      video.pause();
+      try {
+        if (!lastFrame || captured < minFrames) {
+          throw new Error("视频只读到了 " + captured + "/" + count + " 帧，请重试或缩短片段");
         }
+        while (captured < count && !settled) await emit(lastFrame);
+        finish();
+      } catch (error) {
+        finish(error);
       }
-    }, 500);
+    };
+    const handleEnd = () => { void fillTail(); };
+    const handleError = () => finish(new Error("视频解码中断，请重试或更换视频"));
     const schedule = () => {
-      if (done) return;
-      const anyV = video as any;
-      if (typeof anyV.requestVideoFrameCallback === "function") {
-        anyV.requestVideoFrameCallback(() => tick());
+      if (settled || working) return;
+      if (useVideoClock) {
+        callback = video.requestVideoFrameCallback((_, frame) => { void tick(frame.mediaTime); });
       } else {
-        requestAnimationFrame(() => tick());
+        callback = requestAnimationFrame(() => { void tick(video.currentTime); });
       }
     };
-    const atEnd = () =>
-      video.ended || video.currentTime >= start + duration - 0.02;
-    const tick = () => {
-      if (done) return;
-      if (i >= count || atEnd()) {
-        fillToEnd();
-        return;
-      }
-      const target = start + i * step;
-      if (video.currentTime + 0.0005 >= target) {
-        video.pause();
-        grab();
-        if (i >= count || atEnd()) {
-          fillToEnd();
-          return;
-        }
-        void video.play().then(schedule).catch(reject);
-        return;
-      }
-      schedule();
+    const armTimeout = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(handleEnd, 2500);
     };
-    void video.play().then(schedule).catch(reject);
+    const play = async () => {
+      armTimeout();
+      try {
+        await video.play();
+        schedule();
+      } catch (error) {
+        if (!settled) finish(error);
+      }
+    };
+    const tick = async (time: number) => {
+      callback = undefined;
+      if (settled || working) return;
+      const target = start + captured * step;
+      if (time + 0.0005 < target) {
+        if (video.ended || video.currentTime >= start + duration) handleEnd();
+        else schedule();
+        return;
+      }
+      if (time >= start + duration) {
+        handleEnd();
+        return;
+      }
+      working = true;
+      clearCallbacks();
+      video.pause();
+      try {
+        drawCropped(ctx, video, video.videoWidth || cw, video.videoHeight || ch,
+          cw, ch, zoom, panX, panY, slotClip, flipX, flipY);
+        const data = canvas.toDataURL("image/png");
+        lastFrame = data.slice(data.indexOf(",") + 1);
+        // 低帧率素材的同一解码帧可能跨过多个采样点，逐帧等待落盘以限制缓冲。
+        do {
+          await emit(lastFrame);
+        } while (!settled && captured < count && start + captured * step <= time + 0.0005);
+        working = false;
+        if (settled || captured === count) finish();
+        else if (video.ended || video.currentTime >= start + duration) handleEnd();
+        else await play();
+      } catch (error) {
+        finish(error);
+      }
+    };
+    video.addEventListener("ended", handleEnd);
+    video.addEventListener("error", handleError);
+    void play();
   });
 }
 
@@ -840,10 +909,15 @@ export default function VideoWatchface({
   /** style_id → 布局叠层 URL（历史/详情预览用） */
   const [overlayByStyle, setOverlayByStyle] = useState<Record<string, string>>({});
   const [loadingProjects, setLoadingProjects] = useState(!!invoke);
+  const [projectsError, setProjectsError] = useState("");
+  const [pollRevision, setPollRevision] = useState(0);
+  const [recoveryFor, setRecoveryFor] = useState<string>();
+  const [jobNotices, setJobNotices] = useState<Record<string, string>>({});
   const [templates, setTemplates] = useState<Template[]>([]);
   const [templatesError, setTemplatesError] = useState("");
   const [loadingTemplates, setLoadingTemplates] = useState(false);
-  const [deviceScreen, setDeviceScreen] = useState<[number, number] | null>(null);
+  const { screen: deviceScreen, message: unsupportedDeviceMessage, ensureCurrentScreen } =
+    useWatchfaceDeviceScreen(deviceAddr, deviceModel, deviceName, deviceConnected);
 
   const [style, setStyle] = useState<Style | null>(null);
   const [template, setTemplate] = useState<Template | null>(null);
@@ -857,7 +931,6 @@ export default function VideoWatchface({
   const [bgMode, setBgMode] = useState<"" | "photo" | "solid">("");
   const [bgFill, setBgFill] = useState("");
   const [bgPhotoUrl, setBgPhotoUrl] = useState("");
-  const [bgPhotoB64, setBgPhotoB64] = useState("");
   const [bgScale, setBgScale] = useState(1);
   const [bgRot, setBgRot] = useState(0);
   const [bgDx, setBgDx] = useState(0);
@@ -907,11 +980,7 @@ export default function VideoWatchface({
 
   const [busy, setBusy] = useState("");
   const [progress, setProgress] = useState(0);
-  const [job, setJob] = useState<{
-    id: string;
-    status: string;
-    error?: string;
-  } | null>(null);
+  const [job, setJob] = useState<VideoJobStatus | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   /** 作品详情右上角「更多」收纳面板（本地占用清理 + 删除作品） */
   const [detailMoreOpen, setDetailMoreOpen] = useState(false);
@@ -1259,8 +1328,8 @@ export default function VideoWatchface({
   }, [screen, drawBgPreview, bgPhotoUrl]);
   const clipLen = Math.max(0, trimEnd - trimStart);
   const fps = clipLen > 0 ? count / clipLen : 0;
-  const fpsTooHigh = fps > 60.001;
-  const fpsTooLow = clipLen > 0 && fps < 0.999;
+  const fpsTooHigh = fps > 60;
+  const fpsTooLow = clipLen > 0 && fps < 1;
   const fpsBad = fpsTooHigh || fpsTooLow;
   const durationBad = clipLen > 5.001;
   const maxFrames = clipLen > 0 ? Math.max(1, Math.floor(clipLen * 60)) : 300;
@@ -1318,31 +1387,54 @@ export default function VideoWatchface({
     }
     const version = ++projectListVersion.current;
     try {
-      const v = (await invoke("video_project_list")) as { items?: Project[] };
-      const items = Array.isArray(v?.items) ? v.items : [];
+      const v = (await invoke("video_project_list")) as { items?: Project[]; read_errors?: number };
+      if (!Array.isArray(v?.items)) throw new Error("读取作品列表失败");
       if (version > appliedProjectVersion.current) {
         appliedProjectVersion.current = version;
-        setProjects(items);
+        setProjects(v.items);
+        setProjectsError(v.read_errors ? "有些作品暂时读不到" : "");
       }
-      return items;
+      return v.items;
     } catch (e) {
-      // 轮询补下载时不弹 toast，避免断网期间每轮都刷一条
-      if (!silent) toastRef.current(friendlyErr(e), "error");
-      return [];
+      const message = friendlyErr(e);
+      if (version > appliedProjectVersion.current) {
+        appliedProjectVersion.current = version;
+        setProjectsError(message);
+      }
+      if (!silent) toastRef.current(message, "error");
+      return null;
     } finally {
       setLoadingProjects(false);
     }
   }, []);
 
+  const refreshRecovery = useCallback(async (pid: string, addr: string) => {
+    if (!invoke) return;
+    const key = addr + ":" + pid;
+    try {
+      const available = await invoke("video_project_recovery_available", { addr, projectId: pid });
+      setRecoveryFor((current) => available ? key : current === key ? undefined : current);
+    } catch (error) {
+      console.warn("[video] 读取旧版留档失败", error);
+    }
+  }, []);
+  useEffect(() => {
+    if (!deviceConnected || !deviceAddr || (screen !== "project" && screen !== "job")) return;
+    const id = screen === "project" ? project?.id : projectId;
+    if (id) void refreshRecovery(id, deviceAddr);
+  }, [screen, project?.id, projectId, deviceAddr, deviceConnected, refreshRecovery]);
+
   const publishJobStatus = useCallback((projectId: string, status: VideoJobStatus) => {
     const update = (p: Project) => {
       if (p.id !== projectId || p.job_id !== status.id ||
           p.job_status === "cleared" || p.job_status === "deleted" ||
-          ((p.job_status === "done" || p.job_status === "failed") && jobIsActive(status.status))) return p;
+          ((p.job_status === "done" || p.job_status === "failed" || p.job_status === "expired") && jobIsActive(status.status))) return p;
       return {
         ...p,
         job_status: status.status,
         job_error: status.error ?? undefined,
+        job_error_code: status.error_code ?? undefined,
+        job_error_message: undefined,
         job_created_at: status.created_at ?? p.job_created_at,
         result_size: status.result_size ?? p.result_size,
       };
@@ -1367,17 +1459,24 @@ export default function VideoWatchface({
       try {
         await inv("video_job_fetch", { projectId: p.id, expectedJobId: jobId });
         const items = await loadProjects(true);
-        const ready = items.find((item) => item.id === p.id && item.job_id === jobId && item.has_bin);
+        const ready = items?.find((item) => item.id === p.id && item.job_id === jobId && item.has_bin);
         if (ready) {
           setProject((current) => current?.id === p.id && current.job_id === jobId && needsVideoBin(current) ? ready : current);
         }
         downloads.current.delete(jobId);
+        setJobNotices((notices) => ({ ...notices, [jobId]: "" }));
         setDownloadStates((states) => {
           const next = { ...states };
           delete next[jobId];
           return next;
         });
       } catch (error) {
+        const issue = videoRequestError(error);
+        if (issue.error_code === "EXPIRED" || issue.status === 404) await loadProjects(true);
+        const message = issue.status === 404
+          ? "此账号下找不到任务。若刚切换账号，请切回原账号后重试。"
+          : friendlyErr(error);
+        setJobNotices((notices) => ({ ...notices, [jobId]: message }));
         const delay = JOB_POLL_MS[Math.min(entry.failures, JOB_POLL_MS.length - 1)];
         entry.failures++;
         entry.retryAt = Date.now() + delay;
@@ -1585,21 +1684,6 @@ export default function VideoWatchface({
 
   useEffect(() => {
     void loadTemplates();
-    const inv = invoke;
-    if (inv) {
-      void inv("paid_device_screen", {
-        model: deviceModel || null,
-        addr: deviceAddr || null,
-        device: deviceName || null,
-      })
-        .then((v: any) => {
-          const s = v?.screen;
-          if (Array.isArray(s) && s.length === 2 && s[0] && s[1]) {
-            setDeviceScreen([Number(s[0]), Number(s[1])]);
-          }
-        })
-        .catch(() => {});
-    }
     return () => {
       if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     };
@@ -1634,6 +1718,11 @@ export default function VideoWatchface({
       try {
         const items = await loadProjects(true);
         if (!alive) return;
+        if (items === null) {
+          fails++;
+          needsRefresh = true;
+          return;
+        }
         const pending = items.filter((p) => p.job_id && (jobIsActive(p.job_status) || needsVideoBin(p)));
         let statusFailed = false;
         const remaining = await Promise.all(pending.map(async (p) => {
@@ -1646,11 +1735,19 @@ export default function VideoWatchface({
               })) as { job?: VideoJobStatus };
               if (!alive) return false;
               if (job && job.id === p.job_id && job.status) {
+                setJobNotices((notices) => ({ ...notices, [job.id]: "" }));
                 publishJobStatus(p.id, job);
                 current = { ...p, job_status: job.status };
               }
-            } catch {
+            } catch (error) {
               statusFailed = true;
+              const issue = videoRequestError(error);
+              const notice = issue.status === 404
+                ? "此账号下找不到任务。若刚切换账号，请切回原账号后重试。"
+                : friendlyErr(error);
+              if (alive && p.job_id) {
+                setJobNotices((notices) => ({ ...notices, [p.job_id!]: notice }));
+              }
             }
           }
           if (!alive) return false;
@@ -1687,7 +1784,7 @@ export default function VideoWatchface({
       document.removeEventListener("visibilitychange", onVis);
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [showJobStatus, loadProjects, publishJobStatus, requestVideoBin]);
+  }, [showJobStatus, loadProjects, publishJobStatus, requestVideoBin, pollRevision]);
 
   useEffect(() => {
     try {
@@ -1916,7 +2013,6 @@ export default function VideoWatchface({
     setBgMode("");
     setBgFill("");
     setBgPhotoUrl("");
-    setBgPhotoB64("");
     bgImgRef.current = null;
     bgLiveDragRef.current = null;
     setBgScale(1);
@@ -2055,7 +2151,6 @@ export default function VideoWatchface({
       setBgFlipX(!!p.bg_flip_x);
       setBgFlipY(!!p.bg_flip_y);
       setBgPhotoUrl("");
-      setBgPhotoB64("");
       bgImgRef.current = null;
       bgLiveDragRef.current = null;
       setDragTarget(p.has_video ? "video" : p.bg_mode === "photo" ? "bg" : "video");
@@ -2072,7 +2167,6 @@ export default function VideoWatchface({
             im.onload = () => drawBgPreview();
             im.src = durl;
             bgImgRef.current = im;
-            setBgPhotoB64(bp.data_b64);
             setBgPhotoUrl(durl);
           }
         } catch {
@@ -2529,7 +2623,6 @@ export default function VideoWatchface({
     prevIm.src = durl;
     bgImgRef.current = prevIm;
     setBgMode("photo");
-    setBgPhotoB64(b64);
     setBgPhotoUrl(durl);
     setBgScale(1);
     setBgRot(0);
@@ -3283,196 +3376,151 @@ export default function VideoWatchface({
     }
     try {
       const picks = snapshotSlotPicks();
-      await inv("video_project_update_meta", {
-        projectId,
-        patchJson: JSON.stringify({
-          template_id: activeTemplate?.id || template?.id || project?.template_id || "",
-          template_name: activeTemplate?.name || template?.name || project?.template_name || "",
-          style_id: style.id,
-          style_name: style.name,
-          device_type: style.device_type,
-          canvas_w: cw,
-          canvas_h: ch,
-          max_bin: style.max_bin,
-          preview_url: style.preview_url || project?.preview_url || "",
-          frame_colors: frameColors,
-          draft_changed: !!(project?.job_id || project?.has_bin),
-          frame_color: frameColor || "",
-          sprite_w: frameW,
-          sprite_h: frameH,
-          has_slot: !!slotConfig,
-          slot_config: slotConfig,
-          flip_x: videoFlipX,
-          flip_y: videoFlipY,
-        }),
-      });
-      if (slotConfig) {
-        const bgParams =
-          bgMode === "solid"
-            ? { fill: bgFill }
-            : {
-                scale: bgScale,
-                rotation: bgRot,
-                darken: bgDarken,
-                blur: bgBlur,
-                flipX: bgFlipX,
-                flipY: bgFlipY,
-                dx: bgDx,
-                dy: bgDy,
-              };
-        await inv("video_compose_bg", {
-          projectId,
-          canvasW: cw,
-          canvasH: ch,
-          photoB64: bgMode === "photo" ? bgPhotoB64 || null : null,
-          paramsJson: JSON.stringify(bgParams),
-        });
-        setBusy("正在抽帧…");
-      }
-      await inv("video_frame_reset", { projectId });
-      const total = count;
-      let sent = 0;
-      let firstFrame: string | undefined;
-      let pending: string[] = [];
-      let sendError: unknown = null;
-      // 最多 2 条并发 IPC 队列，防止 25 批 Base64 同时滞留 WebView/Rust 桥接导致峰值 OOM
-      const slots: [Promise<void>, Promise<void>] = [Promise.resolve(), Promise.resolve()];
-      let slotIdx = 0;
-      const flush = () => {
-        if (!pending.length) return;
-        const batch = pending;
-        pending = [];
-        firstFrame ??= batch[0];
-        const startIndex = sent;
-        sent += batch.length;
-        const idx = slotIdx;
-        slotIdx = (slotIdx + 1) % slots.length;
-        slots[idx] = slots[idx].then(async () => {
-          if (sendError) {
-            batch.length = 0;
-            return;
-          }
-          try {
-            await inv("video_frame_put", { projectId, startIndex, framesB64: batch });
-          } catch (e) {
-            sendError = sendError || e;
-          } finally {
-            batch.length = 0;
-          }
-        });
+      const snapshot = {
+        frame_count: count,
+        fps,
+        mode,
+        template_id: activeTemplate?.id || template?.id || project?.template_id || "",
+        template_name: activeTemplate?.name || template?.name || project?.template_name || "",
+        style_id: style.id,
+        style_name: style.name,
+        device_type: style.device_type,
+        canvas_w: cw,
+        canvas_h: ch,
+        max_bin: style.max_bin,
+        preview_url: style.preview_url || project?.preview_url || "",
+        trim_start: trimStart,
+        trim_end: trimEnd,
+        zoom,
+        pan_x: panX,
+        pan_y: panY,
+        flip_x: videoFlipX,
+        flip_y: videoFlipY,
+        frame_color: frameColor || "",
+        frame_colors: frameColors,
+        slot_picks: picks,
+        sprite_w: frameW,
+        sprite_h: frameH,
+        has_slot: !!slotConfig,
+        slot_config: slotConfig,
+        bg_mode: bgMode,
+        bg_fill: bgFill,
+        bg_scale: bgScale,
+        bg_rot: bgRot,
+        bg_dx: bgDx,
+        bg_dy: bgDy,
+        bg_blur: bgBlur,
+        bg_darken: bgDarken,
+        bg_flip_x: bgFlipX,
+        bg_flip_y: bgFlipY,
       };
-      if (gifDecoded) {
-        // 动图不走 <video>：直接从解码帧按目标时间点现场渲染 PNG
-        const canvas = document.createElement("canvas");
-        canvas.width = frameW;
-        canvas.height = frameH;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) throw new Error("画布不可用");
-        const gifSlotClip = slotConfig
-          ? { win: slotConfig.window, box: slotConfig.sprite_box }
-          : undefined;
-        for (let i = 0; i < total; i += 1) {
-          const t = trimStart + ((i + 0.5) * clipLen) / total;
-          const f = frameAt(gifDecoded, t);
-          drawCropped(
-            ctx,
-            f.canvas,
-            gifDecoded.width,
-            gifDecoded.height,
+      const submission = (await inv("video_job_prepare", { projectId, snapshot })) as {
+        request_id: string;
+        ready: boolean;
+      };
+      const requestId = submission.request_id;
+      let editorPreviewB64: string | undefined;
+      if (!submission.ready) {
+        if (slotConfig) {
+          const bgParams =
+            bgMode === "solid"
+              ? { fill: bgFill }
+              : {
+                  scale: bgScale,
+                  rotation: bgRot,
+                  darken: bgDarken,
+                  blur: bgBlur,
+                  flipX: bgFlipX,
+                  flipY: bgFlipY,
+                  dx: bgDx,
+                  dy: bgDy,
+                };
+          await inv("video_compose_bg", {
+            projectId,
+            requestId,
+            canvasW: cw,
+            canvasH: ch,
+            photoB64: null,
+            paramsJson: JSON.stringify(bgParams),
+          });
+          setBusy("正在抽帧…");
+        }
+        await inv("video_frame_reset", { projectId, requestId });
+        const total = count;
+        let sent = 0;
+        let firstFrame: string | undefined;
+        let pending: string[] = [];
+        const flush = async () => {
+          if (!pending.length) return;
+          const batch = pending;
+          pending = [];
+          firstFrame ??= batch[0];
+          await inv("video_frame_put", { projectId, requestId, startIndex: sent, framesB64: batch });
+          sent += batch.length;
+        };
+        const writeFrame = async (b64: string) => {
+          pending.push(b64);
+          if (pending.length >= 6) await flush();
+        };
+        if (gifDecoded) {
+          // 动图不走 <video>：直接从解码帧按目标时间点现场渲染 PNG
+          const canvas = document.createElement("canvas");
+          canvas.width = frameW;
+          canvas.height = frameH;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("画布不可用");
+          const gifSlotClip = slotConfig
+            ? { win: slotConfig.window, box: slotConfig.sprite_box }
+            : undefined;
+          for (let i = 0; i < total; i += 1) {
+            const t = trimStart + (i * clipLen) / total;
+            const f = frameAt(gifDecoded, t);
+            drawCropped(
+              ctx,
+              f.canvas,
+              gifDecoded.width,
+              gifDecoded.height,
+              frameW,
+              frameH,
+              zoom,
+              panX,
+              panY,
+              gifSlotClip,
+              videoFlipX,
+              videoFlipY
+            );
+            const durl = canvas.toDataURL("image/png");
+            await writeFrame(durl.slice(durl.indexOf(",") + 1));
+            setProgress(Math.round(((i + 1) / total) * 100));
+            // 每渲染几帧让出一次主线程，进度条才不会卡住
+            if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
+          }
+        } else {
+          await captureByPlaying(
+            v as HTMLVideoElement,
             frameW,
             frameH,
+            total,
+            trimStart,
+            clipLen,
             zoom,
             panX,
             panY,
-            gifSlotClip,
+            writeFrame,
+            (n) => setProgress(Math.round((n / total) * 100)),
+            slotConfig ? { win: slotConfig.window, box: slotConfig.sprite_box } : undefined,
             videoFlipX,
             videoFlipY
           );
-          const durl = canvas.toDataURL("image/png");
-          pending.push(durl.slice(durl.indexOf(",") + 1));
-          if (pending.length >= 6) flush();
-          setProgress(Math.round(((i + 1) / total) * 100));
-          // 每渲染几帧让出一次主线程，进度条才不会卡住
-          if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
         }
-      } else {
-        await captureByPlaying(
-          v as HTMLVideoElement,
-          frameW,
-          frameH,
-          total,
-          trimStart,
-          clipLen,
-          zoom,
-          panX,
-          panY,
-          (b64) => {
-            pending.push(b64);
-            if (pending.length >= 6) flush();
-          },
-          (n) => setProgress(Math.round((n / total) * 100)),
-          slotConfig ? { win: slotConfig.window, box: slotConfig.sprite_box } : undefined,
-          videoFlipX,
-          videoFlipY
-        );
+        await flush();
+        editorPreviewB64 = await composeProjectPreview(firstFrame);
       }
-      flush();
-      await Promise.all(slots);
-      if (sendError) throw sendError;
       setBusy("正在上传帧包…");
-      const editorPreviewB64 = await composeProjectPreview(firstFrame);
-      const jobArgs = {
-        projectId,
-        styleId: style.id,
-        count,
-        fps,
-        mode,
-        dualSlot: !!slotConfig,
-        frameColor: frameColor || null,
-        slotPicks: picks,
-        editorPreviewB64: editorPreviewB64 ?? null,
-      };
-      const v2 = (await inv("video_job_create", jobArgs)) as any;
-      await inv("video_project_update_meta", {
-        projectId,
-        patchJson: JSON.stringify({
-          template_id: activeTemplate?.id || template?.id || project?.template_id || "",
-          template_name: activeTemplate?.name || template?.name || project?.template_name || "",
-          style_id: style.id,
-          style_name: style.name,
-          device_type: style.device_type,
-          canvas_w: cw,
-          canvas_h: ch,
-          max_bin: style.max_bin,
-          preview_url: style.preview_url || project?.preview_url || "",
-          trim_start: trimStart,
-          trim_end: trimEnd,
-          zoom,
-          pan_x: panX,
-          pan_y: panY,
-          flip_x: videoFlipX,
-          flip_y: videoFlipY,
-          frame_color: frameColor || "",
-          frame_colors: frameColors,
-          slot_picks: picks,
-          sprite_w: frameW,
-          sprite_h: frameH,
-          has_slot: !!slotConfig,
-          slot_config: slotConfig,
-          bg_mode: bgMode,
-          bg_fill: bgFill,
-          bg_scale: bgScale,
-          bg_rot: bgRot,
-          bg_dx: bgDx,
-          bg_dy: bgDy,
-          bg_blur: bgBlur,
-          bg_darken: bgDarken,
-          bg_flip_x: bgFlipX,
-          bg_flip_y: bgFlipY,
-        }),
-      });
-      const jobId = v2?.job?.id || "";
-      setJob({ id: jobId, status: "queued" });
+      const result = (await inv("video_job_create", {
+        projectId, requestId, editorPreviewB64: editorPreviewB64 ?? null,
+      })) as { job: VideoJobStatus };
+      setJob(result.job);
       draftCreatedRef.current = false;
       setDraftDirty(false);
       replaceScreen("job");
@@ -3487,11 +3535,33 @@ export default function VideoWatchface({
     }
   };
 
+  const resumeSubmission = async (p: Project) => {
+    if (!invoke || busy) return;
+    setBusy("正在确认上次提交…");
+    setKeepScreenOn(true);
+    setInstallBackLock(true);
+    try {
+      const { job } = (await invoke("video_job_create", {
+        projectId: p.id, requestId: null, editorPreviewB64: null,
+      })) as { job: VideoJobStatus };
+      setProjectId(p.id);
+      setJob(job);
+      pushScreen("job");
+      showToast("制作任务已确认");
+    } catch (error) {
+      showToast(friendlyErr(error), "error");
+    } finally {
+      setKeepScreenOn(false);
+      setInstallBackLock(false);
+      setBusy("");
+    }
+  };
+
   /** 生成按钮的双通道触发：click + pointerup。
    *  部分安卓 WebView 在滚动容器/手势区里会把合成 click 吞掉，pointerup 仍然会到。 */
   const triggerGenerate = () => {
     const now = Date.now();
-    if (now - genLockRef.current < 900) return;
+    if (busy || now - genLockRef.current < 900) return;
     genLockRef.current = now;
     void generate();
   };
@@ -3540,34 +3610,52 @@ export default function VideoWatchface({
     showToast(afterInstall ? "表盘已安装，组件未同步，可在作品详情重试" : "组件未同步，请重连手表后再试", "error");
   };
 
-  const installBin = async (pid: string, expectedJob?: string) => {
+  const installBin = async (pid: string, expectedJob?: string, recoverPrevious = false) => {
     const inv = invoke;
     if (!inv) return;
     if (!deviceConnected || !deviceAddr) {
       showToast("请先连接手表再安装", "error");
       return;
     }
-    const target = (await loadProjects(true)).find((x) => x.id === pid);
-    if (!target?.has_bin || (expectedJob && target.job_id !== expectedJob)) {
+    if (!hasDeviceScreen || !deviceScreen) {
+      showToast(unsupportedDeviceMessage, "error");
+      return;
+    }
+    const items = await loadProjects();
+    if (!items) return;
+    const target = items.find((x) => x.id === pid);
+    if (!target || (!recoverPrevious && (!target.has_bin || (expectedJob && target.job_id !== expectedJob)))) {
       showToast("当前成品还没准备好，请等待下载完成或重新生成", "error");
       return;
     }
-    if (deviceScreen && target.canvas_w && target.canvas_h &&
-        (target.canvas_w !== deviceScreen[0] || target.canvas_h !== deviceScreen[1])) {
+    const jobWidth = target.job_canvas_w ?? target.canvas_w;
+    const jobHeight = target.job_canvas_h ?? target.canvas_h;
+    if (!recoverPrevious && jobWidth && jobHeight && (jobWidth !== deviceScreen[0] || jobHeight !== deviceScreen[1])) {
       showToast("该作品不适配当前设备尺寸", "error");
       return;
     }
 
     const run = async () => {
-      await inv("video_project_install", { addr: deviceAddr, projectId: pid, jobId: target.job_id ?? null });
-      await syncVideoSlots(deviceAddr, target);
+      ensureCurrentScreen();
+      try {
+        await inv("video_project_install", {
+          addr: deviceAddr, projectId: pid, jobId: target.job_id ?? null, recoverPrevious,
+        });
+      } finally {
+        setPollRevision((revision) => revision + 1);
+        void refreshRecovery(pid, deviceAddr);
+      }
+      if (!recoverPrevious) await syncVideoSlots(deviceAddr, target);
     };
     const onSuccess = () => {
       onInstalled?.();
       void loadProjects();
     };
     if (onInstallTask) {
-      await onInstallTask({ name: target.title || "视频表盘", kind: "watchface", run, onSuccess });
+      await onInstallTask({
+        name: recoverPrevious ? "恢复旧版表盘" : target.title || "视频表盘",
+        kind: "watchface", run, onSuccess,
+      });
       return;
     }
     setBusy("正在安装…");
@@ -3592,7 +3680,7 @@ export default function VideoWatchface({
       await invoke("video_project_clear", { projectId: pid, kinds });
       showToast("已清理");
       const items = await loadProjects();
-      const cur = items.find((x) => x.id === pid);
+      const cur = items?.find((x) => x.id === pid);
       if (cur) setProject(cur);
     } catch (e) {
       showToast(friendlyErr(e), "error");
@@ -3839,7 +3927,7 @@ export default function VideoWatchface({
     if (!p.job_id) return;
     setProject(p);
     setProjectId(p.id);
-    setJob({ id: p.job_id, status: p.job_status || "queued", error: p.job_error });
+    setJob({ id: p.job_id, status: p.job_status || "queued", error: p.job_error, error_code: p.job_error_code });
     pushScreen("job");
   };
 
@@ -4153,7 +4241,7 @@ export default function VideoWatchface({
         heroTitle="制作视频表盘"
         heroIcon={<VideoCamera className="w-6 h-6" />}
         worksIcon={<FilmStrip className="w-6 h-6" />}
-        worksCountLabel={allVisibleProjects.length > 0 ? `${allVisibleProjects.length} 个` : "暂无作品"}
+        worksCountLabel={allVisibleProjects.length > 0 ? `${allVisibleProjects.length} 个` : projectsError ? "读取失败" : "暂无作品"}
         worksBadge={
           latestStatus ? (
             <span
@@ -4170,7 +4258,7 @@ export default function VideoWatchface({
         onBack={onBack}
         onStart={openTemplates}
         onOpenWorks={() => {
-          if (!loadingProjects && !hasAnyWork) {
+          if (!loadingProjects && !hasAnyWork && !projectsError) {
             showToast("当前暂无作品", "info");
             return;
           }
@@ -4406,9 +4494,14 @@ export default function VideoWatchface({
           />
         }
       >
+        {projectsError && (
+          <button className="pf-fs-13 text-[var(--pf-primary)] py-3" onClick={() => void loadProjects()}>
+            {projectsError}，点击重试
+          </button>
+        )}
         {loadingProjects ? (
           <Empty text="读取中…" />
-        ) : allVisibleProjects.length === 0 ? (
+        ) : !projectsError && allVisibleProjects.length === 0 ? (
           <div className="py-20 flex flex-col items-center justify-center gap-4">
             <button
               type="button"
@@ -4433,7 +4526,7 @@ export default function VideoWatchface({
   // ---------------------------------------------------------------- 模板列表
 
   if (screen === "templates") {
-    // 只给当前设备能用的样式（画布一致）；认不出设备时不筛，交给用户判断。
+    // 已连接时按尺寸筛选，离线可浏览全部模板。
     const shownTemplates = deviceScreen
       ? templates
           .map((t) => ({
@@ -4461,7 +4554,9 @@ export default function VideoWatchface({
             data-rb-always="1"
             className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
           >
-        {loadingTemplates ? (
+        {deviceConnected && !deviceScreen ? (
+          <Empty text={unsupportedDeviceMessage} />
+        ) : loadingTemplates ? (
           <Empty text="正在读取模板…" />
         ) : templatesError ? (
           <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 text-center">
@@ -5592,20 +5687,21 @@ export default function VideoWatchface({
 
   if (screen === "job") {
     const current = projects.find((p) => p.id === projectId && p.job_id === job?.id);
-    const st = current?.job_status || job?.status || "queued";
+    const st = current?.job_status || (job?.error_code === "EXPIRED" ? "expired" : job?.status) || "queued";
     const done = st === "done";
     const ready = current?.has_bin === true;
-    const failed = st === "failed";
+    const failed = st === "failed" || st === "expired";
     const download = downloadStates[job?.id ?? ""];
     let taskDescription = "制作期间可以退出 App。";
     if (done) {
-      if (current?.draft_changed) taskDescription = "作品已修改，请重新生成。";
-      else if (ready) taskDescription = "成品已下载，可以安装到手表。";
-      else if (download === "retry") taskDescription = "成品已生成。下载失败，请重试。";
+      if (ready) taskDescription = "成品已下载，可以安装到手表。";
+      else if (download === "retry") taskDescription = jobNotices[job?.id ?? ""] || "成品已生成。下载失败，请重试。";
       else if (download === "downloading") taskDescription = "正在下载成品…";
       else taskDescription = "成品已生成，等待下载。";
     } else if (failed) {
-      taskDescription = friendlyJobError(current ? current.job_error : job?.error);
+      taskDescription = friendlyJobError(current?.job_error ?? job?.error, current?.job_error_code ?? job?.error_code, current?.job_error_message);
+    } else if (job?.id && jobNotices[job.id]) {
+      taskDescription = jobNotices[job.id];
     }
     return (
       <div
@@ -5651,6 +5747,12 @@ export default function VideoWatchface({
               >
                 <DeviceMobile className="w-5 h-5" />
                 安装到手表
+              </PfButton>
+            )}
+            {deviceConnected && projectId && recoveryFor === deviceAddr + ":" + projectId && (
+              <PfButton size="md" variant="secondary" className="mt-3 w-full max-w-xs"
+                onClick={() => void installBin(projectId, undefined, true)}>
+                恢复旧版到手表
               </PfButton>
             )}
             {(failed || done) && (
@@ -5980,13 +6082,26 @@ export default function VideoWatchface({
             </PfButton>
           )}
           {p.draft_changed && <p className="pf-fs-13 text-[var(--pf-i-55)]">作品已修改，请编辑并重新生成</p>}
-          {p.job_status === "failed" && (
+          {deviceConnected && recoveryFor === deviceAddr + ":" + p.id && (
+            <PfButton size="sm" variant="secondary" onClick={() => void installBin(p.id, undefined, true)}>
+              恢复旧版到手表
+            </PfButton>
+          )}
+          {p.pending_submit && (
+            <PfButton size="sm" variant="secondary" onClick={() => void resumeSubmission(p)}>
+              恢复上次提交
+            </PfButton>
+          )}
+          {(p.job_status === "failed" || p.job_status === "expired") && (
             <div className="w-full max-w-xs bg-[var(--pf-danger-8)] rounded-2xl px-4 py-3 text-center">
-              <p className="pf-fs-12 font-medium text-[var(--pf-danger)]">制作失败</p>
+              <p className="pf-fs-12 font-medium text-[var(--pf-danger)]">{statusLabel(p.job_status)}</p>
               <p className="pf-fs-12 font-normal text-[var(--pf-i-55)] mt-0.5">
-                {friendlyJobError(p.job_error)}
+                {friendlyJobError(p.job_error, p.job_error_code, p.job_error_message)}
               </p>
             </div>
+          )}
+          {p.job_id && (jobActive || needsVideoBin(p)) && jobNotices[p.job_id] && (
+            <p className="pf-fs-13 text-[var(--pf-i-55)]">{jobNotices[p.job_id]}</p>
           )}
           {jobActive && (
             <button

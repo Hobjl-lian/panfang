@@ -1,12 +1,13 @@
 import React from "react";
-import DialPreviewFrame, { AppIconFrame, previewImageScale } from "../DialPreviewFrame";
+import DialPreviewFrame, { AppIconFrame, previewCornerRadius, previewImageScale } from "../DialPreviewFrame";
 import { invoke, frameSizeFor, DEMO_SCREEN, type ScreenInfo, type MarketFace } from "../tauri";
 import MarketFilterPopover from "../components/MarketFilterPopover";
 import { Lightning, CaretRight, FolderOpen, Watch, CircleNotch, X, CaretDown, Info, DotsThree, MagnifyingGlass, Palette, VideoCamera, Images, Stack, CrownSimple } from "@phosphor-icons/react";
 import type { InstalledDial } from "../app/types";
-import { TAB_TITLES, TOPBAR_H, TITLE_END_TOP, PREVIEW_MAX_H } from "../app/constants";
+import { TAB_TITLES, TOPBAR_H, TITLE_END_TOP, PREVIEW_MAX_H, APP_BEIAN_NO, BEIAN_URL } from "../app/constants";
 import { formatCleanDeviceName, fmtBattery } from "../app/helpers";
 import { marketAppBrief, marketTagOptions, findOwnedPaidForMarketFace, filterMarketFaces } from "../app/marketUtils";
+import { isPaidMarketFace } from "../app/firmwareResources";
 import { MarketCardPrice } from "../components/AppSubComponents";
 import { useAppCtx } from "../app/AppContext";
 
@@ -23,7 +24,6 @@ export function MainTabsView() {
     enableLocalInstall,
     paidBound,
     memberTier,
-    memberTitle,
     paidProducts,
     paidUpdateCount,
     collapseTitleRef,
@@ -35,6 +35,7 @@ export function MainTabsView() {
     marketLoading,
     marketError,
     marketScreen,
+    marketColumns,
     marketTagsSelected,
     marketTagMenu,
     setMarketTagMenu,
@@ -44,7 +45,6 @@ export function MainTabsView() {
     marketBannerIndex,
     setMarketBannerIndex,
     marketBannerRef,
-    setMemberBenefitOpen,
     marketGridRef,
     marketCardInnerW,
     marketMode,
@@ -111,7 +111,10 @@ export function MainTabsView() {
     marketUpdateDials,
     deviceVendor,
     runPaidInstall,
+    paidFirmwareMatch,
+    marketFirmwareMatch,
     handleLocalInstall,
+    openLink,
   } = useAppCtx();
 
   return (
@@ -168,7 +171,7 @@ export function MainTabsView() {
                   </div>
 
                   <div className="my-auto py-4">
-                    {/* 全屏唯一品牌主色 Hero：「安装已购表盘」是首页第一动作 */}
+                    {/* 全屏唯一品牌主色 Hero：「安装已购资源」是首页第一动作 */}
                     <button
                       type="button"
                       onClick={openPaidFlow}
@@ -178,14 +181,14 @@ export function MainTabsView() {
                       <div className="flex items-start justify-between gap-4">
                         <div className="min-w-0">
                           <h2 className="pf-fs-22 font-bold text-white tracking-tight leading-tight">
-                            安装已购表盘
+                            安装已购资源
                           </h2>
                           <p className="pf-fs-13 font-medium text-white/75 mt-1.5">
                             {paidBound
                               ? paidUpdateCount > 0
-                                ? `${paidUpdateCount} 个表盘可更新`
+                                ? `${paidUpdateCount} 个资源可更新`
                                 : "查看并一键安装"
-                              : "绑定爱发电同步已购"}
+                              : "绑定爱发电同步已购资源"}
                           </p>
                         </div>
                         <span className="w-11 h-11 shrink-0 rounded-2xl bg-white/15 text-white flex items-center justify-center">
@@ -201,13 +204,13 @@ export function MainTabsView() {
                         {paidBound
                           ? paidUpdateCount > 0
                             ? `立即更新（${paidUpdateCount}）`
-                            : "查看已购表盘"
+                            : "查看已购资源"
                           : "去绑定爱发电"}
                         <CaretRight className="w-3.5 h-3.5 stroke-[2.5]" />
                       </span>
                     </button>
 
-                    {/* 中间：视频 / 景深 / 照片入口；vivo 不支持这些，首页只留「安装已购表盘」。
+                    {/* 中间：视频 / 景深 / 照片入口；vivo 不支持这些，首页只留「安装已购资源」。
                         三卡退居第二梯队：中性图标 + 收紧高度，品牌蓝留给主卡独占。 */}
                     {deviceVendor() !== "vivo" && (
                       <div
@@ -311,7 +314,7 @@ export function MainTabsView() {
                   tabMarketScroll.onScroll(e);
                   handleTabScroll(e);
                 }} data-rb="y" data-rb-always="1" data-rb-tab="1" className="page-enter-anim flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 safe-top-tab pb-24">
-                  {/* 大标题行：与其他页面同一套写法（h1 自带 60px 高、文字顶部对齐），会员微章右侧居中 */}
+                  {/* 大标题行：与其他页面同一套写法（h1 自带 60px 高、文字顶部对齐） */}
                   <div className="h-[60px] shrink-0 flex items-center justify-between gap-3">
                     <h1
                       ref={collapseTitleRef}
@@ -319,16 +322,6 @@ export function MainTabsView() {
                     >
                       {TAB_TITLES.market}
                     </h1>
-                    {(memberTier === "top" || memberTier === "basic") && (
-                      <button
-                        type="button"
-                        onClick={() => setMemberBenefitOpen(true)}
-                        className="h-8 px-3 rounded-full bg-[var(--pf-amber-10)] border border-[var(--pf-amber-15)] text-[var(--pf-amber)] pf-fs-12 font-medium flex items-center gap-1.5 active:scale-95 transition-transform cursor-pointer shrink-0"
-                      >
-                        <CrownSimple className="w-3.5 h-3.5" weight="fill" />
-                        {memberTitle}
-                      </button>
-                    )}
                   </div>
 
                   {/* 分类切换：表盘 | 快应用（整行两段等宽；搜索词、滚动位置各自保留） */}
@@ -596,7 +589,10 @@ export function MainTabsView() {
                       {!marketAppsError && filteredMarketApps.length > 0 && (
                         <div className="flex flex-col">
                           {filteredMarketApps.map(app => {
+                            const paid = isPaidMarketFace(app);
                             const uninstalling = uninstallingId === app.id;
+                            const firmwareReason = marketFirmwareMatch(app)?.reason;
+                            const installing = !app.installed || app.has_update;
                             return (
                             <div
                               key={app.id}
@@ -623,10 +619,19 @@ export function MainTabsView() {
                                     {marketAppBrief(app.description)}
                                   </div>
                                 )}
+                                {paid && (
+                                  <MarketCardPrice face={app} ownedPaid={findOwnedPaidForMarketFace(app, paidProducts)} memberTier={memberTier} />
+                                )}
+                                {!paid && installing && firmwareReason && (
+                                  <p className="pf-fs-12 text-[var(--pf-i-55)] mt-1 break-words">
+                                    {firmwareReason}
+                                  </p>
+                                )}
                               </div>
-                              <button
+                              {!paid && <button
                                 type="button"
-                                disabled={uninstalling}
+                                disabled={uninstalling || (installing && !!firmwareReason)}
+                                title={installing ? firmwareReason ?? undefined : undefined}
                                 onClick={e => {
                                   e.stopPropagation();
                                   // 已安装且没有更新 → 卸载（先确认）；有更新 → 更新；没装 → 安装
@@ -646,7 +651,7 @@ export function MainTabsView() {
                                       ? "更新"
                                       : "卸载"
                                     : "安装"}
-                              </button>
+                              </button>}
                             </div>
                             );
                           })}
@@ -690,7 +695,7 @@ export function MainTabsView() {
 
                   {!marketError && filteredMarketFaces.length > 0 && (
                     <>
-                      <div ref={marketGridRef} className="grid grid-cols-3 gap-x-3 gap-y-5">
+                      <div ref={marketGridRef} className={`grid gap-x-3 gap-y-5 ${marketColumns === 2 ? "grid-cols-2" : "grid-cols-3"}`}>
                         {filteredMarketFaces.map(face => {
                           // 一排 3 个、没有白卡：预览按「高 200 的自然宽度」算，列宽放不下就等比缩
                           const naturalW = Math.max(
@@ -726,7 +731,7 @@ export function MainTabsView() {
                                   loading="lazy"
                                   decoding="async"
                                   style={imgScale > 1 ? { transform: `scale(${imgScale})` } : undefined}
-                                  className="w-full h-full block"
+                                  className="w-full h-full block object-cover"
                                 />
                                 {face.has_update && (
                                   <span className="absolute top-1 right-1 h-5 px-1.5 rounded-full bg-[var(--pf-card)] pf-card-border pf-fs-10 font-medium text-[var(--pf-amber)] shadow-[0_1px_3px_rgba(0,0,0,0.10)] flex items-center z-10">
@@ -752,16 +757,21 @@ export function MainTabsView() {
 
               {/* Tab 3: 管理 */}
               {activeTab === "manage" && (() => {
+                /** 进入「我的表盘」画廊：凡是通过盘坊安装有本机留档（含 Lua）或视频作品的表盘都展示预览 */
+                const isDialInGallery = (d: InstalledDial) =>
+                  !invoke || !!archivedIds.current[d.id] || !!videoDialProjects[d.id];
                 /** 可编辑：非 Lua、非 vivo，且有本机留档（视频作品有自己的工程） */
                 const isDialEditable = (d: InstalledDial) =>
                   !luaIds.current[d.id] &&
                   selectedDevice.brand !== "vivo" &&
-                  (!invoke || !!archivedIds.current[d.id] || !!videoDialProjects[d.id]);
+                  isDialInGallery(d);
                 const currentDial = dials.find(d => d.isCurrent) || null;
                 const otherDials = dials.filter(d => d.id !== currentDial?.id);
-                // 「我的表盘」严格只放可编辑表盘：不可编辑的一律沉到下方紧凑列表
-                const galleryDials = otherDials.filter(d => isDialEditable(d));
-                const compactDials = otherDials.filter(d => !isDialEditable(d));
+                // 顶部画布与下方列表都展示当前使用表盘，且排在对应区域第一位；
+                // 「我的表盘」展示所有盘坊留档表盘（带预览图），非盘坊安装的沉到下方「其他表盘」。
+                const orderedDials = currentDial ? [currentDial, ...otherDials] : dials;
+                const galleryDials = orderedDials.filter(d => isDialInGallery(d));
+                const compactDials = orderedDials.filter(d => !isDialInGallery(d));
                 /**
                  * 管理页自己的实时设备屏幕：型号/名称能推算就立刻用新规格，
                  * 否则用已加载留档预览的真实宽高，再兜底集市规格 / 演示屏。
@@ -800,7 +810,19 @@ export function MainTabsView() {
                   paidUpdateDials.has(d.id) || marketUpdateDials.has(d.id);
                 /** 「可更新」橙色胶囊：顶卡、画廊、紧凑行共用 */
                 const renderUpdatePill = (d: InstalledDial) => {
-                  if (paidUpdateDials.has(d.id)) {
+                  const paid = paidUpdateDials.get(d.id);
+                  const market = marketUpdateDials.get(d.id);
+                  const reason = paid ? paidFirmwareMatch(paid.product)?.reason
+                    : market ? marketFirmwareMatch(market)?.reason : null;
+                  if (reason) {
+                    return (
+                      <button type="button" disabled title={reason} aria-label={reason}
+                        className="shrink-0 pf-fs-12 font-medium rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] px-2 py-0.5">
+                        无法更新
+                      </button>
+                    );
+                  }
+                  if (paid) {
                     return (
                       <button
                         type="button"
@@ -1070,30 +1092,38 @@ export function MainTabsView() {
                                 const gScreen = screenInfoFromSize(gTuple[0], gTuple[1]);
                                 const gFrame = frameSizeFor(gScreen, 92, 130);
                                 const gImgScale = previewImageScale(gTuple);
+                                const gCornerR = previewCornerRadius(gTuple, gFrame.w);
                                 return (
                                 <div key={dial.id} className="w-full min-w-0 flex flex-col items-center">
                                   <div className="relative">
-                                    <DialPreviewFrame
-                                      screen={gTuple}
-                                      width={gFrame.w}
-                                      height={gFrame.h}
-                                      innerClassName="bg-[#181B22]"
-                                      className="cursor-pointer active:scale-[0.96] transition-transform select-none"
-                                      onPointerDown={e => startDialLongPress(e, dial)}
-                                      onPointerMove={moveDialLongPress}
-                                      onPointerUp={cancelDialLongPress}
-                                      onPointerCancel={cancelDialLongPress}
-                                      onPointerLeave={cancelDialLongPress}
-                                      onClick={() => {
-                                        if (manageLongPressedRef.current) {
-                                          manageLongPressedRef.current = false;
-                                          return;
-                                        }
-                                        if (!manageEditing) handleOpenDialEdit(dial);
-                                      }}
+                                    <div
+                                      style={{ borderRadius: gCornerR + 3 }}
+                                      className={`p-[2.5px] transition-all ${
+                                        dial.isCurrent ? "ring-2 ring-[var(--pf-primary)]" : ""
+                                      }`}
                                     >
-                                      {renderPreview(dial, gImgScale)}
-                                    </DialPreviewFrame>
+                                      <DialPreviewFrame
+                                        screen={gTuple}
+                                        width={gFrame.w}
+                                        height={gFrame.h}
+                                        innerClassName="bg-[#181B22]"
+                                        className="cursor-pointer active:scale-[0.96] transition-transform select-none"
+                                        onPointerDown={e => startDialLongPress(e, dial)}
+                                        onPointerMove={moveDialLongPress}
+                                        onPointerUp={cancelDialLongPress}
+                                        onPointerCancel={cancelDialLongPress}
+                                        onPointerLeave={cancelDialLongPress}
+                                        onClick={() => {
+                                          if (manageLongPressedRef.current) {
+                                            manageLongPressedRef.current = false;
+                                            return;
+                                          }
+                                          if (!manageEditing) handleOpenDialEdit(dial);
+                                        }}
+                                      >
+                                        {renderPreview(dial, gImgScale)}
+                                      </DialPreviewFrame>
+                                    </div>
                                     {!manageEditing && hasUpdate(dial) && (
                                       <div className="absolute -top-1.5 -right-1.5">
                                         {renderUpdatePill(dial)}
@@ -1113,18 +1143,32 @@ export function MainTabsView() {
                                       </button>
                                     )}
                                   </div>
-                                  <div className="mt-2 w-full px-0.5 text-center pf-fs-12 font-semibold text-[var(--pf-ink)] leading-snug line-clamp-2">
+                                  <div
+                                    className={`mt-2 w-full px-0.5 text-center pf-fs-12 font-semibold leading-snug line-clamp-2 ${
+                                      dial.isCurrent ? "text-[var(--pf-primary)]" : "text-[var(--pf-ink)]"
+                                    }`}
+                                  >
                                     {dial.name}
                                   </div>
-                                  {manageEditing && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSetCurrentDial(dial)}
-                                      className="mt-1.5 h-6 px-3 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-70)] pf-fs-11 font-medium active:scale-95 cursor-pointer"
-                                    >
-                                      启用
-                                    </button>
-                                  )}
+                                  {manageEditing ? (
+                                    dial.isCurrent ? (
+                                      <span className="mt-1.5 h-6 px-3 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-11 font-medium inline-flex items-center">
+                                        使用中
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSetCurrentDial(dial)}
+                                        className="mt-1.5 h-6 px-3 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-70)] pf-fs-11 font-medium active:scale-95 cursor-pointer"
+                                      >
+                                        启用
+                                      </button>
+                                    )
+                                  ) : dial.isCurrent ? (
+                                    <span className="mt-1 pf-fs-11 font-medium text-[var(--pf-primary)] leading-none">
+                                      使用中
+                                    </span>
+                                  ) : null}
                                 </div>
                                 );
                               })}
@@ -1211,13 +1255,19 @@ export function MainTabsView() {
                                   >
                                     <DotsThree className="w-5 h-5 stroke-[2]" />
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleSetCurrentDial(dial)}
-                                    className="h-7 px-3 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-70)] pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer"
-                                  >
-                                    启用
-                                  </button>
+                                  {dial.isCurrent ? (
+                                    <span className="h-7 px-3 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-12 font-medium inline-flex items-center">
+                                      使用中
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSetCurrentDial(dial)}
+                                      className="h-7 px-3 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-70)] pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer"
+                                    >
+                                      启用
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             ))}
@@ -1244,7 +1294,7 @@ export function MainTabsView() {
                       {TAB_TITLES.settings}
                     </h1>
 
-                    {/* 使用指引（4 步上手）：做成与「安装已购表盘」同尺寸的大卡，第一眼就能看到 */}
+                    {/* 使用指引（4 步上手）：做成与「安装已购资源」同尺寸的大卡，第一眼就能看到 */}
                     <div className="mb-3">
                       <button
                         type="button"
@@ -1256,7 +1306,7 @@ export function MainTabsView() {
                             使用指引
                           </h2>
                           <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5">
-                            4 步把已购表盘装上设备
+                            4 步把已购资源装上设备
                           </p>
                         </div>
                         <div className="flex justify-end">
@@ -1292,7 +1342,7 @@ export function MainTabsView() {
                                   : "爱发电已绑定"
                                 : userProfile.nickname
                                   ? "爱发电未绑定"
-                                  : "绑定爱发电，同步已购表盘"}
+                                  : "绑定爱发电，同步已购资源"}
                             </p>
                           </div>
                         </div>
@@ -1368,14 +1418,24 @@ export function MainTabsView() {
                               关于应用
                             </h4>
                             <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                              检查更新与联系开发者
+                              检查更新与使用反馈
                             </p>
                           </div>
                         </div>
                         <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-45)] transition-colors" />
                       </button>
                     </div>
-
+                    <footer className="mt-5 text-center">
+                      <a
+                        href={BEIAN_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={e => openLink(e, BEIAN_URL)}
+                        className="inline-flex py-2 pf-fs-12 text-[var(--pf-i-40)]"
+                      >
+                        {APP_BEIAN_NO}
+                      </a>
+                    </footer>
                   </div>
                 </div>
               )}

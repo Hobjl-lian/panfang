@@ -438,6 +438,69 @@ index 924dc49db1feb9363fb7888defa9fc98b4cfb765..680307b31584ae174484f64d7122850a
      if map.is_empty() {
          return false;
      }
+diff --git a/src/device/vivo/transport/vscp.rs b/src/device/vivo/transport/vscp.rs
+index 96797891665f08afc5e565855f5c92691180529d..fb4f2682d4c3047fb1ecb2bce14f715092aad853 100644
+--- a/src/device/vivo/transport/vscp.rs
++++ b/src/device/vivo/transport/vscp.rs
+@@ -102,15 +102,27 @@ impl VscpV2Pdu {
+     }
+
+     pub fn bid(&self) -> Option<u8> {
+-        (self.is_frame0() && self.payload_len() >= 1).then_some(self.bytes[7])
++        if self.is_frame0() {
++            self.chunk().first().copied()
++        } else {
++            None
++        }
+     }
+
+     pub fn encrypted(&self) -> Option<bool> {
+-        (self.is_frame0() && self.payload_len() >= 2).then_some((self.bytes[8] & 1) == 1)
++        if self.is_frame0() {
++            self.chunk().get(1).map(|control| control & 1 == 1)
++        } else {
++            None
++        }
+     }
+
+     pub fn cid(&self) -> Option<u8> {
+-        (self.is_frame0() && self.payload_len() >= 3).then_some(self.bytes[9])
++        if self.is_frame0() {
++            self.chunk().get(2).copied()
++        } else {
++            None
++        }
+     }
+
+     pub fn declared_crc(&self) -> u16 {
+@@ -333,6 +345,27 @@ fn reassemble_frames(frames: Vec<VscpV2Pdu>) -> VivoProtocolResult<VscpMessage>
+     })
+ }
+
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn truncated_frame_zero_returns_an_error_without_reading_crc_as_payload() {
++        assert!(VscpV2Pdu::parse(&[]).is_err());
++        for payload in [&[][..], &[7], &[7, 1]] {
++            let mut frame = vec![VSCP_V2_VERSION << 4, payload.len() as u8, 0, 0, 0, 1, 0];
++            frame.extend_from_slice(payload);
++            frame.extend_from_slice(&vscp_crc16(&frame).to_le_bytes());
++
++            let pdu = VscpV2Pdu::parse(&frame).unwrap();
++            assert_eq!(pdu.bid(), payload.first().copied());
++            assert_eq!(pdu.encrypted(), payload.get(1).map(|_| true));
++            assert_eq!(pdu.cid(), None);
++            assert!(VscpReassembler::default().push(pdu).is_err());
++        }
++    }
++}
++
+ #[derive(Debug)]
+ pub struct VscpSar {
+     config: VscpSarConfig,
 diff --git a/src/device/watchface.rs b/src/device/watchface.rs
 index 26f22a434a9105c35681be006321c1d1b4b57644..b2a431bb7a95dcc06bb7732f4151a89b87760d5d 100644
 --- a/src/device/watchface.rs
@@ -634,7 +697,7 @@ index 1e22714c521eff1325b696aff4b9cdac6d8ca247..7e5a9cfc3a7da976719246b6fee52911
 +    }
  }
 diff --git a/src/device/xiaomi/components/auth.rs b/src/device/xiaomi/components/auth.rs
-index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48a8c7355d 100644
+index dccbe565b51b85c5ead22cbe946e096b29ec8975..cefcf74a416e9f24185b6de24252e961c425709d 100644
 --- a/src/device/xiaomi/components/auth.rs
 +++ b/src/device/xiaomi/components/auth.rs
 @@ -36,7 +36,12 @@ impl AuthSystem {
@@ -651,7 +714,7 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
              bail_site!("auth flow already in progress");
          }
  
-@@ -71,19 +76,43 @@ impl AuthSystem {
+@@ -71,19 +76,38 @@ impl AuthSystem {
  
      pub async fn start_auth(&mut self) -> anyhow::Result<()> {
          let rx = self.prepare_auth()?;
@@ -690,16 +753,12 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
              return;
          }
          let packet_id = payload.id;
-         #[cfg(not(target_os = "espidf"))]
+-        #[cfg(not(target_os = "espidf"))]
 -        log::trace!("on_pb_packet: {}", serde_json::to_string(&payload).unwrap());
-+        log::trace!(
-+            "on_pb_packet: {}",
-+            serde_json::to_string(&payload).unwrap_or_default()
-+        );
          if let Some(pkt) = payload.payload {
              match pkt {
                  pb::xiaomi::protocol::wear_packet::Payload::Account(acc) => {
-@@ -129,8 +158,12 @@ impl L2PbExt for AuthSystem {
+@@ -129,8 +153,12 @@ impl L2PbExt for AuthSystem {
                                  }
                              }
                              pb::xiaomi::protocol::account::Payload::ErrorCode(code)
@@ -714,7 +773,7 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
                              {
                                  if let Some(waiter) = self.auth_wait.lock().take() {
                                      let _ = waiter.send(Err(anyhow_site!(
-@@ -165,8 +198,10 @@ impl AuthComponent {
+@@ -165,8 +193,10 @@ impl AuthComponent {
          if !accepted {
              bail_site!("Device rejected authentication confirmation");
          }
@@ -727,13 +786,22 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
          {
              bail_site!("Authentication confirmation arrived before device verification");
          }
-@@ -246,9 +281,15 @@ fn build_auth_step_2(
+@@ -244,11 +274,23 @@ fn build_auth_step_2(
+         return Err(anyhow_site!("phone nonce length mismatch"));
+     }
  
++    let key = string_to_u8_16(&authkey).map_err(|err| match err {
++        AuthkeyParseError::BadLen(len) => {
++            anyhow_site!("invalid authkey hex len (got {len}, expected 32)")
++        }
++        AuthkeyParseError::NonHex(len) => anyhow_site!("invalid authkey non-hex char (len {len})"),
++    })?;
      let block64 = kdf_miwear(
-         &string_to_u8_16(&authkey).ok_or_else(|| anyhow_site!("invalid authkey hex len"))?,
+-        &string_to_u8_16(&authkey).ok_or_else(|| anyhow_site!("invalid authkey hex len"))?,
 -        (&p_random_vec[..]).try_into().unwrap(), // &[u8;16]
 -        (&w_random[..]).try_into().unwrap(),     // &[u8;16]
 -    );
++        &key,
 +        p_random_vec
 +            .as_slice()
 +            .try_into()
@@ -746,7 +814,7 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
  
      let dec_key: Vec<u8> = block64[0..16].to_vec();
      let enc_key: Vec<u8> = block64[16..32].to_vec();
-@@ -256,7 +297,8 @@ fn build_auth_step_2(
+@@ -256,7 +298,8 @@ fn build_auth_step_2(
      let enc_nonce: Vec<u8> = block64[36..40].to_vec();
  
      use hmac::Mac as _;
@@ -756,7 +824,7 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
      mac.update(&w_random);
      mac.update(&p_random_vec);
      let expect = mac.finalize().into_bytes();
-@@ -267,7 +309,8 @@ fn build_auth_step_2(
+@@ -267,7 +310,8 @@ fn build_auth_step_2(
      }
  
      // encryptedSigns (HMAC) ---
@@ -766,7 +834,7 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
      mac2.update(&p_random_vec);
      mac2.update(&w_random);
      let encrypted_signs = mac2.finalize().into_bytes().to_vec(); // 32 B
-@@ -295,10 +338,14 @@ fn build_auth_step_2(
+@@ -295,10 +339,14 @@ fn build_auth_step_2(
      pkt_nonce.extend_from_slice(&0u32.to_le_bytes()); // counterHi
      pkt_nonce.extend_from_slice(&0u32.to_le_bytes()); // counterLo
  
@@ -784,20 +852,24 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
  
      let account_payload = pb::xiaomi::protocol::auth::AppConfirm {
          app_sign: encrypted_signs,
-@@ -335,23 +382,30 @@ fn build_auth_step_2(
+@@ -335,23 +383,34 @@ fn build_auth_step_2(
      Ok(pkt)
  }
  
 -fn string_to_u8_16(s: &String) -> Option<[u8; 16]> {
 -    if s.len() != 32 {
-+fn string_to_u8_16(s: &str) -> Option<[u8; 16]> {
-+    // 直接按 **字节** 解析：旧实现用 `&s[i * 2..i * 2 + 2]` 切片，authkey 一旦是
-+    // 「32 字节但不是 32 个 ASCII hex」的字符串（例如混进中文/emoji），切在 UTF-8
-+    // 字符中间就会 panic —— release 是 panic=abort，等于连接手环时整个 App 闪退。
-+    // 这里只认 ASCII 十六进制，其余一律返回 None 走上层的「invalid authkey」错误。
+-        return None;
++#[derive(Debug, PartialEq, Eq)]
++enum AuthkeyParseError {
++    BadLen(usize),
++    NonHex(usize),
++}
++
++fn string_to_u8_16(s: &str) -> Result<[u8; 16], AuthkeyParseError> {
++    // 按字节解析，避免在 UTF-8 字符中间切片。
 +    let bytes = s.as_bytes();
 +    if bytes.len() != 32 {
-         return None;
++        return Err(AuthkeyParseError::BadLen(bytes.len()));
      }
  
      let mut result = [0u8; 16];
@@ -807,12 +879,14 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
 -            Ok(val) => result[i] = val,
 -            Err(_) => return None,
 -        }
-+    for (i, slot) in result.iter_mut().enumerate() {
-+        let hi = (bytes[i * 2] as char).to_digit(16)?;
-+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
++    for (pair, slot) in bytes.chunks_exact(2).zip(&mut result) {
++        let invalid = || AuthkeyParseError::NonHex(bytes.len());
++        let hi = (pair[0] as char).to_digit(16).ok_or_else(invalid)?;
++        let lo = (pair[1] as char).to_digit(16).ok_or_else(invalid)?;
 +        *slot = ((hi << 4) | lo) as u8;
      }
-     Some(result)
+-    Some(result)
++    Ok(result)
  }
  
 -fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8; 16]) -> [u8; 64] {
@@ -824,7 +898,7 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
      type HmacSha256 = Hmac<Sha256>;
  
      // 1) hmac_key = HMAC(init_key, secret_key)
-@@ -359,7 +413,8 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
+@@ -359,7 +418,8 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
      init_key[..16].copy_from_slice(phone_nonce);
      init_key[16..].copy_from_slice(watch_nonce);
  
@@ -834,7 +908,7 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
      mac.update(secret_key);
      let hmac_key = mac.finalize().into_bytes(); // 32 B
  
-@@ -370,7 +425,8 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
+@@ -370,7 +430,8 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
      let mut prev: Vec<u8> = Vec::new();
      for counter in 1u8..=3 {
          // 3*32 >= 64
@@ -844,7 +918,7 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
          mac.update(&prev);
          mac.update(tag);
          mac.update(&[counter]);
-@@ -379,7 +435,7 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
+@@ -379,7 +440,7 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
          okm[offset..end].copy_from_slice(&prev[..end - offset]);
          offset = end;
      }
@@ -853,26 +927,45 @@ index dccbe565b51b85c5ead22cbe946e096b29ec8975..732049ad873abdcca2cf538e1f74db48
  }
  
  #[cfg(test)]
-@@ -418,4 +474,21 @@ mod tests {
+@@ -418,4 +479,40 @@ mod tests {
          assert!(first.is_authed);
          assert!(!second.is_authed);
      }
 +
 +    #[test]
 +    fn authkey_hex_is_decoded() {
-+        assert_eq!(
-+            string_to_u8_16("000102030405060708090a0b0c0d0e0f"),
-+            Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
-+        );
++        for key in [
++            "000102030405060708090a0b0c0d0e0f",
++            "000102030405060708090A0B0C0D0E0F",
++            "000102030405060708090A0b0C0d0E0f",
++        ] {
++            assert_eq!(
++                string_to_u8_16(key),
++                Ok([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
++            );
++        }
 +    }
 +
 +    #[test]
 +    fn authkey_with_multibyte_utf8_is_rejected_instead_of_panicking() {
-+        // 8 个 emoji = 32 字节：旧实现按 `&s[i*2..i*2+2]` 切片会切在字符中间直接 panic，
-+        // release 是 panic=abort —— 表现为「一连接手环就闪退」。
-+        let key = "😀".repeat(8);
-+        assert_eq!(key.len(), 32);
-+        assert_eq!(string_to_u8_16(&key), None);
++        for key in ["🙂".repeat(8), "中文".repeat(5) + "ab"] {
++            assert_eq!(key.len(), 32);
++            assert_eq!(string_to_u8_16(&key), Err(AuthkeyParseError::NonHex(32)));
++        }
++    }
++
++    #[test]
++    fn authkey_wrong_length_and_invalid_ascii_are_distinct() {
++        for len in [0, 22, 24, 31, 33, 64] {
++            assert_eq!(
++                string_to_u8_16(&"a".repeat(len)),
++                Err(AuthkeyParseError::BadLen(len))
++            );
++        }
++        assert_eq!(
++            string_to_u8_16(&format!("{} g", "a".repeat(30))),
++            Err(AuthkeyParseError::NonHex(32))
++        );
 +    }
  }
 diff --git a/src/device/xiaomi/components/info.rs b/src/device/xiaomi/components/info.rs
@@ -1250,10 +1343,18 @@ index 3426039a048c0d79b91b2375337ae331430afdcc..b36bd52e4d889a927574a40b690f6943
      fn explicit_watchface_install_id_is_used_verbatim() {
          let config = ResConfig {
 diff --git a/src/device/xiaomi/components/mass.rs b/src/device/xiaomi/components/mass.rs
-index 70be6e853dacad135e32c90f9bfdb75e57ad5d6d..826cfa7e5c2b462949154215f0b76d584327f7ef 100644
+index 70be6e853dacad135e32c90f9bfdb75e57ad5d6d..81a111e9a936328d72abdec9db0ce0e9ee28d6b0 100644
 --- a/src/device/xiaomi/components/mass.rs
 +++ b/src/device/xiaomi/components/mass.rs
-@@ -197,7 +197,23 @@ impl MassSystem {
+@@ -1,7 +1,6 @@
+ use crate::asyncrt::{Duration, timeout};
+ use crate::bail_site;
+ use anyhow::{Context, Result};
+-use byteorder::{LittleEndian, WriteBytesExt};
+ use pb::xiaomi::protocol;
+ use prost::Message;
+ use serde::Serialize;
+@@ -197,7 +196,23 @@ impl MassSystem {
          let owner = self.owner_id.clone();
          let _ = with_device_component_mut::<MassComponent, _, _>(owner, move |comp| {
              if let Some(tx) = comp.prepare_wait.lock().take() {
@@ -1278,7 +1379,7 @@ index 70be6e853dacad135e32c90f9bfdb75e57ad5d6d..826cfa7e5c2b462949154215f0b76d58
              }
          });
      }
-@@ -312,7 +328,8 @@ impl XiaomiSystemExt for MassSystem {
+@@ -312,7 +327,8 @@ impl XiaomiSystemExt for MassSystem {
  #[derive(Component, serde::Serialize)]
  pub struct MassComponent {
      #[serde(skip_serializing)]
@@ -1288,11 +1389,116 @@ index 70be6e853dacad135e32c90f9bfdb75e57ad5d6d..826cfa7e5c2b462949154215f0b76d58
  }
  
  impl MassComponent {
-@@ -416,7 +433,14 @@ where
+@@ -327,16 +343,89 @@ fn looks_like_reverse_mass_packet(payload: &[u8]) -> bool {
+     payload.len() >= 12 && payload.first().copied() == Some(0)
+ }
+
++fn mass_file_length(file_data: &[u8]) -> Result<u32> {
++    if file_data.is_empty() {
++        bail_site!("MASS file is empty");
++    }
++    u32::try_from(file_data.len()).context("MASS file length exceeds the protocol limit")
++}
++
++fn prepare_mass_fragments(
++    file_data: Vec<u8>,
++    data_type: MassDataType,
++    expected_slice_length: usize,
++    sent_length: usize,
++) -> Result<(Vec<u8>, usize, u16)> {
++    let file_len = mass_file_length(&file_data)? as usize;
++    if sent_length > file_len {
++        bail_site!("MASS resume offset {sent_length} exceeds file length {file_len}");
++    }
++
++    // L1 payload limit, then subtract the L2 channel/opcode and the two MASS u16 fields.
++    let max_body_len = expected_slice_length.min(usize::from(u16::MAX));
++    let fragment_len = max_body_len
++        .checked_sub(1 + 1 + 2 + 2)
++        .filter(|&len| len > 0)
++        .with_context(|| {
++            format!("MASS expected_slice_length {expected_slice_length} is too small")
++        })?;
++    let packet = MassPacket::build(file_data, data_type)?;
++    // A fully retained file still sends the MASS header and CRC for the empty suffix.
++    let payload = packet.encode_with_crc32_from(sent_length);
++    let count = u16::try_from(payload.len().div_ceil(fragment_len))
++        .context("MASS fragment count exceeds the protocol limit")?;
++    Ok((payload, fragment_len, count))
++}
++
++#[cfg(test)]
++mod fragment_tests {
++    use super::*;
++
++    #[test]
++    fn resume_at_eof_keeps_header_and_crc_and_past_eof_is_rejected() {
++        let file_len = 1_203_669;
++        let (payload, fragment_len, count) =
++            prepare_mass_fragments(vec![0; file_len], MassDataType::Watchface, 16, file_len)
++                .unwrap();
++        assert_eq!(payload.len(), 26);
++        assert_eq!(payload.get(18..22), Some(&0u32.to_le_bytes()[..]));
++        assert_eq!(count, 3);
++        assert_eq!(
++            payload.chunks(fragment_len).map(<[u8]>::len).sum::<usize>(),
++            26
++        );
++
++        let error =
++            prepare_mass_fragments(vec![0; file_len], MassDataType::Watchface, 16, file_len + 1)
++                .unwrap_err();
++        assert!(error.to_string().contains("resume offset"));
++    }
++
++    #[test]
++    fn rejects_empty_file_zero_slice_and_fragment_count_overflow() {
++        let prepare = |file, slice_len| {
++            prepare_mass_fragments(file, MassDataType::ThirdPartyApp, slice_len, 0)
++                .unwrap_err()
++                .to_string()
++        };
++        assert!(prepare(Vec::new(), 256).contains("file is empty"));
++        for slice_len in [0, 6] {
++            assert!(prepare(vec![0], slice_len).contains("expected_slice_length"));
++        }
++        assert!(prepare(vec![0; usize::from(u16::MAX)], 7).contains("fragment count"));
++    }
++}
++
+ /// 构造 Prepare 请求（问设备：你能吃多大一口？）
+ fn build_mass_prepare_request(
+     data_type: MassDataType,
+-    file_md5: &Vec<u8>,
+-    file_length: usize,
++    file_md5: &[u8],
++    file_length: u32,
+ ) -> protocol::WearPacket {
+     let mass_payload = protocol::PrepareRequest {
+         data_type: data_type as u32,
+         data_id: file_md5.to_vec(),
+-        data_length: file_length as u32,
++        data_length: file_length,
+         support_compress_mode: None,
+     };
+
+@@ -360,8 +449,8 @@ pub async fn send_file_for_owner<F>(
+ where
+     F: Fn(SendMassCallbackData) + Send + Sync,
+ {
++    let file_len = mass_file_length(&file_data)?;
+     let file_md5 = crate::tools::calc_md5(&file_data);
+-    let file_len = file_data.len();
+     let profiler = get_transport_profiler(&owner_id).await;
+     log::info!("Building MASS Prepare response listener...");
+
+@@ -416,9 +505,27 @@ where
      log::info!("Waiting for prepare response...");
  
      // 3) 等设备回能力参数
 -    let prepare_resp = rx.await.context("Mass prepare response not received")?;
+-    if prepare_resp.prepare_status != protocol::PrepareStatus::Ready as i32 {
+-        bail_site!("Mass data prepare was not READY");
 +    //    链路死掉时 MassSystem::fail_waiters 会立刻回 Err；这里再加 20 秒兜底，
 +    //    避免「设备不回包、链路又没报错」时永远挂着（以前没有超时）。
 +    let prepare_resp = match timeout(Duration::from_secs(20), rx).await {
@@ -1301,10 +1507,115 @@ index 70be6e853dacad135e32c90f9bfdb75e57ad5d6d..826cfa7e5c2b462949154215f0b76d58
 +        Ok(Err(e)) => return Err(anyhow::anyhow!("Mass prepare response channel closed: {e}")),
 +        Err(_) => bail_site!("Mass prepare response not received (20s timeout)"),
 +    };
-     if prepare_resp.prepare_status != protocol::PrepareStatus::Ready as i32 {
-         bail_site!("Mass data prepare was not READY");
++    let prepare_code = prepare_resp.prepare_status;
++    let prepare_status = protocol::PrepareStatus::try_from(prepare_code);
++    if prepare_status != Ok(protocol::PrepareStatus::Ready) {
++        let status = match prepare_status {
++            Ok(status) => format!("{status:?}"),
++            Err(_) => "Unknown".to_string(),
++        };
++        log::warn!(
++            "Mass data prepare was not READY ({status}, code={prepare_code}), remained_data_length={}, expected_slice_length={}",
++            prepare_resp.remained_data_length(),
++            prepare_resp.expected_slice_length(),
++        );
++        bail_site!("Mass data prepare was not READY ({status}, code={prepare_code})");
      }
-@@ -942,20 +966,27 @@ async fn wait_for_seq_ack(owner_id: &str, seq: u8, config: &MassConfig) -> Resul
+     if let Some(profiler) = profiler.as_ref() {
+         profiler.record(
+@@ -443,14 +550,7 @@ where
+     }
+     let expected_slice_length = prepare_resp.expected_slice_length() as usize;
+
+-    let sent_length = (prepare_resp.remained_data_length() as usize).min(file_len);
+-    if sent_length > 0 {
+-        log::info!(
+-            "[Mass] device retained {} / {} bytes from a previous transfer, resuming from there",
+-            sent_length,
+-            file_len
+-        );
+-    }
++    let sent_length = prepare_resp.remained_data_length() as usize;
+     send_file_for_owner_with_slice_length(
+         owner_id,
+         file_data,
+@@ -494,40 +594,16 @@ async fn send_file_for_owner_with_slice_length<F>(
+ where
+     F: Fn(SendMassCallbackData) + Send + Sync,
+ {
+-    let profiler = get_transport_profiler(&owner_id).await;
+-    let miwear_packet_body_max_len = expected_slice_length;
+-    if miwear_packet_body_max_len == 0 {
+-        bail_site!("Device reported expected_slice_length of 0, cannot proceed.");
+-    }
+-
+     let file_len = file_data.len();
+-    let sent_length = sent_length.min(file_len);
+-
+-    let progress_base = if file_len == 0 {
+-        0.0
+-    } else {
+-        (sent_length as f32 / file_len as f32).clamp(0.0, 1.0)
+-    };
+-
+-    let mass_inner_payload = MassPacket::build(file_data, data_type)?;
+-    let mass_inner_payload_with_crc32 = mass_inner_payload.encode_with_crc32_from(sent_length);
+-
+-    // MiWearPacket Body 结构：Channel(1) | Op(1) | blocks_num(2) | resume_block(2) | MassFragment
+-    // 所以真正能放分片的空间要减去上面 1+1+2+2 的头部
+-    let mass_fragment_max_len = miwear_packet_body_max_len.saturating_sub(1 + 1 + 2 + 2);
+-    if mass_fragment_max_len == 0 {
+-        bail_site!(
+-            "Calculated mass_fragment_max_len is 0. Device limit ({}) is too small.",
+-            miwear_packet_body_max_len
++    let (mass_inner_payload_with_crc32, mass_fragment_max_len, total_parts) =
++        prepare_mass_fragments(file_data, data_type, expected_slice_length, sent_length)?;
++    if sent_length > 0 {
++        log::info!(
++            "[Mass] device retained {sent_length} / {file_len} bytes from a previous transfer, resuming from there"
+         );
+     }
+-
+-    // 算总片数：向上取整
+-    let total_parts =
+-        (mass_inner_payload_with_crc32.len() as f32 / mass_fragment_max_len as f32).ceil() as u16;
+-    if total_parts == 0 && !mass_inner_payload_with_crc32.is_empty() {
+-        bail_site!("Calculated total_parts is 0 for non-empty payload.");
+-    }
++    let progress_base = sent_length as f32 / file_len as f32;
++    let profiler = get_transport_profiler(&owner_id).await;
+
+     // 从 SAR 拿窗口大小 & 发送超时，便于自适应批量/等待策略
+     let sar_hints = crate::ecs::with_rt_mut({
+@@ -605,23 +681,12 @@ where
+     let mut last_progress_at = Instant::now();
+     let mut flush_count = 0usize;
+
+-    for i in 0..total_parts {
+-        let current_part_num = i + 1;
+-        let start_index = i as usize * mass_fragment_max_len;
+-        let end_index = std::cmp::min(
+-            start_index + mass_fragment_max_len,
+-            mass_inner_payload_with_crc32.len(),
+-        );
+-        let fragment = &mass_inner_payload_with_crc32[start_index..end_index];
+-
++    let fragments = mass_inner_payload_with_crc32.chunks(mass_fragment_max_len);
++    for (current_part_num, fragment) in (1..=total_parts).zip(fragments) {
+         // MASS 片内的实际负载：总片数(2B) + 当前片号(2B) + 数据片
+         let mut actual_data_payload = Vec::with_capacity(4 + fragment.len());
+-        actual_data_payload
+-            .write_u16::<LittleEndian>(total_parts)
+-            .unwrap();
+-        actual_data_payload
+-            .write_u16::<LittleEndian>(current_part_num)
+-            .unwrap();
++        actual_data_payload.extend_from_slice(&total_parts.to_le_bytes());
++        actual_data_payload.extend_from_slice(&current_part_num.to_le_bytes());
+         actual_data_payload.extend_from_slice(fragment);
+
+         // 打成 L2 包（Mass 写操作）
+@@ -942,20 +1007,27 @@ async fn wait_for_seq_ack(owner_id: &str, seq: u8, config: &MassConfig) -> Resul
          loop {
              let notified = ack_notifier.notified();
              let owner_clone = owner.clone();
@@ -1338,7 +1649,7 @@ index 70be6e853dacad135e32c90f9bfdb75e57ad5d6d..826cfa7e5c2b462949154215f0b76d58
          }
      };
  
-@@ -964,7 +995,7 @@ async fn wait_for_seq_ack(owner_id: &str, seq: u8, config: &MassConfig) -> Resul
+@@ -964,7 +1036,7 @@ async fn wait_for_seq_ack(owner_id: &str, seq: u8, config: &MassConfig) -> Resul
          ack_future,
      )
      .await
@@ -1606,6 +1917,92 @@ index f38d38b7d1a0505222f7b26f620f33d9175d5623..d6bc0be724887e82a1e096948d57d33b
          );
          let ct = cipher
              .encrypt(&packet.encode_to_vec())
+diff --git a/src/device/xiaomi/resutils.rs b/src/device/xiaomi/resutils.rs
+index 19a0402d3207b35310eb494133393e0d8d4471ea..bd9ff339fc0ba73aa5b4e79450301bbd8ff8c857 100644
+--- a/src/device/xiaomi/resutils.rs
++++ b/src/device/xiaomi/resutils.rs
+@@ -74,14 +74,10 @@ pub fn get_watchface_id(data: &[u8], config: &ResConfig) -> Option<String> {
+
+ fn get_bin_watchface_id(data: &[u8], config: &ResConfig) -> Option<String> {
+     let offset = config.watchface_id_offset;
+-    let field_len = config.watchface_id_field_len;
+-    if data.len() < offset + field_len {
+-        return None;
+-    }
+-    let field = &data[offset..offset + field_len];
++    let field = data.get(offset..offset.checked_add(config.watchface_id_field_len)?)?;
+
+     let range = find_bin_watchface_id_range(field)?;
+-    String::from_utf8(field[range].to_vec()).ok()
++    String::from_utf8(field.get(range)?.to_vec()).ok()
+ }
+
+ fn find_bin_watchface_id_range(field: &[u8]) -> Option<std::ops::Range<usize>> {
+@@ -187,11 +183,9 @@ fn set_bin_watchface_id(data: &mut [u8], config: &ResConfig, new_id: &str) -> Re
+         .checked_add(field_len)
+         .ok_or("Watchface ID field range overflow")?;
+
+-    if data.len() < field_end {
+-        return Err("Data too short to contain watchface ID field".to_string());
+-    }
+-
+-    let field = &data[offset..field_end];
++    let field = data
++        .get_mut(offset..field_end)
++        .ok_or("Data too short to contain watchface ID field")?;
+     let start = match find_bin_watchface_id_range(field) {
+         Some(range) => range.start,
+         None => {
+@@ -208,18 +202,12 @@ fn set_bin_watchface_id(data: &mut [u8], config: &ResConfig, new_id: &str) -> Re
+         }
+     };
+
+-    if start + new_id.len() > field_len {
+-        return Err(format!(
+-            "Watchface ID field is too short for {} bytes",
+-            new_id.len()
+-        ));
+-    }
+-
+-    let id_start = offset + start;
+-    let id_bytes = new_id.as_bytes();
+-    let id_end = id_start + id_bytes.len();
+-    data[id_start..id_end].copy_from_slice(id_bytes);
+-    data[id_end..field_end].fill(0);
++    let (id, tail) = field
++        .get_mut(start..)
++        .and_then(|remaining| remaining.split_at_mut_checked(new_id.len()))
++        .ok_or_else(|| format!("Watchface ID field is too short for {} bytes", new_id.len()))?;
++    id.copy_from_slice(new_id.as_bytes());
++    tail.fill(0);
+
+     Ok(())
+ }
+@@ -460,6 +448,24 @@ fn count_subsequence(haystack: &[u8], needle: &[u8]) -> usize {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn bin_id_field_handles_eof_truncation_and_overflow() {
++        let mut config = ResConfig {
++            watchface_id_offset: 1,
++            watchface_id_field_len: 9,
++        };
++        let mut data = *b"\0ABC123456";
++        assert_eq!(get_watchface_id(&data, &config).as_deref(), Some("ABC123456"));
++        assert!(get_watchface_id(&data[..9], &config).is_none());
++        assert!(set_watchface_id(&mut data[..9], &config, "DEF123456").is_err());
++        assert!(get_watchface_id(&[], &config).is_none());
++
++        config.watchface_id_offset = usize::MAX;
++        assert!(get_watchface_id(&data, &config).is_none());
++        assert!(set_watchface_id(&mut data, &config, "DEF123456").is_err());
++        assert_eq!(&data, b"\0ABC123456");
++    }
+     use std::io::{Cursor, Write};
+
+     fn test_config() -> ResConfig {
 diff --git a/src/device/xiaomi/sar/mod.rs b/src/device/xiaomi/sar/mod.rs
 index 0caf6b896d1608479a61a04a54138d90a4df12ab..b8f349c2917700da870e62d98734d36a6782e8fe 100644
 --- a/src/device/xiaomi/sar/mod.rs

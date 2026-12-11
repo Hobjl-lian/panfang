@@ -99,12 +99,12 @@ export function OnboardingGuideWizard({
     },
     {
       title: "登录爱发电",
-      desc: "同步已购表盘",
+      desc: "同步已购资源",
       done: paidBound,
     },
     {
-      title: "一键安装表盘",
-      desc: "在「我的表盘」中选择款式即可安装",
+      title: "安装已购资源",
+      desc: "在「我的资源」中选择要安装的资源",
       done: paidBound && hasInstalledDials,
     },
   ]
@@ -132,7 +132,7 @@ export function OnboardingGuideWizard({
     if (active === 0) return stepZeroNeedsClose ? `去关闭${appName}` : "下一步"
     if (active === 1) return isDeviceConnected ? "下一步" : `去连接${devWord}`
     if (active === 2) return paidBound ? "下一步" : "去登录爱发电"
-    return paidBound ? "打开我的表盘" : "开始使用"
+    return paidBound ? "打开我的资源" : "开始使用"
   })()
 
   const handlePrimary = () => {

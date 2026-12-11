@@ -169,7 +169,7 @@ export default function SpotlightTour(props: {
     <div className="fixed inset-0 z-[90]" role="dialog" aria-modal="true">
       {/* 镂空 + 描边 + 遮罩三合一：超大的 box-shadow 从同一个圆角矩形向外铺开，
           圆角和位置天然一致，不会出现两套圆角错位。镂空不响应点击也不前进，
-          用户点「安装已购表盘」不会被误带到下一步。 */}
+          用户点「安装已购资源」不会被误带到下一步。 */}
       <div
         className="absolute"
         style={{

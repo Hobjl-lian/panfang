@@ -1,0 +1,179 @@
+﻿import type { FirmwareResource, MarketFace } from "../tauri";
+
+export interface XiaomiDeviceInfo {
+  model: string;
+  productDevice: string;
+  firmwareVersion: string;
+  serialNumber: string;
+}
+
+export const resourceKind = (resource: FirmwareResource) =>
+  resource.resourceKind ?? resource.resource_kind ?? resource.kind;
+
+export const resourceDeviceCode = (resource: FirmwareResource) =>
+  resource.deviceCode?.trim() || resource.device_code?.trim() || null;
+
+export const resourceCreator = (resource: FirmwareResource) =>
+  resource.creatorName?.trim() || resource.creator_name?.trim() || null;
+
+export const resourcePackage = (resource: FirmwareResource) =>
+  resource.packageName?.trim() || resource.package_name?.trim() || null;
+
+export function parseVersionCode(value: unknown): number | undefined {
+  if (typeof value !== "number" && (typeof value !== "string" || !/^\d+$/.test(value.trim()))) {
+    return undefined;
+  }
+  const code = Number(value);
+  return Number.isSafeInteger(code) && code >= 0 ? code : undefined;
+}
+
+export const resourceVersionCode = (resource: FirmwareResource) =>
+  parseVersionCode(resource.versionCode ?? resource.version_code);
+
+export const isFirmwareBound = (resource: FirmwareResource) =>
+  resourceKind(resource) === "native_bin" || resourceKind(resource) === "canopus_module" ||
+  !!resource.firmware_version;
+
+export const isPaidMarketFace = (face: MarketFace) =>
+  face.kind === "paid" || !!face.paidProductId || (!!face.buyUrl && face.kind !== "free");
+
+export const isMarketQuickApp = (face: MarketFace) =>
+  face.restype === "quickapp" || resourceKind(face) === "quickapp";
+
+function modelCode(model: string) {
+  const code = model.trim().toLowerCase().replace(/^miwear\.watch\./, "");
+  const aliases: Record<string, string> = {
+    n66: "xmb9",
+    n66nfc: "xmb9nfc",
+    n67: "xmb9p",
+    n67nfc: "xmb9p",
+    o66: "xmb10",
+    o66nfc: "xmb10nfc",
+    p67: "xmb10p",
+    p67nfc: "xmb10p",
+    q66: "xmb11",
+    q66nfc: "xmb11nfc",
+    o65: "xmrw5",
+    o65m: "xmrw5",
+    p65: "xmrw6",
+    n62: "xmws3",
+    n62s: "xmws3",
+    o62: "xmws4",
+    o62m: "xmws4",
+    p62: "xmws5",
+    xms5: "xmws5",
+    xmws4xring: "xmws4",
+  };
+  const base = code.replace(
+    /^(n66(?:nfc)?|n67(?:nfc)?|o66(?:nfc)?|p67(?:nfc)?|q66(?:nfc)?|o65m?|p65|n62s?|o62m?|p62)(?:cn|gl|tc|in)$/,
+    "$1",
+  );
+  const compact = code.replace(/\s+/g, "");
+  const names: Record<string, string> = {
+    "xiaomismartband9": "xmb9",
+    "小米手环9": "xmb9",
+    "xiaomismartband9pro": "xmb9p",
+    "小米手环9pro": "xmb9p",
+    "xiaomismartband10": "xmb10",
+    "小米手环10": "xmb10",
+    "xiaomismartband10pro": "xmb10p",
+    "小米手环10pro": "xmb10p",
+    "xiaomismartband11": "xmb11",
+    "小米手环11": "xmb11",
+    "redmiwatch5": "xmrw5",
+    "redmiwatch5esim": "xmrw5",
+    "红米手表5": "xmrw5",
+    "redmiwatch6": "xmrw6",
+    "红米手表6": "xmrw6",
+    "xiaomiwatchs3": "xmws3",
+    "xiaomiwatchs4": "xmws4",
+    "xiaomiwatch5": "xmws5",
+    "xiaomiwatchs5": "xmws5",
+  };
+  return aliases[base] ?? names[compact] ?? code;
+}
+
+export function equivalentS3S4Canvas(
+  code: string | null,
+  current: [number, number],
+  target: readonly (number | null)[],
+): boolean {
+  return (code === "xmws3" || code === "xmws4") &&
+    current[0] === current[1] && target[0] === target[1] &&
+    [464, 466].includes(current[0]) && [464, 466].includes(target[0] ?? 0);
+}
+
+export function getXiaomiDeviceCode(device: XiaomiDeviceInfo | null, savedModel?: string): string | null {
+  const codes = [device?.productDevice, device?.model, savedModel]
+    .filter((model): model is string => !!model)
+    .map(modelCode);
+  return codes.find(code => /^(?:xmb|xmrw|xmws)[0-9][a-z0-9]*$/.test(code)) ?? null;
+}
+
+export function matchesXiaomiDeviceCode(
+  device: XiaomiDeviceInfo | null,
+  code: string,
+  allowVariantFallback = false,
+  savedModel?: string,
+): boolean {
+  if ((!device && !savedModel?.trim()) || !code.trim()) return false;
+  const expected = modelCode(code);
+  const matches = (actual: string) =>
+    actual === expected ||
+    (allowVariantFallback &&
+      ((actual === "xmrw5xring" && expected === "xmrw5") ||
+        (actual === "xmb9nfc" && expected === "xmb9") ||
+        (actual === "xmb10nfc" && expected === "xmb10") ||
+        (actual === "xmb11nfc" && expected === "xmb11")));
+  const canonical = getXiaomiDeviceCode(device, savedModel);
+  if (canonical) return matches(canonical);
+  return [device?.productDevice, device?.model, savedModel].some(
+    model => !!model && matches(modelCode(model)),
+  );
+}
+
+export function selectFirmwareVariant<T extends FirmwareResource>(
+  resource: FirmwareResource,
+  variants: readonly T[],
+  device: XiaomiDeviceInfo | null,
+  connected: boolean,
+  vendor: "xiaomi" | "vivo",
+  savedModel?: string,
+): { variant: T | null; reason: string | null } {
+  const codes = new Set([device?.model, device?.productDevice, savedModel].filter(
+    (model): model is string => !!model?.trim(),
+  ).map(modelCode));
+  const matchesModel = (v: FirmwareResource) =>
+    matchesXiaomiDeviceCode(device, resourceDeviceCode(v) ?? "", false, savedModel);
+  const modelVariants = variants.filter(matchesModel);
+  const declared = (v: FirmwareResource, forModel: boolean) => {
+    const list = v.supported_firmwares;
+    if (Array.isArray(list)) return list;
+    if (!list) return [];
+    return Object.entries(list)
+      .filter(([code]) => !forModel || matchesXiaomiDeviceCode(device, code, false, savedModel))
+      .flatMap(([, versions]) => versions);
+  };
+  const relevant = modelVariants.length ? modelVariants : variants;
+  const versions = [...new Set([
+    ...relevant.flatMap(v => [v.firmware_version, ...declared(v, !!modelVariants.length)]),
+    ...declared(resource, !!modelVariants.length),
+  ].filter((version): version is string => typeof version === "string" && !!version))];
+  const suffix = versions.length ? `，该作品仅适配：${versions.join(" / ")}` : "";
+  const blocked = (reason: string) => ({ variant: null, reason: reason + suffix });
+  if (resourceKind(resource) === "canopus_module" ||
+      (variants.length > 0 && variants.every(v => resourceKind(v) === "canopus_module"))) {
+    return blocked("暂不支持安装 Canopus 模块");
+  }
+  if (!connected || vendor !== "xiaomi") return blocked("请连接适配的小米设备");
+  if (!device?.firmwareVersion) return blocked("尚未读到设备固件版本");
+  if (!codes.size) return blocked("尚未读到设备型号");
+
+  const hits = modelVariants.filter(v => resourceKind(v) !== "canopus_module" &&
+    v.firmware_version === device.firmwareVersion);
+  if (hits.length === 1) return { variant: hits[0], reason: null };
+  if (hits.length > 1) return blocked("当前设备和固件对应多个安装包");
+  return blocked(modelVariants.length
+    ? `当前固件 ${device.firmwareVersion} 暂不支持`
+    : "该作品暂不支持当前设备型号");
+}

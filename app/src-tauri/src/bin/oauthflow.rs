@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // 1) 发起绑定：拿到授权页地址 + 会话号（真机上这一步之后会用系统浏览器打开 url）
-    let started = paid::bind_oauth_start(&base, &mi_uid, &ctx.fp, &ctx.pub_b64, "oauthflow").await?;
+    let started = paid::bind_oauth_start(&base, &mi_uid, &ctx.fp, &ctx.pub_b64, "oauthflow", None).await?;
     let state = started["state"].as_str().unwrap_or_default().to_string();
     let url = started["url"].as_str().unwrap_or_default().to_string();
     println!("[2] 授权页 {url}");
