@@ -162,7 +162,18 @@ pub async fn app_update_check(
     out["size"] = d["size"].clone();
     out["sha256"] = d["sha256"].clone();
     out["silent"] = json!(d["silent"].as_bool().unwrap_or(false));
+    if let Some(url) = d["quark_share_url"].as_str().filter(|url| valid_quark_share_url(url)) {
+        out["quark_share_url"] = json!(url);
+    }
     Ok(out)
+}
+
+fn valid_quark_share_url(url: &str) -> bool {
+    url.strip_prefix("https://pan.quark.cn/s/")
+        .is_some_and(|id| {
+            let id = id.strip_suffix('/').unwrap_or(id);
+            !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
 }
 
 /// 校验一条下载地址：必须 https（调试态本地开发例外）且与授权服务同源。
@@ -187,6 +198,12 @@ fn apk_url_candidates(base: &str, primary: &str) -> Result<Vec<String>, String> 
         .host_str()
         .map(str::to_string);
     let mut out = vec![valid_apk_url(primary, base_host.as_deref())?];
+    // latest.apk 会再次跳转到镜像。优先让版本文件从主站直发。
+    let mut origin = url::Url::parse(&out[0]).map_err(|_| "更新下载地址格式非法".to_string())?;
+    if !origin.query_pairs().any(|(key, _)| key == "mirror_origin") {
+        origin.query_pairs_mut().append_pair("mirror_origin", "1");
+        out.push(origin.to_string());
+    }
     let fallback = format!("{}/app/latest.apk", base.trim_end_matches('/'));
     if let Ok(u) = valid_apk_url(&fallback, base_host.as_deref()) {
         if !out.iter().any(|x| x == &u) {
@@ -303,35 +320,29 @@ pub async fn app_update_download(
     let path = dir.join(&file_name);
     let tmp_path = dir.join(format!("{file_name}.part"));
 
-    // 主地址试两次（弱网一过性抖动），兜底地址只试一次——别把 10 分钟超时叠成半小时。
+    // 每条线路只尝试一次。
     let mut last_err = "下载安装包失败，请检查网络后重试".to_string();
-    for (idx, cand) in candidates.iter().enumerate() {
-        let attempts = if idx == 0 { 2 } else { 1 };
-        for attempt in 0..attempts {
-            if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            }
-            match fetch_apk_to(&app, cand, &tmp_path, total).await {
-                Ok((received, got_sha)) => {
-                    if got_sha != want_sha {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        last_err = "安装包校验失败（下载内容与服务端不一致），请重试".into();
-                        continue;
-                    }
-                    std::fs::rename(&tmp_path, &path).map_err(|e| {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        format!("保存安装包失败：{e}")
-                    })?;
-                    return Ok(json!({
-                        "path": path.to_string_lossy(),
-                        "version_name": d["version_name"].clone(),
-                        "size": received,
-                    }));
-                }
-                Err(e) => {
+    for cand in &candidates {
+        match fetch_apk_to(&app, cand, &tmp_path, total).await {
+            Ok((received, got_sha)) => {
+                if got_sha != want_sha {
                     let _ = std::fs::remove_file(&tmp_path);
-                    last_err = e;
+                    last_err = "安装包校验失败（下载内容与服务端不一致），请重试".into();
+                    continue;
                 }
+                std::fs::rename(&tmp_path, &path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    format!("保存安装包失败：{e}")
+                })?;
+                return Ok(json!({
+                    "path": path.to_string_lossy(),
+                    "version_name": d["version_name"].clone(),
+                    "size": received,
+                }));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                last_err = e;
             }
         }
     }
@@ -387,6 +398,7 @@ mod tests {
             got,
             vec![
                 "https://shop.example.com/app/1.2.3.apk".to_string(),
+                "https://shop.example.com/app/1.2.3.apk?mirror_origin=1".to_string(),
                 "https://shop.example.com/app/latest.apk".to_string(),
             ]
         );
@@ -401,13 +413,13 @@ mod tests {
     #[test]
     fn same_url_is_not_duplicated() {
         let got = apk_url_candidates(BASE, "https://shop.example.com/app/latest.apk").unwrap();
-        assert_eq!(got.len(), 1);
+        assert_eq!(got.len(), 2);
     }
 
     #[test]
     fn trailing_slash_on_base_is_tolerated() {
         let got = apk_url_candidates("https://shop.example.com/", "https://shop.example.com/app/x.apk")
             .unwrap();
-        assert_eq!(got[1], "https://shop.example.com/app/latest.apk");
+        assert_eq!(got[2], "https://shop.example.com/app/latest.apk");
     }
 }

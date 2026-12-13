@@ -1,3 +1,5 @@
+import { SheetLayer } from "./components/ModalSheet";
+import { PfButton } from "./components/Button";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 
 export interface SpotlightStep {
@@ -84,7 +86,7 @@ export default function SpotlightTour(props: {
     if (!el) return;
 
     try {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      el.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "nearest" });
     } catch {
       el.scrollIntoView();
     }
@@ -166,7 +168,7 @@ export default function SpotlightTour(props: {
   };
 
   return (
-    <div className="fixed inset-0 z-[90]" role="dialog" aria-modal="true">
+    <SheetLayer className="fixed inset-0 z-[90]" label="首页导览" onEscape={onClose}>
       {/* 镂空 + 描边 + 遮罩三合一：超大的 box-shadow 从同一个圆角矩形向外铺开，
           圆角和位置天然一致，不会出现两套圆角错位。镂空不响应点击也不前进，
           用户点「安装已购资源」不会被误带到下一步。 */}
@@ -191,7 +193,7 @@ export default function SpotlightTour(props: {
       {/* 引导气泡 */}
       <div
         ref={cardRef}
-        className="fixed left-5 right-5 max-w-[340px] mx-auto bg-[var(--pf-card)] border border-[var(--pf-bd-10)] rounded-[26px] p-5 shadow-[0_14px_36px_rgba(0,0,0,0.22)]"
+        className="fixed left-5 right-5 max-w-[340px] mx-auto bg-[var(--pf-card)] border border-[var(--pf-bd-10)] rounded-3xl p-4 max-h-[90vh] overflow-y-auto shadow-[0_14px_36px_rgba(0,0,0,0.22)]"
         style={cardStyle}
         onClick={e => e.stopPropagation()}
       >
@@ -210,7 +212,7 @@ export default function SpotlightTour(props: {
           <button
             type="button"
             onClick={onClose}
-            className="-mr-1 -my-1 h-8 px-2 rounded-lg pf-fs-13 font-medium text-[var(--pf-i-40)] cursor-pointer active:opacity-60 transition-opacity"
+            className="-mr-1 -my-1 min-h-11 px-2 rounded-lg pf-fs-14 font-medium text-[var(--pf-muted)] cursor-pointer active:opacity-60 transition-opacity"
           >
             跳过
           </button>
@@ -218,15 +220,11 @@ export default function SpotlightTour(props: {
         <h3 className="mt-2.5 pf-fs-18 font-semibold text-[var(--pf-ink)] leading-snug tracking-tight">
           {step.title}
         </h3>
-        <p className="mt-1.5 pf-fs-13 font-normal text-[var(--pf-i-45)] leading-relaxed">{step.desc}</p>
-        <button
-          type="button"
-          onClick={next}
-          className="mt-4 w-full h-11 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-semibold cursor-pointer active:scale-[0.98] transition-all"
-        >
-          {isLast ? "开始使用" : "下一步"}
-        </button>
+        <p className="mt-1.5 pf-note">{step.desc}</p>
+        <PfButton fullWidth className="mt-4" onClick={next}>
+          {isLast ? "开始" : "下一步"}
+        </PfButton>
       </div>
-    </div>
+    </SheetLayer>
   );
 }

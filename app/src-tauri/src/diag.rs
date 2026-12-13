@@ -17,6 +17,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+pub(crate) mod trace;
+mod outcomes;
+mod delivery;
+
 /// 「反馈」页要复制给开发者的最近几条
 const RECENT_MAX: usize = 30;
 /// 同一 (step, code) 的最小上报间隔（秒）：重试循环不会灌爆服务器
@@ -32,9 +36,13 @@ static DEVICE_FP: OnceLock<String> = OnceLock::new();
 static PHONE: OnceLock<(String, String)> = OnceLock::new();
 
 fn unix_now() -> i64 {
+    (unix_now_ms() / 1000) as i64
+}
+
+fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -55,6 +63,13 @@ pub fn init(dir: PathBuf) {
         });
     let _ = DEVICE_FP.set(fp);
     let _ = DIR.set(dir);
+    tauri::async_runtime::spawn(async {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        loop {
+            tokio::join!(outcomes::flush(), delivery::flush());
+            tokio::time::sleep(Duration::from_secs(120)).await;
+        }
+    });
 }
 
 /// 启动时登记手机型号/系统（安卓由 connkeep 插件读 Build.*；桌面不调）。
@@ -249,7 +264,10 @@ fn report_with_delivery(
     device_model: Option<&str>,
     delivered: Option<Box<dyn FnOnce() + Send>>,
 ) {
-    let ts = unix_now();
+    // 前端收到命令失败后才上报，此时任务局部的 trace 已结束。
+    let trace_id = trace::current_id().or_else(|| trace::recent_failure(step));
+    let ts_ms = unix_now_ms();
+    let ts = (ts_ms / 1000) as i64;
     let scrubbed = scrub_secretish(message);
     let message: &str = &scrubbed;
     // 1) console 永远有（logcat / app.log 是排障第一现场）
@@ -257,6 +275,8 @@ fn report_with_delivery(
     // 2) 内存里留一份（反馈页复制用；不落盘，重启即清空）
     let entry = json!({
         "ts": ts,
+        "trace_id": trace_id,
+        "ts_ms": ts_ms,
         "kind": kind,
         "step": step,
         "code": code,
@@ -271,50 +291,14 @@ fn report_with_delivery(
     if !throttled(ts, step, code) {
         return;
     }
-    let Some((base, token)) = transport() else { return };
-    // 「是谁」：设备指纹 + 手机型号/系统。第一次连不上时 device_model 还是空的，
-    // 以前后台只能靠 IP 猜人（CGNAT 下两个买家会同 IP）——现在至少分得开不同手机。
-    let device_fp = DEVICE_FP.get().map(|s| s.as_str());
-    let (phone_model, phone_os) = PHONE
-        .get()
-        .map(|(m, o)| (Some(m.as_str()), Some(o.as_str())))
-        .unwrap_or((None, None));
-    let body = json!({ "events": [ {
-        "kind": kind,
-        "step": step,
-        "code": code,
-        "message": message,
-        "device_model": device_model,
-        "device_fp": device_fp,
-        "phone_model": phone_model,
-        "phone_os": phone_os,
-        "app_version": env!("CARGO_PKG_VERSION"),
-    } ] })
-    .to_string();
-
-    // 后台发，绝不阻塞调用方（连手环的操作都在这条路径上，慢一点都不行）
-    tauri::async_runtime::spawn(async move {
-        let client = match reqwest::Client::builder()
-            .user_agent(concat!("Panfang/", env!("CARGO_PKG_VERSION"), " (watchface-installer)"))
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let mut req = client
-            .post(format!("{}/v1/events", base.trim_end_matches('/')))
-            .header("content-type", "application/json")
-            .body(body);
-        if let Some(t) = token {
-            req = req.bearer_auth(t);
-        }
-        if req.send().await.is_ok_and(|response| response.status().is_success()) {
-            if let Some(delivered) = delivered {
-                delivered();
-            }
-        }
+    let (phone_model, phone_os) = PHONE.get().map(|(m, o)| (Some(m), Some(o))).unwrap_or_default();
+    let event = json!({
+        "event_id": format!("{:016x}", rand::random::<u64>()), "occurred_at": ts, "trace_id": trace_id,
+        "kind": kind, "step": step, "code": code, "message": message,
+        "device_model": device_model, "device_fp": DEVICE_FP.get(),
+        "phone_model": phone_model, "phone_os": phone_os, "app_version": env!("CARGO_PKG_VERSION")
     });
+    tauri::async_runtime::spawn(delivery::send(event, delivered));
 }
 
 /// 同一 (step, code) 在节流窗口内只上报一次；顺带清掉过期条目，避免 map 无限增长。
@@ -357,7 +341,12 @@ fn context_buf() -> &'static Mutex<serde_json::Map<String, Value>> {
 }
 
 /// 覆盖式写入一个上下文键（watch / connection / install）。
-pub fn set_context(key: &str, value: Value) {
+pub fn set_context(key: &str, mut value: Value) {
+    if key == "install" {
+        if let (Some(id), Some(object)) = (trace::current_id(), value.as_object_mut()) {
+            object.insert("trace_id".to_string(), json!(id));
+        }
+    }
     if let Ok(mut m) = context_buf().lock() {
         m.insert(key.to_string(), value);
     }
@@ -367,9 +356,17 @@ pub fn set_context(key: &str, value: Value) {
 ///
 /// 安装现场由几层依次补：集市/本地入口写「这是哪个表盘」，安装核心写「包多大、手环剩多少空间」，
 /// 失败后再补「失败后的空间与表盘是否落地」。用覆盖式写会让后写的把前面的身份信息冲掉。
-pub fn update_context(key: &str, patch: Value) {
+pub fn update_context(key: &str, mut patch: Value) {
     let Ok(mut m) = context_buf().lock() else { return };
     let entry = m.entry(key.to_string()).or_insert_with(|| Value::Object(Default::default()));
+    if key == "install" {
+        if let (Some(id), Some(object)) = (trace::current_id(), patch.as_object_mut()) {
+            if entry["trace_id"] != id {
+                *entry = json!({});
+            }
+            object.insert("trace_id".to_string(), json!(id));
+        }
+    }
     merge_context(entry, patch);
 }
 
@@ -442,6 +439,7 @@ fn collect_redacted_bundle(app: &tauri::AppHandle, extra: Option<Value>) -> Diag
         "watch": ctx.get("watch").cloned().unwrap_or(Value::Null),
         "connection": ctx.get("connection").cloned().unwrap_or(Value::Null),
         "install": ctx.get("install").cloned().unwrap_or(Value::Null),
+        "operation_traces": trace::snapshot(),
         // vivo 空间快照：剩余空间 / 本包大小 / 需要多少 / 表盘数量。
         // 买家报「装不上」时，先看这一组数就知道是不是空间问题。
         "vivo": ctx.get("vivo").cloned().unwrap_or(Value::Null),
@@ -552,6 +550,46 @@ pub fn diag_export(app: tauri::AppHandle, extra: Option<Value>) -> Result<Export
     })
 }
 
+// 本机检查不打包日志、不发联网请求。只看最近半小时，同类操作以最后一次结果为准。
+fn has_recent_failure(events: &[Value], traces: &[Value], panic: Option<&str>, now: i64) -> bool {
+    let recent = |ts: i64| (now - 1800..=now).contains(&ts);
+    let panic_at = panic.and_then(|s| s.strip_prefix("ts="))
+        .and_then(|s| s.split(['.', ' ']).next()?.parse().ok());
+    if panic_at.is_some_and(recent) { return true; }
+    let recovered = |t: &Value| traces.iter().any(|later| {
+        later["operation"] == t["operation"] && later["outcome"] == "ok"
+            && later["started_at_ms"].as_i64() > t["started_at_ms"].as_i64()
+    });
+    traces.iter().any(|t| {
+        let end = t["started_at_ms"].as_i64().unwrap_or(0)
+            .saturating_add(t["duration_ms"].as_i64().unwrap_or(0));
+        t["outcome"] == "failed" && recent(end / 1000) && !recovered(t)
+    }) || events.iter().any(|e| {
+        matches!(e["kind"].as_str(), Some("fail" | "error" | "fatal" | "failed"))
+            && e["ts"].as_i64().is_some_and(recent)
+            && !traces.iter().any(|t| t["id"].is_string() && t["id"] == e["trace_id"] && recovered(t))
+    })
+}
+
+#[tauri::command]
+pub fn diag_local_check() -> bool {
+    let panic = DIR.get().and_then(|dir| crate::crash::last_panic(dir));
+    has_recent_failure(&recent(), &trace::snapshot(), panic.as_deref(), unix_now())
+}
+
+#[test]
+fn manual_check_ignores_stale_errors_and_recovered_operations() {
+    let failed = json!({"id":"a","operation":"install","outcome":"failed","started_at_ms":3000000});
+    let ok = json!({"operation":"install","outcome":"ok","started_at_ms":3010000});
+    let events = [json!({"kind":"fail","ts":3001,"trace_id":"a"})];
+    assert!(has_recent_failure(&[], &[failed.clone()], None, 3100));
+    assert!(has_recent_failure(&events, &[], None, 3100));
+    assert!(!has_recent_failure(&events, &[failed, ok], None, 3100));
+    assert!(!has_recent_failure(&events, &[], Some("ts=1.000 panic"), 6000));
+    assert!(has_recent_failure(&[], &[], Some("ts=5999.123 panic"), 6000));
+    assert!(!has_recent_failure(&[json!({"kind":"info","ts":6000})], &[], None, 6000));
+}
+
 /// 一键智能排查：上传与本地导出相同的脱敏现场，只限制上传日志的长度。
 #[tauri::command]
 pub async fn diag_upload_ticket(
@@ -569,6 +607,12 @@ pub async fn diag_upload_ticket(
             access_token,
         )?;
         let mut collect = tokio::task::spawn_blocking(move || {
+            // 运行反馈不能附带上一次安装、无关日志或崩溃信息。
+            if let Some(ui)=extra.as_ref().filter(|v|v.get("quickapp_feedback").is_some()){
+                return request.json(&json!({"scene":"other","events":[],"log_tail":"",
+                    "report":{"ui":{"quickapp_feedback":ui["quickapp_feedback"],"device_model":ui["device_model"]},
+                    "meta":{"app_version":env!("CARGO_PKG_VERSION")}}}));
+            }
             let bundle = collect_redacted_bundle(&app, extra);
             let scene = match scene.as_deref() {
                 Some(scene @ ("connect" | "install" | "crash")) => scene,

@@ -6,6 +6,26 @@ import './theme.css'
 import './type.css'
 import { applyTheme, readThemeMode } from './theme'
 import { applyFontSize, readFontSizeMode } from './font'
+import { invoke } from './tauri'
+
+function captureRuntimeError(kind: string, reason: unknown, context?: string): Promise<unknown> {
+  const error = reason instanceof Error ? reason : null
+  const message = error?.message || (typeof reason === 'string' ? reason : kind)
+  const stack = [error?.stack, context].filter(Boolean).join('\n')
+    .replace(/(?:https?|tauri|asset):\/\/[^\s()]*\/(assets\/[a-zA-Z0-9_.-]+\.js:\d+:\d+)/g, '$1')
+  return invoke?.('diag_ui_error', {
+    kind,
+    message: message.slice(0, 1600),
+    stack: stack.slice(0, 4000),
+  }).catch(() => undefined) ?? Promise.resolve()
+}
+
+window.addEventListener('error', (event) => {
+  void captureRuntimeError('window_error', event.error ?? event.message)
+})
+window.addEventListener('unhandledrejection', (event) => {
+  void captureRuntimeError('unhandled_rejection', event.reason)
+})
 
 // 必须在首帧渲染前落到 <html> 上：晚一步就会先闪一帧浅色（深色系统下尤其刺眼）
 applyTheme(readThemeMode())
@@ -18,14 +38,18 @@ applyFontSize(readFontSizeMode())
  */
 class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err: Error | null }> {
   state = { err: null as Error | null }
+  private capture: Promise<unknown> = Promise.resolve()
+  private exporting = false
   static getDerivedStateFromError(err: Error) {
     return { err }
   }
-  componentDidCatch(err: Error) {
+  componentDidCatch(err: Error, info: React.ErrorInfo) {
     console.error('[ui] 渲染异常', err)
+    this.capture = captureRuntimeError('react_render', err, info.componentStack ?? undefined)
   }
   render() {
     if (!this.state.err) return this.props.children
+    const invokeNative = invoke
     return (
       <div
         style={{
@@ -43,26 +67,34 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err
       >
         <div style={{ fontSize: 'var(--pf-fs-16)', fontWeight: 600 }}>页面出了点问题</div>
         <div style={{ fontSize: 'var(--pf-fs-13)', color: 'var(--pf-i-60)', textAlign: 'center', lineHeight: 1.7 }}>
-          点下面的按钮重新打开；还不行就退出应用再进一次。
+          请先重新加载页面，仍有问题可导出诊断包。
         </div>
-        <button
+        <button aria-label="重新打开"
           onClick={() => {
             this.setState({ err: null })
             location.reload()
           }}
-          style={{
-            marginTop: 6,
-            padding: '10px 24px',
-            border: 0,
-            borderRadius: 12,
-            background: 'var(--pf-primary-solid, #4361EE)',
-            color: '#fff',
-            fontSize: 'var(--pf-fs-14)',
-            fontWeight: 600,
-          }}
+          className="w-full max-w-xs min-h-11 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-semibold"
         >
-          重新打开
+          重载
         </button>
+        {invokeNative && (
+          <button aria-label="导出诊断包" className="w-full max-w-xs min-h-11 rounded-full bg-[var(--pf-bg-5)] pf-fs-16 font-semibold" onClick={async () => {
+            if (this.exporting) return
+            this.exporting = true
+            try {
+              await this.capture
+              const { path } = await invokeNative('diag_export', { extra: { scene: 'crash' } })
+              await invokeNative('diag_share', { path })
+            } catch {
+              window.alert('诊断包导出失败，请重新打开盘坊后再试。')
+            } finally {
+              this.exporting = false
+            }
+          }}>
+            导出
+          </button>
+        )}
       </div>
     )
   }

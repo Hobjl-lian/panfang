@@ -76,21 +76,22 @@ export function UnlockSheet({
             <h2 className="pf-fs-18 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug truncate">
               解锁 {title}
             </h2>
-            <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1 leading-relaxed">
+            <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1 leading-relaxed">
               {description}
+              <br />{paidBound ? "购买将前往爱发电，已购请刷新。" : "已购请绑定账号，购买将前往爱发电。"}
             </p>
           </div>
         </div>
 
-        <div className="mt-5 space-y-2.5">
+        <div className="mt-5 grid gap-2">
           {paidBound ? (
             <>
-              <PfButton size="lg" fullWidth onClick={handleBuy}>
+              <PfButton aria-label="去爱发电购买" size="md" fullWidth onClick={handleBuy}>
                 <ArrowSquareOut className="w-5 h-5" />
-                去爱发电购买
+                购买
               </PfButton>
-              <PfButton
-                size="lg"
+              <PfButton aria-label="我已购买，刷新状态"
+                size="md"
                 fullWidth
                 variant="secondary"
                 disabled={refreshing}
@@ -99,24 +100,24 @@ export function UnlockSheet({
                 {refreshing ? (
                   <>
                     <CircleNotch className="w-5 h-5 animate-spin" />
-                    刷新中…
+                    刷新中
                   </>
                 ) : (
                   <>
                     <ArrowsClockwise className="w-5 h-5" />
-                    我已购买，刷新状态
+                    刷新
                   </>
                 )}
               </PfButton>
             </>
           ) : (
             <>
-              <PfButton size="lg" fullWidth onClick={handleOpenPaid}>
-                绑定爱发电解锁
+              <PfButton aria-label="绑定爱发电解锁" size="md" fullWidth onClick={handleOpenPaid}>
+                绑定
               </PfButton>
-              <PfButton size="lg" fullWidth variant="secondary" onClick={handleBuy}>
+              <PfButton aria-label="去爱发电购买" size="md" fullWidth variant="secondary" onClick={handleBuy}>
                 <ArrowSquareOut className="w-5 h-5" />
-                去爱发电购买
+                购买
               </PfButton>
             </>
           )}

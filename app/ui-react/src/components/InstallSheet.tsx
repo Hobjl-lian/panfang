@@ -1,9 +1,9 @@
+import { SheetLayer, SheetPresence } from "./ModalSheet"
 import { Check, MagnifyingGlass, WarningCircle, Watch } from "@phosphor-icons/react"
-import { PfButton, PfPillButton } from "./Button"
+import { PfButton, PfButtonGroup, PfTextButton } from "./Button"
 
 export type InstallSheetPhase = "idle" | "installing" | "done" | "error"
 
-const ERROR_ACTION_CLASS = "min-w-0 rounded-full! px-2"
 
 export interface InstallRecoveryAction {
   kind: "install" | "connect" | "manage" | "bind"
@@ -33,7 +33,16 @@ export interface InstallSheetProps {
 }
 
 /** 表盘与快应用共用的全屏安装托盘 */
-export function InstallSheet({
+export function InstallSheet(props: InstallSheetProps) {
+  return (
+    <SheetPresence>
+      {props.phase !== "idle" && <InstallPanel {...props} />}
+    </SheetPresence>
+  )
+}
+
+function InstallPanel({
+  exiting,
   phase,
   title,
   statusText,
@@ -52,20 +61,12 @@ export function InstallSheet({
   recovery,
   onSmartDiag,
   onClose,
-}: InstallSheetProps) {
-  if (phase === "idle") return null
+}: InstallSheetProps & { exiting?: boolean }) {
 
   const pct = Math.max(
     0,
     Math.min(100, Math.round(Number.isFinite(progress) ? progress : 0)),
   )
-  const barWidth = phase === "done" ? 100 : pct
-  const barClass =
-    phase === "done"
-      ? "bg-[var(--pf-ok)]"
-      : phase === "error"
-        ? "bg-[var(--pf-danger-solid)]"
-        : "bg-[var(--pf-primary-solid)]"
   const badgeClass =
     phase === "done"
       ? "bg-[var(--pf-ok-15)] text-[var(--pf-ok)]"
@@ -73,14 +74,16 @@ export function InstallSheet({
         ? "bg-[var(--pf-danger-8)] text-[var(--pf-danger)]"
         : "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-4 ring-[var(--pf-primary-10)] animate-pulse"
   const busy = phase === "installing"
+  const recoveryFirst = recovery?.kind === "connect" || recovery?.kind === "manage"
+  const firstLine = error?.split("\n", 1)[0]
+  const summary = firstLine && firstLine.length <= 32 && firstLine.trim() && error?.slice(firstLine.length).trim()
+    ? firstLine : null
   const statusHasPct = statusText.includes("%")
   const showPct = busy && !statusHasPct && pct > 0
 
   return (
-    <div
-      className={`pf-mask-in fixed inset-0 z-[120] flex items-end justify-center bg-[var(--pf-mask)] backdrop-blur-[2px] px-4 pb-5 safe-bottom pf-sheet-layer ${
-        busy ? "touch-none" : ""
-      }`}
+    <SheetLayer exiting={exiting}
+      className="fixed inset-0 z-[120] flex items-end justify-center bg-[var(--pf-mask)] backdrop-blur-[2px] px-4 pb-5 safe-bottom pf-sheet-layer"
       onClick={() => {
         if (!busy) onClose()
       }}
@@ -92,7 +95,7 @@ export function InstallSheet({
         aria-label={kind === "quickapp" ? "快应用安装" : "表盘安装"}
         data-kind={kind}
         onClick={(event) => event.stopPropagation()}
-        className="pf-sheet-in w-full max-w-md bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl max-h-[84vh] overflow-y-auto no-scrollbar px-6 pt-6 pb-6"
+        className="pf-sheet-in w-full max-w-md bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl max-h-[84vh] overflow-y-auto no-scrollbar p-5"
       >
         <div className="flex flex-col items-center text-center">
           <div
@@ -101,58 +104,61 @@ export function InstallSheet({
             {phase === "installing" ? (
               <Watch className="w-6 h-6" weight="bold" />
             ) : phase === "done" ? (
-              <Check className="w-6 h-6" weight="bold" />
+              <Check className="pf-complete w-6 h-6" weight="bold" />
             ) : (
               <WarningCircle className="w-6 h-6" weight="bold" />
             )}
           </div>
-          <h2 className="mt-3.5 pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight truncate max-w-full">
+          <h2 className="mt-3.5 pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight text-center [overflow-wrap:anywhere] max-w-full">
             {title}
           </h2>
           <p
             aria-live="polite"
-            className="mt-1 pf-fs-13 font-medium text-[var(--pf-i-45)] line-clamp-2 max-w-full"
+            className="mt-1 pf-fs-13 font-medium text-[var(--pf-muted)] text-center [overflow-wrap:anywhere] max-w-full"
           >
             {statusText}
           </p>
         </div>
 
-        <div className="mt-5 h-1.5 rounded-full bg-[var(--pf-bg-10)] overflow-hidden">
-          <div
-            className={`h-full rounded-full transition-[width] duration-300 ${barClass}`}
-            style={{ width: `${barWidth}%` }}
-          />
-        </div>
+        {(busy || phase === "done") && <div className="pf-progress" data-done={!busy} aria-hidden={!busy}>
+          <div role={busy ? "progressbar" : undefined} aria-label="安装进度" aria-valuenow={pct > 0 ? pct : undefined} className="h-1.5 rounded-full bg-[var(--pf-bg-10)] overflow-hidden">
+            <div
+              data-pending={busy && !pct}
+              className="pf-progress-fill h-full rounded-full bg-[var(--pf-primary-solid)]"
+              style={{ transform: busy && !pct ? undefined : `scaleX(${busy ? pct / 100 : 1})` }}
+            />
+          </div>
+        </div>}
 
         {phase === "installing" ? (
           <>
             {showPct || etaText ? (
-              <p className="mt-2.5 text-center pf-fs-12 font-medium text-[var(--pf-i-40)] tabular-nums">
+              <p className="mt-2.5 text-center pf-fs-12 font-medium text-[var(--pf-muted)] tabular-nums">
                 {showPct ? `${pct}%` : ""}
                 {showPct && etaText ? "，" : ""}
                 {etaText ?? ""}
               </p>
             ) : null}
+            {(stoppable || canStallCancel) && (
+              <p className="pf-note mt-3 text-center">
+                {stoppable && "停止会等当前项装完。"}
+                {canStallCancel && "取消会中断当前安装。"}
+              </p>
+            )}
             {stoppable || canStallCancel ? (
-              <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-                {stoppable ? (
-                  <PfPillButton
-                    variant="secondary"
-                    disabled={stopRequested}
-                    onClick={onRequestStop}
-                  >
-                    {stopRequested ? "已请求停止" : "装完当前就停"}
-                  </PfPillButton>
-                ) : null}
-                {canStallCancel ? (
-                  <PfPillButton variant="danger" onClick={onStallCancel}>
-                    取消安装
-                  </PfPillButton>
-                ) : null}
-              </div>
+              <PfButtonGroup size="sm" className="mt-4">
+                {stoppable && (
+                  <PfButton variant="secondary" disabled={stopRequested} onClick={onRequestStop}>
+                    {stopRequested ? "停止中" : "停止"}
+                  </PfButton>
+                )}
+                {canStallCancel && (
+                  <PfButton aria-label="取消当前安装" variant="danger-soft" onClick={onStallCancel}>取消</PfButton>
+                )}
+              </PfButtonGroup>
             ) : null}
-            <p className="mt-4 text-center pf-fs-12 font-normal text-[var(--pf-i-40)]">
-              请保持屏幕常亮、勿切后台
+            <p className="mt-4 text-center pf-fs-12 font-normal text-[var(--pf-muted)]">
+              请保持屏幕亮起，留在盘坊
             </p>
           </>
         ) : null}
@@ -160,68 +166,51 @@ export function InstallSheet({
         {phase === "error" ? (
           <>
             {error || errorHint ? (
-              <div className="mt-4 rounded-2xl bg-[var(--pf-danger-8)] px-4 py-3 text-center">
+              <div className="mt-4 rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-left">
                 {error ? (
-                  <p className="pf-fs-13 font-medium text-[var(--pf-danger)] break-words">
-                    {error}
-                  </p>
+                  error.length > 64 || error.includes("\n") ? (
+                    <details className="pf-fs-14 [overflow-wrap:anywhere]">
+                      <summary className="cursor-pointer leading-relaxed py-2.5">
+                        {summary ? summary + " · " : ""}错误详情
+                      </summary>
+                      <p tabIndex={0} className="mt-1 max-h-[24vh] overflow-y-auto overscroll-contain select-text whitespace-pre-wrap">{summary ? error?.slice(summary.length + 1) : error}</p>
+                    </details>
+                  ) : <p role="alert" className="pf-fs-14 [overflow-wrap:anywhere]">{error}</p>
                 ) : null}
                 {errorHint ? (
-                  <p className="pf-fs-12 font-normal text-[var(--pf-i-50)] mt-1 break-words">
+                  <p className="pf-note mt-2 break-words">
                     {errorHint}
                   </p>
                 ) : null}
               </div>
             ) : null}
-            <div className="mt-5 grid gap-2.5">
-              {onSmartDiag && (
-                <PfButton
-                  fullWidth
-                  variant={recovery?.kind === "connect" ? "secondary" : "primary"}
-                  className={ERROR_ACTION_CLASS}
-                  onClick={onSmartDiag}
-                >
-                  <MagnifyingGlass aria-hidden="true" className="size-4 shrink-0" />一键智能排查
-                </PfButton>
+            <PfButtonGroup className="mt-5">
+              {onSmartDiag && !recoveryFirst && (
+                <PfButton aria-label="智能排查" onClick={onSmartDiag}><MagnifyingGlass aria-hidden="true" />排查</PfButton>
               )}
-              <div className={`grid gap-2.5 ${recovery ? "grid-cols-2" : "grid-cols-1"}`}>
-                <PfButton size="lg" fullWidth variant="secondary" onClick={onClose}>
-                  关闭
-                </PfButton>
-                {recovery && (
-                  <PfButton
-                    size="lg"
-                    fullWidth
-                    variant={onSmartDiag && recovery.kind !== "connect" ? "secondary" : "primary"}
-                    onClick={recovery.run}
-                  >
-                    {recovery.label}
-                  </PfButton>
-                )}
-              </div>
-            </div>
+              {recovery && (
+                <PfButton variant={onSmartDiag && !recoveryFirst ? "secondary" : "primary"}
+                  onClick={recovery.run}>{recovery.label}</PfButton>
+              )}
+              {onSmartDiag && recoveryFirst && (
+                <PfButton aria-label="智能排查" variant="secondary" onClick={onSmartDiag}><MagnifyingGlass aria-hidden="true" />排查</PfButton>
+              )}
+              {!onSmartDiag && !recovery && <PfButton onClick={onClose}>关闭</PfButton>}
+            </PfButtonGroup>
+            {(onSmartDiag || recovery) && <PfTextButton className="mt-2 w-full" onClick={onClose}>关闭</PfTextButton>}
           </>
         ) : null}
 
         {phase === "done" && nextActionLabel ? (
-          <div className="mt-5 grid grid-cols-2 gap-3">
-            <PfButton
-              type="button"
-              onClick={onClose}
-              size="lg" variant="secondary"
-            >
-              关闭
-            </PfButton>
-            <PfButton
-              type="button"
-              onClick={onNextAction}
-              size="lg"
-            >
-              {nextActionLabel}
-            </PfButton>
+          <div className="mt-5">
+            <p className="pf-note text-center mb-2">现在可以{nextActionLabel}</p>
+            <PfButtonGroup>
+              <PfButton aria-label={nextActionLabel} onClick={onNextAction}>制作</PfButton>
+              <PfButton onClick={onClose} variant="secondary">关闭</PfButton>
+            </PfButtonGroup>
           </div>
         ) : null}
       </div>
-    </div>
+    </SheetLayer>
   )
 }

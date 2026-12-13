@@ -584,7 +584,7 @@ pub(crate) fn unwrap_and_decrypt_owned(
     Ok(cipher)
 }
 
-/// 下载一个文件并解密（内存），返回明文 + 期望哈希
+/// 下载一个文件并解密（内存），校验后返回明文。
 pub async fn fetch_decrypt(
     base: &str,
     token: &str,
@@ -616,39 +616,168 @@ pub async fn fetch_decrypt(
             target.model.as_str().into()
         };
     }
+    crate::diag::trace::stage("download_authorize", Value::Null);
     let r = http()?
         .post(format!("{}/v1/download", base.trim_end_matches('/')))
+        .header("X-Install-Trace",crate::diag::trace::current_id().unwrap_or_default())
+        .timeout(DOWNLOAD_IDLE_LIMIT)
         .bearer_auth(token)
         .json(&body)
         .send()
-        .await?;
+        .await
+        .map_err(|e| anyhow!("获取下载凭证失败: {}", e.without_url()))?;
     let status = r.status();
-    let d: Value = r.json().await.unwrap_or_else(|_| json!({}));
+    crate::diag::trace::stage("download_authorize_response", json!({"http_status": status.as_u16()}));
     if !status.is_success() {
+        let d: Value = r.json().await.unwrap_or_else(|_| json!({}));
         bail!("{}", api_error_text(&d, "获取下载凭证失败"));
     }
+    let d: Value = r
+        .json()
+        .await
+        .map_err(|e| anyhow!("读取下载凭证失败: {}", e.without_url()))?;
     let url = d["url"].as_str().ok_or_else(|| anyhow!("响应缺少下载地址"))?;
     let sha_plain = d["file"]["sha256_plain"].as_str().unwrap_or_default().to_string();
     let total = d["file"]["size"].as_u64().unwrap_or(0);
 
     // 2) 下载密文（流式，报进度）
-    let mut resp = http()?.get(url).send().await?;
-    if !resp.status().is_success() {
-        bail!("下载失败（HTTP {}）", resp.status().as_u16());
-    }
-    let mut cipher: Vec<u8> = Vec::with_capacity(total as usize + 32);
-    while let Some(chunk) = resp.chunk().await? {
-        cipher.extend_from_slice(&chunk);
-        on_progress(cipher.len() as u64, total);
-    }
+    on_progress(0, total);
+    let cipher = download_cipher(&http()?, url, total, None, &mut on_progress).await?;
     on_progress(cipher.len() as u64, total.max(cipher.len() as u64));
 
     // 3) 设备私钥解包 + 内存解密 + 校验
+    crate::diag::trace::stage("verify_package", json!({"cipher_bytes": cipher.len()}));
     let plain = unwrap_and_decrypt(secret, &d["key_wrap"], d["file_nonce"].as_str().unwrap_or_default(), &cipher)?;
     if !sha_plain.is_empty() && sha256_hex(&plain) != sha_plain {
         bail!("文件校验失败（内容与服务端不一致）");
     }
     Ok(plain)
+}
+
+// 单次无数据等待短于安装界面的 35 秒看门狗。
+pub(crate) const DOWNLOAD_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(crate) async fn download_cipher(
+    client: &reqwest::Client,
+    url: &str,
+    total: u64,
+    max_bytes: Option<u64>,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<Vec<u8>> {
+    use tokio::time::{error::Elapsed, timeout};
+
+    let mut attempt = 1;
+    loop {
+        crate::diag::trace::stage("download_request", json!({
+            "attempt": attempt, "expected_plain_bytes": (total > 0).then_some(total),
+        }));
+        let mut retry_status = false;
+        let result = async {
+            // 在原授权地址上追加参数，不能复用重定向后的 OSS 签名地址。
+            let mut request = client.get(url);
+            if attempt > 1 {
+                request = request.query(&[("mirror_origin", "1")]);
+            }
+            let mut response = timeout(DOWNLOAD_IDLE_LIMIT, request.send()).await??;
+            let content_length = response.content_length();
+            crate::diag::trace::stage("download_response", json!({
+                "http_status": response.status().as_u16(), "content_length": content_length,
+            }));
+            if !response.status().is_success() {
+                retry_status = matches!(response.status().as_u16(), 408 | 429 | 500..=599)
+                    || response.url().as_str() != url;
+                bail!("下载失败（HTTP {}）", response.status().as_u16());
+            }
+            let mut cipher = Vec::new();
+            while let Some(chunk) = timeout(DOWNLOAD_IDLE_LIMIT, response.chunk()).await?? {
+                if max_bytes.is_some_and(|max| (cipher.len() + chunk.len()) as u64 > max) {
+                    bail!("文件过大，已停止下载");
+                }
+                cipher.extend_from_slice(&chunk);
+                crate::diag::trace::progress("download_progress", json!({
+                    "received_bytes": cipher.len(), "content_length": content_length,
+                }));
+                on_progress(cipher.len() as u64, total);
+            }
+            Ok(cipher)
+        }
+        .await;
+        let Err(error) = result else { return result };
+        let request_error = error.downcast_ref::<reqwest::Error>();
+        let idle_timeout = error.is::<Elapsed>();
+        let retryable = retry_status || idle_timeout || request_error.is_some_and(|e| {
+            e.is_connect() || e.is_timeout() || e.is_body() || e.is_decode()
+                || (e.is_request() && !e.is_builder() && !e.is_redirect())
+        });
+        if attempt == 1 && retryable {
+            // 同一条签名直链可以重读。丢弃半包，避免再次请求授权或记录下载。
+            attempt += 1;
+            crate::diag::trace::stage("download_retry", json!({
+                "idle_timeout": idle_timeout,
+                "error": request_error.map(|error| crate::diag::trace::safe_text(
+                    error.to_string().split(" for url").next().unwrap_or_default(), 200
+                )),
+            }));
+            on_progress(0, total);
+            continue;
+        }
+        if idle_timeout {
+            bail!("读取资源下载响应超时（尝试 {attempt} 次）");
+        }
+        match error.downcast::<reqwest::Error>() {
+            Ok(error) => bail!("读取资源下载响应失败（尝试 {attempt} 次）: {}", error.without_url()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn truncated_download_restarts_from_zero() {
+        check_origin_retry("200 OK").await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_mirror_retries_at_origin() {
+        check_origin_retry("503 Service Unavailable").await;
+    }
+
+    async fn check_origin_retry(first_status: &'static str) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/dl/test?sig=test", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for body in ["old", "complete"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&socket);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                let (suffix, status) = if body == "old" {
+                    ("", first_status)
+                } else {
+                    ("&mirror_origin=1", "200 OK")
+                };
+                assert!(line.starts_with(&format!("GET /dl/test?sig=test{suffix} ")));
+                while !line.is_empty() && line != "\r\n" {
+                    line.clear();
+                    request.read_line(&mut line).unwrap();
+                }
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{body}").unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut progress = Vec::new();
+        let cipher = download_cipher(&client, &url, 8, None, &mut |sent, _| progress.push(sent))
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(cipher, b"complete");
+        assert_eq!(progress.iter().filter(|&&sent| sent == 0).count(), 1);
+    }
 }
 
 // ------------------------------------------------------- Tauri 命令（供界面调用）
@@ -1659,7 +1788,39 @@ pub async fn paid_install(
     resource_kind: Option<String>,
     package_name: Option<String>,
 ) -> Result<Value, String> {
+    let metadata = json!({
+        "variant_id": crate::diag::trace::safe_text(&variant_id, 100),
+        "quickapp": resource_kind.as_deref() == Some("quickapp"),
+    });
+    crate::diag::trace::run(
+        "install_paid",
+        metadata,
+        paid_install_inner(
+            app, state, addr, product_id, variant_id, device_name, file_ids,
+            firmware_target, device_code, resource_kind, package_name,
+        ),
+    )
+    .await
+}
+
+async fn paid_install_inner(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    addr: String,
+    product_id: String,
+    variant_id: String,
+    device_name: Option<String>,
+    file_ids: Option<Vec<String>>,
+    firmware_target: Option<crate::bridge::FirmwareTarget>,
+    device_code: Option<String>,
+    resource_kind: Option<String>,
+    package_name: Option<String>,
+) -> Result<Value, String> {
+    crate::diag::trace::stage("check_target", serde_json::Value::Null);
     let is_app = resource_kind.as_deref() == Some("quickapp");
+    crate::diag::set_context("install", json!({
+        "source": "paid", "restype": if is_app { "quickapp" } else { "watchface" }, "phase": "authorization",
+    }));
     if is_app && (firmware_target.is_some() || crate::vivo::is_vivo(&addr).await) {
         return Err("该快应用仅支持适配的小米设备".to_string());
     }
@@ -1674,6 +1835,7 @@ pub async fn paid_install(
     let token = token.ok_or_else(|| "NOT_BOUND".to_string())?;
 
     emit_progress(&app, "auth", "验证授权…", None, None);
+    crate::diag::trace::stage("load_entitlement_manifest", Value::Null);
     let (files, version) = {
         let m = manifest(&base, &token, &product_id, &variant_id)
             .await
@@ -1818,6 +1980,13 @@ pub async fn paid_install(
             }
         }
 
+        crate::diag::trace::stage("select_package", json!({
+            "file_id": crate::diag::trace::safe_text(&file_id, 100), "expected_bytes": file["size"],
+        }));
+        crate::diag::set_context("install", json!({
+            "source": "paid", "restype": if is_app { "quickapp" } else { "watchface" },
+            "phase": "download", "file_id": &file_id, "bytes": file["size"],
+        }));
         emit_progress(
             &app,
             "download",
@@ -1840,7 +2009,7 @@ pub async fn paid_install(
                 firmware_target.as_ref(),
                 device_code.as_deref(),
                 |sent, total_bytes| {
-                    if last_emit.elapsed().as_millis() >= 120 || sent == total_bytes {
+                    if sent == 0 || last_emit.elapsed().as_millis() >= 120 || sent == total_bytes {
                         last_emit = std::time::Instant::now();
                         let p = if tag2.is_empty() {
                             "下载中…".to_string()
@@ -1861,6 +2030,7 @@ pub async fn paid_install(
             }
         };
         if is_app {
+            crate::diag::trace::stage("validate_quickapp_manifest", Value::Null);
             let actual = crate::bridge::rpk_package_name(&plain);
             if actual.is_none()
                 || package_name.as_deref().is_some_and(|expected| actual.as_deref() != Some(expected))
@@ -1915,6 +2085,7 @@ pub async fn paid_install(
             "install",
             serde_json::json!({
                 "source": "paid",
+                "restype": if is_app { "quickapp" } else { "watchface" },
                 "file_id": &file_id,
                 "file_name": file["file_name"],
                 "bytes": file["size"],

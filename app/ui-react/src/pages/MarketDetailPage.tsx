@@ -3,13 +3,26 @@ import afdianIcon from "../assets/afdian-icon.svg";
 import DialPreviewFrame, { AppIconFrame, previewImageScale } from "../DialPreviewFrame";
 import { isMarketQuickApp, isPaidMarketFace, isFirmwareBound, resourceCreator } from "../app/firmwareResources";
 import { isValidWatchfaceId, formatBytes } from "../tauri";
-import { PfButton } from "../components";
+import { PfButton, PfSwitch } from "../components";
+import { QuickAppGallery } from "../components/QuickAppGallery";
 import { PF_LARGE_ACTION_CLASS } from "../components/Button";
 import { Watch, ArrowsClockwise, Info, FileText } from "@phosphor-icons/react";
 import { deviceCodeLabel } from "../app/constants";
 import { findOwnedPaidForMarketFace, isOwnMarketFace, marketPriceLabel, visibleMarketTags } from "../app/marketUtils";
-import { useRubberBand } from "../hooks/useRubberBand";
+import { BoundedScroll } from "../components/PageElements";
 import { useAppCtx } from "../app/AppContext";
+
+function DetailCover({ src, scale }: { src?: string; scale: number }) {
+  const [failed, setFailed] = React.useState(false);
+  if (!src || failed) {
+    return <div role="img" aria-label="暂无预览" className="grid h-full place-items-center text-white/50">
+      <Watch className="size-6" />
+    </div>;
+  }
+  return <img src={src} alt="" onError={() => setFailed(true)}
+    style={scale > 1 ? { transform: `scale(${scale})` } : undefined}
+    className="w-full h-full block object-cover" />;
+}
 
 export function MarketDetailPage() {
   const {
@@ -115,13 +128,12 @@ export function MarketDetailPage() {
                     data-rb-soft 只关「滑行触边回弹」（短页一滑就到底，那一下最突兀），
                     拖动到边界的阻尼和松手回弹完整保留。
                     overscroll 关掉 WebView 自己的效果，避免与 JS 回弹叠加。 */}
-                <div
+                <BoundedScroll
                   ref={marketDetailScroll.ref}
                   onScroll={marketDetailScroll.onScroll}
-                  data-rb="y"
                   data-rb-always="1"
                   data-rb-soft="1"
-                  className={`flex-1 min-h-0 overflow-y-auto no-scrollbar px-6 subpage-top ${canPreview ? "pb-40" : "pb-32"}`}
+                  className="flex-1 no-scrollbar pf-gutter subpage-top pb-6 [overflow-wrap:anywhere]"
                   style={{ overscrollBehaviorY: "contain" }}
                 >
                   {/* 预览：表盘用设备预览框，快应用用同款质感的圆形图标 */}
@@ -134,16 +146,7 @@ export function MarketDetailPage() {
                         width={previewW}
                         height={previewH}
                       >
-                        <img
-                          src={face.coverUrl}
-                          alt={face.name}
-                          style={
-                            detailScale > 1
-                              ? { transform: `scale(${detailScale})` }
-                              : undefined
-                          }
-                          className="w-full h-full block object-cover"
-                        />
+                        <DetailCover key={face.coverUrl} src={face.coverUrl} scale={detailScale} />
                       </DialPreviewFrame>
                     )}
                   </div>
@@ -152,41 +155,24 @@ export function MarketDetailPage() {
                     {face.name}
                   </h1>
 
-                  {/* 作者：表盘和快应用同一位置、同一字号，单独成行；第三方来源轻标 */}
-                  {authorName && (
-                    <div className="mt-2 text-center pf-fs-13 font-normal text-[var(--pf-i-40)]">作者：{authorName}</div>
-                  )}
+                  <div className="mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-center">
+                    {authorName && <span className="pf-note min-w-0">作者：{authorName}</span>}
+                    {isPaid && !ownedPaid && <span className="pf-title">{marketPriceLabel(face, memberTier)}</span>}
+                    {showUpdate ? (
+                      <span className="pf-fs-14 text-[var(--pf-amber)]">可更新</span>
+                    ) : face.installed ? (
+                      <span className="pf-note">已安装</span>
+                    ) : showUnlocked && (
+                      <span className="pf-fs-14 text-[var(--pf-ok)]">已解锁</span>
+                    )}
+                  </div>
 
-                  {(showUpdate || face.installed || showUnlocked) && (
-                    <div className="flex items-center justify-center gap-2 mt-3">
-                      {showUpdate ? (
-                        <span className="h-6 px-2.5 rounded-full bg-[var(--pf-amber-15)] pf-fs-12 font-medium text-[var(--pf-amber)] flex items-center">
-                          可更新
-                        </span>
-                      ) : face.installed ? (
-                        <span className="h-6 px-2.5 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-i-40)] flex items-center">
-                          已安装
-                        </span>
-                      ) : (
-                        <span className="h-6 px-2.5 rounded-full bg-[var(--pf-ok-12)] pf-fs-12 font-medium text-[var(--pf-ok)] flex items-center">
-                          已解锁
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {isPaid && !ownedPaid && (
-                    <div className="mt-2.5 text-center pf-fs-17 font-semibold text-[var(--pf-ink)]">
-                      {marketPriceLabel(face, memberTier)}
-                    </div>
-                  )}
-
-                  {!isApp && tags.length > 0 && (
+                  {tags.length > 0 && (
                     <div className="flex flex-wrap justify-center gap-2 mt-4">
                       {tags.map(tag => (
                         <span
                           key={tag}
-                          className="h-7 px-3 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-i-45)] flex items-center"
+                          className="min-h-7 py-1 px-3 max-w-full rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-muted)] flex items-center"
                         >
                           {tag}
                         </span>
@@ -194,20 +180,24 @@ export function MarketDetailPage() {
                     </div>
                   )}
 
+                  {isApp && (
+                    <QuickAppGallery items={face.gallery} appName={face.name} />
+                  )}
+
                   {descriptionText && (
-                    <p className="pf-fs-15 font-normal text-[var(--pf-i-55)] leading-[1.8] mt-7 whitespace-pre-wrap">
+                    <p className="pf-fs-15 font-normal text-[var(--pf-muted)] leading-[1.8] mt-7 whitespace-pre-wrap">
                       {descriptionText}
                     </p>
                   )}
-                </div>
+                </BoundedScroll>
 
                 <div
                   data-pf-bottombar
-                  className="absolute bottom-0 left-0 right-0 bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] px-6 pt-3 safe-bottom-panel z-20"
+                  className="shrink-0 max-h-[48%] overflow-y-auto bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] pf-gutter pt-3 safe-bottom-panel z-20"
                 >
                   {firmwareReason && (!isPaid || ownedPaid) ? (
                     <>
-                      <p className="mb-2 pf-fs-13 text-[var(--pf-i-55)] text-center break-words">
+                      <p className="mb-2 pf-fs-13 text-[var(--pf-muted)] text-center break-words">
                         {firmwareReason}
                       </p>
                       <PfButton fullWidth size="lg" disabled>安装</PfButton>
@@ -217,58 +207,44 @@ export function MarketDetailPage() {
                     (() => {
                       const uninstalling = uninstallingId === face.id;
                       return (
-                        <button
-                          type="button"
+                        <PfButton fullWidth size="lg" variant={face.installed && !face.has_update ? "danger-soft" : "primary"}
                           disabled={!compatible || uninstalling}
                           onClick={() => {
                             if (face.installed && !face.has_update) requestUninstallMarketApp(face);
                             else startMarketInstall(face);
                           }}
-                          className={`w-full h-[52px] rounded-full pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center tracking-tight disabled:active:scale-100 ${
-                            !compatible
-                              ? "bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] font-medium"
-                              : face.installed && !face.has_update
-                                ? "bg-[var(--pf-bg-6)] text-[var(--pf-i-45)] font-medium"
-                                : "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                          }`}
                         >
                           {!compatible
-                            ? "不适配你的设备"
+                            ? "不适配"
                             : uninstalling
-                              ? "卸载中…"
+                              ? "卸载中"
                               : face.installed
                                 ? face.has_update
                                   ? "更新"
                                   : "卸载"
                                 : "安装"}
-                        </button>
+                        </PfButton>
                       );
                     })()
                   ) : blockedHere ? (
-                    <div className="w-full h-[52px] rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] font-medium pf-fs-17 flex items-center justify-center tracking-tight">
+                    <p role="status" className="min-h-[52px] flex items-center justify-center text-center pf-note [overflow-wrap:anywhere]">
                       {face.block9Pro && marketNinePro
                         ? "不支持小米手环 9 Pro"
                         : `不支持${deviceCodeLabel(marketDeviceCode)}`}
-                    </div>
+                    </p>
                   ) : isPaid && !canInstall && !!ownedPaid ? (
                     // 已买过这个资源，但当前设备没有适配包体：不去爱发电，直接说清楚
-                    <button
-                      type="button"
-                      disabled
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-bg-10)] text-[var(--pf-i-25)] font-medium pf-fs-17 flex items-center justify-center tracking-tight cursor-default"
-                    >
-                      已购买，暂未适配当前设备
-                    </button>
+                    <p role="status" className="min-h-[52px] flex items-center justify-center text-center pf-note">已购，暂不适配此设备</p>
                   ) : isPaid && !canInstall ? (
                     <div className={buyUrl ? "grid grid-cols-2 gap-2.5" : "grid gap-2.5"}>
                       {canPreview ? (
-                        <PfButton
+                        <PfButton aria-label="下载预览版"
                           type="button"
                           onClick={() => requestMarketPreview(face)}
                           size="lg"
                           variant="secondary"
                         >
-                          下载预览版
+                          预览版
                         </PfButton>
                       ) : paidBound ? (
                         <PfButton
@@ -278,32 +254,31 @@ export function MarketDetailPage() {
                           size="lg"
                           variant="secondary"
                         >
-                          {marketOwnedRefreshing ? "刷新中…" : "刷新授权"}
+                          {marketOwnedRefreshing ? "刷新中" : "同步"}
                         </PfButton>
                       ) : (
-                        <PfButton
+                        <PfButton aria-label="我已购买"
                           type="button"
                           onClick={() => setMarketOwnedAsk(true)}
                           size="lg"
                           variant="secondary"
                         >
-                          我已购买
+                          已购
                         </PfButton>
                       )}
                       {buyUrl && (
-                        <a
+                        <a aria-label="去爱发电"
                           href={buyUrl}
                           onClick={e => openLink(e, buyUrl)}
-                          className={`${PF_LARGE_ACTION_CLASS} bg-[var(--pf-primary-solid)] text-white transition-all active:scale-[0.98]`}
+                          className={`${PF_LARGE_ACTION_CLASS} bg-[var(--pf-primary-solid)] text-white pf-press`}
                         >
                           <img src={afdianIcon} alt="" className="size-4 shrink-0 rounded" />
-                          <span className="min-w-0">去爱发电</span>
+                          <span className="min-w-0">爱发电</span>
                         </a>
                       )}
                     </div>
                   ) : (
-                    <button
-                      type="button"
+                    <PfButton fullWidth size="lg"
                       disabled={!compatible}
                       onClick={() => {
                         if (isPaid && ownedPaid && ownedVariant) {
@@ -313,7 +288,6 @@ export function MarketDetailPage() {
                         }
                         startMarketInstall(face);
                       }}
-                      className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center tracking-tight"
                     >
                       {compatible
                         ? isPaid
@@ -323,17 +297,17 @@ export function MarketDetailPage() {
                           : face.has_update
                             ? "更新"
                             : "安装"
-                        : "不适配你的设备"}
-                    </button>
+                        : "不适配"}
+                    </PfButton>
                   )}
                   {canPreview && (
                     <button
                       type="button"
                       disabled={paidBound && marketOwnedRefreshing}
                       onClick={() => paidBound ? void refreshMarketOwned() : setMarketOwnedAsk(true)}
-                      className="mx-auto flex min-h-9 items-center px-3 pf-fs-13 text-[var(--pf-i-60)] disabled:opacity-60"
+                      className="mx-auto flex min-h-11 items-center px-3 pf-fs-13 text-[var(--pf-i-60)] disabled:opacity-60"
                     >
-                      {paidBound ? marketOwnedRefreshing ? "刷新中…" : "刷新授权" : "我已购买"}
+                      {paidBound ? marketOwnedRefreshing ? "刷新中" : "同步" : "已购"}
                     </button>
                   )}
                 </div>
@@ -343,13 +317,13 @@ export function MarketDetailPage() {
 
           {currentStep === "market_detail" && !marketDetail && (
             <div className="flex-1 flex flex-col items-center justify-center px-6">
-              <p className="pf-fs-16 font-medium text-[var(--pf-i-40)]">这个内容已经不在集市里了</p>
-              <button
+              <p className="pf-fs-16 font-medium text-[var(--pf-muted)]">这个内容已经不在集市里了</p>
+              <button aria-label="返回集市"
                 type="button"
                 onClick={() => resetStackTo("main/market")}
-                className="mt-4 h-[44px] px-5 rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
+                className="mt-4 h-[44px] px-5 rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 pf-press cursor-pointer"
               >
-                返回集市
+                返回
               </button>
             </div>
           )}
@@ -369,34 +343,22 @@ export function MarketDetailPage() {
             return (
               <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative">
                 {/* 内容整体在中部偏上：min-h-full + 居中，展开复写框时仍可滚动 */}
-                <div data-rb="y" data-rb-always="1" className="flex-1 overflow-y-auto px-5 subpage-top">
-                  <div className="min-h-full flex flex-col justify-center py-4 pb-32">
+                <BoundedScroll data-rb-always="1" className="flex-1 pf-gutter subpage-top">
+                  <div className="min-h-full flex flex-col justify-center py-4">
                     {/* 大卡：文件信息（主视觉）。表盘名做标题放最顶上 */}
                     <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                      <div className="flex items-start gap-3">
-                        <div className="min-w-0 flex-1">
-                          <p className="pf-fs-24 font-bold leading-[1.25] text-[var(--pf-ink)] break-words">
-                            {p.name}
-                          </p>
-                          <div className="flex items-center gap-2 mt-2.5">
-                            <span className="inline-flex items-center h-[22px] px-2 rounded-lg bg-[var(--pf-primary-7)] pf-fs-12 font-medium text-[var(--pf-primary)]">
-                              {kindLabel}
-                            </span>
-                            <span className="pf-fs-13 font-normal text-[var(--pf-i-45)]">
-                              {formatBytes(p.size)}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="w-12 h-12 rounded-2xl bg-[var(--pf-primary-7)] flex items-center justify-center shrink-0">
-                          <TypeIcon className="w-6 h-6 text-[var(--pf-primary)]" weight="duotone" />
-                        </div>
+                      <p className="pf-title [overflow-wrap:anywhere]">{p.name}</p>
+                      <div className="flex items-center gap-2 mt-2 pf-note">
+                        <TypeIcon className="size-5 text-[var(--pf-primary)]" weight="duotone" />
+                        <span>{kindLabel}</span>
+                        <span>{formatBytes(p.size)}</span>
                       </div>
 
                       {isWatchface && (
                         <div className="mt-4 pt-4 border-t border-[var(--pf-bd-5)]">
                           <div className="flex items-center justify-between gap-3">
-                            <span className="pf-fs-13 font-normal text-[var(--pf-i-45)]">表盘 ID</span>
-                            <span className="pf-fs-13 font-mono font-medium tracking-wider text-[var(--pf-i-80)] truncate">
+                            <span className="pf-fs-13 font-normal text-[var(--pf-muted)]">表盘 ID</span>
+                            <span className="pf-fs-13 font-mono font-medium tracking-wider text-[var(--pf-i-80)] min-w-0 break-all">
                               {p.originalId || "读不出来"}
                             </span>
                           </div>
@@ -404,8 +366,8 @@ export function MarketDetailPage() {
                           {originalTaken && !rewriteIdOn && (
                             <div className="flex items-start gap-2 rounded-xl bg-[var(--pf-warn-weak)] px-3 py-2.5 mt-3">
                               <Info className="w-4 h-4 text-[var(--pf-warn-ink)] shrink-0 mt-[1px]" weight="fill" />
-                              <p className="pf-fs-12 font-normal text-[var(--pf-warn-ink)] leading-relaxed">
-                                手环上已有同 ID 的表盘，直接安装会替换它；不想替换就打开「复写表盘 ID」
+                              <p className="pf-fs-14 text-[var(--pf-warn-ink)] leading-relaxed">
+                                安装会替换设备上已有的同 ID 表盘。
                               </p>
                             </div>
                           )}
@@ -417,16 +379,16 @@ export function MarketDetailPage() {
                         <div className="mt-4 pt-4 border-t border-[var(--pf-bd-5)] space-y-2.5">
                           {p.appPackage && (
                             <div className="flex items-center justify-between gap-3">
-                              <span className="pf-fs-13 font-normal text-[var(--pf-i-45)]">包名</span>
-                              <span className="pf-fs-13 font-mono font-medium text-[var(--pf-i-80)] truncate">
+                              <span className="shrink-0 pf-note">包名</span>
+                              <span className="pf-fs-13 font-mono font-medium text-[var(--pf-i-80)] min-w-0 break-all">
                                 {p.appPackage}
                               </span>
                             </div>
                           )}
                           {p.appVersion && (
                             <div className="flex items-center justify-between gap-3">
-                              <span className="pf-fs-13 font-normal text-[var(--pf-i-45)]">版本</span>
-                              <span className="pf-fs-13 font-medium text-[var(--pf-i-80)]">
+                              <span className="shrink-0 pf-note">版本</span>
+                              <span className="pf-fs-13 font-medium text-[var(--pf-i-80)] [overflow-wrap:anywhere]">
                                 {p.appVersion}
                               </span>
                             </div>
@@ -437,7 +399,7 @@ export function MarketDetailPage() {
                       {p.kind === "unknown" && (
                         <div className="flex items-start gap-2 rounded-xl bg-[var(--pf-warn-weak)] px-3 py-2.5 mt-4">
                           <Info className="w-4 h-4 text-[var(--pf-warn-ink)] shrink-0 mt-[1px]" weight="fill" />
-                          <p className="pf-fs-12 font-normal text-[var(--pf-warn-ink)] leading-relaxed">
+                          <p className="pf-fs-14 text-[var(--pf-warn-ink)] leading-relaxed">
                             没认出这个文件类型，仍可尝试安装
                           </p>
                         </div>
@@ -449,41 +411,23 @@ export function MarketDetailPage() {
                       <div className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 mt-3 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
                         <div className="flex items-start justify-between gap-4">
                           <div className="min-w-0">
-                            <p className="pf-fs-16 font-semibold text-[var(--pf-ink)]">复写表盘 ID</p>
-                            <p className="pf-fs-12 font-normal text-[var(--pf-i-45)] mt-1 leading-relaxed">
-                              换一个新 ID 安装，不会覆盖手环上已有的同名表盘
-                            </p>
+                            <p className="pf-fs-16 font-semibold">保留原表盘</p>
+                            <p className="pf-note mt-1">用新 ID 另装一份</p>
                           </div>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={rewriteIdOn && !!p.originalId}
-                            disabled={!p.originalId}
-                            onClick={() => setRewriteIdOn(v => !v)}
-                            className={`w-[52px] h-[30px] rounded-full p-1 transition-colors duration-200 flex items-center shrink-0 ${
-                              !p.originalId
-                                ? "bg-[var(--pf-bg-5)] opacity-40 cursor-not-allowed"
-                                : rewriteIdOn
-                                  ? "bg-[var(--pf-ok-solid)] cursor-pointer"
-                                  : "bg-[var(--pf-bg-10)] cursor-pointer"
-                            }`}
-                          >
-                            <div
-                              className={`w-[22px] h-[22px] rounded-full bg-white shadow-xs transition-transform duration-200 ${
-                                rewriteIdOn && p.originalId ? "translate-x-[22px]" : "translate-x-0"
-                              }`}
-                            />
-                          </button>
+                          <PfSwitch label="保留原表盘" checked={rewriteIdOn && !!p.originalId}
+                            disabled={!p.originalId} onChange={setRewriteIdOn} />
                         </div>
 
                         {!p.originalId ? (
-                          <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-2">
-                            读不出这个文件的表盘 ID，无法复写
+                          <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-2">
+                            未读到表盘 ID，无法另装
                           </p>
                         ) : rewriteIdOn && (
-                          <div className="mt-3 pt-3 border-t border-[var(--pf-bd-5)]">
+                          <details ref={node => { if (node && (idInvalid || idTaken)) node.open = true; }} className="mt-3 border-t border-[var(--pf-bd-5)]">
+                            <summary className="cursor-pointer pf-note py-3">高级设置</summary>
                             <div className="flex items-center gap-2 min-w-0">
                               <input
+                                aria-label="新表盘 ID" aria-invalid={idInvalid || idTaken} aria-describedby="rewrite-status"
                                 value={rewriteId}
                                 onChange={e =>
                                   setRewriteId(e.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, 12))
@@ -498,15 +442,15 @@ export function MarketDetailPage() {
                               <button
                                 type="button"
                                 onClick={() => setRewriteId(nextFreeRandomId())}
-                                className="h-11 px-3 rounded-xl bg-[var(--pf-primary-10)] hover:bg-[var(--pf-primary-15)] active:scale-95 transition-all text-[var(--pf-primary)] pf-fs-13 font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                                className="h-11 px-3 rounded-xl bg-[var(--pf-primary-10)] hover:bg-[var(--pf-primary-15)] pf-press text-[var(--pf-primary)] pf-fs-13 font-medium flex items-center gap-1 cursor-pointer shrink-0"
                               >
                                 <ArrowsClockwise className="w-3.5 h-3.5" />
                                 随机
                               </button>
                             </div>
                             <p
-                              className={`pf-fs-12 font-normal mt-2 ${
-                                idInvalid || idTaken ? "text-[#E63946]" : "text-[var(--pf-i-40)]"
+                              id="rewrite-status" role="status" className={`pf-fs-13 font-normal mt-2 ${
+                                idInvalid || idTaken ? "text-[var(--pf-danger)]" : "text-[var(--pf-muted)]"
                               }`}
                             >
                               {idInvalid
@@ -519,29 +463,22 @@ export function MarketDetailPage() {
                                       ? "已避开手环上已有的 ID"
                                       : "正在核对手环上已有的 ID…"}
                             </p>
-                          </div>
+                          </details>
                         )}
                       </div>
                     )}
                   </div>
-                </div>
+                </BoundedScroll>
 
                 {/* 底部主按钮：确认后才真正开始推送 */}
                 <div
                   data-pf-bottombar
-                  className="absolute bottom-0 left-0 right-0 p-5 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col pt-3 z-30"
+                  className="shrink-0 pf-gutter safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col pt-3 z-30"
                 >
-                  <p className="text-center pf-fs-12 font-normal text-[var(--pf-i-40)] mb-2.5">
+                  <p className="text-center pf-meta mb-2.5 truncate">
                     将推送到 {connected.current.name || "手环"}
                   </p>
-                  <button
-                    type="button"
-                    onClick={confirmLocalInstall}
-                    disabled={!canInstall}
-                    className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-15)] disabled:text-[var(--pf-i-40)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center"
-                  >
-                    开始安装
-                  </button>
+                  <PfButton aria-label="开始安装" fullWidth size="lg" onClick={confirmLocalInstall} disabled={!canInstall}>安装</PfButton>
                 </div>
               </div>
             );

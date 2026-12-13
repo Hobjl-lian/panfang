@@ -1,3 +1,4 @@
+import { Reveal } from "./PageElements"
 import {
   CaretDown,
   CaretRight,
@@ -114,6 +115,21 @@ export function groupWorksByDevice<T>(
   return [...groups.values()]
 }
 
+/** 绑定或刷新只保留一处。点击锁定样式仍打开该模板自己的解锁面板。 */
+export function TemplateAccess({ onBind, onRefresh }: {
+  onBind?: () => void
+  onRefresh: () => void
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 px-1">
+      <p className="min-w-0 pf-note">{onBind ? "已购模板需绑定爱发电" : "点选样式查看解锁方式"}</p>
+      <PfButton size="sm" variant="primary-soft" onClick={onBind ?? onRefresh}>
+        {onBind ? "绑定" : "刷新"}
+      </PfButton>
+    </div>
+  )
+}
+
 export interface CreatorHomePageProps {
   title: string
   heroTitle: string
@@ -163,27 +179,23 @@ export function CreatorHomePage({
           className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
         >
           <div className="min-h-full flex flex-col justify-center gap-3.5">
-            <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+            <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl px-4 py-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
               <div className="w-12 h-12 rounded-2xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center">
                 {heroIcon}
               </div>
-              <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight mt-4">
+              <h2 className="pf-fs-18 font-semibold text-[var(--pf-ink)] tracking-tight mt-4">
                 {heroTitle}
               </h2>
-              <button
-                type="button"
-                onClick={onStart}
-                className="mt-4 w-full h-12 rounded-2xl bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-semibold active:scale-[0.99] transition-all cursor-pointer flex items-center justify-center gap-2"
-              >
-                <Plus className="w-5 h-5 stroke-[2.4]" />
-                开始制作
-              </button>
+              <PfButton aria-label="新建作品，选择模板" size="lg" fullWidth onClick={onStart} className="mt-4">
+                <Plus weight="bold" />
+                新建
+              </PfButton>
             </div>
 
             <button
               type="button"
               onClick={onOpenWorks}
-              className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex items-center gap-3.5 active:scale-[0.99] transition-all cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
+              className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex items-center gap-3.5 pf-press-card cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.02)]"
             >
               <div className="w-12 h-12 rounded-2xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
                 {worksIcon}
@@ -192,7 +204,7 @@ export function CreatorHomePage({
                 <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] leading-snug tracking-tight">
                   我的作品
                 </h3>
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-0.5 truncate">
                   {worksCountLabel}
                 </p>
               </div>
@@ -270,7 +282,7 @@ export function WorksGridPage({
             <button
               type="button"
               onClick={onToggleManage}
-              className={`-mr-1 h-8 px-3 rounded-full whitespace-nowrap pf-fs-12 font-medium cursor-pointer active:scale-95 transition-all ${
+              className={`h-8 px-3 rounded-full whitespace-nowrap pf-fs-12 font-medium cursor-pointer pf-press ${
                 manageMode
                   ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
                   : "bg-[var(--pf-bg-5)] text-[var(--pf-i-70)]"
@@ -292,7 +304,7 @@ export function WorksGridPage({
         >
           {children}
           {emptyCurrentLabel ? (
-            <p className="py-10 text-center pf-fs-13 font-normal text-[var(--pf-i-40)]">
+            <p className="py-10 text-center pf-fs-13 font-normal text-[var(--pf-muted)]">
               {emptyCurrentLabel}
             </p>
           ) : null}
@@ -302,7 +314,7 @@ export function WorksGridPage({
                 type="button"
                 aria-expanded={unsupportedOpen}
                 onClick={() => setUnsupportedOpen((open) => !open)}
-                className="w-full py-2.5 px-3 rounded-2xl bg-[var(--pf-bg-4)] flex items-center justify-center gap-1.5 pf-fs-12 font-medium text-[var(--pf-i-50)] active:opacity-70 transition-all cursor-pointer"
+                className="w-full py-2.5 px-3 rounded-2xl bg-[var(--pf-bg-4)] flex items-center justify-center gap-1.5 pf-fs-12 font-medium text-[var(--pf-muted)] active:opacity-70 transition-all cursor-pointer"
               >
                 当前设备不支持这些作品（{unsupportedCount}）
                 <CaretDown
@@ -311,9 +323,9 @@ export function WorksGridPage({
                   }`}
                 />
               </button>
-              {unsupportedOpen ? (
+              <Reveal open={unsupportedOpen}>
                 <div className="mt-3">{unsupportedContent}</div>
-              ) : null}
+              </Reveal>
             </div>
           ) : null}
         </div>
@@ -325,10 +337,10 @@ export function WorksGridPage({
           className="px-3.5 pt-2.5 safe-bottom-panel bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] shrink-0 z-30 flex flex-col gap-2.5"
         >
           <div className="flex items-center justify-between">
-            <PfPillButton variant="secondary" onClick={onToggleSelectAll}>
-              {allSelected ? "取消全选" : "全选"}
+            <PfPillButton variant="secondary" aria-label={allSelected ? "取消全选" : "全选"} onClick={onToggleSelectAll}>
+              {allSelected ? "全不选" : "全选"}
             </PfPillButton>
-            <span className="pf-fs-12 font-normal text-[var(--pf-i-45)]">
+            <span className="pf-fs-12 font-normal text-[var(--pf-muted)]">
               {`已选 ${selectedCount} 项${
                 selectedSizeText ? `，${selectedSizeText}` : ""
               }`}
@@ -341,7 +353,7 @@ export function WorksGridPage({
             disabled={selectedCount === 0}
             onClick={onRequestDelete}
           >
-            {selectedCount > 0 ? `删除（${selectedCount}）` : "删除"}
+            删除
           </PfButton>
         </div>
       ) : null}
@@ -424,7 +436,7 @@ export function WorkDetailPage({
             type="button"
             aria-label="更多"
             onClick={() => setMoreOpen(true)}
-            className="-mr-1 w-11 h-11 rounded-full flex items-center justify-center text-[var(--pf-i-80)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer"
+            className="-mr-2.5 w-11 h-11 rounded-full flex items-center justify-center text-[var(--pf-i-80)] hover:bg-[var(--pf-bg-5)] pf-press cursor-pointer"
           >
             <DotsThree weight="bold" className="w-6 h-6" />
           </button>
@@ -476,7 +488,7 @@ export function WorkDetailPage({
               {storageTitle}
             </h3>
             {storageTotalText ? (
-              <span className="pf-fs-12 font-normal text-[var(--pf-i-40)] tabular-nums">
+              <span className="pf-fs-12 font-normal text-[var(--pf-muted)] tabular-nums">
                 {storageTotalText}
               </span>
             ) : null}
@@ -493,7 +505,7 @@ export function WorkDetailPage({
                     <span className="pf-fs-13 font-semibold text-[var(--pf-i-70)] truncate">
                       {row.label}
                     </span>
-                    <span className="pf-fs-12 font-normal text-[var(--pf-i-35)] tabular-nums shrink-0">
+                    <span className="pf-fs-12 font-normal text-[var(--pf-muted)] tabular-nums shrink-0">
                       {row.sizeText}
                     </span>
                   </div>
@@ -517,29 +529,12 @@ export function WorkDetailPage({
             </div>
           ) : null}
 
-          <div className="flex flex-col gap-2 pt-1">
-            <button
-              type="button"
-              disabled={deleteDisabled}
-              onClick={() => {
-                setMoreOpen(false)
-                onRequestDelete()
-              }}
-              className={`h-11 rounded-2xl pf-fs-14 font-medium active:scale-[0.99] transition-all ${
-                deleteDisabled
-                  ? "bg-[var(--pf-bg-5)] text-[var(--pf-i-25)]"
-                  : "bg-[var(--pf-danger-8)] text-[var(--pf-danger)] cursor-pointer"
-              }`}
-            >
-              删除作品
-            </button>
-            <button
-              type="button"
-              onClick={() => setMoreOpen(false)}
-              className="h-11 rounded-2xl bg-[var(--pf-bg-5)] pf-fs-14 font-medium text-[var(--pf-i-65)] cursor-pointer active:scale-[0.99] transition-all"
-            >
-              取消
-            </button>
+          <div className="grid gap-2 pt-1">
+            <PfButton aria-label="删除作品" variant="danger-soft" disabled={deleteDisabled} onClick={() => {
+              setMoreOpen(false)
+              onRequestDelete()
+            }}>删除</PfButton>
+            <PfButton variant="secondary" onClick={() => setMoreOpen(false)}>取消</PfButton>
           </div>
         </div>
       </BottomSheet>

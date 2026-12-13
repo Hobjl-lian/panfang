@@ -1,12 +1,14 @@
+import { motionList } from "../hooks/listMotion"
 import React from "react";
 import afdianIcon from "../assets/afdian-icon.svg";
 import DialPreviewFrame, { AppIconFrame, previewImageScale } from "../DialPreviewFrame";
 import { isFirmwareBound, isMarketQuickApp, isPaidMarketFace, resourceCreator } from "../app/firmwareResources";
 import { invoke, frameSizeFor, type MarketFace } from "../tauri";
-import { Check, Watch, CircleNotch, ArrowsClockwise, CaretDown, ArrowClockwise, LockSimple, Copy, Package } from "@phosphor-icons/react";
+import { Check, Watch, CircleNotch, ArrowsClockwise, CaretDown, LockSimple, Copy, Package } from "@phosphor-icons/react";
 import type { PaidVariant, PaidProduct, InstalledDial } from "../app/types";
 import { LEGAL_BASE } from "../app/constants";
-import { formatShortDeviceLabel } from "../app/helpers";
+import { PfButton, PfButtonGroup, PfIconButton, PfTextButton } from "../components/Button";
+import { EmptyState, LoadingState, LoadError, PreviewGrid, Reveal } from "../components/PageElements";
 import { marketPriceLabel, findOwnedPaidForMarketFace } from "../app/marketUtils";
 import { useAppCtx } from "../app/AppContext";
 
@@ -31,10 +33,11 @@ export function PaidAndPhotoPages() {
     paidUnsupportedOpen,
     setPaidUnsupportedOpen,
     paidBusy,
-    paidChecking,
+    paidChecking, openOrderActivation,
     installPreparing,
     marketFaces,
     marketLoading,
+    marketError,
     marketScreen,
     marketNinePro,
     marketBlockedForDevice,
@@ -79,11 +82,11 @@ export function PaidAndPhotoPages() {
     <>
           {/* 4. 绑定爱发电（付费表盘入口） */}
           {currentStep === "paid_bind" && (
-            <div className="flex-1 flex flex-col justify-between px-7 pb-12 subpage-top">
+            <div className="flex-1 flex flex-col justify-between pf-gutter pb-8 overflow-y-auto subpage-top">
               <div>
               </div>
 
-              <div className="my-auto flex flex-col items-center text-center">
+              <div className="my-auto flex flex-col items-center text-center py-6 [overflow-wrap:anywhere]">
                 {/* 爱发电 brand 图标（Figma 里画的真商标：紫底 + 白色 logo）；
                     圆角按本页标准由 rounded-2xl 给（56px → 16px），资源里也预裁了 28.5% 兜底 */}
                 <img
@@ -97,11 +100,11 @@ export function PaidAndPhotoPages() {
                     <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight">
                       已绑定
                     </h2>
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5">
+                    <p className="pf-note mt-1.5 max-w-full pf-scroll-name no-scrollbar">
                       爱发电账号{paidAfdianName ? `（${paidAfdianName}）` : ""}
                     </p>
                     {paidAfdianId && (
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1.5 break-all max-w-[280px]">
+                      <p className="pf-meta mt-1.5 break-all max-w-[280px]">
                         ID {paidAfdianId}
                       </p>
                     )}
@@ -109,101 +112,71 @@ export function PaidAndPhotoPages() {
                 ) : (
                   <>
                     <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight">
-                      {paidBindForTemplate ? "绑定爱发电解锁" : "同步已购资源"}
+                      {paidBindForTemplate ? "绑定爱发电解锁" : "选择激活方式"}
                     </h2>
                     {/* 等待授权期间这段就是状态说明：别把解释塞到按钮下面，
                         那里只留操作，底部才不至于两行灰字贴在一起。 */}
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5 max-w-[260px]">
+                    <p className="pf-note mt-1.5 max-w-[260px]">
                       {paidBindForTemplate
                         ? "绑定后即可同步你的已购模板权限"
                         : paidOauthUrl
-                          ? "页面没反应或跳转失败，就复制授权链接，手动粘到浏览器里打开"
+                          ? "完成授权后，返回盘坊检查结果"
                           : paidBound
-                            ? "绑定爱发电后，刚才用订单号激活的资源会自动合并到账号里"
-                            : "绑定购买时使用的爱发电账号"}
+                            ? "绑定后，已激活的资源会合并到账号"
+                            : "登录购买时使用的爱发电账号，自动同步已购资源，换机后也能同步。"}
                     </p>
                   </>
                 )}
 
                 {paidError && (
-                  <p className="pf-fs-13 text-[var(--pf-danger)] font-medium mt-4">{paidError}</p>
+                  <p className="pf-fs-14 text-[var(--pf-danger)] font-medium mt-4 [overflow-wrap:anywhere]">{paidError}</p>
                 )}
               </div>
 
               <div>
                 {/* 等待授权时主按钮改成「我已授权，立即检查」：只查当前会话，不作废旧授权；
                     重新发起降到最下面一行文字按钮，需要时才用。 */}
-                <button
-                  type="button"
+                <PfButton size="lg" fullWidth
                   disabled={paidAwaiting ? paidChecking : !paidAfdianBound && paidBusy}
-                  onClick={
-                    paidAfdianBound
-                      ? goToList
-                      : paidAwaiting
-                        ? checkPaidAuthorization
-                        : paidMode === "none"
-                          ? retryPaidMode
-                          : handlePaidPrimary
-                  }
-                  className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
-                >
+                  onClick={paidAfdianBound ? goToList : paidAwaiting ? checkPaidAuthorization
+                    : paidMode === "none" ? retryPaidMode : handlePaidPrimary}>
                   {paidAwaiting ? (
                     <>
                       {paidChecking && <CircleNotch className="w-[18px] h-[18px] animate-spin" />}
-                      {paidChecking ? "正在检查…" : "我已授权，立即检查"}
+                      {paidChecking ? "检查中" : "我已授权，立即检查"}
                     </>
                   ) : paidBusy ? (
-                    paidMode === "oauth" ? "等待授权…" : "正在绑定…"
+                    paidMode === "oauth" ? "待授权" : "绑定中"
                   ) : paidAfdianBound ? (
-                    "查看我的资源"
+                    "查看已购资源"
                   ) : paidMode === "none" ? (
-                    "重新检测"
-                  ) : paidMode === "oauth" ? (
-                    "用爱发电账号登录"
+                    "重试爱发电登录"
+                  ) : paidMode !== "dev" ? (
+                    "登录爱发电账号"
                   ) : (
-                    "去绑定爱发电"
+                    "绑定爱发电账号"
                   )}
-                </button>
-                {!paidAfdianBound && paidMode === "oauth" && !paidOauthUrl && (
-                  <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] text-center mt-3 leading-snug">
-                    会打开爱发电的授权页，登录自己的账号即可
-                  </p>
-                )}
-                {/* 等待授权：轮询照常跑，这个按钮把链接交到用户手上 */}
+                </PfButton>
+                <PfButton size="lg" fullWidth variant="secondary" className="mt-3"
+                  disabled={paidChecking || (paidBusy && !paidOauthUrl)}
+                  onClick={() => void openOrderActivation()}>
+                  使用订单号激活
+                </PfButton>
+                <p className="pf-note text-center mt-2">输入爱发电订单号，激活该订单对应的资源。</p>
                 {paidAwaiting && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void copyPaidOauthUrl()}
-                      className="mt-3 w-full h-[52px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] font-medium pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
-                    >
-                      {paidOauthCopied ? (
-                        <Check className="w-[18px] h-[18px] text-[var(--pf-ok)] stroke-[3]" />
-                      ) : (
-                        <Copy className="w-[18px] h-[18px]" />
-                      )}
-                      {paidOauthCopied ? "已复制" : "复制授权链接"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={restartPaidOauth}
-                      className="mt-2.5 w-full h-10 rounded-full text-[var(--pf-i-45)] pf-fs-13 font-medium active:opacity-60 transition-opacity cursor-pointer"
-                    >
-                      重新发起绑定
-                    </button>
-                  </>
-                )}
-                {!paidAfdianBound && (
-                  <button
-                    type="button"
-                    onClick={() => setOrderClaimOpen(true)}
-                    className="mt-3 w-full min-h-[44px] rounded-full text-[var(--pf-primary)] pf-fs-13 font-medium active:opacity-60 transition-opacity cursor-pointer"
-                  >
-                    无法登录付款账号？用订单号激活
-                  </button>
+                  <details className="mt-3 text-center">
+                    <summary className="py-3 pf-fs-14 text-[var(--pf-primary)] cursor-pointer">授权遇到问题？</summary>
+                    <p className="pf-note mb-3">复制链接到浏览器中打开，或重新授权。</p>
+                    <PfButtonGroup>
+                      <PfButton variant="secondary" aria-label="复制授权链接" onClick={() => void copyPaidOauthUrl()}>
+                        {paidOauthCopied ? <Check /> : <Copy />}{paidOauthCopied ? "已复制" : "复制"}
+                      </PfButton>
+                      <PfButton aria-label="重新授权" variant="secondary" onClick={restartPaidOauth}>重新授权</PfButton>
+                    </PfButtonGroup>
+                  </details>
                 )}
                 {/* 取得同意的落点（付费页）：购买与使用即表示接受用户协议 */}
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-35)] text-center mt-2 leading-snug">
+                <p className="pf-meta text-center mt-4 leading-snug">
                   购买与使用即表示同意
                   <button
                     type="button"
@@ -219,142 +192,52 @@ export function PaidAndPhotoPages() {
 
           {/* 4.5 我的资源（已购资源列表） */}
           {currentStep === "paid_dials" && (
-            <div ref={paidDialsScroll.ref} onScroll={paidDialsScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-7 pb-12 subpage-top">
-              {/* 顶部账号条：当前绑定的爱发电昵称 + 刷新 / 换号 */}
-              <div className="mb-3 shrink-0 min-h-12 py-2 rounded-2xl bg-[var(--pf-card)] pf-card-border px-3.5 flex items-center justify-between gap-2.5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <img src={afdianIcon} alt="" className="w-5 h-5 rounded-md shrink-0" />
-                  <span className="pf-fs-14 font-semibold text-[var(--pf-ink)] truncate">
-                    {paidAfdianBound
-                      ? paidAfdianName || "已绑定爱发电"
-                      : paidBound
-                        ? "临时激活（未绑爱发电）"
-                        : "未绑定爱发电"}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    aria-label="刷新"
-                    disabled={!paidLoaded}
-                    onClick={() => void loadPaidList()}
-                    className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-65)] flex items-center justify-center active:scale-95 transition-all cursor-pointer disabled:opacity-45"
-                  >
-                    <ArrowsClockwise className={`w-4 h-4 ${!paidLoaded ? "animate-spin" : ""}`} />
+            <div ref={paidDialsScroll.ref} onScroll={paidDialsScroll.onScroll} data-rb="y" data-rb-always="1"
+              className="flex-1 min-h-0 flex flex-col overflow-y-auto no-scrollbar pf-gutter pb-6 subpage-top">
+              <div className="shrink-0 mb-4 rounded-[20px] bg-[var(--pf-card)] pf-card-border px-3 py-2">
+                <div className="flex items-center gap-2">
+                  <button type="button" className="flex min-w-0 min-h-11 flex-1 items-center gap-2 text-left cursor-pointer"
+                    aria-label={paidAfdianBound ? `切换账号，当前为${paidAfdianName || "爱发电账号"}` : "绑定爱发电"}
+                    onClick={() => paidAfdianBound ? setPaidAccountConfirm("switch") : goPaidBindPage(true)}>
+                    <img src={afdianIcon} alt="" className="size-6 rounded-lg shrink-0" />
+                    <span className="min-w-0 pf-fs-14 font-semibold truncate">
+                      {paidAfdianBound ? paidAfdianName || "已绑定爱发电" : paidBound ? "临时账号" : "未绑定爱发电"}
+                    </span>
+                    {paidAfdianBound ? <CaretDown className="size-4 shrink-0 text-[var(--pf-muted)]" /> :
+                      <span className="ml-auto shrink-0 pf-fs-14 text-[var(--pf-primary)]">绑定</span>}
                   </button>
-                  {paidBound && !paidAfdianBound ? (
-                    <button
-                      type="button"
-                      onClick={() => goPaidBindPage(true)}
-                      className="h-8 px-3 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-semibold active:scale-95 transition-all cursor-pointer"
-                    >
-                      绑定爱发电
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setPaidAccountConfirm("switch")}
-                      className="h-8 px-3 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer"
-                    >
-                      换号
-                    </button>
+                  {paidLoaded && !paidError && paidProducts.length > 0 && (
+                    <PfIconButton aria-label="刷新资源" onClick={() => void loadPaidList()}>
+                      <ArrowsClockwise className="size-5" />
+                    </PfIconButton>
                   )}
                 </div>
+                {paidBound && !paidAfdianBound && (
+                  <p className="pf-note px-1 pb-2">绑定后可换机同步。未绑定时卸载，需联系技术支持恢复资源。</p>
+                )}
               </div>
-
-              {paidBound && !paidAfdianBound && (
-                <div className="mb-3 shrink-0 rounded-2xl bg-[var(--pf-warn-weak)] px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <p className="pf-fs-12 font-medium text-[var(--pf-warn-ink)] leading-snug">
-                    绑定爱发电后换机可自动同步，未绑定卸载需联系人工找回
-                  </p>
-                </div>
-              )}
-
-              {!isDeviceConnected && (
-                <div className="mb-3 shrink-0 rounded-2xl bg-[var(--pf-card)] pf-card-border px-4 py-3 flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0">
-                    <Watch className="w-5 h-5" weight="duotone" />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="pf-fs-14 font-semibold text-[var(--pf-ink)]">未连接设备</p>
-                    <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5">
-                      连上设备后就能安装已购资源
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={openDeviceDrawer}
-                    className="shrink-0 h-8 px-3.5 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-semibold active:scale-95 transition-all cursor-pointer"
-                  >
-                    去连接
-                  </button>
-                </div>
-              )}
-
-              {paidError && (
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 text-center shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                  <p className="pf-fs-13 text-[var(--pf-danger)] font-medium">{paidError}</p>
-                  <div className="mt-3 flex justify-center">
-                    <button
-                      type="button"
-                      onClick={() => void loadPaidList()}
-                      className="h-[40px] px-4 rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] text-[var(--pf-i-75)] font-medium pf-fs-13 active:scale-95 transition-all flex items-center justify-center"
-                    >
-                      重试
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {!paidError && !paidLoaded && (
-                <p className="pf-fs-13 font-medium text-[var(--pf-i-40)] text-center mt-10">正在同步…</p>
-              )}
-
-              {!paidError && paidLoaded && paidProducts.length === 0 && (
-                <div className="my-auto flex flex-col items-center text-center pb-16">
-                  <div className="w-14 h-14 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-25)] flex items-center justify-center mb-6">
-                    <Package className="w-6 h-6" weight="duotone" />
-                  </div>
-                  <h2 className="pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight">
-                    还没有可安装的资源
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={openMarketTab}
-                    className="mt-6 w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all flex items-center justify-center tracking-tight cursor-pointer"
-                  >
-                    去集市逛逛
-                  </button>
-                  <div className="mt-3 flex items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      disabled={!paidLoaded}
-                      onClick={() => void loadPaidList()}
-                      className="h-9 px-4 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-default"
-                    >
-                      刷新
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPaidAccountConfirm("switch")}
-                      className="h-9 px-4 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                    >
-                      切换账号
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setOrderClaimOpen(true)}
-                    className="mt-3 min-h-[44px] px-3 inline-flex items-center justify-center pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
-                  >
-                    已付款没看到？输入订单号找回
-                  </button>
-                  <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-3 leading-relaxed">
-                    刚购买请点刷新，或确认是否登录了付款时的爱发电账号
-                  </p>
-                </div>
-              )}
-
+              {paidError ? (
+                <EmptyState title="同步失败">
+                  <p role="alert" className="pf-note mb-4 [overflow-wrap:anywhere]">{paidError}</p>
+                  <PfButton aria-label="重新同步" fullWidth size="lg" onClick={() => void loadPaidList()}>重试</PfButton>
+                </EmptyState>
+              ) : !paidLoaded ? (
+                <LoadingState label="正在同步资源…" centered />
+              ) : paidProducts.length === 0 ? (
+                <EmptyState title="暂未找到已购资源" note={paidAfdianBound
+                  ? "请确认当前绑定的是购买时使用的爱发电账号。刚购买的资源可能需要稍后再同步，也可以使用订单号激活。"
+                  : "请登录购买时使用的爱发电账号，或使用爱发电订单号激活资源。"}
+                  icon={<Package className="size-10" weight="duotone" />}>
+                  <PfButtonGroup size="lg">
+                    <PfButton onClick={() => void loadPaidList()}>重新同步资源</PfButton>
+                    <PfButton variant="secondary" onClick={() => setOrderClaimOpen(true)}>使用订单号激活</PfButton>
+                  </PfButtonGroup>
+                  <PfTextButton className="mt-2" onClick={() => paidAfdianBound ? setPaidAccountConfirm("switch") : goPaidBindPage(true)}>
+                      {paidAfdianBound ? "切换爱发电账号" : "登录爱发电账号"}
+                  </PfTextButton>
+                  <div><PfTextButton aria-label="去集市看看" className="mt-3" onClick={openMarketTab}>去集市看看</PfTextButton></div>
+                </EmptyState>
+              ) : null}
               {!paidError && paidLoaded && paidProducts.length > 0 && (() => {
                 /** 只有「已连接且认得出屏幕」时才谈适配：没连设备就把已购资源全部正常列出 */
                 const linkedScreen = isDeviceConnected && !!paidScreen;
@@ -370,9 +253,6 @@ export function PaidAndPhotoPages() {
                   .filter(r => !linkedScreen || !!r.v || !!r.firmwareReason)
                   .sort((a, b) => Number(!!b.v?.has_update) - Number(!!a.v?.has_update));
                 const unsupported = linkedScreen ? rows.filter(r => !r.v && !r.firmwareReason) : [];
-                const updateCount = supported.filter(r => !!r.v?.has_update).length;
-
-                /** 一张紧凑卡：左封面 / 中间名称与适配信息 / 右操作按钮 */
                 const renderCard = (row: {
                   p: PaidProduct;
                   v: PaidVariant | null;
@@ -387,7 +267,7 @@ export function PaidAndPhotoPages() {
                     p.coverUrl || p.cover_url || (!v && (fallback?.coverUrl || fallback?.cover_url));
                   const [width, height] = face?.screen ?? v?.screen ?? fallback?.screen ?? [];
                   const screen: [number, number] | null = width && height ? [width, height] : null;
-                  const ratio = screen ? Math.min(64 / screen[0], 72 / screen[1]) : 1;
+                  const ratio = screen ? Math.min(56 / screen[0], 72 / screen[1]) : 1;
                   const thumbW = screen ? Math.round(screen[0] * ratio) : 48;
                   const thumbH = screen ? Math.round(screen[1] * ratio) : 72;
                   const imgScale = screen ? previewImageScale(screen) : 1;
@@ -401,27 +281,16 @@ export function PaidAndPhotoPages() {
                       : v.latest_version
                         ? `v${v.latest_version}`
                         : "";
-                  const adaptText = firmwareReason || (v
-                    ? formatShortDeviceLabel(v.name)
-                    : !isDeviceConnected
-                      ? "连接设备后即可安装"
-                      : paidScreen
-                        ? "暂不支持当前设备"
-                        : "暂时无法识别当前设备");
                   const preparing = installPreparing === p.product_id;
+                  const status = firmwareReason || (!isDeviceConnected
+                    ? (isApp ? "快应用" : "表盘")
+                    : !v ? paidScreen ? "暂不支持当前设备" : "暂时无法识别当前设备"
+                    : v.has_update ? versionText || "有新版本"
+                    : v.installed ? "已安装" : versionText);
+                  const action = v?.has_update ? "更新" : v?.installed ? "重装" : "安装";
                   return (
-                    <div
-                      key={p.product_id}
-                      onClick={() => {
-                        // 准备安装时别让点卡片再压一层详情页，避免安装流程把栈带乱
-                        if (face && !preparing) openMarketFace(face);
-                      }}
-                      className={`pf-list-item bg-[var(--pf-card)] pf-card-border rounded-2xl px-3 py-2.5 mb-2.5 min-h-[104px] flex items-center gap-2.5 ${
-                        face ? "cursor-pointer active:scale-[0.995] transition-transform duration-150" : ""
-                      }`}
-                    >
-                      {/* 左：集市封面（认不出就退回手表占位） */}
-                      <div className="shrink-0 w-16 h-[72px] flex items-center justify-center">
+                    <div key={p.product_id} className="relative mb-3 flex items-center gap-3 max-[359px]:gap-2 rounded-[20px] bg-[var(--pf-card)] pf-card-border p-3">
+                      <div className="flex w-14 shrink-0 items-center justify-center">
                         {cover && isApp ? (
                           <AppIconFrame src={cover} size={56} />
                         ) : cover && screen ? (
@@ -443,88 +312,23 @@ export function PaidAndPhotoPages() {
                         )}
                       </div>
 
-                      {/* 中：名称独占上方空间；状态标签、版本、适配设备在下方自然换行 */}
-                      <div className="flex-1 min-w-0">
-                        <h3
-                          className={`pf-fs-15 font-semibold tracking-tight leading-snug truncate ${
-                            v ? "text-[var(--pf-ink)]" : "text-[var(--pf-i-40)]"
-                          }`}
-                        >
-                          {p.name}
-                        </h3>
-                        {creator && <p className="truncate pf-fs-12 text-[var(--pf-i-45)]" title={creator}>作者：{creator}</p>}
-                        <div className="mt-1 flex items-center gap-1.5">
-                          {v?.has_update ? (
-                            <span className="shrink-0 pf-fs-12 font-medium text-[var(--pf-amber)] bg-[var(--pf-amber-15)] rounded-full px-2 py-[2px] leading-none">
-                              可更新
-                            </span>
-                          ) : v?.installed ? (
-                            <span className="shrink-0 pf-fs-12 font-medium text-[var(--pf-i-45)] bg-[var(--pf-bg-5)] rounded-full px-2 py-[2px] leading-none">
-                              已安装
-                            </span>
-                          ) : null}
-                          {versionText && (
-                            <span className="shrink-0 pf-fs-12 font-normal text-[var(--pf-i-45)] leading-snug">
-                              {versionText}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1">
-                          <p
-                            className={`pf-fs-12 font-normal leading-snug line-clamp-2 break-words ${
-                              v ? "text-[var(--pf-i-40)]" : "text-[var(--pf-i-30)]"
-                            }`}
-                          >
-                            {adaptText}
-                          </p>
-                        </div>
+                      <div className="flex min-w-0 flex-1 flex-col gap-1">
+                        {face ? (
+                          <button type="button" disabled={preparing} onClick={() => openMarketFace(face)}
+                            className="text-left pf-fs-16 font-semibold leading-snug cursor-pointer after:absolute after:inset-0 after:rounded-[20px]">
+                            <span className="relative z-[1] block pf-scroll-name no-scrollbar">{p.name}</span>
+                          </button>
+                        ) : <h3 className="pf-fs-16 font-semibold leading-snug pf-scroll-name no-scrollbar">{p.name}</h3>}
+                        {!face && creator && <p className="pf-meta pf-scroll-name no-scrollbar">作者：{creator}</p>}
+                        {status && <p className="pf-meta [overflow-wrap:anywhere]">{status}</p>}
                       </div>
-
-                      {/* 右：操作 */}
-                      {firmwareReason ? (
-                        <button type="button" disabled
-                          className="shrink-0 h-9 px-4 rounded-full pf-fs-13 bg-[var(--pf-bg-10)] text-[var(--pf-i-25)]">
-                          安装
-                        </button>
-                      ) : !isDeviceConnected ? (
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            openDeviceDrawer();
-                          }}
-                          className="shrink-0 h-9 px-3 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-semibold active:scale-95 transition-all cursor-pointer"
-                        >
-                          连接后安装
-                        </button>
-                      ) : v ? (
-                        <button
-                          type="button"
-                          disabled={preparing}
-                          onClick={e => {
-                            e.stopPropagation();
-                            runPaidInstall(p, v);
-                          }}
-                          className={`shrink-0 h-9 px-4 rounded-full pf-fs-13 active:scale-95 transition-all cursor-pointer disabled:cursor-default ${
-                            v.has_update || !v.installed
-                              ? preparing
-                                ? "bg-[var(--pf-primary-60)] text-white font-semibold"
-                                : "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                              : "bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] border border-[var(--pf-bd-5)] font-medium"
-                          }`}
-                        >
-                          {preparing
-                            ? "准备中…"
-                            : v.has_update
-                              ? "更新"
-                              : v.installed
-                                ? "重装"
-                                : "安装"}
-                        </button>
-                      ) : (
-                        <span className="shrink-0 pf-fs-12 font-medium text-[var(--pf-i-30)]">
-                          {paidScreen ? "暂不支持" : "无法识别"}
-                        </span>
+                      {isDeviceConnected && !firmwareReason && v && (
+                        <PfButton size="xs" className="z-10"
+                          variant={v.has_update || !v.installed ? "primary" : "secondary"}
+                          disabled={preparing} aria-label={`${preparing ? "准备中" : action}${p.name}`}
+                          onClick={() => runPaidInstall(p, v)}>
+                          {preparing ? <CircleNotch className="size-4 animate-spin" /> : action}
+                        </PfButton>
                       )}
                     </div>
                   );
@@ -532,31 +336,28 @@ export function PaidAndPhotoPages() {
 
                 return (
                   <div className="pb-4">
+                    {!isDeviceConnected && (
+                      <div className="flex items-center justify-between gap-2 mb-4">
+                        <p className="pf-note">连接设备后即可安装</p>
+                        <PfButton aria-label="连接设备" size="sm" className="shrink-0" onClick={openDeviceDrawer}>连接</PfButton>
+                      </div>
+                    )}
                     {hasQuickApps && (
-                      <div aria-label="已购资源分类" role="group" className="mb-3 grid grid-cols-3 gap-1 rounded-full border border-[var(--pf-control-bd)] bg-[var(--pf-seg-bg)] p-1">
+                      <div aria-label="已购资源分类" role="group" className="pf-segments mb-3 grid grid-cols-3 gap-1 rounded-full border border-[var(--pf-control-bd)] bg-[var(--pf-seg-bg)] p-1">
                         {(["all", "watchface", "quickapp"] as const).map((filter, i) => (
                           <button key={filter} type="button" aria-pressed={paidFilter === filter} onClick={() => setPaidFilter(filter)}
-                            className={`rounded-full py-1.5 pf-fs-13 font-medium transition-colors cursor-pointer ${paidFilter === filter ? "bg-[var(--pf-card)] text-[var(--pf-ink)]" : "text-[var(--pf-i-60)]"}`}>
+                            className={`rounded-full min-h-9 py-1.5 pf-fs-14 font-medium transition-colors cursor-pointer ${paidFilter === filter ? "bg-[var(--pf-card)] text-[var(--pf-ink)]" : "text-[var(--pf-i-60)]"}`}>
                             {["全部", "表盘", "快应用"][i]}
                           </button>
                         ))}
                       </div>
                     )}
                     {rows.length === 0 && (
-                      <p className="py-6 text-center pf-fs-13 text-[var(--pf-i-45)]">
+                      <p className="py-6 text-center pf-fs-13 text-[var(--pf-muted)]">
                         {paidFilter === "quickapp" ? "暂无已购快应用" : paidFilter === "watchface" ? "暂无已购表盘" : "暂无已购资源"}
                       </p>
                     )}
-                    {updateCount > 0 && (
-                      <div className="flex items-center gap-2 rounded-xl bg-[var(--pf-amber-15)] px-3 py-2 mb-2.5">
-                        <ArrowClockwise className="w-4 h-4 shrink-0 text-[var(--pf-amber)]" weight="bold" />
-                        <span className="pf-fs-12 font-medium text-[var(--pf-amber)]">
-                          有 {updateCount} 个作品可更新
-                        </span>
-                      </div>
-                    )}
-
-                    {supported.map(row => renderCard(row))}
+                    <div ref={motionList}>{supported.map(row => renderCard(row))}</div>
 
                     {unsupported.length > 0 && (
                       <div className="mt-1">
@@ -564,7 +365,7 @@ export function PaidAndPhotoPages() {
                           type="button"
                           aria-expanded={paidUnsupportedOpen}
                           onClick={() => setPaidUnsupportedOpen(open => !open)}
-                          className="w-full flex items-center justify-between gap-2 px-1 py-2.5 cursor-pointer text-[var(--pf-i-40)] hover:text-[var(--pf-i-60)] transition-colors"
+                          className="w-full flex items-center justify-between gap-2 px-1 py-2.5 cursor-pointer text-[var(--pf-muted)] hover:text-[var(--pf-i-60)] transition-colors"
                         >
                           <span className="pf-fs-13 font-medium">
                             暂不支持当前设备（{unsupported.length} 个）
@@ -575,20 +376,15 @@ export function PaidAndPhotoPages() {
                             }`}
                           />
                         </button>
-                        {paidUnsupportedOpen && (
+                        <Reveal open={paidUnsupportedOpen}>
                           <div className="pt-0.5">{unsupported.map(row => renderCard(row))}</div>
-                        )}
+                        </Reveal>
                       </div>
                     )}
 
-                    <div className="pt-2 pb-1 text-center">
-                      <button
-                        type="button"
-                        onClick={() => setOrderClaimOpen(true)}
-                        className="min-h-[44px] px-3 inline-flex items-center justify-center pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
-                      >
-                        少了某件资源？输入订单号补领
-                      </button>
+                    <div className="pt-1 text-center">
+                      <p className="pf-note">找不到其他已购资源？</p>
+                      <PfTextButton onClick={() => setOrderClaimOpen(true)}>使用订单号激活</PfTextButton>
                     </div>
                   </div>
                 );
@@ -728,25 +524,18 @@ export function PaidAndPhotoPages() {
                   className="flex-1 overflow-y-auto no-scrollbar subpage-top px-3.5 pb-10"
                 >
                   {marketLoading && list.length === 0 ? (
-                    <div className="min-h-[260px] flex items-center justify-center">
-                      <CircleNotch className="w-6 h-6 text-[var(--pf-i-30)] animate-spin" />
-                    </div>
+                    <LoadingState label="正在加载…" />
+                  ) : marketError && list.length === 0 ? (
+                    <LoadError message={marketError} onRetry={() => void loadMarket(false)} />
                   ) : list.length === 0 ? (
-                    <div className="min-h-[260px] flex flex-col items-center justify-center gap-4">
-                      <p className="pf-fs-15 font-medium text-[var(--pf-i-40)]">
-                        当前设备暂无可用照片表盘
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void loadMarket(false)}
-                        className="h-[36px] px-4 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                      >
-                        刷新
-                      </button>
+                    <div className="min-h-full flex flex-col">
+                      <EmptyState title="暂无照片表盘">
+                        <PfButton size="sm" variant="secondary" onClick={() => void loadMarket(false)}>刷新</PfButton>
+                      </EmptyState>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-3 gap-x-3 gap-y-5 pt-2 justify-items-center">
-                      {list.map(item => {
+                    <PreviewGrid maxWidth={104}>
+                      {cellWidth => list.map(item => {
                         const s = item.screen;
                         const frame = frameSizeFor(
                           {
@@ -755,7 +544,7 @@ export function PaidAndPhotoPages() {
                             radius: Math.round(Math.min(s[0], s[1]) * 0.13),
                             shape: "square"
                           },
-                          104,
+                          cellWidth,
                           146
                         );
                         const imgScale = previewImageScale(s);
@@ -764,7 +553,7 @@ export function PaidAndPhotoPages() {
                             key={item.key}
                             type="button"
                             onClick={() => openPhotoItem(item)}
-                            className="w-full min-w-0 flex flex-col items-center text-center cursor-pointer active:scale-[0.97] transition-transform"
+                            className="w-full min-w-0 flex flex-col items-center text-center cursor-pointer pf-press"
                           >
                             <div className="relative shrink-0">
                               <DialPreviewFrame screen={s} width={frame.w} height={frame.h}>
@@ -799,26 +588,26 @@ export function PaidAndPhotoPages() {
                               {item.name}
                             </div>
                             {item.state === "editable" ? (
-                              <span className="pf-fs-11 font-medium text-[var(--pf-ok)]">
+                              <span className="pf-fs-12 font-medium text-[var(--pf-ok)]">
                                 已安装
                               </span>
                             ) : item.state === "reinstall" ? (
-                              <span className="pf-fs-11 font-medium text-[var(--pf-primary)]">
+                              <span className="pf-fs-12 font-medium text-[var(--pf-primary)]">
                                 需重装
                               </span>
                             ) : item.state === "install" ? (
-                              <span className="pf-fs-11 font-medium text-[var(--pf-i-40)]">
+                              <span className="pf-fs-12 font-medium text-[var(--pf-muted)]">
                                 未安装
                               </span>
                             ) : (
-                              <span className="pf-fs-11 font-medium text-[var(--pf-i-45)]">
+                              <span className="pf-fs-12 font-medium text-[var(--pf-muted)]">
                                 {item.face ? marketPriceLabel(item.face, memberTier) : "付费"}
                               </span>
                             )}
                           </button>
                         );
                       })}
-                    </div>
+                    </PreviewGrid>
                   )}
                 </div>
               </div>

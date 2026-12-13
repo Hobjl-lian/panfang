@@ -4,6 +4,8 @@ export type DiagScene = "connect" | "install" | "crash" | "other"
 
 export interface DiagTicket {
   ticket_code: string
+  resolved_by?: string
+  reused?: boolean
   access_token?: string | null
   status: "auto_answered" | "waiting_human" | "human_replied" | "solved" | "ignored"
   verdict: "self_fix" | "escalate"
@@ -12,6 +14,7 @@ export interface DiagTicket {
   quick_actions: string[]
   general_tips: string[]
   escalated: boolean
+  progress?: string | null
   human_reply: string | null
   afdian_url: string
 }
@@ -69,6 +72,7 @@ async function requestTicket(command: string, args: Record<string, unknown>): Pr
     || !isTextList(ticket.general_tips)
     || typeof ticket.escalated !== "boolean"
     || (ticket.human_reply !== null && typeof ticket.human_reply !== "string")
+    || (ticket.progress != null && typeof ticket.progress !== "string")
     || typeof ticket.afdian_url !== "string"
   ) {
     throw new Error("暂时无法读取排查结果，请稍后再试")

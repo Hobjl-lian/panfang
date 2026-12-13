@@ -176,7 +176,7 @@ export function SlotPreviewPill({
           : `选择表盘组件${count > 0 ? `（${count} 个可切换）` : ""}`
       }
       onClick={onToggle}
-      className={`inline-flex h-7 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-2.5 transition-all duration-150 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pf-primary)] focus-visible:ring-offset-1 ${
+      className={`inline-flex h-7 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-2.5 pf-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pf-primary)] focus-visible:ring-offset-1 ${
         active
           ? "bg-[var(--pf-primary-solid)] font-semibold text-white shadow-sm"
           : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
@@ -188,7 +188,7 @@ export function SlotPreviewPill({
         <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" weight="bold" />
       )}
       <span className="whitespace-nowrap pf-fs-11 leading-none">
-        {active ? "完成组件" : "组件"}
+        {active ? "完成" : "组件"}
       </span>
       {count > 0 ? (
         <span
@@ -417,7 +417,7 @@ export function SlotPreviewPanel({
     <section
       data-no-rb="1"
       aria-label="表盘组件选择"
-      className="w-full rounded-2xl bg-[var(--pf-card)] p-3"
+      className="pf-tab-fade w-full rounded-2xl bg-[var(--pf-card)] p-3"
     >
       <div className="flex items-center gap-2">
         <div
@@ -434,7 +434,7 @@ export function SlotPreviewPanel({
                   type="button"
                   aria-pressed={active}
                   onClick={() => onSelectSlot(slot.slot_index)}
-                  className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 transition-colors duration-150 active:scale-[0.97] ${
+                  className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 pf-press ${
                     active
                       ? "bg-[var(--pf-primary-solid)] font-semibold text-white"
                       : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
@@ -467,7 +467,7 @@ export function SlotPreviewPanel({
               title="恢复默认"
               disabled={!onResetAll}
               onClick={onResetAll}
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-55)] transition-colors hover:text-[var(--pf-ink)] active:scale-[0.97] disabled:cursor-default disabled:opacity-50"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-55)] hover:text-[var(--pf-ink)] pf-press disabled:cursor-default disabled:opacity-50"
             >
               <ArrowCounterClockwise className="h-3.5 w-3.5" weight="bold" />
             </button>
@@ -475,7 +475,7 @@ export function SlotPreviewPanel({
           <button
             type="button"
             onClick={onDone}
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[var(--pf-primary-solid)] px-3 font-semibold text-white transition-transform active:scale-[0.97]"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[var(--pf-primary-solid)] px-3 font-semibold text-white pf-press"
           >
             <Check className="h-3.5 w-3.5" weight="bold" />
             <span className="pf-fs-11 leading-none">完成</span>
@@ -501,7 +501,7 @@ export function SlotPreviewPanel({
                 onClick={() =>
                   onSelectVariant(activeSlot.slot_index, variantIndex)
                 }
-                className={`relative flex w-[78px] shrink-0 cursor-pointer flex-col rounded-xl transition-all duration-150 active:scale-[0.97] ${
+                className={`pf-choice relative flex w-[78px] shrink-0 cursor-pointer flex-col rounded-xl pf-press ${
                   selected
                     ? "bg-[var(--pf-primary-10)] ring-2 ring-[var(--pf-primary)]"
                     : "bg-[var(--pf-bg-3)] hover:bg-[var(--pf-bg-5)]"

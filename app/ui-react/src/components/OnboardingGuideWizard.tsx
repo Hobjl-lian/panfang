@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import type { PointerEvent as ReactPointerEvent } from "react"
 import { CaretLeft, CheckCircle, Question } from "@phosphor-icons/react"
+import { BoundedScroll } from "./PageElements"
 import { PfButton } from "./Button"
 import {
   AfdianSyncIllustration,
@@ -129,10 +130,10 @@ export function OnboardingGuideWizard({
   const stepZeroNeedsClose = fitness.detected && !fitness.stopped && !isDeviceConnected
 
   const primaryLabel = (() => {
-    if (active === 0) return stepZeroNeedsClose ? `去关闭${appName}` : "下一步"
-    if (active === 1) return isDeviceConnected ? "下一步" : `去连接${devWord}`
-    if (active === 2) return paidBound ? "下一步" : "去登录爱发电"
-    return paidBound ? "打开我的资源" : "开始使用"
+    if (active === 0) return stepZeroNeedsClose ? "设置" : "下一步"
+    if (active === 1) return isDeviceConnected ? "下一步" : "连接"
+    if (active === 2) return paidBound ? "下一步" : "登录"
+    return paidBound ? "查看" : "开始"
   })()
 
   const handlePrimary = () => {
@@ -187,10 +188,9 @@ export function OnboardingGuideWizard({
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      <div
-        data-rb="y"
+      <BoundedScroll
         data-rb-always="1"
-        className="flex-1 overflow-y-auto no-scrollbar px-7 subpage-top"
+        className="flex-1 no-scrollbar px-7 subpage-top"
         style={{ touchAction: "pan-y" }}
         onPointerDown={handlePointerDown}
         onPointerUp={handlePointerUp}
@@ -232,7 +232,7 @@ export function OnboardingGuideWizard({
           </div>
 
           <div className="my-auto w-full py-5">
-            <div key={active} className="page-enter-anim flex flex-col items-center text-center">
+            <div key={active} className="pf-tab-fade flex flex-col items-center text-center">
               {active === 0 && (
                 <StopFitnessAppIllustration appName={appName} stopped={fitness.stopped} />
               )}
@@ -257,19 +257,19 @@ export function OnboardingGuideWizard({
                 {step.desc}
               </p>
               {active === 1 && (
-                <button
+                <button aria-label="连不上？看排查"
                   type="button"
                   onClick={onOpenConnectHelp}
                   className="mt-2.5 inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--pf-bg-5)] px-3 pf-fs-12 font-medium text-[var(--pf-i-60)] active:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
                 >
                   <Question size={14} aria-hidden="true" />
-                  连不上？看排查
+                  排查
                 </button>
               )}
             </div>
           </div>
         </div>
-      </div>
+      </BoundedScroll>
 
       <div className="relative flex shrink-0 items-center gap-3 bg-[var(--pf-page)] px-7 pt-3 pb-4 safe-bottom">
         <div
@@ -285,7 +285,7 @@ export function OnboardingGuideWizard({
             type="button"
             onClick={() => goTo(active - 1)}
             aria-label="上一步"
-            className="flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] active:bg-[var(--pf-bg-10)] focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+            className="flex size-[52px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] active:bg-[var(--pf-bg-10)] focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
           >
             <CaretLeft size={20} weight="bold" aria-hidden="true" />
           </button>
@@ -297,7 +297,7 @@ export function OnboardingGuideWizard({
           onClick={handlePrimary}
           disabled={openingSettings}
         >
-          {openingSettings ? "正在打开…" : primaryLabel}
+          {openingSettings ? "打开中" : primaryLabel}
         </PfButton>
       </div>
     </div>

@@ -18,13 +18,13 @@ export const DIAG_BANNER_TIMEOUT_MS = 10_000;
 export const DIAG_BANNER_EXIT_MS = 170; // Same duration as .pf-mask-out.
 
 export const DIAG_SUPPORT_CARD = "bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)]";
-export const DIAG_SUPPORT_ROW = "group grid w-full grid-cols-[2.25rem_minmax(0,1fr)_1.25rem] items-center gap-3.5 p-4.5 text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--pf-primary)]";
+export const SETTINGS_ROW = "group grid w-full grid-cols-[2.25rem_minmax(0,1fr)_1.25rem] items-center gap-3 pf-gutter text-left active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--pf-primary)]";
+export const DIAG_SUPPORT_ROW = `${SETTINGS_ROW} py-3.5`;
 export const DIAG_SUPPORT_ICON = "grid size-9 place-items-center rounded-xl";
 export const DIAG_SUPPORT_TITLE = "block pf-fs-16 font-semibold leading-tight text-[var(--pf-ink)]";
-export const DIAG_SUPPORT_SUBTITLE = "mt-0.5 block pf-fs-13 font-normal text-[var(--pf-i-40)]";
-export const DIAG_SUPPORT_TRAILING = "size-5 text-[var(--pf-i-40)] group-hover:text-[var(--pf-i-60)]";
-export const DIALOG_ACTION_PAIR = "grid shrink-0 grid-cols-2 gap-2.5 border-t border-[var(--pf-bd-5)] p-3";
-export const DIAG_CONNECT_BUTTON = "min-w-0 rounded-full!";
+export const DIAG_SUPPORT_SUBTITLE = "mt-0.5 block pf-fs-13 leading-normal text-[var(--pf-muted)]";
+export const DIAG_SUPPORT_TRAILING = "size-5 text-[var(--pf-i-50)] group-hover:text-[var(--pf-i-60)]";
+export const DIALOG_ACTION_PAIR = "grid shrink-0 grid-cols-2 gap-3 border-t border-[var(--pf-bd-5)] p-3";
 
 
 export const DEVICE_CODE_LABELS: Record<string, string> = {
@@ -218,7 +218,7 @@ export const TITLE_SWITCH_AT = 44;
  */
 
 export const SECONDARY_PAGES: Record<string, { title: string; back: string }> = {
-  vivo_scan: { title: "连接 VIVO 手表", back: "welcome" },
+  vivo_scan: { title: "连接 vivo 手表", back: "welcome" },
   login: { title: "", back: "welcome" },
   settings_appearance: { title: "个性化", back: "main/settings" },
   settings_account: { title: "账号", back: "main/settings" },
@@ -231,8 +231,18 @@ export const SECONDARY_PAGES: Record<string, { title: string; back: string }> = 
   market_detail: { title: "资源详情", back: "main/market" },
   install_confirm: { title: "确认安装", back: "main/home" },
   about_app: { title: "关于应用", back: "main/settings" },
+  about_developer: { title: "关于开发者", back: "about" },
   open_source_licenses: { title: "开源许可与致谢", back: "about" }
 };
+
+/** 生态阵营合作标识（集中配置，后续调整或下线只需改此处） */
+export const ECOSYSTEM_PARTNER = {
+  enabled: true,
+  name: "SIXONE",
+  badge: "SIXONE 生态成员",
+  roleLabel: "生态阵营",
+  summary: "盘坊已加入 SIXONE 生态阵营，携手拓展可穿戴设备体验，产品研发与技术支持由 Hobjl 独立负责。"
+} as const;
 
 /** 界面态持久化的键（登录凭证由 Rust 侧本地文件持久化，这里只存界面） */
 export const UI_STORE_KEY = "panfang.ui";
@@ -278,6 +288,7 @@ export const ROUTES = {
   video: { step: "video_watchface", tab: "home", persist: true },
   "depth-watchface": { step: "depth_watchface", tab: "home", persist: true },
   about: { step: "about_app", tab: "settings", persist: true },
+  "about/developer": { step: "about_developer", tab: "settings", persist: true },
   "about/licenses": { step: "open_source_licenses", tab: "settings", persist: true },
   // 集市表盘详情：从集市列表进来，重启后回集市列表
   "market/item": { step: "market_detail", tab: "market", persist: false },
@@ -338,14 +349,14 @@ export const SPOTLIGHT_STEPS: SpotlightStep[] = [
   {
     id: "creative",
     selector: '[data-tour="creative"]',
-    title: "DIY 个性表盘",
-    desc: "可以用自己的视频或照片制作视频表盘、景深表盘和照片表盘。"
+    title: "制作自己的表盘",
+    desc: "选一段视频或一张照片开始制作。"
   },
   {
     id: "market",
     selector: '[data-tour="market"]',
     title: "逛逛表盘集市",
-    desc: "这里汇集了更多表盘作品，喜欢的可以直接试看或解锁安装。"
+    desc: "在这里搜索适合设备的表盘和快应用。"
   },
   {
     id: "manage",

@@ -157,6 +157,12 @@ fn record_transport_profile(
         summary["mass_setup"].as_str().unwrap_or("-"),
     );
     log::debug!("[transport-profile] summary={summary}");
+    crate::diag::trace::stage("xiaomi_transport", serde_json::json!({
+        "duration_ms": summary["duration_ms"], "sent_bytes": summary["sent_bytes"],
+        "acks": count("sar/ack_received"), "naks": count("sar/nak_received"),
+        "retransmits": count("sar/data_retransmit"), "flow_wait_ms": duration("mass/flow_wait"),
+        "setup": summary["mass_setup"],
+    }));
     *last_transport_profile_slot().lock() = Some(summary);
 }
 
@@ -815,6 +821,9 @@ pub async fn device_get_data(
                     .map_err(|e| e.to_string());
             }
             let v = xiaomi_device_info(&addr).await?;
+            if let Ok(mut target)=DIAG_TARGET.lock(){
+                *target=Some((addr.clone(),v.model.clone(),v.firmware_version.clone()));
+            }
             let mut info = serde_json::to_value(&v).map_err(|e| e.to_string())?;
             // 保留命令原有字段，同时固定 App 使用的字段名。
             info["model"] = v.model.into();
@@ -853,6 +862,8 @@ pub async fn device_get_data(
     }
 }
 
+// 地址只用于本机比对，切换设备时不沿用上次的固件信息。
+static DIAG_TARGET: std::sync::Mutex<Option<(String,String,String)>> = std::sync::Mutex::new(None);
 async fn xiaomi_device_info(addr: &str) -> Result<pb::xiaomi::protocol::DeviceInfo, String> {
     use corelib::device::xiaomi::components::info::InfoSystem;
     let rx = with_device_system::<InfoSystem, _, _>(addr, |sys| sys.request_device_info())
@@ -1358,17 +1369,35 @@ async fn install_vivo_quick_app(
 
     let base = serde_json::json!({
         "target": "quickapp",
+        "kind": "quickapp",
         "package": manifest.package,
+        "package_name": manifest.package,
         "name": manifest.name,
         "version_name": manifest.version_name,
         "version_code": manifest.version_code,
         "bytes": file_data.len(),
         "phase": "push",
     });
-    crate::diag::set_context("install", base.clone());
-
-    crate::vivo::install_quick_app(addr, file_data, vivo_progress_sink(app))
-        .await
+    crate::diag::update_context("install", base.clone());
+    crate::diag::trace::stage("vivo_quickapp_push", serde_json::json!({
+        "package_name": crate::diag::trace::safe_text(&manifest.package, 160),
+        "version_code": manifest.version_code, "bytes": file_data.len(),
+    }));
+    let stats = Arc::new(parking_lot::Mutex::new((0, 0)));
+    let progress = vivo_progress_sink(app);
+    let progress_stats = stats.clone();
+    let result = crate::vivo::install_quick_app(addr, file_data, Some(Arc::new(move |sent, total| {
+        *progress_stats.lock() = (sent, total);
+        if let Some(report) = &progress {
+            report(sent, total);
+        }
+    }))).await;
+    let (sent, total) = *stats.lock();
+    crate::diag::trace::stage("vivo_quickapp_result", serde_json::json!({
+        "ok": result.is_ok(), "sent_bytes": sent, "total_bytes": total,
+        "error": result.as_ref().err().map(|error| crate::diag::trace::safe_text(&format!("{error:#}"), 450)),
+    }));
+    result
         .map_err(|e| {
             let mapped = humanize_vivo_install_error(&format!("{e:#}"));
             let mut ctx = base.clone();
@@ -1376,14 +1405,14 @@ async fn install_vivo_quick_app(
                 obj.insert("phase".to_string(), serde_json::json!("failed"));
                 obj.insert("error_code".to_string(), serde_json::json!(mapped));
             }
-            crate::diag::set_context("install", ctx);
+            crate::diag::update_context("install", ctx);
             format!("安装失败：{mapped}")
         })?;
     let mut done = base;
     if let Some(obj) = done.as_object_mut() {
         obj.insert("phase".to_string(), serde_json::json!("done"));
     }
-    crate::diag::set_context("install", done);
+    crate::diag::update_context("install", done);
     Ok(None)
 }
 
@@ -1435,7 +1464,9 @@ async fn install_file_bytes_inner(
 ) -> Result<Option<String>, String> {
     static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static INSTALL_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    crate::diag::trace::stage("wait_install_lock", serde_json::Value::Null);
     let _install = INSTALL.lock().await;
+    crate::diag::trace::stage("inspect_package", serde_json::json!({"bytes": file_data.len()}));
     if let Some(target) = firmware_target {
         target.verify(addr).await?;
     }
@@ -1452,6 +1483,7 @@ async fn install_file_bytes_inner(
     // 必须在下面「.rpk 一律当快应用」的判定之前拦掉，否则会被当小米快应用装。
     let vivo_dev = crate::vivo::is_vivo(addr).await;
     if vivo_dev {
+        crate::diag::trace::stage("check_device_session", serde_json::json!({"platform": "vivo"}));
         // 握手闸门：ECS 实体可能残留在「连过但没认证」的状态，不能直接发安装请求。
         if !crate::vivo::is_handshake_ok(addr).await {
             return Err("连接尚未准备好（握手未完成），请重新连接后再安装".to_string());
@@ -1547,6 +1579,14 @@ async fn install_file_bytes_inner(
     let is_quickapp = matches!(data_type, MassDataType::ThirdPartyApp);
     let install_attempt = INSTALL_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let install_bytes = file_data.len();
+    let target=DIAG_TARGET.lock().ok().and_then(|v| v.as_ref().filter(|t|t.0==addr).map(|t|(t.1.clone(),t.2.clone()))).unwrap_or_default();
+    let before = if is_quickapp {
+        tokio::time::timeout(std::time::Duration::from_millis(1200),device_quick_apps(addr)).await.ok().and_then(Result::ok)
+    } else {None};
+    crate::diag::trace::stage("probe_device_space", serde_json::json!({
+        "platform": "xiaomi", "quickapp": is_quickapp,
+        "package_name": package_name.as_deref().map(|name| crate::diag::trace::safe_text(name, 160)),
+    }));
     let free_before = if is_watchface || is_quickapp {
         device_free_bytes(addr).await
     } else {
@@ -1558,6 +1598,10 @@ async fn install_file_bytes_inner(
             "platform": "xiaomi",
             "kind": if is_watchface { "watchface" } else if is_quickapp { "quickapp" } else { "other" },
             "attempt": install_attempt,
+            "model":target.0,"firmware":target.1,
+            "package_hash": if is_quickapp {Some(crate::paid::sha256_hex(&file_data))} else {None},
+            "quickapp_count_before":before.as_ref().map(Vec::len),
+            "quickapp_present_before":before.as_ref().zip(package_name.as_ref()).map(|(apps,pkg)|apps.iter().any(|a| &a.package_name==pkg)),
             "ext": &ext,
             "bytes": install_bytes,
             "mb": install_bytes / 1_048_576,
@@ -1568,6 +1612,7 @@ async fn install_file_bytes_inner(
         }),
     );
 
+    crate::diag::trace::stage("device_space", serde_json::json!({"free_bytes": free_before}));
     // 留档：安装成功后把 .bin 存到 <data>/watchface_archive/<MAC>/<id>.bin
     // （编辑「已装表盘」的唯一数据源：设备上的表盘无法回读，必须安装时留档）
     // **必须在复写 ID 之后取**：留档要与真正装上去的那份字节一致。
@@ -1665,7 +1710,10 @@ async fn install_file_bytes_inner(
             // Allow the supervisor to replace the socket while the install waits.
             drop(busy.take());
             result = Err(format!("dial_transfer_lost: {reason}"));
-            if sup.wait_for_install_reconnect(addr, generation).await {
+            crate::diag::trace::stage("wait_reconnect", serde_json::Value::Null);
+            let reconnected = sup.wait_for_install_reconnect(addr, generation).await;
+            crate::diag::trace::stage("reconnect_result", serde_json::json!({"ready": reconnected}));
+            if reconnected {
                 // Let the supervisor finish publishing the restored connection before writing.
                 let connection = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
@@ -1699,6 +1747,7 @@ async fn install_file_bytes_inner(
 
     // 协议回包拒绝时忙碌 guard 继续持有，设备空下来后用同一条链路再发一次。
     if let Some(reason) = result.as_ref().err().filter(|reason| mass_prepare_can_retry(reason)) {
+        crate::diag::trace::stage("wait_device_prepare_retry", serde_json::Value::Null);
         log::warn!("[install] 设备暂未就绪，等待 2 秒后在当前连接重试一次: {reason}");
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let same_link = supervisor.as_ref().is_none_or(|sup| {
@@ -1762,6 +1811,19 @@ async fn install_file_bytes_inner(
         }
     }
 
+    if result.is_ok() && is_quickapp {
+        let addr_after=addr.to_string();
+        let package=package_name.clone();
+        tauri::async_runtime::spawn(async move {
+            let (free,apps)=tokio::join!(device_free_bytes(&addr_after),device_quick_apps(&addr_after));
+            let apps=apps.ok();
+            crate::diag::update_install_failure_context(install_attempt,serde_json::json!({
+                "free_after_bytes":free,
+                "quickapp_count_after":apps.as_ref().map(Vec::len),
+                "quickapp_present_after":apps.as_ref().zip(package.as_ref()).map(|(items,p)|items.iter().any(|a| &a.package_name==p))
+            }));
+        });
+    }
     let mut resolved_id = watchface_id;
     if result.is_ok() {
         // 表盘 id 是设备往返解析出来的，偶发失败不该让「装成功」变成「失败」：
@@ -1929,6 +1991,7 @@ async fn send_xiaomi_install(
     // 传输层诊断：从 Prepare 开始记，直到安装结果回来。结束后自动汇总一行日志；
     // 完整报告可用 `transport_profile_last` 取（判断「是不是 NAK/重传把大文件拖慢」靠它）。
     let profile_file_len = file_data.len();
+    crate::diag::trace::stage("xiaomi_prepare", serde_json::json!({"bytes": profile_file_len}));
     let transport_profiler = xiaomi_transport_profiler(addr).await;
     if let Some(profiler) = transport_profiler.as_ref() {
         profiler.start();
@@ -1983,6 +2046,7 @@ async fn send_xiaomi_install(
             }
             Some(payload) = progress_rx.recv() => {
                 if let Ok(payload) = serde_json::to_value(payload) {
+                    crate::diag::trace::progress("xiaomi_mass_progress", payload.clone());
                     emit_install_event(app, "wf-install-progress", payload);
                 }
             }
@@ -1991,12 +2055,23 @@ async fn send_xiaomi_install(
     progress_rx.close();
     while let Ok(payload) = progress_rx.try_recv() {
         if let Ok(payload) = serde_json::to_value(payload) {
+            crate::diag::trace::progress("xiaomi_mass_progress", payload.clone());
             emit_install_event(app, "wf-install-progress", payload);
         }
     }
     if let Some(profiler) = transport_profiler.as_ref() {
         record_transport_profile(&profiler.stop(), profile_file_len, result.is_ok());
     }
+    let error = result.as_ref().err();
+    let prepare_code = error.and_then(|reason| {
+        let (_, response) = reason.split_once("Mass data prepare was not READY")?;
+        let code = response.split_once("code=")?.1.split(|ch: char| !ch.is_ascii_digit()).next()?;
+        code.parse::<u32>().ok()
+    });
+    crate::diag::trace::stage("xiaomi_install_result", serde_json::json!({
+        "ok": result.is_ok(), "device_prepare_code": prepare_code,
+        "error": error.map(|text| crate::diag::trace::safe_text(text, 450)),
+    }));
     result
 }
 
@@ -2509,21 +2584,24 @@ pub async fn device_install(
     addr: String,
     path: String,
 ) -> Result<String, String> {
-    let file = std::fs::File::open(&path).map_err(|e| format!("打开文件失败: {e}"))?;
-    let mut file_data = Vec::new();
-    file.take(MAX_LOCAL_INSTALL_BYTES as u64 + 1).read_to_end(&mut file_data)
-        .map_err(|e| format!("读取文件失败: {e}"))?;
-    validate_local_install_package(&file_data)?;
-    let ext = std::path::Path::new(&path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    crate::diag::set_context(
-        "install",
-        serde_json::json!({ "source": "local", "ext": &ext }),
-    );
-    install_file_bytes(&app, &addr, file_data, ext).await
+    crate::diag::trace::run("install_local", serde_json::Value::Null, async {
+        crate::diag::trace::stage("open_package", serde_json::Value::Null);
+        let file = std::fs::File::open(&path).map_err(|e| format!("打开文件失败: {e}"))?;
+        let mut file_data = Vec::new();
+        file.take(MAX_LOCAL_INSTALL_BYTES as u64 + 1).read_to_end(&mut file_data)
+            .map_err(|e| format!("读取文件失败: {e}"))?;
+        validate_local_install_package(&file_data)?;
+        let ext = std::path::Path::new(&path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        crate::diag::set_context(
+            "install",
+            serde_json::json!({ "source": "local", "ext": &ext }),
+        );
+        install_file_bytes(&app, &addr, file_data, ext).await
+    }).await
 }
 
 /// 安装（字节版）：安卓系统文件选择器返回 content:// URI，无法用文件路径打开；
@@ -2538,14 +2616,17 @@ pub async fn device_install_payload(
     ext: String,
     rewrite_watchface_id: Option<String>,
 ) -> Result<String, String> {
-    let bytes = decode_local_install_payload(&data_b64)?;
-    crate::diag::set_context(
-        "install",
-        serde_json::json!({ "source": "local", "ext": &ext }),
-    );
-    install_file_bytes_id(&app, &addr, bytes, ext, rewrite_watchface_id)
-        .await
-        .map(|_| "安装完成".to_string())
+    crate::diag::trace::run("install_local", serde_json::Value::Null, async {
+        crate::diag::trace::stage("decode_package", serde_json::Value::Null);
+        let bytes = decode_local_install_payload(&data_b64)?;
+        crate::diag::set_context(
+            "install",
+            serde_json::json!({ "source": "local", "ext": &ext }),
+        );
+        install_file_bytes_id(&app, &addr, bytes, ext, rewrite_watchface_id)
+            .await
+            .map(|_| "安装完成".to_string())
+    }).await
 }
 
 /// 本地安装确认页用：只看文件本身（不连设备），返回类型、表盘 ID 与大小。
@@ -2694,9 +2775,16 @@ pub async fn watchface_uninstall(
 /// 拉取设备上已安装的快应用列表（小米 / vivo 统一走 corelib::device::resource）
 #[tauri::command]
 pub async fn quickapp_get_list(addr: String) -> Result<serde_json::Value, String> {
-    corelib::device::resource::request_quick_app_list_json(addr)
-        .await
-        .map_err(|e| e.to_string())
+    crate::diag::trace::run("quickapp_list", serde_json::Value::Null, async {
+        crate::diag::trace::stage("device_list_request", serde_json::Value::Null);
+        let list = corelib::device::resource::request_quick_app_list_json(addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::diag::trace::progress("device_list_result", serde_json::json!({
+            "count": list.as_array().map(Vec::len),
+        }));
+        Ok(list)
+    }).await
 }
 
 /// 卸载快应用（集市用）：先刷新一次应用列表，再按包名让手表删除。
@@ -2705,19 +2793,26 @@ pub async fn quickapp_get_list(addr: String) -> Result<serde_json::Value, String
 /// 「AppInfo not found」；这里先主动拉一次列表再卸，失败也继续尝试（缓存可能本来就有）。
 #[tauri::command]
 pub async fn quickapp_uninstall(addr: String, package_name: String) -> Result<(), String> {
-    use corelib::device::xiaomi::components::resource::ResourceSystem;
-    if !crate::vivo::is_vivo(&addr).await {
-        if let Ok(rx) = with_device_system::<ResourceSystem, _, _>(&addr, move |sys| {
-            sys.request_quick_app_list()
-        })
-        .await
-        {
-            let _ = await_oneshot(rx, "设备未返回应用列表").await;
+    crate::diag::trace::run("quickapp_uninstall", serde_json::json!({"package_name": crate::diag::trace::safe_text(&package_name, 160)}), async {
+        crate::diag::trace::stage("refresh_device_list", serde_json::Value::Null);
+        use corelib::device::xiaomi::components::resource::ResourceSystem;
+        if !crate::vivo::is_vivo(&addr).await {
+            if let Ok(rx) = with_device_system::<ResourceSystem, _, _>(&addr, move |sys| {
+                sys.request_quick_app_list()
+            })
+            .await
+            {
+                let result = await_oneshot(rx, "设备未返回应用列表").await;
+                crate::diag::trace::stage("refresh_device_list_result", serde_json::json!({
+                    "ok": result.is_ok(), "count": result.as_ref().ok().map(Vec::len),
+                }));
+            }
         }
-    }
-    corelib::device::thirdparty_app::uninstall(addr, package_name)
-        .await
-        .map_err(|e| e.to_string())
+        crate::diag::trace::stage("device_uninstall_request", serde_json::Value::Null);
+        corelib::device::thirdparty_app::uninstall(addr, package_name)
+            .await
+            .map_err(|e| e.to_string())
+    }).await
 }
 
 // ---------- 命令：表盘编辑应用（EditRequest 两阶段 + 图片上传）----------

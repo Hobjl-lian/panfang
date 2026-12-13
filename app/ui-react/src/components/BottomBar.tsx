@@ -10,7 +10,7 @@ export function BottomBar({ children, className }: BottomBarProps) {
   return (
     <div
       data-pf-bottombar
-      className={`absolute bottom-0 left-0 right-0 px-5 pt-3 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] z-30 flex items-center gap-2.5 ${
+      className={`absolute bottom-0 left-0 right-0 pf-gutter pt-3 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] z-30 flex items-center gap-3 ${
         className ?? ""
       }`}
     >

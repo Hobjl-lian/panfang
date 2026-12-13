@@ -1,3 +1,4 @@
+import { PfButton, PfButtonGroup } from "./Button"
 import { useEffect, useId, useState } from "react";
 import { CaretLeft, CaretRight, CircleNotch, Watch, X } from "@phosphor-icons/react";
 import { invoke, type CloudDevice } from "../tauri";
@@ -44,6 +45,7 @@ export function MiLogConnectSheet({
   onImported: (devices: CloudDevice[]) => void;
 }) {
   const titleId = useId();
+  const [openedFitness, setOpenedFitness] = useState(false);
   const [reading, setReading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [canRepickDir, setCanRepickDir] = useState(false);
@@ -55,6 +57,7 @@ export function MiLogConnectSheet({
 
   useEffect(() => {
     if (!open) {
+      setOpenedFitness(false);
       setReading(false);
       setError(null);
       setCanRepickDir(false);
@@ -74,6 +77,7 @@ export function MiLogConnectSheet({
     if (!invoke) return;
     try {
       await invoke("xiaomi_open_mi_fitness");
+      setOpenedFitness(true);
     } catch (err) {
       setError(String(err).replace(/^Error:\s*/, "") || "未检测到小米运动健康");
     }
@@ -175,7 +179,7 @@ export function MiLogConnectSheet({
                 }
               }}
               aria-label="返回"
-              className="w-8 h-8 -ml-1 shrink-0 rounded-full flex items-center justify-center text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer"
+              className="size-11 -ml-1 shrink-0 rounded-full flex items-center justify-center text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-5)] pf-press cursor-pointer"
             >
               <CaretLeft className="w-5 h-5" weight="bold" />
             </button>
@@ -185,15 +189,15 @@ export function MiLogConnectSheet({
             {pendingKeyDev
               ? "选择对应手环"
               : fallbackDevices.length > 0
-                ? "选择要导入的手环"
-                : "从运动健康导入"}
+                ? "选择手环"
+                : "导入手环 Key"}
           </h2>
 
           <button
             type="button"
             aria-label="关闭"
             onClick={onClose}
-            className="w-8 h-8 shrink-0 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-55)] flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+            className="size-11 shrink-0 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-55)] flex items-center justify-center pf-press cursor-pointer"
           >
             <X className="w-4 h-4" weight="bold" />
           </button>
@@ -211,8 +215,8 @@ export function MiLogConnectSheet({
                   <p className="pf-fs-15 font-semibold text-[var(--pf-ink)] leading-snug">
                     导出运动健康日志
                   </p>
-                  <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-0.5 leading-snug">
-                    进「我的 → 关于」，连点顶部图标 5 次
+                  <p className="pf-note mt-1">
+                    在「我的 → 关于」连点顶部图标 5 次
                   </p>
                 </div>
               </div>
@@ -227,33 +231,22 @@ export function MiLogConnectSheet({
                   <p className="pf-fs-15 font-semibold text-[var(--pf-ink)] leading-snug">
                     回到盘坊识别手环
                   </p>
-                  <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-0.5 leading-snug">
-                    首次授权时，点底部「使用此文件夹」
+                  <p className="pf-note mt-1">
+                    首次授权请选择「使用此文件夹」
                   </p>
                 </div>
               </div>
             </div>
 
-            <div className="mt-4 flex flex-col gap-2.5">
-              <button
-                type="button"
-                disabled={reading}
-                onClick={() => void handleRecognize(false)}
-                className="w-full h-[50px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-bg-10)] disabled:text-[var(--pf-i-25)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 tracking-tight"
-              >
-                {reading && <CircleNotch className="w-5 h-5 animate-spin shrink-0" />}
-                <span>{reading ? "正在识别手环…" : "识别手环"}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={reading}
-                onClick={() => void handleOpenMiFitness()}
-                className="w-full h-[46px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-medium pf-fs-15 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center"
-              >
-                打开小米运动健康
-              </button>
-            </div>
+            <PfButtonGroup className="mt-4">
+              <PfButton aria-label="打开小米运动健康" variant={openedFitness ? "secondary" : "primary"} disabled={reading} onClick={() => void handleOpenMiFitness()}>
+                打开
+              </PfButton>
+              <PfButton variant={openedFitness ? "primary" : "secondary"} disabled={reading} onClick={() => void handleRecognize(false)}>
+                {reading && <CircleNotch className="animate-spin" />}
+                {reading ? "识别中" : "识别"}
+              </PfButton>
+            </PfButtonGroup>
 
             {error && (
               <div className="mt-4 text-center space-y-1">
@@ -261,13 +254,13 @@ export function MiLogConnectSheet({
                   {error}
                 </p>
                 {canRepickDir && (
-                  <button
+                  <button aria-label="重新选择日志文件夹"
                     type="button"
                     disabled={reading}
                     onClick={() => void handleRecognize(true)}
                     className="min-h-[40px] px-3 inline-flex items-center justify-center pf-fs-13 font-medium text-[var(--pf-primary)] whitespace-nowrap active:opacity-60 disabled:opacity-40 cursor-pointer"
                   >
-                    重新选择日志文件夹
+                    换目录
                   </button>
                 )}
               </div>
@@ -278,7 +271,7 @@ export function MiLogConnectSheet({
         {/* 极端兜底子视图 1：多台缺 MAC 的日志设备 */}
         {!pendingKeyDev && fallbackDevices.length > 0 && (
           <div className="space-y-2.5">
-            <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] leading-relaxed mb-3">
+            <p className="pf-note [overflow-wrap:anywhere] mb-3">
               日志未记录蓝牙地址，先选择要导入的设备
             </p>
             {fallbackDevices.map(dev => {
@@ -288,17 +281,17 @@ export function MiLogConnectSheet({
                   key={`${dev.authkey}-${dev.mac}`}
                   type="button"
                   onClick={() => setPendingKeyDev(dev)}
-                  className="w-full rounded-2xl bg-[var(--pf-page)] px-4 py-3.5 flex items-center gap-3 text-left active:scale-[0.99] transition-transform cursor-pointer"
+                  className="w-full rounded-2xl bg-[var(--pf-page)] px-4 py-3.5 flex items-center gap-3 text-left pf-press-card cursor-pointer"
                 >
                   <div className="w-10 h-10 shrink-0 rounded-xl bg-[var(--pf-card)] text-[var(--pf-i-60)] flex items-center justify-center">
                     <Watch className="w-5 h-5" />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] truncate tracking-tight">
+                    <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] [overflow-wrap:anywhere] tracking-tight">
                       {title}
                     </p>
-                    <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
-                      点击关联已配对的小米手环
+                    <p className="pf-meta mt-0.5 [overflow-wrap:anywhere]">
+                      关联已配对的手环
                     </p>
                   </div>
                   <CaretRight className="w-4 h-4 shrink-0 text-[var(--pf-i-25)]" />
@@ -311,7 +304,7 @@ export function MiLogConnectSheet({
         {/* 极端兜底子视图 2：仅列出过滤后的小米/红米穿戴蓝牙设备 */}
         {pendingKeyDev && (
           <div className="space-y-2.5">
-            <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] leading-relaxed mb-3">
+            <p className="pf-note [overflow-wrap:anywhere] mb-3">
               为「{formatCleanDeviceName(pendingKeyDev.name, pendingKeyDev.model) || pendingKeyDev.name || "手环"}」选择对应的小米穿戴蓝牙
             </p>
             {wearableBtList.map(bt => (
@@ -329,16 +322,16 @@ export function MiLogConnectSheet({
                     },
                   ])
                 }
-                className="w-full rounded-2xl bg-[var(--pf-page)] px-4 py-3.5 flex items-center gap-3 text-left active:scale-[0.99] transition-transform cursor-pointer"
+                className="w-full rounded-2xl bg-[var(--pf-page)] px-4 py-3.5 flex items-center gap-3 text-left pf-press-card cursor-pointer"
               >
                 <div className="w-10 h-10 shrink-0 rounded-xl bg-[var(--pf-card)] text-[var(--pf-primary)] flex items-center justify-center">
                   <Watch className="w-5 h-5" />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] truncate tracking-tight">
+                  <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] [overflow-wrap:anywhere] tracking-tight">
                     {formatCleanDeviceName(bt.name) || bt.name || "小米穿戴设备"}
                   </p>
-                  <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                  <p className="pf-meta mt-0.5 [overflow-wrap:anywhere]">
                     {formatDeviceAddr(bt.addr) || bt.addr}
                   </p>
                 </div>

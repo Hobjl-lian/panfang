@@ -30,7 +30,20 @@ const g: TauriGlobal | undefined =
 export const hasTauri: boolean = typeof g?.core?.invoke === "function";
 
 /** Tauri 命令调用（浏览器里为 null，调用方据此退回演示数据） */
-export const invoke: InvokeFn | null = hasTauri ? g!.core!.invoke! : null;
+const nativeInvoke = hasTauri ? g!.core!.invoke! : null;
+export const invoke: InvokeFn | null = nativeInvoke
+  ? (command, args) => nativeInvoke(command, args).catch((error: unknown) => {
+    if (!command.startsWith("diag_")) {
+      const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Command rejected";
+      void nativeInvoke("diag_ui_error", {
+        kind: "bridge_rejection",
+        command,
+        message: message.slice(0, 1600),
+      }).catch(() => undefined);
+    }
+    throw error;
+  })
+  : null;
 
 /** Tauri 事件监听（浏览器里为 null） */
 export const listen: ListenFn | null =
@@ -629,6 +642,8 @@ export interface AppUpdateCheck {
   notes?: string;
   size?: number;
   sha256?: string;
+  /** 夸克为主入口时才返回，官方 APK 仍走原下载命令。 */
+  quark_share_url?: string;
   /** 灰度版：启动检查不弹窗，只有用户手动「检查更新」才提示 */
   silent?: boolean;
 }
@@ -694,6 +709,12 @@ export interface FirmwareResource {
   supported_firmwares?: string[] | Record<string, string[]> | null;
 }
 
+export interface MarketGalleryItem {
+  url: string;
+  w: number;
+  h: number;
+}
+
 export interface MarketFace extends FirmwareResource {
   /** 资源 id（一个表盘；列表里一个资源只出现一次） */
   id: string;
@@ -708,6 +729,8 @@ export interface MarketFace extends FirmwareResource {
   device?: string | null;
   /** 服务端从 .bin 内嵌预览解出来的封面（PNG，含原始圆角） */
   coverUrl: string;
+  /** 快应用界面预览图画廊（服务端已按当前设备画布尺寸精确筛选） */
+  gallery?: MarketGalleryItem[];
   /** 包内表盘 id（管理页把「设备上的表盘」对上更新用） */
   watchfaceId?: string;
   /** 内容指纹（sha256），与本地安装记录比较判断可更新 */

@@ -1,15 +1,18 @@
+import { XiaomiDeviceActions } from "./XiaomiDeviceActions";
+import { ConfirmDialog, SheetLayer, SheetPresence, UnsavedChangesSheet } from "./ModalSheet";
+import { DeviceDrawerFrame } from "./DeviceDrawerFrame";
 import React from "react";
 import { invoke } from "../tauri";
-import { BottomSheet, InstallSheet, PfButton } from "./index";
+import { BottomSheet, InstallSheet, PfButton, PfButtonGroup, PfTextButton } from "./index";
 import { FlapRescueSheet } from "./FlapRescueSheet";
 import { MarketPreviewPicker } from "./MarketPreviewPicker";
 import SmartDiagSheet from "./SmartDiagSheet";
 import SpotlightTour from "../SpotlightTour";
-import { Check, House, SlidersHorizontal, Watch, X, ArrowsClockwise, GearSix, Info, LockSimple, User, Storefront } from "@phosphor-icons/react";
+import { Check, House, SlidersHorizontal, Watch, X, GearSix, Info, LockSimple, Storefront } from "@phosphor-icons/react";
 import { DIALOG_ACTION_PAIR, SECONDARY_PAGES, SPOTLIGHT_STEPS } from "../app/constants";
 import { snoozeUpdate } from "../app/storage";
 import { formatEta, profileFromAccount, fmtSize, orderDevicesForSwitch } from "../app/helpers";
-import { useRubberBand } from "../hooks/useRubberBand";
+import { BoundedScroll } from "./PageElements";
 import { SubPageTopBar, DeviceCard } from "./AppSubComponents";
 import { useAppCtx } from "../app/AppContext";
 
@@ -65,6 +68,7 @@ export function AppOverlays() {
     xiaomiLoggingOut,
     setXiaomiLoggingOut,
     paidAccountConfirm,
+    paidAfdianName,
     setPaidAccountConfirm,
     deviceRemoveConfirm,
     setDeviceRemoveConfirm,
@@ -87,6 +91,7 @@ export function AppOverlays() {
     showConnectHelpPrompt,
     setShowConnectHelpPrompt,
     installError,
+    installErrorStatus,
     installStoppable,
     installedFeatureAction,
     setInstalledFeatureAction,
@@ -99,14 +104,11 @@ export function AppOverlays() {
     switchTab,
     pushRoute,
     helpFromDrawer,
-    sheetDrag,
-    sheetDragging,
-    sheetClosing,
     requestCloseDeviceDrawer,
     goBackOr,
     resetStackTo,
     replaySpotlight,
-    accountDevices,
+    accountDevices, cloudRows, importedRows,
     connected,
     batteryOf,
     wfItems,
@@ -147,9 +149,6 @@ export function AppOverlays() {
     connectGuideCard,
     handleDisconnectDevice,
     openDeviceMenu,
-    onHandlePointerDown,
-    onHandlePointerMove,
-    onHandlePointerUp,
     handleSelectDevice,
     handleOpenDialEdit,
     afterBindRef,
@@ -172,12 +171,12 @@ export function AppOverlays() {
     goMakeWallpaper,
     genSessionMade,
     genPendingEdit,
+    genPartial,
     cancelGenExitAsk,
     saveGenWallpapers,
     discardGenWallpapers,
     cancelDialExitAsk,
     leaveDialEditPage,
-    drawerXiaomiFirst,
     flapVendor,
     flapDevWord,
     reconnectFlapDevice,
@@ -185,61 +184,55 @@ export function AppOverlays() {
 
   return (
     <>
-        {/* 「⋯」菜单的全屏透明遮罩：点任意空白处即关闭 */}
-        {currentStep === "main" && activeActionSheetDial && (
-          <div
-            className="fixed inset-0 z-[58] cursor-default"
-            onClick={() => setActiveActionSheetDial(null)}
-          />
-        )}
-
         {/* 表盘卡的「⋯」菜单：画在页面顶层（fixed，贴着按钮坐标），
             **不能**放回卡片里 —— 卡片带 contain: paint，会把浮层裁成卡片大小。 */}
         {currentStep === "main" && activeActionSheetDial && actionSheetPos && (() => {
           const dial = activeActionSheetDial;
           return (
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="fixed z-[59] w-36 bg-[var(--pf-sheet)] backdrop-blur-2xl rounded-2xl shadow-[0_8px_24px_rgba(0,0,0,0.10)] border border-[var(--pf-bd-10)] p-1.5 flex flex-col gap-0.5 pf-pop-in origin-top-right"
-              style={{ left: actionSheetPos.left, top: actionSheetPos.top }}
-            >
-              {!dial.isCurrent && (
-                <button
-                  type="button"
-                  onClick={() => handleSetCurrentDial(dial)}
-                  className="w-full px-3 py-2 text-left pf-fs-13 font-medium text-[var(--pf-ink)] hover:bg-[var(--pf-bg-5)] rounded-xl transition-colors cursor-pointer"
-                >
-                  设为当前
-                </button>
-              )}
-
-              {/* vivo 表盘没有可编辑的图层模型；Lua / 无留档表盘也进不了编辑器 */}
-              {selectedDevice.brand !== "vivo" &&
-                !luaIds.current[dial.id] &&
-                (!invoke || !!archivedIds.current[dial.id] || !!videoDialProjects[dial.id]) && (
-                  <button
+            <SheetLayer label="表盘操作" className="fixed inset-0 z-[59]" onClick={() => setActiveActionSheetDial(null)}>
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="fixed w-36 bg-[var(--pf-sheet)] backdrop-blur-2xl rounded-2xl shadow-[0_8px_24px_rgba(0,0,0,0.10)] border border-[var(--pf-bd-10)] p-1.5 flex flex-col gap-0.5 pf-pop-in origin-top-right"
+                style={{ left: actionSheetPos.left, top: actionSheetPos.top }}
+              >
+                {!dial.isCurrent && (
+                  <button aria-label="设为当前"
                     type="button"
-                    onClick={() => {
-                      setActiveActionSheetDial(null);
-                      handleOpenDialEdit(dial);
-                    }}
-                    className="w-full px-3 py-2 text-left pf-fs-13 font-medium text-[var(--pf-ink)] hover:bg-[var(--pf-bg-5)] rounded-xl transition-colors cursor-pointer"
+                    onClick={() => handleSetCurrentDial(dial)}
+                    className="w-full min-h-11 px-3 py-2 text-left pf-fs-14 font-medium text-[var(--pf-ink)] hover:bg-[var(--pf-bg-5)] rounded-xl transition-colors cursor-pointer"
                   >
-                    编辑表盘
+                    启用
                   </button>
                 )}
 
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveActionSheetDial(null);
-                  requestUninstallDial(dial);
-                }}
-                className="w-full px-3 py-2 text-left pf-fs-13 font-medium text-[var(--pf-danger)] hover:bg-[var(--pf-danger-10)] rounded-xl transition-colors cursor-pointer"
-              >
-                卸载表盘
-              </button>
-            </div>
+                {/* vivo 表盘没有可编辑的图层模型；Lua / 无留档表盘也进不了编辑器 */}
+                {selectedDevice.brand !== "vivo" &&
+                  !luaIds.current[dial.id] &&
+                  (!invoke || !!archivedIds.current[dial.id] || !!videoDialProjects[dial.id]) && (
+                    <button aria-label="编辑表盘"
+                      type="button"
+                      onClick={() => {
+                        setActiveActionSheetDial(null);
+                        handleOpenDialEdit(dial);
+                      }}
+                      className="w-full min-h-11 px-3 py-2 text-left pf-fs-14 font-medium text-[var(--pf-ink)] hover:bg-[var(--pf-bg-5)] rounded-xl transition-colors cursor-pointer"
+                    >
+                      编辑
+                    </button>
+                  )}
+
+                <button aria-label="卸载表盘"
+                  type="button"
+                  onClick={() => {
+                    setActiveActionSheetDial(null);
+                    requestUninstallDial(dial);
+                  }}
+                  className="w-full min-h-11 px-3 py-2 text-left pf-fs-14 font-medium text-[var(--pf-danger)] hover:bg-[var(--pf-danger-10)] rounded-xl transition-colors cursor-pointer"
+                >
+                  卸载
+                </button>
+              </div>
+            </SheetLayer>
           );
         })()}
 
@@ -258,7 +251,7 @@ export function AppOverlays() {
               action={
                 currentStep === "onboarding_guide"
                   ? {
-                      label: "重看引导",
+                      label: "首页导览",
                       onClick: replaySpotlight
                     }
                   : undefined
@@ -269,12 +262,13 @@ export function AppOverlays() {
 
         {/* 底部 Tab 栏（半透明底 + 均匀模糊 + 0.5px 发丝线，Miuix 式） */}
         {currentStep === "main" && (
-          <div data-pf-bottombar className="pf-bottombar pf-hairline-top absolute bottom-0 left-0 right-0 px-2 pt-2.5 safe-bottom flex items-center justify-around z-30">
+          <div data-pf-bottombar data-drawer-covered={isDeviceDrawerOpen || undefined} className="pf-bottombar pf-hairline-top absolute bottom-0 left-0 right-0 px-2 pt-2.5 safe-bottom flex items-center justify-around z-30">
             <button
               type="button"
+              aria-current={activeTab === "home" ? "page" : undefined}
               onClick={() => switchTab("home")}
-              className={`flex-1 flex flex-col items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === "home" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
+              className={`flex-1 flex flex-col items-center py-1 gap-1 transition-colors cursor-pointer ${
+                activeTab === "home" ? "text-[var(--pf-primary)]" : "text-[var(--pf-muted)] hover:text-[var(--pf-i-60)]"
               }`}
             >
               <House className="w-6 h-6 stroke-[2.2]" />
@@ -283,13 +277,14 @@ export function AppOverlays() {
 
             <button
               type="button"
+              aria-current={activeTab === "market" ? "page" : undefined}
               onClick={() => switchTab("market")}
               className="flex-1 flex items-center justify-center cursor-pointer"
             >
               <span
                 data-tour="market"
                 className={`flex flex-col items-center gap-1 px-4 py-1 rounded-2xl transition-colors ${
-                  activeTab === "market" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
+                  activeTab === "market" ? "text-[var(--pf-primary)]" : "text-[var(--pf-muted)] hover:text-[var(--pf-i-60)]"
                 }`}
               >
                 <span className="relative">
@@ -304,13 +299,14 @@ export function AppOverlays() {
 
             <button
               type="button"
+              aria-current={activeTab === "manage" ? "page" : undefined}
               onClick={() => switchTab("manage")}
               className="flex-1 flex items-center justify-center cursor-pointer"
             >
               <span
                 data-tour="manage"
                 className={`flex flex-col items-center gap-1 px-4 py-1 rounded-2xl transition-colors ${
-                  activeTab === "manage" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
+                  activeTab === "manage" ? "text-[var(--pf-primary)]" : "text-[var(--pf-muted)] hover:text-[var(--pf-i-60)]"
                 }`}
               >
                 <SlidersHorizontal className="w-6 h-6 stroke-[2.2]" />
@@ -320,9 +316,10 @@ export function AppOverlays() {
 
             <button
               type="button"
+              aria-current={activeTab === "settings" ? "page" : undefined}
               onClick={() => switchTab("settings")}
-              className={`flex-1 flex flex-col items-center gap-1 transition-colors cursor-pointer ${
-                activeTab === "settings" ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-35)] hover:text-[var(--pf-i-60)]"
+              className={`flex-1 flex flex-col items-center py-1 gap-1 transition-colors cursor-pointer ${
+                activeTab === "settings" ? "text-[var(--pf-primary)]" : "text-[var(--pf-muted)] hover:text-[var(--pf-i-60)]"
               }`}
             >
               <GearSix className="w-6 h-6 stroke-[2.2]" />
@@ -332,299 +329,132 @@ export function AppOverlays() {
         )}
 
         {/* 设备切换托盘（底部弹出） */}
-        {isDeviceDrawerOpen && (
-          <div
-            className="absolute inset-0 z-50 flex flex-col justify-end"
-            onClick={requestCloseDeviceDrawer}
-          >
-            {/* 遮罩：跟着托盘下拽变淡，关闭时一起淡出。
-                这里**故意不用 backdrop-blur** —— 托盘滑出、卡片进场的整段时间里，
-                背景模糊每帧都要重算，安卓 WebView 上就是「一卡一顿」的抽动源头。 */}
-            <div
-              className="absolute inset-0 transition-opacity duration-200"
-              style={{ opacity: sheetClosing ? 0 : Math.max(0, 1 - sheetDrag / 360) }}
-            >
-              {/* pf-mask-in 带 fill-mode，会盖掉外层的拖动透明度，所以单独一层做入场淡入 */}
-              <div className="absolute inset-0 bg-[var(--pf-mask)] pf-mask-in" />
+        <SheetPresence>{isDeviceDrawerOpen && (
+          <DeviceDrawerFrame onClose={requestCloseDeviceDrawer}>
+            {/* 标题 */}
+            <div className="px-5 pt-1.5 pb-3 flex items-center justify-between shrink-0">
+              <h3 className="pf-fs-20 font-semibold text-[var(--pf-ink)] tracking-tight">切换设备</h3>
+              <button
+                type="button"
+                onClick={requestCloseDeviceDrawer}
+                aria-label="关闭"
+                className="-mr-2 size-11 rounded-full flex items-center justify-center text-[var(--pf-muted)] cursor-pointer active:bg-[var(--pf-bg-5)] pf-press shrink-0"
+              >
+                <X className="w-5 h-5 stroke-[2]" />
+              </button>
             </div>
-            {/* 底部托盘：宽度铺满屏幕，只有上方两个圆角（参考用户给的样式，颜色/圆角用我们自己的） */}
-            <div
-              className="relative bg-[var(--pf-card)] pf-card-border rounded-t-[28px] max-h-[88%] flex flex-col overflow-hidden sheet-up"
-              style={{
-                transform: sheetClosing
-                  ? "translateY(100%)"
-                  : sheetDrag
-                    ? `translateY(${sheetDrag}px)`
-                    : undefined,
-                transition: sheetDragging ? "none" : "transform 300ms cubic-bezier(0.22, 1, 0.36, 1)"
-              }}
-              onClick={(e) => e.stopPropagation()}
+
+            {/* 设备列表：当前设备排第一。橡皮筋交给全局 useRubberBand。 */}
+            <BoundedScroll
+              viewportClassName="min-h-0"
+              data-rb-soft="1"
+              className="px-4 pb-4 no-scrollbar"
             >
-              {/* 抓手：按住会变深变宽，并且可以把托盘跟手拉下来 */}
-              <div
-                className="flex justify-center pt-2.5 pb-1.5 shrink-0 touch-none cursor-grab active:cursor-grabbing"
-                onPointerDown={onHandlePointerDown}
-                onPointerMove={onHandlePointerMove}
-                onPointerUp={onHandlePointerUp}
-                onPointerCancel={onHandlePointerUp}
-              >
-                <span
-                  className={`h-1 rounded-full transition-all duration-150 ${
-                    sheetDragging ? "w-11 bg-[var(--pf-bd-15)]" : "w-9 bg-[var(--pf-bg-15)]"
-                  }`}
-                />
-              </div>
+              <div className="flex flex-col gap-2.5 py-5">
+                {/* 连不上时的引导卡：放在列表**上方**，保证一眼能看到（列表会把下方内容挤出屏幕） */}
+                {connectGuideCard}
 
-              {/* 标题 */}
-              <div className="px-5 pt-1.5 pb-3 flex items-center justify-between shrink-0">
-                <h3 className="pf-fs-20 font-semibold text-[var(--pf-ink)] tracking-tight">切换设备</h3>
-                <button
-                  type="button"
-                  onClick={requestCloseDeviceDrawer}
-                  aria-label="关闭"
-                  className="-mr-2 w-10 h-10 rounded-full flex items-center justify-center text-[var(--pf-i-40)] cursor-pointer active:bg-[var(--pf-bg-5)] active:scale-95 transition-all shrink-0"
-                >
-                  <X className="w-5 h-5 stroke-[2]" />
-                </button>
-              </div>
-
-              {/* 设备列表：当前设备排第一。橡皮筋交给全局 useRubberBand。 */}
-              <div
-                data-rb="y"
-                data-rb-always="1"
-                className="px-4 pb-4 overflow-y-auto no-scrollbar overscroll-contain min-h-0"
-              >
-                <div className="flex flex-col gap-2.5 py-5">
-                  {/* 连不上时的引导卡：放在列表**上方**，保证一眼能看到（列表会把下方内容挤出屏幕） */}
-                  {connectGuideCard}
-
-                  {mockDevicesList.length === 0 && (
-                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] text-center py-3 leading-relaxed">
-                      {userProfile.nickname
-                        ? "列表里没有设备了，点下方「重新导入小米设备」找回"
-                        : "还没有设备，点下方扫描附近的手表"}
-                    </p>
-                  )}
-
-                  {/* 排序与标注都按「选中的设备」而不是「已连接的设备」：
-                      没连上的时候也该看得出当前盯的是哪一台（参考图里就是「当前设备 / 未连接」）。
-                      每张卡延迟 30ms 依次进场，视觉上是被托盘甩出来、间距一段段拉开。 */}
-                  {orderDevicesForSwitch(mockDevicesList, selectedDevice.id).map((device, index) => (
-                    <div
-                      key={device.id}
-                      className="card-in"
-                      style={{ animationDelay: `${40 + index * 30}ms` }}
-                    >
-                      <DeviceCard
-                        device={device}
-                        isCurrent={selectedDevice.id === device.id}
-                        isConnecting={connectingId === device.id}
-                        isConnected={isDeviceConnected && selectedDevice.id === device.id}
-                        onSelect={d => {
-                          // 点已连接的那台只收托盘，绝不静默断连；断开留在右侧「⋯」菜单里
-                          if (isDeviceConnected && selectedDevice.id === d.id) {
-                            requestCloseDeviceDrawer();
-                            return;
-                          }
-                          handleSelectDevice(d);
-                        }}
-                        onMore={openDeviceMenu}
-                      />
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* 底部：扫描 / 重新导入 / 登录（托盘的收尾操作，固定不滚动）
-                  两个按钮同一层级，靠品牌色区分：蓝色=vivo（无需账号），橙色=小米（要素材来自小米账号）。
-                  「重新导入」是小米账号专属，没登录就整个不出现 —— 否则 vivo 用户会以为它是个通用功能，
-                  点下去却被送去登录小米账号（用户 2026-11-15 反馈）。
-                  已登小米账号或列表里有小米设备时，小米操作排在 vivo 扫描上方；没登录补登录入口。 */}
-              <div className="px-4 pt-3 pb-[calc(16px+env(safe-area-inset-bottom,0px))] border-t border-[var(--pf-bd-5)] shrink-0 flex flex-col gap-2">
-                {(() => {
-                  const vivoButton = (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        // 先收托盘再进连接引导页：两个底部面板不要叠着
+                {/* 仅前五项错峰入场，长列表不累积等待。 */}
+                {orderDevicesForSwitch(mockDevicesList, selectedDevice.id).map(device => (
+                  <DeviceCard
+                    key={device.id}
+                    device={device}
+                    showAddress={mockDevicesList.some(d => d.id !== device.id && d.name === device.name)}
+                    isCurrent={selectedDevice.id === device.id}
+                    isConnecting={connectingId === device.id}
+                    isConnected={isDeviceConnected && selectedDevice.id === device.id}
+                    onSelect={d => {
+                      // 点已连接的那台只收托盘，绝不静默断连；断开留在右侧「⋯」菜单里
+                      if (isDeviceConnected && selectedDevice.id === d.id) {
                         requestCloseDeviceDrawer();
-                        window.setTimeout(() => pushRoute("vivo-scan"), 260);
-                      }}
-                      className="w-full h-[44px] rounded-full bg-[var(--pf-primary-10)] hover:bg-[var(--pf-primary-15)] text-[var(--pf-primary)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2"
-                    >
-                      <Watch className="w-4 h-4 stroke-[2]" />
-                      <span>扫描附近的 vivo 手表</span>
-                    </button>
-                  );
-                  const xiaomiButton = userProfile.nickname ? (
-                    <button
-                      type="button"
-                      disabled={xiaomiReimporting}
-                      onClick={() => {
-                        const addr = connected.current.addr;
-                        if (invoke && addr && isDeviceConnected) void refreshDials(addr);
-                        void reimportXiaomiDevices();
-                      }}
-                      className="w-full h-[44px] rounded-full bg-[var(--pf-xiaomi-10)] hover:bg-[var(--pf-xiaomi-15)] text-[var(--pf-xiaomi-ink)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2"
-                    >
-                      <ArrowsClockwise className="w-4 h-4 stroke-[2]" />
-                      <span>{xiaomiReimporting ? "正在重新导入…" : "重新导入小米设备"}</span>
-                    </button>
-                  ) : null;
-                  return drawerXiaomiFirst ? (
-                    <>
-                      {xiaomiButton}
-                      {vivoButton}
-                    </>
-                  ) : (
-                    <>
-                      {vivoButton}
-                      {xiaomiButton}
-                    </>
-                  );
-                })()}
-                {!userProfile.nickname && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      requestCloseDeviceDrawer();
-                      window.setTimeout(() => pushRoute("login"), 260);
+                        return;
+                      }
+                      handleSelectDevice(d);
                     }}
-                    className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2"
-                  >
-                    <User className="w-4 h-4 stroke-[2]" />
-                    <span>登录小米账号</span>
-                  </button>
-                )}
+                    onMore={openDeviceMenu}
+                  />
+                ))}
+                <XiaomiDeviceActions drawer />
               </div>
+            </BoundedScroll>
+
+            <div className="px-4 pt-3 pb-[calc(16px+env(safe-area-inset-bottom,0px))] border-t border-[var(--pf-bd-5)] shrink-0">
+                  <button aria-label="扫描附近的 vivo 手表"
+                    type="button"
+                    onClick={() => pushRoute("vivo-scan", true)}
+                    className="w-full h-[44px] rounded-full bg-[var(--pf-primary-10)] hover:bg-[var(--pf-primary-15)] text-[var(--pf-primary)] font-medium pf-fs-16 pf-press cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    <Watch className="w-4 h-4 stroke-[2]" />
+                    <span>扫描 vivo</span>
+                  </button>
             </div>
-          </div>
-        )}
+          </DeviceDrawerFrame>
+        )}</SheetPresence>
 
         {/* 卸载表盘二次确认：底部悬浮确认弹层 */}
-        {uninstallConfirmDial && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setUninstallConfirmDial(null)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  卸载「{uninstallConfirmDial.name}」？
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  卸载后将从设备移除此表盘，通过盘坊获取的表盘可随时重装
-                </p>
-              </div>
-
-              <div className={DIALOG_ACTION_PAIR}>
-                <PfButton
-                  type="button"
-                  onClick={() => setUninstallConfirmDial(null)}
-                  size="lg"
-                  variant="secondary"
-                >
-                  取消
-                </PfButton>
-                <PfButton
-                  type="button"
-                  onClick={() => {
-                    const id = uninstallConfirmDial.id;
-                    const name = uninstallConfirmDial.name;
-                    setUninstallConfirmDial(null);
-                    // App 内：等设备真的卸载成功再移除列表项，失败则回读列表纠正显示
-                    if (invoke && connected.current.addr) {
-                      const addr = connected.current.addr;
-                      invoke("watchface_uninstall", { addr, watchfaceId: id })
-                        .then(() => {
-                          setDials((prev) => prev.filter((d) => d.id !== id));
-                          showToast(`已从手环卸载「${name}」`);
-                          void refreshDials(addr);
-                        })
-                        .catch((err) => {
-                          showToast(humanize(err, "uninstall"), "error");
-                          void refreshDials(addr);
-                        });
-                      return;
-                    }
-                    setDials((prev) => prev.filter((d) => d.id !== id));
-                    showToast(`已从手环卸载「${name}」`);
-                  }}
-                  size="lg"
-                  variant="danger-soft"
-                >
-                  卸载
-                </PfButton>
-              </div>
-            </div>
-          </div>
-        )}
+        <ConfirmDialog
+          open={!!uninstallConfirmDial}
+          title="卸载表盘" confirmLabel="卸载" danger="soft"
+          itemName={uninstallConfirmDial?.name}
+          description="从当前设备卸载后，通过盘坊获取的表盘可随时重装。"
+          onCancel={() => setUninstallConfirmDial(null)}
+          onConfirm={() => {
+            if (!uninstallConfirmDial) return;
+            const id = uninstallConfirmDial.id;
+            const name = uninstallConfirmDial.name;
+            setUninstallConfirmDial(null);
+            // App 内：等设备真的卸载成功再移除列表项，失败则回读列表纠正显示
+            if (invoke && connected.current.addr) {
+              const addr = connected.current.addr;
+              invoke("watchface_uninstall", { addr, watchfaceId: id })
+                .then(() => {
+                  setDials((prev) => prev.filter((d) => d.id !== id));
+                  showToast(`已从手环卸载「${name}」`);
+                  void refreshDials(addr);
+                })
+                .catch((err) => {
+                  showToast(humanize(err, "uninstall"), "error");
+                  void refreshDials(addr);
+                });
+              return;
+            }
+            setDials((prev) => prev.filter((d) => d.id !== id));
+            showToast(`已从手环卸载「${name}」`);
+          }}
+        />
 
         {/* 卸载快应用二次确认：与表盘卸载同款底部弹层 */}
-        {uninstallConfirmApp && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setUninstallConfirmApp(null)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  卸载快应用
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  确定从当前设备卸载「{uninstallConfirmApp.name}」吗？
-                </p>
-              </div>
-
-              <div className={DIALOG_ACTION_PAIR}>
-                <PfButton
-                  type="button"
-                  onClick={() => setUninstallConfirmApp(null)}
-                  size="lg"
-                  variant="secondary"
-                >
-                  取消
-                </PfButton>
-                <PfButton
-                  type="button"
-                  onClick={() => {
-                    const app = uninstallConfirmApp;
-                    setUninstallConfirmApp(null);
-                    if (app.marketApp) uninstallMarketApp(app.marketApp);
-                    else void handleConfirmUninstallQuickApp(app);
-                  }}
-                  size="lg"
-                  variant="danger-soft"
-                >
-                  确认卸载
-                </PfButton>
-              </div>
-            </div>
-          </div>
-        )}
+        <ConfirmDialog
+          open={!!uninstallConfirmApp}
+          title="卸载快应用" confirmLabel="卸载" danger="soft"
+          itemName={uninstallConfirmApp?.name}
+          description="将从当前设备卸载此应用。"
+          onCancel={() => setUninstallConfirmApp(null)}
+          onConfirm={() => {
+            if (!uninstallConfirmApp) return;
+            const app = uninstallConfirmApp;
+            setUninstallConfirmApp(null);
+            if (app.marketApp) uninstallMarketApp(app.marketApp);
+            else void handleConfirmUninstallQuickApp(app);
+          }}
+        />
 
         {/* 照片表盘页的安装确认：需先安装到手表，装完才能编辑壁纸 */}
-        {photoInstallAsk && (() => {
+        <SheetPresence>{photoInstallAsk && (() => {
           const ask = photoInstallAsk;
           return (
-            <div
-              className="absolute inset-0 z-[110] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
+            <SheetLayer label="安装照片表盘"
+              className="absolute inset-0 z-[110] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer"
               onClick={() => setPhotoInstallAsk(null)}
             >
               <div
-                className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center p-6"
+                className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in text-center p-6"
                 onClick={(e) => e.stopPropagation()}
               >
                 <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
                   {ask.reinstall ? "重新安装表盘" : "安装照片表盘"}
                 </h3>
-                <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-2 leading-relaxed">
+                <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-2 leading-relaxed">
                   {ask.reinstall
                     ? `需通过盘坊重新安装一次「${ask.face.name}」才能编辑壁纸，是否立即安装？`
                     : `编辑壁纸前需要先安装「${ask.face.name}」，是否立即安装？`}
@@ -633,12 +463,12 @@ export function AppOverlays() {
                   <PfButton
                     type="button"
                     onClick={() => setPhotoInstallAsk(null)}
-                    size="lg"
+                    size="md"
                     variant="secondary"
                   >
                     取消
                   </PfButton>
-                  <PfButton
+                  <PfButton aria-label="立即安装"
                     type="button"
                     onClick={() => {
                       setPhotoInstallAsk(null);
@@ -649,76 +479,76 @@ export function AppOverlays() {
                         startMarketInstall(ask.face);
                       }
                     }}
-                    size="lg"
+                    size="md"
                   >
-                    立即安装
+                    安装
                   </PfButton>
                 </div>
               </div>
-            </div>
+            </SheetLayer>
           );
-        })()}
+        })()}</SheetPresence>
 
         {/* 连续 3 次连不上：主动问一句要不要看帮助（与退出登录确认同款底部弹层） */}
-        {showConnectHelpPrompt && (
-          <div
-            className="absolute inset-0 z-[60] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
+        <SheetPresence>{showConnectHelpPrompt && (
+          <SheetLayer label="连接帮助"
+            className="absolute inset-0 z-[60] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer"
             onClick={() => setShowConnectHelpPrompt(false)}
           >
             <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
+              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in text-center"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="pt-6 px-6 pb-5">
                 <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
                   连了 3 次都没成功
                 </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
+                <p className="pf-note font-normal mt-1.5 leading-relaxed">
                   要不要看看正确的连接方法？
                 </p>
               </div>
               <div className={DIALOG_ACTION_PAIR}>
-                <PfButton
+                <PfButton aria-label="再试一次"
                   type="button"
                   onClick={() => setShowConnectHelpPrompt(false)}
-                  size="lg"
+                  size="md"
                   variant="secondary"
                 >
-                  再试一次
+                  重试
                 </PfButton>
-                <PfButton
+                <PfButton aria-label="看看怎么连"
                   type="button"
                   onClick={() => {
                     setShowConnectHelpPrompt(false);
                     helpFromDrawer.current = true;
                     pushRoute("connect-help");
                   }}
-                  size="lg"
+                  size="md"
                 >
-                  看看怎么连
+                  帮助
                 </PfButton>
               </div>
             </div>
-          </div>
-        )}
+          </SheetLayer>
+        )}</SheetPresence>
 
         {/* 爱发电账号二次确认：退出 / 换账号 */}
-        {paidAccountConfirm && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
+        <SheetPresence>{paidAccountConfirm && (
+          <SheetLayer label="爱发电账号"
+            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer"
             onClick={() => setPaidAccountConfirm(null)}
           >
             <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
+              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in text-center"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="pt-6 px-6 pb-5">
                 <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
                   {paidAccountConfirm === "switch" ? "换一个爱发电账号？" : "退出爱发电账号？"}
                 </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
+                <p className="pf-note font-normal mt-1.5 leading-relaxed">
                   {paidAccountConfirm === "switch"
-                    ? "将退出当前账号，并打开爱发电授权页，用新账号重新登录"
+                    ? <span className="[overflow-wrap:anywhere]">将退出「{paidAfdianName || "当前账号"}」，前往爱发电重新登录。</span>
                     : "退出后需重新绑定，才能查看已购资源"}
                 </p>
               </div>
@@ -727,7 +557,7 @@ export function AppOverlays() {
                 <PfButton
                   type="button"
                   onClick={() => setPaidAccountConfirm(null)}
-                  size="lg"
+                  size="md"
                   variant="secondary"
                 >
                   取消
@@ -735,28 +565,27 @@ export function AppOverlays() {
                 <PfButton
                   type="button"
                   onClick={() => doPaidUnbind(paidAccountConfirm)}
-                  size="lg"
+                  size="md"
                   variant="danger-soft"
                 >
                   {paidAccountConfirm === "switch" ? "继续" : "退出"}
                 </PfButton>
               </div>
             </div>
-          </div>
-        )}
+          </SheetLayer>
+        )}</SheetPresence>
 
         {/* 移除设备二次确认：只从列表移除，小米账号不动 */}
         {/* 设备卡右侧「⋯」：贴着按钮弹出的小浮窗（只有两项，不遮挡整屏）。
             连接是主操作（点卡片），断开与删除是次要操作，放这里避免误触。 */}
         {deviceMenu && (
-          <>
-            {/* 点空白处关掉：透明遮罩，不压暗背景（这是小浮窗不是弹窗） */}
-            <div className="fixed inset-0 z-[58]" onClick={() => setDeviceMenu(null)} />
+          <SheetLayer label="设备操作" className="fixed inset-0 z-[59]" onClick={() => setDeviceMenu(null)}>
             <div
-              className="fixed z-[59] w-[176px] rounded-2xl overflow-hidden bg-[var(--pf-card)] pf-card-border shadow-[0_10px_30px_rgba(0,0,0,0.16)] pf-pop-in origin-top-right"
+              onClick={e => e.stopPropagation()}
+              className="fixed w-[176px] rounded-2xl overflow-hidden bg-[var(--pf-card)] pf-card-border shadow-[0_10px_30px_rgba(0,0,0,0.16)] pf-pop-in origin-top-right"
               style={{ left: deviceMenu.x, top: deviceMenu.y }}
             >
-              <button
+              <button aria-label="断开连接"
                 type="button"
                 disabled={!(isDeviceConnected && selectedDevice.id === deviceMenu.device.id)}
                 onClick={() => {
@@ -767,10 +596,10 @@ export function AppOverlays() {
                 }}
                 className="w-full text-left px-4 py-3 pf-fs-16 font-medium text-[var(--pf-ink)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer disabled:text-[var(--pf-i-20)] disabled:cursor-default disabled:active:bg-transparent"
               >
-                断开连接
+                断开
               </button>
 
-              <button
+              <button aria-label="删除设备"
                 type="button"
                 onClick={() => {
                   const dev = deviceMenu.device;
@@ -779,63 +608,33 @@ export function AppOverlays() {
                 }}
                 className="w-full text-left px-4 py-3 pf-fs-16 font-medium text-[var(--pf-danger)] border-t border-[var(--pf-bd-5)] active:bg-[var(--pf-danger-10)] transition-colors cursor-pointer"
               >
-                删除设备
+                删除
               </button>
             </div>
-          </>
+          </SheetLayer>
         )}
 
-        {deviceRemoveConfirm && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={() => setDeviceRemoveConfirm(null)}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  从列表移除「{deviceRemoveConfirm.name}」？
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  {deviceRemoveConfirm.brand === "vivo"
-                    ? "移除后需要重新扫描才能连回来"
-                    : "小米账号里的设备不受影响；点「重新导入小米设备」即可找回来"}
-                </p>
-              </div>
-
-              <div className={DIALOG_ACTION_PAIR}>
-                <PfButton
-                  type="button"
-                  onClick={() => setDeviceRemoveConfirm(null)}
-                  size="lg"
-                  variant="secondary"
-                >
-                  取消
-                </PfButton>
-                <PfButton
-                  type="button"
-                  onClick={() => {
-                    const dev = deviceRemoveConfirm;
-                    setDeviceRemoveConfirm(null);
-                    removeDeviceFromList(dev);
-                  }}
-                  size="lg"
-                  variant="danger-soft"
-                >
-                  移除
-                </PfButton>
-              </div>
-            </div>
-          </div>
-        )}
+        <ConfirmDialog
+          open={!!deviceRemoveConfirm}
+          title="移除设备" confirmLabel="移除" danger="soft"
+          itemName={deviceRemoveConfirm?.name}
+          description={deviceRemoveConfirm?.brand === "vivo"
+            ? "移除后需要重新扫描才能连接。"
+            : "小米账号里的设备不受影响，可通过「添加小米设备」重新同步。"}
+          onCancel={() => setDeviceRemoveConfirm(null)}
+          onConfirm={() => {
+            if (!deviceRemoveConfirm) return;
+            const dev = deviceRemoveConfirm;
+            setDeviceRemoveConfirm(null);
+            removeDeviceFromList(dev);
+          }}
+        />
 
         {/* 视频表盘首次进入：使用建议与风险说明（固定弹窗，点遮罩不关，必须点按钮） */}
-        {videoNoticeOpen && currentStep === "video_watchface" && (
-          <div className="absolute inset-0 z-[90] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in">
+        <SheetPresence>{videoNoticeOpen && currentStep === "video_watchface" && (
+          <SheetLayer label="视频表盘使用说明" className="absolute inset-0 z-[90] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer">
             <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
+              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in text-center"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="pt-6 px-6 pb-5 overflow-y-auto no-scrollbar min-h-0">
@@ -845,29 +644,29 @@ export function AppOverlays() {
                 <div className="mt-3 space-y-1.5 pf-fs-13 font-normal text-[var(--pf-i-50)] leading-relaxed text-center">
                   <p>1. 视频不超过 3 秒</p>
                   <p>2. 优先选择「省电」或「标准」档</p>
-                  <p>3. 播放方式选择「播放 1 次」</p>
+                  <p>3. 播放方式选择「单次」</p>
                 </div>
                 <div className="mt-4 space-y-1.5 pf-fs-13 font-normal text-[var(--pf-i-50)] leading-relaxed text-center">
                   <p>不按推荐设置，可能耗电加快、滑动卡顿。</p>
                   <p>在表盘界面，或同时运行比较占内存的应用时，手环可能重启；重启只会释放内存，不会损坏表盘或系统。</p>
                 </div>
               </div>
-              <button
+              <button aria-label="我已知晓"
                 type="button"
                 onClick={ackVideoNotice}
                 className="w-full shrink-0 py-3.5 border-t border-[var(--pf-bd-5)] pf-fs-16 font-semibold text-[var(--pf-primary)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
               >
-                我已知晓
+                知道了
               </button>
             </div>
-          </div>
-        )}
+          </SheetLayer>
+        )}</SheetPresence>
 
         {/* App 更新：发现新版本（开屏自动弹出；与退出登录确认同款底部弹层） */}
-        {appUpdatePrompt && appUpdate && (
-          <div className="absolute inset-0 z-[60] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-top safe-bottom pf-sheet-layer pf-mask-in">
+        <SheetPresence>{appUpdatePrompt && appUpdate && (
+          <SheetLayer label="版本更新" onEscape={appUpdate.mandatory ? undefined : () => setAppUpdatePrompt(false)} className="absolute inset-0 z-[60] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-top safe-bottom pf-sheet-layer">
             <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[min(70vh,70dvh,100%)] flex flex-col pf-sheet-in text-center"
+              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in text-center"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="shrink-0 pt-6 px-6 pb-3">
@@ -875,10 +674,15 @@ export function AppOverlays() {
                   发现新版本 v{appUpdate.version_name}
                 </h3>
               </div>
-              <div className="flex-1 min-h-0 px-6 pb-4 overflow-y-auto overscroll-contain touch-pan-y">
-                <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal leading-relaxed whitespace-pre-line break-words">
+              <div className="px-6 pb-4 text-left">
+                <p className="pf-note font-normal leading-relaxed whitespace-pre-line break-words">
                   {appUpdate.notes?.trim() || "建议更新到最新版本，体验会更好"}
                 </p>
+                {appUpdate.quark_share_url && (
+                  <p className="mt-3 pf-fs-13 text-[var(--pf-i-50)] leading-relaxed">
+                    请选择下载渠道，使用夸克下载后需手动打开安装包。
+                  </p>
+                )}
               </div>
               {(appUpdate.mandatory || appUpdate.size) && (
                 <div className="shrink-0 px-6 pb-4 space-y-1">
@@ -888,44 +692,42 @@ export function AppOverlays() {
                     </p>
                   )}
                   {appUpdate.size ? (
-                    <p className="pf-fs-12 font-normal text-[var(--pf-i-30)]">
+                    <p className="pf-meta">
                       {Math.round((appUpdate.size / 1048576) * 10) / 10} MB，当前 v{appUpdate.current}
                     </p>
                   ) : null}
                 </div>
               )}
-              <div
-                className={`grid shrink-0 gap-2.5 border-t border-[var(--pf-bd-5)] p-3 ${appUpdate.mandatory ? "" : "grid-cols-2"}`}
-              >
-                {!appUpdate.mandatory && (
-                  <PfButton
-                    type="button"
-                    onClick={() => {
-                      snoozeUpdate(appUpdate.version_name);
-                      setAppUpdatePrompt(false);
-                    }}
-                    size="lg"
-                    variant="secondary"
-                  >
-                    跳过
+              <div className="shrink-0 border-t border-[var(--pf-bd-5)] p-4">
+                <PfButtonGroup>
+                  {appUpdate.quark_share_url && (
+                    <PfButton aria-label="夸克网盘下载" onClick={() => {
+                      const url = appUpdate.quark_share_url;
+                      if (url) void openExternal(url).catch(() => {
+                        showToast("无法打开夸克网盘，请用官方下载", "error");
+                      });
+                    }}>夸克</PfButton>
+                  )}
+                  <PfButton aria-label={appUpdate.quark_share_url ? "官方下载" : "更新"} variant={appUpdate.quark_share_url ? "secondary" : "primary"}
+                    onClick={() => void startAppUpdate()}>
+                    {appUpdate.quark_share_url ? "官方" : "更新"}
                   </PfButton>
+                </PfButtonGroup>
+                {!appUpdate.mandatory && (
+                  <PfTextButton aria-label="暂不更新" className="mt-1" onClick={() => {
+                    snoozeUpdate(appUpdate.version_name);
+                    setAppUpdatePrompt(false);
+                  }}>稍后</PfTextButton>
                 )}
-                <PfButton
-                  type="button"
-                  onClick={() => void startAppUpdate()}
-                  size="lg"
-                >
-                  立即更新
-                </PfButton>
               </div>
             </div>
-          </div>
-        )}
+          </SheetLayer>
+        )}</SheetPresence>
 
         {/* App 更新：下载 / 调起安装器的进度浮层（下载期间保持屏幕常亮） */}
-        {appUpdatePhase && (
-          <div className="absolute inset-0 z-[70] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in">
-            <div className="pf-sheet-in w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col p-6 text-center">
+        <SheetPresence>{appUpdatePhase && (
+          <SheetLayer label="更新进度" className="absolute inset-0 z-[70] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer">
+            <div className="pf-sheet-in w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col p-6 text-center">
               <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">
                 {appUpdatePhase.step === "downloading"
                   ? `正在下载 v${appUpdate?.version_name ?? ""}`
@@ -937,14 +739,14 @@ export function AppOverlays() {
                   style={{ width: `${appUpdatePhase.step === "downloading" ? appUpdatePhase.percent : 100}%` }}
                 />
               </div>
-              <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-2.5">
+              <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-2.5">
                 {appUpdatePhase.step === "downloading"
                   ? `${appUpdatePhase.percent}%，请保持应用在前台`
                   : "随后按系统提示点「安装」"}
               </p>
             </div>
-          </div>
-        )}
+          </SheetLayer>
+        )}</SheetPresence>
 
         {previewPicker && (
           <MarketPreviewPicker
@@ -964,12 +766,12 @@ export function AppOverlays() {
           statusText={
             installSheetPhase === "done"
               ? installPartial
-                ? `已安装 ${installPartial.installed}/${installPartial.total} 个，其余已按你的选择停止`
+                ? `已安装 ${installPartial.installed}/${installPartial.total} 个，其余已停止`
                 : installKindRef.current === "quickapp"
-                  ? "已装到你的手环"
-                  : "已应用到你的手环"
+                  ? "快应用已安装"
+                  : "表盘已应用"
               : installSheetPhase === "error"
-                ? "安装没有完成"
+                ? installErrorStatus
                 : progressPhase
           }
           progress={installProgress}
@@ -996,7 +798,7 @@ export function AppOverlays() {
               : installedFeatureAction?.kind === "depth"
                 ? "制作景深表盘"
                 : installedGenPlan
-                  ? "去做壁纸"
+                  ? "制作壁纸"
                   : null
           }
           onNextAction={() => {
@@ -1059,105 +861,49 @@ export function AppOverlays() {
         )}
 
         {/* 表盘编辑页「返回」时的防丢确认（改动尚未应用到手表时拦截） */}
-        {dialExitAsk && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={cancelDialExitAsk}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={e => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  改动还没应用到手表
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  现在退出会丢失还没应用的壁纸和设置，确定离开吗？
-                </p>
-              </div>
-              <div className={DIALOG_ACTION_PAIR}>
-                <PfButton
-                  type="button"
-                  onClick={leaveDialEditPage}
-                  size="lg"
-                  variant="danger-soft"
-                >
-                  直接退出
-                </PfButton>
-                <PfButton
-                  type="button"
-                  onClick={cancelDialExitAsk}
-                  size="lg"
-                >
-                  留在本页
-                </PfButton>
-              </div>
-            </div>
-          </div>
-        )}
+        <UnsavedChangesSheet
+          open={dialExitAsk}
+          title="放弃更改？"
+          description="退出后，未应用到手表的壁纸和设置将丢失。"
+          onCancel={cancelDialExitAsk}
+          onDiscard={leaveDialEditPage}
+        />
 
-        {/* 制作壁纸页「返回」时的保存确认（只在这一页新做了壁纸时才问） */}
-        {genExitAsk && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
-            onClick={cancelGenExitAsk}
-          >
-            <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
-              onClick={e => e.stopPropagation()}
-            >
-              <div className="pt-6 px-6 pb-5">
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  要保存这次做的壁纸吗？
-                </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
-                  {genPendingEdit
-                    ? `这次做了 ${genSessionMade} 张，还有 1 张没生成，点保存会一起生成`
-                    : `这次做了 ${genSessionMade} 张`}
-                </p>
-              </div>
-              <div className={DIALOG_ACTION_PAIR}>
-                <PfButton
-                  type="button"
-                  onClick={() => {
-                    setGenExitAsk(false);
-                    discardGenWallpapers();
-                  }}
-                  size="lg"
-                  variant="danger-soft"
-                >
-                  不保存
-                </PfButton>
-                <PfButton
-                  type="button"
-                  onClick={() => {
-                    setGenExitAsk(false);
-                    saveGenWallpapers();
-                  }}
-                  size="lg"
-                >
-                  保存
-                </PfButton>
-              </div>
-            </div>
-          </div>
-        )}
+        <UnsavedChangesSheet
+          open={genExitAsk}
+          title={genPartial && !genSessionMade ? "继续编辑？" : undefined}
+          description={genPartial
+            ? genSessionMade
+              ? `当前壁纸未完成。保存仅保留成品 ${genSessionMade} 张，放弃会清空本次所有壁纸。`
+              : "补全素材后才能保存。放弃将清空当前壁纸。"
+            : genPendingEdit
+              ? genSessionMade ? `当前壁纸将和已生成的 ${genSessionMade} 张一起保存。` : "保存时会生成壁纸并返回编辑页。"
+              : `保存 ${genSessionMade} 张壁纸并返回编辑页。`}
+          onCancel={cancelGenExitAsk}
+          onDiscard={() => {
+            setGenExitAsk(false);
+            discardGenWallpapers();
+          }}
+          onSave={genPartial && !genSessionMade ? undefined : () => {
+            setGenExitAsk(false);
+            void saveGenWallpapers(genPartial);
+          }}
+        />
 
-        {showLogoutConfirm && (
-          <div
-            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
+        <SheetPresence>{showLogoutConfirm && (
+          <SheetLayer label="退出小米账号"
+            className="absolute inset-0 z-50 bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer"
             onClick={() => setShowLogoutConfirm(false)}
           >
             <div
-              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in text-center"
+              className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in text-center"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="pt-6 px-6 pb-5">
                 <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
                   退出当前小米账号？
                 </h3>
-                <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
+                <p className="pf-note font-normal mt-1.5 leading-relaxed">
                   退出后将断开当前小米设备，已绑定的爱发电账号和已购资源不受影响
                 </p>
               </div>
@@ -1166,7 +912,7 @@ export function AppOverlays() {
                 <PfButton
                   type="button"
                   onClick={() => setShowLogoutConfirm(false)}
-                  size="lg"
+                  size="md"
                   variant="secondary"
                 >
                   取消
@@ -1180,6 +926,8 @@ export function AppOverlays() {
                     try {
                       const keepVivo = invoke ? (await invoke("xiaomi_logout")) === true : false;
                       if (invoke) {
+                        cloudRows.current = [];
+                        importedRows.current = [];
                         accountDevices.current = [];
                         setMockDevicesList(devices => devices.filter(device => device.brand === "vivo"));
                         if (!keepVivo) {
@@ -1211,18 +959,18 @@ export function AppOverlays() {
                       setXiaomiLoggingOut(false);
                     }
                   }}
-                  size="lg"
+                  size="md"
                   variant="danger-soft"
                 >
-                  {xiaomiLoggingOut ? "正在退出…" : "退出登录"}
+                  {xiaomiLoggingOut ? "退出中" : "退出"}
                 </PfButton>
               </div>
             </div>
-          </div>
-        )}
+          </SheetLayer>
+        )}</SheetPresence>
 
         {/* 多包体安装：勾选要装哪些（表盘1..N = 安装顺序；默认全选，支持全选） */}
-        {installPicker && (() => {
+        <SheetPresence>{installPicker && (() => {
           const pickedCount = installPicker.picked.filter(Boolean).length;
           // 已选包体合计大小（用户最关心「这一装要传多少」）
           const pickedBytes = installPicker.files.reduce(
@@ -1241,28 +989,30 @@ export function AppOverlays() {
           const allOn = selectableCount > 0 && checkedSelectable === selectableCount;
           const someOn = checkedSelectable > 0 && !allOn;
           return (
-            <div
-              className="absolute inset-0 z-[80] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer pf-mask-in"
+            <SheetLayer label="选择安装款式"
+              className="absolute inset-0 z-[80] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer"
               onClick={cancelInstallPicker}
             >
               <div
-                className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col pf-sheet-in"
+                className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in"
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="pt-6 px-6 pb-3 text-center">
                   <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
                     {installPicker.updateMode ? "选择要更新的表盘" : "选择要安装的表盘"}
                   </h3>
-                  <p className="pf-fs-13 text-[var(--pf-i-40)] font-normal mt-1.5 leading-relaxed">
+                  <p className="pf-note font-normal mt-1.5 leading-relaxed">
                     {installPicker.updateMode
-                      ? "默认只选有更新的款式，没变的可以不装"
-                      : "默认全部安装，可以只勾选需要的"}
+                      ? "全选只勾选有更新和新增的款式"
+                      : "可取消不需要的款式"}
                   </p>
                 </div>
 
-                <div data-rb="y" className="max-h-[46vh] overflow-y-auto px-2 pb-1 min-h-0">
+                <BoundedScroll viewportClassName="max-h-[46vh] min-h-[80px]" data-rb-soft="1" className="px-2 pb-2">
                   <button
                     type="button"
+                    role="checkbox" aria-checked={someOn ? "mixed" : allOn}
+                    disabled={!selectableCount}
                     onClick={toggleInstallPickAll}
                     className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
                   >
@@ -1278,7 +1028,7 @@ export function AppOverlays() {
                       ) : null}
                     </span>
                     <span className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-                      {installPicker.updateMode ? "全选可更新" : "全选"}
+                      全选
                     </span>
                   </button>
                   <div className="h-px bg-[var(--pf-bg-5)] mx-4" />
@@ -1288,6 +1038,7 @@ export function AppOverlays() {
                       <button
                         key={f.file_id}
                         type="button"
+                        role="checkbox" aria-checked={installPicker.picked[i]}
                         onClick={() => toggleInstallPick(i)}
                         className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
                       >
@@ -1301,45 +1052,28 @@ export function AppOverlays() {
                           )}
                         </span>
                         <span className="flex-1 min-w-0 text-left">
-                          <span
-                            className={`block pf-fs-16 font-medium ${
-                              st === "latest" ? "text-[var(--pf-i-45)]" : "text-[var(--pf-ink)]"
-                            }`}
-                          >
-                            表盘{i + 1}
-                            {f.version && (
-                              <span className="ml-1.5 pf-fs-12 font-normal text-[var(--pf-i-35)]">
-                                v{f.version}
+                          <span className="block pf-fs-16 font-medium text-[var(--pf-ink)] [overflow-wrap:anywhere]">
+                              {f.file_name?.split(/[\\/]/).pop()?.replace(/\.(bin|rpk)$/i, "").trim() || `表盘 ${i + 1}`}
+                          </span>
+                          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pf-meta tabular-nums">
+                            {installPicker.updateMode && st !== "normal" && (
+                              <span className={st === "latest" ? "" : st === "new" ? "text-[var(--pf-primary)]" : "text-[var(--pf-amber)]"}>
+                                {st === "latest" ? "最新，可重装" : st === "new" ? "新增款式" : "有更新"}
                               </span>
                             )}
+                            {f.version && <span className="min-w-0 [overflow-wrap:anywhere]">v{f.version}</span>}
+                            <span className="whitespace-nowrap">{fmtSize(f.size)}</span>
                           </span>
-                          {installPicker.updateMode && st !== "normal" && (
-                            <span
-                              className={`block pf-fs-12 font-normal mt-0.5 ${
-                                st === "latest"
-                                  ? "text-[var(--pf-i-35)]"
-                                  : st === "new"
-                                    ? "text-[var(--pf-primary)]"
-                                    : "text-[var(--pf-amber)]"
-                              }`}
-                            >
-                              {st === "latest" ? "已是最新" : st === "new" ? "新增款式" : "有更新"}
-                            </span>
-                          )}
-                        </span>
-                        {/* 单个包体大小：多包体（比如 4 个配色近 40MB）装之前先有个数 */}
-                        <span className="shrink-0 pf-fs-12 font-normal text-[var(--pf-i-35)] tabular-nums">
-                          {fmtSize(f.size)}
                         </span>
                       </button>
                     );
                   })}
-                </div>
+                </BoundedScroll>
 
                 {/* 已选合计：个数 + 大小（多包体一次装几十 MB，先让用户看清） */}
-                <p className="px-6 pb-3 text-center pf-fs-12 font-normal text-[var(--pf-i-35)]">
+                <p className="px-4 py-3 border-t border-[var(--pf-bd-5)] text-center pf-note">
                   {pickedCount > 0
-                    ? `已选 ${pickedCount} 个表盘${pickedSize ? `，共 ${pickedSize}` : ""}`
+                    ? `已选 ${pickedCount} 款${pickedSize ? `，共 ${pickedSize}` : ""}`
                     : "至少选一个表盘"}
                 </p>
 
@@ -1347,7 +1081,7 @@ export function AppOverlays() {
                   <PfButton
                     type="button"
                     onClick={cancelInstallPicker}
-                    size="lg"
+                    size="md"
                     variant="secondary"
                   >
                     取消
@@ -1356,19 +1090,15 @@ export function AppOverlays() {
                     type="button"
                     onClick={confirmInstallPicker}
                     disabled={pickedCount === 0}
-                    size="lg"
+                    size="md"
                   >
-                    {installPicker.updateMode
-                      ? pickedCount > 1
-                        ? `更新 ${pickedCount} 个表盘`
-                        : "更新这个表盘"
-                      : "开始安装"}
+                    {installPicker.updateMode ? "更新" : "安装"}
                   </PfButton>
                 </div>
               </div>
-            </div>
+            </SheetLayer>
           );
-        })()}
+        })()}</SheetPresence>
 
         {/* 「我已购买」轻确认：未绑定爱发电时引导去绑定，绑完回原表盘详情页 */}
         <BottomSheet
@@ -1385,7 +1115,7 @@ export function AppOverlays() {
             <h3 id={marketOwnedAskTitleId} className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug text-center">
               绑定爱发电账号
             </h3>
-            <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal mt-1.5 leading-relaxed text-center">
+            <p className="pf-note font-normal mt-1.5 leading-relaxed text-center">
               绑定购买时使用的爱发电账号，同步已购资源。
             </p>
           </div>
@@ -1393,21 +1123,21 @@ export function AppOverlays() {
             <PfButton
               type="button"
               onClick={() => setMarketOwnedAsk(false)}
-              size="lg"
+              size="md"
               variant="secondary"
             >
               暂不
             </PfButton>
-            <PfButton
+            <PfButton aria-label="去绑定爱发电"
               type="button"
               onClick={() => {
                 setMarketOwnedAsk(false);
                 afterBindRef.current = "market_detail";
                 goPaidBindPage();
               }}
-              size="lg"
+              size="md"
             >
-              去绑定爱发电
+              绑定
             </PfButton>
           </div>
         </BottomSheet>
@@ -1472,7 +1202,7 @@ export function AppOverlays() {
             // 与底栏顶边恒定间隔 TOAST_GAP；无底栏页面用 80px 基础位置
             style={{ bottom: bottomBarH > 0 ? bottomBarH + TOAST_GAP : 80 }}
           >
-            <div className="bg-[var(--pf-toast)] text-white pf-fs-13 font-medium min-h-[44px] max-w-full px-5 py-2.5 rounded-2xl flex items-center gap-2 text-center animate-in fade-in slide-in-from-bottom-2 duration-200 shadow-[0_8px_24px_rgba(0,0,0,0.10)]">
+            <div key={toast.kind + toast.msg} role={toast.kind === "error" ? "alert" : "status"} data-pf-toast={toast.kind} className="bg-[var(--pf-toast)] text-white pf-fs-13 font-medium min-h-[44px] max-w-full px-5 py-2.5 rounded-2xl flex items-center gap-2 text-center shadow-[0_8px_24px_rgba(0,0,0,0.10)]">
               {toast.kind === "error" ? (
                 <X className="w-4 h-4 text-[var(--pf-danger)] stroke-[2.5] shrink-0" />
               ) : toast.kind === "info" ? (
@@ -1480,7 +1210,7 @@ export function AppOverlays() {
               ) : (
                 <Check className="w-4 h-4 text-[var(--pf-ok)] stroke-[2.5] shrink-0" />
               )}
-              <span className="min-w-0 whitespace-normal break-words leading-snug">{toast.msg}</span>
+              <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] leading-snug">{toast.msg}</span>
             </div>
           </div>
         )}

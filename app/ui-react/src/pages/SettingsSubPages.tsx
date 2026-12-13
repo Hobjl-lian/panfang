@@ -1,10 +1,12 @@
 import React from "react";
 import afdianIcon from "../assets/afdian-icon.svg";
 import { invoke } from "../tauri";
-import { PfButton } from "../components";
+import { PfButton, PfButtonGroup, PfSwitch } from "../components";
+import { BoundedScroll } from "../components/PageElements";
 import { OnboardingGuideWizard } from "../components/OnboardingGuideWizard";
 import { CaretRight, Check, Watch, MagnifyingGlass, User } from "@phosphor-icons/react";
-import { DIALOG_ACTION_PAIR, DIAG_CONNECT_BUTTON } from "../app/constants";
+import { DIALOG_ACTION_PAIR } from "../app/constants";
+import { formatCleanDeviceName } from "../app/helpers";
 import { storeFlag, readOnboarding } from "../app/storage";
 import { useAppCtx } from "../app/AppContext";
 
@@ -36,7 +38,7 @@ export function SettingsSubPages() {
     settingsAccountScroll,
     settingsDeviceScroll,
     setShowLogoutConfirm,
-    setPaidAccountConfirm,
+    setPaidAccountConfirm, setOrderClaimOpen, setMiLogSheetOpen,
     connectError,
     helpRetried,
     setHelpRetried,
@@ -63,12 +65,12 @@ export function SettingsSubPages() {
     <>
           {/* 3.39 设置 › 个性化（二级页）：外观 / 字号 / 本地资源安装 */}
           {currentStep === "settings_appearance" && (
-            <div data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
+            <div data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar pf-gutter pb-10 subpage-top">
               <div>
 
                 {/* 外观：跟随系统 / 深色 / 浅色 */}
-                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)] mt-5">
-                  <div className="px-5 pt-3 pb-2">
+                <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)]">
+                  <div className="pf-gutter pt-3 pb-2">
                     <h2 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">外观</h2>
                   </div>
                   {([
@@ -79,8 +81,9 @@ export function SettingsSubPages() {
                     <button
                       key={row.key}
                       type="button"
+                      aria-pressed={themeMode === row.key}
                       onClick={() => changeThemeMode(row.key)}
-                      className="w-full px-5 py-[12px] flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
+                      className="w-full pf-gutter py-[12px] flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
                     >
                       <span className="pf-fs-15 font-medium text-[var(--pf-ink)]">{row.label}</span>
                       {themeMode === row.key && (
@@ -92,7 +95,7 @@ export function SettingsSubPages() {
 
                 {/* 字号 */}
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)] mt-3">
-                  <div className="px-5 pt-3 pb-2">
+                  <div className="pf-gutter pt-3 pb-2">
                     <h2 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">字号</h2>
                   </div>
                   {([
@@ -103,8 +106,9 @@ export function SettingsSubPages() {
                     <button
                       key={row.key}
                       type="button"
+                      aria-pressed={fontSizeMode === row.key}
                       onClick={() => changeFontSizeMode(row.key)}
-                      className="w-full px-5 py-[12px] flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
+                      className="w-full pf-gutter py-[12px] flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
                     >
                       <span className="pf-fs-15 font-medium text-[var(--pf-ink)]">{row.label}</span>
                       {fontSizeMode === row.key && (
@@ -116,32 +120,19 @@ export function SettingsSubPages() {
 
                 {/* 本地资源安装：开关（原设置页那一组，挪到这里） */}
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)] mt-3">
-                  <div className="px-5 py-[12px] flex items-center justify-between">
+                  <div className="pf-gutter py-[12px] flex items-center justify-between">
                     <div className="pr-3 min-w-0">
                       <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
                         本地资源安装
                       </h4>
-                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                        开启后首页底部显示本地文件安装入口
+                      <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5">
+                        在首页显示本地安装入口
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !enableLocalInstall;
-                        setEnableLocalInstall(next);
-                        storeFlag("panfang.enableLocalInstall", next);
-                      }}
-                      className={`w-[52px] h-[30px] rounded-full p-1 transition-colors duration-200 cursor-pointer flex items-center shrink-0 ${
-                        enableLocalInstall ? "bg-[var(--pf-ok-solid)]" : "bg-[var(--pf-bg-10)]"
-                      }`}
-                    >
-                      <div
-                        className={`w-[22px] h-[22px] rounded-full bg-white shadow-xs transition-transform duration-200 ${
-                          enableLocalInstall ? "translate-x-[22px]" : "translate-x-0"
-                        }`}
-                      />
-                    </button>
+                    <PfSwitch label="本地资源安装" checked={enableLocalInstall} onChange={next => {
+                      setEnableLocalInstall(next);
+                      storeFlag("panfang.enableLocalInstall", next);
+                    }} />
                   </div>
                 </div>
               </div>
@@ -150,13 +141,13 @@ export function SettingsSubPages() {
 
           {/* 3.4 设置 › 账号（二级页）：爱发电账号 / 小米账号 / 退出登录 */}
           {currentStep === "settings_account" && (
-            <div ref={settingsAccountScroll.ref} onScroll={settingsAccountScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
+            <div ref={settingsAccountScroll.ref} onScroll={settingsAccountScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar pf-gutter pb-10 subpage-top">
               <div>
 
-                {/* ① 爱发电账号：所有用户都要绑，放在最上面、做得最醒目（用户 2026-11-15 要求）。
+                {/* ① 爱发电账号与订单激活。
                     买家报障时截这一张图，卖家就能把人对上。 */}
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                  <div className="px-5 pt-6 pb-5">
+                  <div className="pf-gutter pt-5 pb-4">
                     <div className="flex items-center gap-2.5">
                       {/* 爱发电 brand 图标（Figma 里画的真商标：紫底 + 白色 logo） */}
                       <img
@@ -164,177 +155,189 @@ export function SettingsSubPages() {
                         alt=""
                         className="w-8 h-8 shrink-0 rounded-xl"
                       />
-                      <p className="pf-fs-13 font-medium text-[var(--pf-i-40)]">爱发电账号</p>
+                      <p className="pf-fs-13 font-medium text-[var(--pf-muted)]">爱发电账号</p>
                     </div>
                     {paidAfdianBound ? (
                       <>
-                        <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3 truncate">
+                        <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3 pf-scroll-name no-scrollbar">
                           {paidAfdianName || "已绑定"}
                         </p>
                         {/* 昵称可能重名、也可能是空的，唯一的这个才是卖家能查的 */}
                         {(paidAfdianId || paidDisplay) && (
-                          <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1 break-all">
+                          <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1 break-all">
                             爱发电 ID {paidAfdianId || `…${paidDisplay}`}
                           </p>
                         )}
-                        <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1">
+                        <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1">
                           已购资源会自动同步
                         </p>
                       </>
                     ) : paidBound ? (
                       <>
                         <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3">仅订单号激活</p>
-                        <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1">
-                          尚未绑定爱发电，绑定后可将已认领资源合并同步
+                        <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1">
+                          尚未绑定爱发电，绑定后可将已激活资源合并同步
                         </p>
                       </>
                     ) : (
                       <>
                         <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3">未绑定</p>
-                        <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-1">
+                        <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1">
                           绑定后同步已购资源
                         </p>
                       </>
                     )}
                   </div>
                   <div
-                    className={`grid gap-2.5 border-t border-[var(--pf-bd-5)] p-3 ${paidBound ? "grid-cols-2" : ""}`}
+                    className={`grid gap-3 border-t border-[var(--pf-bd-5)] p-3 ${paidBound ? "grid-cols-2" : ""}`}
                   >
                     {paidAfdianBound ? (
                       <>
-                        <PfButton
+                        <PfButton aria-label="重新绑定"
                           type="button"
                           onClick={() => setPaidAccountConfirm("switch")}
                           size="lg"
                           variant="secondary"
                         >
-                          重新绑定
+                          换绑
                         </PfButton>
-                        <PfButton
+                        <PfButton aria-label="退出绑定"
                           type="button"
                           onClick={() => setPaidAccountConfirm("logout")}
                           size="lg"
                           variant="danger-soft"
                         >
-                          退出绑定
+                          退出
                         </PfButton>
                       </>
                     ) : paidBound ? (
                       <>
-                        <PfButton
+                        <PfButton aria-label="绑定爱发电"
                           type="button"
                           onClick={() => goPaidBindPage()}
                           size="lg"
                         >
-                          绑定爱发电
+                          绑定
                         </PfButton>
-                        <PfButton
+                        <PfButton aria-label="退出临时激活"
                           type="button"
                           onClick={() => setPaidAccountConfirm("logout")}
                           size="lg"
                           variant="danger-soft"
                         >
-                          退出临时激活
+                          退出
                         </PfButton>
                       </>
                     ) : (
-                      <PfButton
+                      <PfButton aria-label="绑定爱发电账号"
                         type="button"
                         onClick={() => goPaidBindPage()}
                         size="lg"
                       >
-                        绑定爱发电账号
+                        绑定
                       </PfButton>
                     )}
                   </div>
+                  <button type="button" onClick={() => setOrderClaimOpen(true)}
+                    className="w-full border-t border-[var(--pf-bd-5)] pf-gutter py-3 flex items-center gap-3 text-left cursor-pointer pf-press">
+                    <span className="flex-1">
+                      <span className="block pf-fs-15 font-medium">使用订单号激活</span>
+                      <span className="block pf-note mt-0.5">激活爱发电订单对应的资源</span>
+                    </span>
+                    <CaretRight className="size-5 text-[var(--pf-muted)]" />
+                  </button>
                 </div>
 
                 {/* ② 小米账号（可选）：只为连接小米设备。放在爱发电下面、做成紧凑卡，
                     vivo 用户不会误以为「必须登录小米账号」（用户 2026-11-15 反馈）。 */}
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                  <div className="px-5 pt-4 pb-3.5">
+                  <div className="pf-gutter pt-4 pb-3.5">
                     <div className="flex items-center gap-2.5">
-                      <div className="w-7 h-7 shrink-0 rounded-lg bg-[var(--pf-bg-5)] flex items-center justify-center">
+                      <div className="size-8 shrink-0 rounded-xl bg-[var(--pf-bg-5)] flex items-center justify-center">
                         <User className="w-4 h-4 text-[var(--pf-i-45)] stroke-[2]" />
                       </div>
-                      <p className="pf-fs-13 font-medium text-[var(--pf-i-40)]">小米账号</p>
-                      <span className="ml-auto pf-fs-12 font-medium text-[var(--pf-i-25)]">可选</span>
+                      <p className="pf-fs-13 font-medium text-[var(--pf-muted)]">小米账号</p>
+                      <span className="ml-auto pf-meta">可选</span>
                     </div>
                     <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-2 truncate">
                       {userProfile.nickname || "未登录"}
                     </p>
                     {/* 小米 ID 仅用于本机设备连接排障，不再引导向第三方作者核单 */}
                     {miUserId && (
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-0.5 break-all">
+                      <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5 break-all">
                         小米 ID {miUserId}
                       </p>
                     )}
                     {!userProfile.nickname && (
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-0.5">
-                        仅连接小米手环 / 手表时需要
+                      <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5">
+                        登录可同步小米设备，也可直接导入手环 Key
                       </p>
                     )}
                   </div>
                   {userProfile.nickname ? (
                     <div className={DIALOG_ACTION_PAIR}>
-                      <PfButton
+                      <PfButton aria-label="切换账号"
                         type="button"
                         onClick={() => pushRoute("login")} // 登录页压在账号页上，返回能回账号页
                         size="lg"
                         variant="secondary"
                       >
-                        切换账号
+                        切换
                       </PfButton>
-                      <PfButton
+                      <PfButton aria-label="退出登录"
                         type="button"
                         onClick={() => setShowLogoutConfirm(true)}
                         size="lg"
                         variant="danger-soft"
                       >
-                        退出登录
+                        退出
                       </PfButton>
                     </div>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => pushRoute("login")}
-                      className="w-full py-3 pf-fs-16 font-semibold text-[var(--pf-primary)] border-t border-[var(--pf-bd-5)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                    >
-                      去登录小米账号
-                    </button>
+                    <div className="border-t border-[var(--pf-bd-5)] p-3">
+                      <PfButton aria-label="去登录小米账号" size="lg" variant="primary-soft" fullWidth onClick={() => pushRoute("login")}>
+                        登录
+                      </PfButton>
+                    </div>
                   )}
+                  <button type="button" onClick={() => setMiLogSheetOpen(true)}
+                    className="w-full border-t border-[var(--pf-bd-5)] pf-gutter py-3 flex items-center gap-3 text-left cursor-pointer pf-press">
+                    <span className="flex-1">
+                      <span className="block pf-fs-15 font-medium">导入手环 Key</span>
+                      <span className="block pf-note mt-0.5">从小米运动健康导入设备密钥</span>
+                    </span>
+                    <CaretRight className="size-5 text-[var(--pf-muted)]" />
+                  </button>
                 </div>
 
-                {/* ③ VIVO 设备（无需账号）：只在本机记着设备、没有云端账号 —— 对应小米账号的「身份」位置。
+                {/* ③ vivo 设备（无需账号）：只在本机记着设备、没有云端账号 —— 对应小米账号的「身份」位置。
                     纯小米用户看不到这张卡，避免多一个选项。 */}
                 {(vivoDeviceList.length > 0 || deviceVendor() === "vivo" || readOnboarding() === "vivo") && (
                   <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-3">
-                    <div className="px-5 pt-4 pb-3.5">
+                    <div className="pf-gutter pt-4 pb-3.5">
                       <div className="flex items-center gap-2.5">
-                        <div className="w-7 h-7 shrink-0 rounded-lg bg-[var(--pf-primary-10)] flex items-center justify-center">
+                        <div className="size-8 shrink-0 rounded-xl bg-[var(--pf-primary-10)] flex items-center justify-center">
                           <Watch className="w-4 h-4 text-[var(--pf-primary)] stroke-[2]" />
                         </div>
-                        <p className="pf-fs-13 font-medium text-[var(--pf-i-40)]">VIVO 设备</p>
-                        <span className="ml-auto pf-fs-12 font-medium text-[var(--pf-i-25)]">无需账号</span>
+                        <p className="pf-fs-13 font-medium text-[var(--pf-muted)]">vivo 设备</p>
+                        <span className="ml-auto pf-meta">无需账号</span>
                       </div>
                       <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] mt-2 truncate">
                         {vivoDeviceList.length > 0
                           ? vivoDeviceList.map(d => d.name).join("、")
                           : "还没有连接过"}
                       </p>
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-30)] mt-0.5">
+                      <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5">
                         {vivoDeviceList.length > 0
                           ? `已绑定 ${vivoDeviceList.length} 台，扫描即可连接新的手表`
                           : "扫描附近的设备即可连接"}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => pushRoute("vivo-scan")}
-                      className="w-full py-3 pf-fs-16 font-semibold text-[var(--pf-primary)] border-t border-[var(--pf-bd-5)] active:bg-[var(--pf-bg-5)] transition-colors cursor-pointer"
-                    >
-                      {vivoDeviceList.length > 0 ? "扫描新的手表" : "扫描附近的设备"}
-                    </button>
+                    <div className="border-t border-[var(--pf-bd-5)] p-3">
+                    <PfButton aria-label="扫描 vivo 设备" size="lg" variant="primary-soft" fullWidth onClick={() => pushRoute("vivo-scan")}>
+                      扫描
+                    </PfButton>
+                  </div>
                   </div>
                 )}
               </div>
@@ -343,7 +346,7 @@ export function SettingsSubPages() {
 
           {/* 3.45 设置 › 设备与连接（二级页）：当前设备 / 重新导入 / 后台保持连接 */}
           {currentStep === "settings_device" && (
-            <div ref={settingsDeviceScroll.ref} onScroll={settingsDeviceScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
+            <div ref={settingsDeviceScroll.ref} onScroll={settingsDeviceScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar pf-gutter pb-10 subpage-top">
               <div>
 
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4 divide-y divide-[var(--pf-bd-5)]">
@@ -351,27 +354,27 @@ export function SettingsSubPages() {
                   <button
                     type="button"
                     onClick={openDeviceDrawer}
-                    className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
+                    className="w-full py-4 pf-gutter flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
                   >
                     <div className="min-w-0">
                       <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
                         当前设备
                       </h4>
-                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1 truncate">
+                      <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1 truncate">
                         {isDeviceConnected
-                          ? `已连接：${selectedDevice.name}`
+                          ? `已连接：${formatCleanDeviceName(selectedDevice.name, selectedDevice.model)}`
                           : linkRetrying
-                            ? `重连中：${selectedDevice.name}`
+                            ? `重连中：${formatCleanDeviceName(selectedDevice.name, selectedDevice.model)}`
                             : "未连接"}
                       </p>
                     </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
+                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-50)] stroke-[2]" />
                   </button>
 
                   {xiaomiDeviceInfo?.firmwareVersion && (
-                    <div className="px-5 py-3.5 flex items-center justify-between gap-3">
-                      <span className="pf-fs-13 text-[var(--pf-i-40)]">固件版本</span>
-                      <span className="pf-fs-13 font-medium text-[var(--pf-i-70)]">
+                    <div className="pf-gutter py-3.5 flex items-center justify-between gap-3">
+                      <span className="shrink-0 pf-fs-13 text-[var(--pf-muted)]">固件版本</span>
+                      <span className="pf-fs-13 font-medium text-[var(--pf-i-70)] pf-scroll-name no-scrollbar">
                         {xiaomiDeviceInfo.firmwareVersion}
                       </span>
                     </div>
@@ -379,23 +382,23 @@ export function SettingsSubPages() {
 
                   {/* vivo 绑定状态：型号/固件、绑到哪台手机、上次成功通道（失败静默，不占页面） */}
                   {deviceVendor() === "vivo" && (vivoBindState || vivoDeviceInfo) && (
-                    <div className="px-5 py-3.5 space-y-1.5">
+                    <div className="pf-gutter py-3.5 space-y-1.5">
                       <div className="flex items-center justify-between gap-3">
-                        <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">型号 / 系统版本</span>
-                        <span className="pf-fs-13 font-medium text-[var(--pf-i-70)] text-right truncate">
+                        <span className="shrink-0 pf-fs-13 font-normal text-[var(--pf-muted)]">型号 / 系统版本</span>
+                        <span className="pf-fs-13 font-medium text-[var(--pf-i-70)] text-right pf-scroll-name no-scrollbar">
                           {[vivoDeviceInfo?.model, vivoDeviceInfo?.firmwareVersion]
                             .filter(Boolean)
                             .join("，") || "—"}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-3">
-                        <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">绑定状态</span>
+                        <span className="pf-fs-13 font-normal text-[var(--pf-muted)]">绑定状态</span>
                         <span className="pf-fs-13 font-medium text-[var(--pf-i-70)] text-right">
                           {vivoBindState?.label || "未知"}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-3">
-                        <span className="pf-fs-13 font-normal text-[var(--pf-i-40)]">连接通道</span>
+                        <span className="pf-fs-13 font-normal text-[var(--pf-muted)]">连接通道</span>
                         <span className="pf-fs-13 font-medium text-[var(--pf-i-70)] text-right">
                           {vivoBindState?.channel === "ble"
                             ? "低功耗蓝牙"
@@ -407,24 +410,24 @@ export function SettingsSubPages() {
                     </div>
                   )}
 
-                  {/* 重新导入设备：与设备抽屉里的「重新导入小米设备」同一口径。
+                  {/* 重新导入设备：与设备抽屉中的账号同步共用流程。
                       小米账号专属 —— 没登录就不出现，vivo 用户不需要它。 */}
                   {userProfile.nickname && (
                     <button
                       type="button"
                       disabled={xiaomiReimporting}
                       onClick={() => void reimportXiaomiDevices(true)}
-                      className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
+                      className="w-full py-4 pf-gutter flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
                     >
                       <div className="pr-3">
                         <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          {xiaomiReimporting ? "正在重新导入…" : "重新导入小米设备"}
+                          {xiaomiReimporting ? "同步中" : "同步设备"}
                         </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1">
-                          从小米账号重新拉取设备列表
+                        <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1">
+                          同步小米账号中的设备
                         </p>
                       </div>
-                      <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
+                      <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-50)] stroke-[2]" />
                     </button>
                   )}
 
@@ -433,17 +436,17 @@ export function SettingsSubPages() {
                     <button
                       type="button"
                       onClick={() => pushRoute("vivo-scan")}
-                      className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
+                      className="w-full py-4 pf-gutter flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
                     >
                       <div className="pr-3">
                         <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          扫描附近的 vivo 手表
+                          扫描 vivo
                         </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1">
-                          无需账号，手表进「连接新手机」即可连上
+                        <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1">
+                          无需登录账号
                         </p>
                       </div>
-                      <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
+                      <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-50)] stroke-[2]" />
                     </button>
                   )}
 
@@ -477,17 +480,17 @@ export function SettingsSubPages() {
                           showToast("请在系统设置里允许盘坊后台运行", "error");
                         });
                     }}
-                    className="w-full py-[18px] px-5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
+                    className="w-full py-4 pf-gutter flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer"
                   >
                     <div className="pr-3">
                       <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
                         后台保持连接
                       </h4>
-                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-1">
-                        打开系统的电池设置，允许盘坊在后台运行
+                      <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1">
+                        允许盘坊在后台运行
                       </p>
                     </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2]" />
+                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-50)] stroke-[2]" />
                   </button>
                 </div>
               </div>
@@ -508,27 +511,27 @@ export function SettingsSubPages() {
                 : "小米运动健康";
             const steps: { title: string; desc: string }[] = [
               {
-                title: "关掉官方健康 App",
-                desc: `点「强行停止」并关闭「自启动」，别让${healthAppName}占着蓝牙。再确认手机蓝牙和「附近的设备」权限已开启`
+                title: "关闭健康应用",
+                desc: `强行停止「${healthAppName}」，如有自启动选项请关闭。开启蓝牙，允许盘坊访问附近设备。`
               },
               {
-                title: `在${devWord}上打开「连接新手机」`,
-                desc: "设置 → 系统（部分版本为系统操作）→ 连接新手机"
+                title: "打开「连接新手机」",
+                desc: `在${devWord}设置中，打开「系统」或「系统操作」`
               },
               {
-                title: `${devWord}放在手机旁边`,
-                desc: "保持 1 米内，电量充足"
+                title: "靠近手机",
+                desc: `确保${devWord}电量充足，距离手机不到 1 米`
               },
               {
-                title: `确认${devWord}没连着别的手机`,
-                desc: "如果连过其他手机，先在那里断开连接"
+                title: "断开其他手机",
+                desc: `若已连接其他手机，请先在那台手机上断开`
               }
             ];
             return (
               <div className="flex-1 flex flex-col min-h-0">
-                <div
-                  data-rb="y" data-rb-always="1"
-                  className="flex-1 overflow-y-auto no-scrollbar px-7 subpage-top"
+                <BoundedScroll
+                  data-rb-always="1"
+                  className="flex-1 no-scrollbar pf-gutter subpage-top"
                 >
                   <div className="min-h-full flex flex-col justify-center py-4">
                     {needsXiaomiReimport ? (
@@ -555,7 +558,7 @@ export function SettingsSubPages() {
                                 </span>
                               )}
                             </div>
-                            <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1 leading-snug">
+                            <p className="pf-note mt-1 text-balance">
                               {s.desc}
                             </p>
                             {i === 0 && connectHelpFitness.detected && (
@@ -570,11 +573,9 @@ export function SettingsSubPages() {
                                     );
                                   }
                                 }}
-                                className="mt-2 inline-flex items-center pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
+                                className="mt-1 min-h-11 inline-flex items-center pf-fs-14 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
                               >
-                                {connectHelpFitness.stopped
-                                  ? "再次打开应用信息 →"
-                                  : `去关闭${connectHelpFitness.appName} →`}
+                                设置
                               </button>
                             )}
                           </div>
@@ -582,62 +583,55 @@ export function SettingsSubPages() {
                       ))}
                     </div>}
 
-                    {!needsXiaomiReimport && (
-                      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-4 leading-snug">
-                        不同系统版本的菜单名称可能略有差异，找到「连接新手机」即可。
-                      </p>
-                    )}
 
                     {!needsXiaomiReimport && helpRetried && connectError && !connecting && (
                       <p className="pf-fs-13 font-medium text-[var(--pf-danger)] mt-4">
                         {connectError}
                       </p>
                     )}
+                    <div className="flex justify-center mt-3">
+                      <button aria-label="联系盘坊技术支持"
+                        type="button"
+                        onClick={(e) => {
+                          openLink(e, paidShopUrl || "https://afdian.com/a/Hobjl");
+                        }}
+                        className="min-h-11 pf-fs-14 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
+                      >
+                        求助
+                      </button>
+                    </div>
                   </div>
-                </div>
-
-                <div className="shrink-0 bg-[var(--pf-page)] px-7 pt-2 pb-6 safe-bottom">
-                  <div className="flex items-center justify-center gap-5 mb-4">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        openLink(e, paidShopUrl || "https://afdian.com/a/Hobjl");
+                </BoundedScroll>
+                <div className="shrink-0 bg-[var(--pf-page)] pf-gutter pt-2 safe-bottom-panel">
+                  <PfButtonGroup>
+                    <PfButton aria-label="智能排查" onClick={() => startSmartDiag("connect")}>
+                      <MagnifyingGlass aria-hidden="true" className="size-4" />排查
+                    </PfButton>
+                    <PfButton
+                      variant="secondary"
+                      disabled={connecting || xiaomiReimporting}
+                      onClick={() => {
+                        if (needsXiaomiReimport) {
+                          void reimportXiaomiDevices(true);
+                          return;
+                        }
+                        if (failedDevice) {
+                          setHelpRetried(true);
+                          handleSelectDevice(failedDevice);
+                          return;
+                        }
+                        openDeviceDrawer();
                       }}
-                      className="pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
                     >
-                      联系盘坊技术支持
-                    </button>
-                  </div>
-                  <PfButton fullWidth size="sm" className={DIAG_CONNECT_BUTTON} onClick={() => startSmartDiag("connect")}>
-                    <MagnifyingGlass aria-hidden="true" className="size-4" />一键智能排查
-                  </PfButton>
-                  <PfButton
-                    fullWidth
-                    size="sm"
-                    variant="secondary"
-                    className={`mt-2.5 ${DIAG_CONNECT_BUTTON}`}
-                    disabled={connecting || xiaomiReimporting}
-                    onClick={() => {
-                      if (needsXiaomiReimport) {
-                        void reimportXiaomiDevices(true);
-                        return;
-                      }
-                      if (failedDevice) {
-                        setHelpRetried(true);
-                        handleSelectDevice(failedDevice);
-                        return;
-                      }
-                      openDeviceDrawer();
-                    }}
-                  >
-                    {needsXiaomiReimport
-                      ? xiaomiReimporting ? "正在重新导入…" : "重新导入小米设备"
-                      : connecting
-                      ? "正在连接…"
-                      : failedDevice
-                        ? "重新连接"
-                        : "去选择设备"}
-                  </PfButton>
+                      {needsXiaomiReimport
+                        ? xiaomiReimporting ? "同步中" : "同步设备"
+                        : connecting
+                        ? "连接中"
+                        : failedDevice
+                          ? "重连"
+                          : "选设备"}
+                    </PfButton>
+                  </PfButtonGroup>
                 </div>
               </div>
             );

@@ -32,12 +32,21 @@ export function OrderClaimSheet({
   open,
   onClose,
   onSuccess,
+  account,
+  accountId,
+  onSwitch,
 }: {
   open: boolean;
+  account: string | null;
+  accountId: string;
+  onSwitch: () => void;
   onClose: () => void;
   onSuccess: (res: OrderClaimResult) => void | Promise<void>;
 }) {
   const titleId = useId();
+  const fieldId = useId();
+  const errorId = useId();
+  const submitRef = useRef<HTMLButtonElement>(null);
   const [orderNo, setOrderNo] = useState("");
   const [busy, setBusy] = useState(false);
   const inFlightRef = useRef(false);
@@ -48,6 +57,11 @@ export function OrderClaimSheet({
       setError(null);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open || !error) return;
+    submitRef.current?.scrollIntoView({ block: "nearest" });
+  }, [open, error]);
 
   const handleClose = () => {
     if (inFlightRef.current) return;
@@ -62,7 +76,7 @@ export function OrderClaimSheet({
       if (extracted) {
         setOrderNo(extracted);
         if (isWechatPayTradeNo(extracted)) {
-          setError("这是微信支付单号，请去爱发电「我的 → 订单」复制爱发电订单号");
+          setError("这是微信单号，请改用爱发电订单号");
         }
       }
     } catch {
@@ -76,7 +90,7 @@ export function OrderClaimSheet({
     if (!cleaned || inFlightRef.current) return;
     if (cleaned !== orderNo) setOrderNo(cleaned);
     if (isWechatPayTradeNo(cleaned)) {
-      setError("这是微信支付单号，请去爱发电「我的 → 订单」复制爱发电订单号");
+      setError("这是微信单号，请改用爱发电订单号");
       return;
     }
     setError(null);
@@ -89,12 +103,17 @@ export function OrderClaimSheet({
         onClose();
         return;
       }
+      const status = await invoke("paid_status") as { afdian_bound?: boolean; afdian_user_id?: string };
+      if (!!status.afdian_bound !== !!account || (account && (status.afdian_user_id ?? "") !== accountId)) {
+        setError("账号状态已变化，请关闭后核对当前账号，再重新激活。");
+        return;
+      }
       const res = (await invoke("paid_claim_order", { outTradeNo: cleaned })) as OrderClaimResult;
       setOrderNo("");
       await onSuccess(res);
       onClose();
     } catch (err) {
-      setError(String(err).replace(/^Error:\s*/, "") || "订单激活失败，请核对订单号后重试");
+      setError(String(err).replace(/^Error:\s*/, "") || "激活失败，请核对订单号后重试");
     } finally {
       inFlightRef.current = false;
       setBusy(false);
@@ -103,29 +122,40 @@ export function OrderClaimSheet({
 
   return (
     <BottomSheet open={open} onClose={handleClose} zIndexClass="z-[135]" maxWidthClass="max-w-md" labelledBy={titleId}>
-      <div className="px-5 pt-4 pb-6 safe-bottom">
-        <div className="grid grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2 mb-4">
+      <div className="px-4 pt-3 pb-4 min-h-0 overflow-y-auto">
+        <div className="grid grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2 mb-3">
           <span aria-hidden="true" className="w-11" />
           <h2 id={titleId} className="text-center pf-fs-17 font-semibold text-[var(--pf-ink)]">
-            订单号激活
+            使用订单号激活
           </h2>
           <button
             type="button"
             aria-label="关闭"
             disabled={busy}
             onClick={handleClose}
-            className="grid size-11 place-items-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] active:scale-95 disabled:opacity-40 cursor-pointer"
+            className="grid size-11 place-items-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-press disabled:opacity-40 cursor-pointer"
           >
             <X className="size-4" weight="bold" />
           </button>
         </div>
 
-        <form onSubmit={e => void handleSubmit(e)} className="space-y-3.5">
-          <p className="pf-fs-13 text-[var(--pf-i-55)] px-1 leading-snug">
-            在爱发电「我的 → 订单」复制爱发电订单号（不是微信或支付宝单号）
-          </p>
+        <form onSubmit={e => void handleSubmit(e)} className="space-y-3">
+          <div className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 pf-note [overflow-wrap:anywhere]">
+            {account ? (
+              <>
+                资源将激活至当前爱发电账号「{account}」。请确认账号无误，激活后无法自行转移。
+                <button type="button" className="block min-h-11 text-[var(--pf-primary)] font-medium cursor-pointer"
+                  disabled={busy} onClick={onSwitch}>切换爱发电账号</button>
+              </>
+            ) : "当前未绑定爱发电账号。激活后建议绑定账号，方便换机同步。未绑定时卸载应用，需联系技术支持恢复资源。"}
+          </div>
+          <label htmlFor={fieldId} className="block pf-note">在爱发电「我的 → 订单」复制订单号</label>
           <div className="flex items-center gap-2 rounded-2xl bg-[var(--pf-bg-5)] border border-[var(--pf-bd-5)] pl-3.5 pr-1.5 py-1.5">
             <input
+              id={fieldId}
+              aria-label="爱发电订单号"
+              aria-invalid={!!error}
+              aria-describedby={error ? errorId : undefined}
               type="text"
               inputMode="text"
               value={orderNo}
@@ -133,15 +163,15 @@ export function OrderClaimSheet({
                 setOrderNo(e.target.value);
                 if (error) setError(null);
               }}
-              placeholder="输入爱发电订单号"
+              placeholder="爱发电订单号"
               autoComplete="off"
               spellCheck={false}
-              className="min-w-0 flex-1 bg-transparent pf-fs-15 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-i-30)] outline-none py-1.5"
+              className="min-w-0 flex-1 bg-transparent pf-fs-15 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-muted)] outline-none py-1.5"
             />
             <button
               type="button"
               onClick={() => void handlePaste()}
-              className="shrink-0 min-h-[44px] inline-flex items-center gap-1 rounded-full bg-[var(--pf-card)] pf-card-border px-3.5 pf-fs-12 font-medium text-[var(--pf-i-75)] active:scale-95 cursor-pointer"
+              className="shrink-0 min-h-9 min-w-[80px] justify-center inline-flex items-center gap-1 rounded-full bg-[var(--pf-card)] pf-card-border px-3 pf-fs-14 font-medium text-[var(--pf-i-75)] pf-press cursor-pointer"
             >
               <ClipboardText className="size-3.5" />
               粘贴
@@ -149,19 +179,20 @@ export function OrderClaimSheet({
           </div>
 
           {error && (
-            <p role="alert" className="pf-fs-13 font-medium text-[var(--pf-danger)] px-1 leading-snug">
+            <p id={errorId} role="alert" className="pf-fs-13 font-medium text-[var(--pf-danger)] px-1 leading-snug [overflow-wrap:anywhere]">
               {error}
             </p>
           )}
 
           <PfButton
+            ref={submitRef}
             type="submit"
             fullWidth
-            size="lg"
+            size="md"
             disabled={!orderNo.trim() || busy}
           >
             {busy && <CircleNotch className="size-4 animate-spin" />}
-            {busy ? "正在核验…" : "确认激活"}
+            {busy ? "正在核验订单…" : "确认激活"}
           </PfButton>
         </form>
       </div>

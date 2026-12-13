@@ -1,8 +1,79 @@
+import SettingsRow from "../components/SettingsRow";
 import React from "react";
 import appIcon from "../assets/app-icon.png";
-import { CaretRight, ArrowSquareOut, ShieldCheck, FileText, Scroll, Code, ArrowClockwise } from "@phosphor-icons/react";
-import { LEGAL_BASE, APP_BEIAN_NO, BEIAN_URL } from "../app/constants";
+import developerAvatar from "../assets/developer-avatar.png";
+import sixoneLogo from "../assets/sixone-logo.png";
+import {
+  ArrowSquareOut, ShieldCheck, FileText, Scroll, Code, ArrowClockwise,
+  ChatsCircle, CopySimple, EnvelopeSimple,
+} from "@phosphor-icons/react";
+import { LEGAL_BASE, APP_BEIAN_NO, BEIAN_URL, ECOSYSTEM_PARTNER, SETTINGS_ROW } from "../app/constants";
 import { useAppCtx } from "../app/AppContext";
+
+const contacts = [
+  {
+    title: "功能交流 QQ 群",
+    label: "群号",
+    value: "769898824",
+    Icon: ChatsCircle,
+    tone: "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]",
+  },
+  {
+    title: "Bug 反馈邮箱",
+    label: "邮箱地址",
+    value: "Hobjl-lian@qq.com",
+    Icon: EnvelopeSimple,
+    tone: "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]",
+  },
+];
+
+function FeedbackContacts() {
+  const { showToast } = useAppCtx();
+  const [manualCopy, setManualCopy] = React.useState<string | null>(null);
+
+  async function copyContact({ value, label }: (typeof contacts)[number]) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setManualCopy(null);
+      showToast(`${label}已复制`);
+    } catch {
+      setManualCopy(value);
+      showToast(`请长按${label}手动复制`, "info");
+    }
+  }
+
+  return (
+    <section aria-label="反馈与交流" className="mt-4 rounded-3xl overflow-hidden bg-[var(--pf-card)] pf-card-border divide-y divide-[var(--pf-bd-5)]">
+      {contacts.map(contact => {
+        const { title, label, value, Icon, tone } = contact;
+        return (
+          <div key={label} className={`relative ${SETTINGS_ROW} py-3.5`}>
+            <span className={`grid size-9 place-items-center rounded-xl ${tone}`}>
+              <Icon aria-hidden="true" size={22} weight="duotone" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="pf-fs-16 font-semibold leading-tight text-[var(--pf-ink)]">{title}</h3>
+              {/* 剪贴板不可用时，让这段文字越过整行按钮，支持长按选中。 */}
+              <p className={`mt-0.5 pf-fs-14 leading-normal tabular-nums text-[var(--pf-muted)] [overflow-wrap:anywhere] ${
+                manualCopy === value ? "relative z-10 select-text cursor-text" : ""
+              }`}>
+                {value}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label={`复制${label} ${value}`}
+              onClick={() => void copyContact(contact)}
+              className="absolute inset-0 flex items-center justify-end pf-gutter text-[var(--pf-primary)] cursor-pointer"
+            >
+              <CopySimple aria-hidden="true" size={20} />
+            </button>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
 
 export function AboutPages() {
   const {
@@ -21,7 +92,7 @@ export function AboutPages() {
     <>
           {/* 8. 关于应用主页（一级页面，简约清晰） */}
           {currentStep === "about_app" && (
-            <div ref={aboutScroll.ref} onScroll={aboutScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar px-6 pb-4 select-none subpage-top">
+            <div ref={aboutScroll.ref} onScroll={aboutScroll.onScroll} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar pf-gutter pb-4 select-none subpage-top">
               <div>
                 {/* 顶部返回导航 */}
 
@@ -35,115 +106,45 @@ export function AboutPages() {
                   <h2 className="pf-fs-24 font-bold text-[var(--pf-ink)] tracking-tight">
                     盘坊
                   </h2>
+                  {ECOSYSTEM_PARTNER.enabled && (
+                    <div className="mt-3 inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+                      <img
+                        src={sixoneLogo}
+                        alt={ECOSYSTEM_PARTNER.name}
+                        className="h-[18px] w-auto object-contain pf-partner-logo"
+                      />
+                      <span aria-hidden="true" className="w-px h-3 bg-[var(--pf-bd-10)]" />
+                      <span className="pf-fs-12 font-medium text-[var(--pf-i-65)] tracking-tight leading-none">
+                        {ECOSYSTEM_PARTNER.badge}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="mb-4">{diagSupportActions}</div>
 
                 {/* 功能与详情列表组 */}
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)]">
-                  {/* 一级入口：检查更新（App 自更新通道；发现新版本时副标题变蓝） */}
-                  <button
-                    type="button"
-                    onClick={() => void runAppUpdateCheck("manual")}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-9 h-9 shrink-0 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center">
-                        <ArrowClockwise className="w-5 h-5 stroke-[2]" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          检查更新
-                        </h4>
-                        <p
-                          className={`pf-fs-13 font-normal mt-0.5 ${
-                            appUpdateKnown ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-40)]"
-                          }`}
-                        >
-                          {appUpdateKnown
-                            ? `有新版本 v${appUpdateKnown}`
-                            : `当前版本 v${appVersion ?? "0.4.44"}`}
-                        </p>
-                      </div>
-                    </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-
-                  {/* 二级入口：开源许可与致谢 */}
-                  <button
-                    type="button"
-                    onClick={() => pushRoute("about/licenses")}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-9 h-9 shrink-0 rounded-xl bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-70)]">
-                        <FileText className="w-5 h-5 stroke-[2]" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          开源许可与致谢
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          AGPL-3.0 协议及 AstroBox-NG 致谢
-                        </p>
-                      </div>
-                    </div>
-                    <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-
-                  {/* 外部链接：隐私政策（挂在已备案域名上，App 内只做跳转） */}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      openLink(e, `${LEGAL_BASE}/privacy`);
-                    }}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-9 h-9 shrink-0 rounded-xl bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-70)]">
-                        <ShieldCheck className="w-5 h-5 stroke-[2]" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          隐私政策
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          数据怎么处理
-                        </p>
-                      </div>
-                    </div>
-                    <ArrowSquareOut className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
-
-                  {/* 外部链接：用户协议 */}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      openLink(e, `${LEGAL_BASE}/terms`);
-                    }}
-                    className="w-full p-4.5 flex items-center justify-between text-left active:bg-[var(--pf-bg-2)] transition-colors cursor-pointer group"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-9 h-9 shrink-0 rounded-xl bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-70)]">
-                        <Scroll className="w-5 h-5 stroke-[2]" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                          用户协议
-                        </h4>
-                        <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5">
-                          付费与使用规则
-                        </p>
-                      </div>
-                    </div>
-                    <ArrowSquareOut className="w-5 h-5 shrink-0 text-[var(--pf-i-25)] stroke-[2] group-hover:text-[var(--pf-i-50)] transition-colors" />
-                  </button>
+                  <SettingsRow icon={<ArrowClockwise size={20} />} title="检查更新"
+                    highlighted={!!appUpdateKnown}
+                    detail={appUpdateKnown ? `有新版本 v${appUpdateKnown}` : `当前版本 v${appVersion ?? "0.4.51"}`}
+                    onClick={() => void runAppUpdateCheck("manual")} />
+                  <SettingsRow avatar icon={<img src={developerAvatar} alt="" className="size-9 object-cover" />}
+                    title="关于开发者" detail="Hobjl，独立设计与开发" onClick={() => pushRoute("about/developer")} />
+                  <SettingsRow icon={<FileText size={20} />} title="开源许可与致谢"
+                    detail="AGPL-3.0 与 AstroBox-NG" onClick={() => pushRoute("about/licenses")} />
+                  <SettingsRow external icon={<ShieldCheck size={20} />} title="隐私政策"
+                    detail="数据怎么处理" onClick={e => openLink(e, `${LEGAL_BASE}/privacy`)} />
+                  <SettingsRow external icon={<Scroll size={20} />} title="用户协议"
+                    detail="付费与使用规则" onClick={e => openLink(e, `${LEGAL_BASE}/terms`)} />
                 </div>
+
+                <FeedbackContacts />
               </div>
 
               {/* 底部极简版权 + 备案号（工信部要求：显著位置标明编号并链接备案管理系统） */}
               <div className="text-center pt-6 pb-2">
-                <div className="mb-3">
+                <div>
                   <a
                     href="https://github.com/Hobjl-lian/panfang"
                     target="_blank"
@@ -151,10 +152,10 @@ export function AboutPages() {
                     onClick={(e) => {
                       openLink(e, "https://github.com/Hobjl-lian/panfang");
                     }}
-                    className="inline-flex items-center gap-1 pf-fs-12 font-medium text-[var(--pf-i-25)] hover:text-[var(--pf-primary)] transition-colors group cursor-pointer"
+                    className="inline-flex min-h-11 items-center gap-1 pf-fs-12 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-primary)] transition-colors group cursor-pointer"
                   >
-                    <span className="whitespace-nowrap">本应用以 AGPL-3.0 分发，点击查看源码</span>
-                    <ArrowSquareOut className="w-3 h-3 stroke-[2] text-[var(--pf-i-20)] group-hover:text-[var(--pf-primary)]" />
+                    <span className="whitespace-nowrap">按 AGPL-3.0 分发，查看源码</span>
+                    <ArrowSquareOut className="w-3 h-3 stroke-[2] text-[var(--pf-muted)] group-hover:text-[var(--pf-primary)]" />
                   </a>
                 </div>
                 <a
@@ -164,21 +165,75 @@ export function AboutPages() {
                   onClick={(e) => {
                     openLink(e, BEIAN_URL);
                   }}
-                  className="inline-flex items-center gap-1 pf-fs-12 font-medium text-[var(--pf-i-30)] hover:text-[var(--pf-primary)] transition-colors cursor-pointer"
+                  className="inline-flex min-h-11 items-center gap-1 pf-fs-12 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-primary)] transition-colors cursor-pointer"
                 >
                   <span>{APP_BEIAN_NO}</span>
                   <ArrowSquareOut className="w-3 h-3 stroke-[2]" />
                 </a>
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-25)] mt-1.5">
+                <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-1.5">
                   Designed & Developed by Hobjl
                 </p>
               </div>
             </div>
           )}
 
+          {/* 9. 关于开发者界面（二级页：留白克制，清晰呈现开发者主权与生态阵营关系） */}
+          {currentStep === "about_developer" && (
+            <div data-rb="y" data-rb-always="1" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar pf-gutter pb-8 select-none subpage-top">
+              <div className="flex flex-col items-center text-center pt-6 pb-6">
+                <div className="mb-5">
+                  <img
+                    src={developerAvatar}
+                    alt="Hobjl"
+                    className="w-24 h-24 rounded-full object-cover shadow-[0_8px_24px_rgba(0,0,0,0.10)] ring-1 ring-[var(--pf-bd-10)]"
+                  />
+                </div>
+
+                <h2 className="pf-fs-26 font-bold text-[var(--pf-ink)] tracking-tight">
+                  Hobjl
+                </h2>
+
+                <span className="mt-2 inline-flex items-center px-3 py-1 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-12 font-medium leading-none">
+                  独立开发者
+                </span>
+
+                <p className="pf-fs-13 font-normal text-[var(--pf-muted)] leading-relaxed mt-5 max-w-[280px]">
+                  盘坊由 Hobjl 独立设计与开发，负责核心功能研发、设备适配与长期技术支持。
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                {ECOSYSTEM_PARTNER.enabled && (
+                  <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
+                    <div className="flex items-center justify-between pb-3.5 border-b border-[var(--pf-bd-5)]">
+                      <img
+                        src={sixoneLogo}
+                        alt={ECOSYSTEM_PARTNER.name}
+                        className="h-8 w-auto object-contain pf-partner-logo"
+                      />
+                      <span className="px-2.5 py-1 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-muted)] pf-fs-12 font-medium leading-none">
+                        {ECOSYSTEM_PARTNER.roleLabel}
+                      </span>
+                    </div>
+                    <div className="pt-3.5">
+                      <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">
+                        {ECOSYSTEM_PARTNER.badge}
+                      </h3>
+                      <p className="pf-fs-13 font-normal text-[var(--pf-muted)] leading-relaxed mt-1.5">
+                        {ECOSYSTEM_PARTNER.summary}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {diagSupportActions}
+              </div>
+            </div>
+          )}
+
           {/* 10. 开源许可与致谢（二级页：长文本可滚动、严格规范排版） */}
           {currentStep === "open_source_licenses" && (
-            <div data-rb="y" data-rb-always="1" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar px-6 pb-10 subpage-top">
+            <div data-rb="y" data-rb-always="1" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar pf-gutter pb-10 subpage-top">
               <div>
                 {/* 顶部返回导航 */}
 
@@ -201,11 +256,11 @@ export function AboutPages() {
 
                     <div className="pt-3.5 space-y-2.5 pf-fs-13">
                       <div>
-                        <span className="text-[var(--pf-i-40)] block pf-fs-12 font-medium">作者</span>
+                        <span className="text-[var(--pf-muted)] block pf-fs-12 font-medium">作者</span>
                         <span className="font-medium text-[var(--pf-i-80)]">AstralSight Studios</span>
                       </div>
                       <div>
-                        <span className="text-[var(--pf-i-40)] block pf-fs-12 font-medium">仓库地址</span>
+                        <span className="text-[var(--pf-muted)] block pf-fs-12 font-medium">仓库地址</span>
                         <a
                           href="https://github.com/AstralSightStudios/AstroBox-NG"
                           target="_blank"
@@ -219,7 +274,7 @@ export function AboutPages() {
                           <ArrowSquareOut className="w-3.5 h-3.5 stroke-[2] shrink-0" />
                         </a>
                       </div>
-                      <div className="bg-[var(--pf-page)] rounded-2xl p-3 pf-fs-13 text-[var(--pf-i-45)] leading-relaxed mt-2">
+                      <div className="bg-[var(--pf-page)] rounded-2xl p-3 pf-fs-13 text-[var(--pf-muted)] leading-relaxed mt-2">
                         遵循其 AGPL-3.0 附加署名条款，特此明确保留原项目仓库地址及作者 AstralSight Studios 署名，由衷感谢开源社区的杰出贡献。
                       </div>
                     </div>
@@ -232,16 +287,16 @@ export function AboutPages() {
                         <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight">
                           GNU AGPL-3.0
                         </h3>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-i-40)] mt-0.5">
+                        <p className="pf-fs-12 font-medium text-[var(--pf-muted)] mt-0.5">
                           GNU Affero General Public License v3.0
                         </p>
                       </div>
-                      <div className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-40)]">
+                      <div className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-muted)]">
                         <ShieldCheck className="w-4 h-4 stroke-[2]" />
                       </div>
                     </div>
 
-                    <div className="pt-3.5 pf-fs-13 text-[var(--pf-i-45)] leading-relaxed space-y-2.5">
+                    <div className="pt-3.5 pf-fs-13 text-[var(--pf-muted)] leading-relaxed space-y-2.5">
                       <p>
                         本项目「盘坊」源码遵循 GNU Affero General Public License v3.0 协议分发。
                       </p>
@@ -270,16 +325,16 @@ export function AboutPages() {
                         <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight">
                           Noto Serif SC
                         </h3>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-i-40)] mt-0.5">
+                        <p className="pf-fs-12 font-medium text-[var(--pf-muted)] mt-0.5">
                           SIL Open Font License 1.1
                         </p>
                       </div>
-                      <div className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-i-40)]">
+                      <div className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-muted)]">
                         <FileText className="w-4 h-4 stroke-[2]" />
                       </div>
                     </div>
 
-                    <div className="pt-3.5 pf-fs-13 text-[var(--pf-i-45)] leading-relaxed space-y-2.5">
+                    <div className="pt-3.5 pf-fs-13 text-[var(--pf-muted)] leading-relaxed space-y-2.5">
                       <p>
                         首屏卡片标题内嵌的思源宋体子集仅包含标题用字，遵循 SIL Open Font License 1.1 分发，许可全文随源码仓库提供。
                       </p>
@@ -302,12 +357,12 @@ export function AboutPages() {
                 </div>
               </div>
               <div className="pt-6">
-                <button
+                <button aria-label="返回关于应用"
                   type="button"
                   onClick={() => goBackOr("about")}
-                  className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.98] transition-all text-[var(--pf-i-75)] font-medium pf-fs-16 cursor-pointer flex items-center justify-center tracking-tight"
+                  className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] pf-press text-[var(--pf-i-75)] font-medium pf-fs-16 cursor-pointer flex items-center justify-center tracking-tight"
                 >
-                  返回关于应用
+                  返回
                 </button>
               </div>
             </div>

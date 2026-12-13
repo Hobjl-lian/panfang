@@ -1,4 +1,4 @@
-export { PfButton, PfPillButton, FlipToggleRow } from "./Button"
+export { PfButton, PfSwitch, PfIconButton, PfListActions, PfButtonGroup, PfTextButton, PfPillButton, FlipToggleRow } from "./Button"
 export type {
   FlipToggleRowProps,
   PfButtonProps,
@@ -18,6 +18,7 @@ export {
   ActionSheet,
   BottomSheet,
   BusyOverlay,
+  UnsavedChangesSheet,
   ConfirmDialog,
 } from "./ModalSheet"
 export type {
@@ -63,6 +64,7 @@ export type { UnlockSheetProps } from "./UnlockSheet"
 
 export {
   CreatorHomePage,
+  TemplateAccess,
   WorkDetailPage,
   WorksGridPage,
   deviceLabelForCanvas,

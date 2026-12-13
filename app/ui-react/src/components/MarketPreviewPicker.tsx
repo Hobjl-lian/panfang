@@ -66,12 +66,12 @@ export function MarketPreviewPicker({
         </p>
         <div className="grid grid-cols-2 gap-2">
           <PfButton type="button" size="lg" variant="secondary" onClick={onCancel}>取消</PfButton>
-          <PfButton
+          <PfButton aria-label="开始安装"
             type="submit"
             disabled={!selected.size}
             size="lg"
           >
-            开始安装
+            安装
           </PfButton>
         </div>
       </form>

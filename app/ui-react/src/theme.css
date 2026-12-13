@@ -78,7 +78,8 @@
   --pf-bar-fill: rgba(255, 255, 255, 0.82);
 
   /* 品牌蓝：文字/图标用一个，实心按钮底用另一个（深色下按钮底要够暗才压得住白字） */
-  --pf-primary: #4361ee;
+  --pf-muted: #59616e;
+  --pf-primary: #344ed1;
   --pf-primary-solid: #4361ee;
   --pf-primary-strong: #3853db;
   --pf-primary-5: rgba(67, 97, 238, 0.05);
@@ -92,13 +93,13 @@
   --pf-primary-80: rgba(67, 97, 238, 0.8);
 
   /* 状态色（浅色错误红调至 #d92d20 以满足白底 4.5:1 可读对比度） */
-  --pf-danger: #d92d20;
+  --pf-danger: #c6281e;
   --pf-danger-solid: #d92d20;
   --pf-danger-8: rgba(255, 59, 48, 0.08);
   --pf-danger-10: rgba(255, 59, 48, 0.1);
-  --pf-ok: #34c759;
+  --pf-ok: #137540;
   --pf-ok-solid: #34c759;
-  --pf-amber: #d4973b;
+  --pf-amber: #855308;
   --pf-amber-solid: #d4973b;
   --pf-amber-10: rgba(212, 151, 59, 0.1);
   --pf-amber-15: rgba(212, 151, 59, 0.15);
@@ -158,6 +159,7 @@
 
   /* 深色下灰阶整体抬高约一档：低透明度在深底上更难读 */
   --pf-ink: #f2f4f7;
+  --pf-muted: #b2b9c4;
   --pf-i-80: rgba(242, 244, 247, 0.86);
   --pf-i-75: rgba(242, 244, 247, 0.82);
   --pf-i-70: rgba(242, 244, 247, 0.78);
@@ -201,7 +203,7 @@
   --pf-hairline: rgba(255, 255, 255, 0.1);
   --pf-bar-fill: rgba(25, 28, 33, 0.82);
 
-  --pf-primary: #7b90ff;
+  --pf-primary: #98aaff;
   --pf-primary-solid: #4661e6;
   --pf-primary-strong: #6a83ff;
   --pf-primary-5: rgba(123, 144, 255, 0.12);
@@ -215,7 +217,7 @@
   --pf-primary-80: rgba(123, 144, 255, 0.85);
 
   --pf-danger: #ff6b61;
-  --pf-danger-solid: #e5484d;
+  --pf-danger-solid: #ce3038;
   --pf-danger-8: rgba(255, 107, 97, 0.14);
   --pf-danger-10: rgba(255, 107, 97, 0.16);
   --pf-ok: #3ddc6a;
@@ -267,4 +269,13 @@ html {
 }
 [data-theme="dark"] {
   color-scheme: dark;
+}
+
+/* 生态合作纯黑透明字标：浅色呈深墨色，深色自动反白（兼容 WebView 83+） */
+.pf-partner-logo {
+  opacity: 0.88;
+}
+[data-theme="dark"] .pf-partner-logo {
+  filter: invert(1);
+  opacity: 0.92;
 }

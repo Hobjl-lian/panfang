@@ -64,22 +64,28 @@ function modelCode(model: string) {
     xms5: "xmws5",
     xmws4xring: "xmws4",
   };
+  // 同一机型的地区/渠道/材质后缀：o66lj（手环10 亮金版）、q66u/q66ys（手环11）、
+  // n62/o62/p62 的 lte 版本等。认不出后缀时 device_screen 仍能按 o66/q66 出屏幕，
+  // 但机型码对不上 → 已购资源会误报「暂不支持当前设备」（2026-12-13 o66lj 真机反馈）。
   const base = code.replace(
-    /^(n66(?:nfc)?|n67(?:nfc)?|o66(?:nfc)?|p67(?:nfc)?|q66(?:nfc)?|o65m?|p65|n62s?|o62m?|p62)(?:cn|gl|tc|in)$/,
+    /^(n66(?:nfc)?|n67(?:nfc)?|o66(?:nfc)?|p67(?:nfc)?|q66(?:nfc)?|o65m?|p65|n62s?|o62m?|p62)(?:cn|gl|tc|in|lj|u|ys|lte)$/,
     "$1",
   );
-  const compact = code.replace(/\s+/g, "");
+  const compact = code.replace(/\s+/g, "").replace(/[（(]\d+[)）]$/, "");
   const names: Record<string, string> = {
     "xiaomismartband9": "xmb9",
     "小米手环9": "xmb9",
+    "小米手环9nfc版": "xmb9",
     "xiaomismartband9pro": "xmb9p",
     "小米手环9pro": "xmb9p",
     "xiaomismartband10": "xmb10",
     "小米手环10": "xmb10",
+    "小米手环10nfc版": "xmb10",
     "xiaomismartband10pro": "xmb10p",
     "小米手环10pro": "xmb10p",
     "xiaomismartband11": "xmb11",
     "小米手环11": "xmb11",
+    "小米手环11nfc版": "xmb11",
     "redmiwatch5": "xmrw5",
     "redmiwatch5esim": "xmrw5",
     "红米手表5": "xmrw5",

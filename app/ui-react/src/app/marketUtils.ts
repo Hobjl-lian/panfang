@@ -139,6 +139,26 @@ export function weightedShuffleBySeed(arr: MarketFace[], seed: number): MarketFa
   return scored.map(x => x.f);
 }
 
+/**
+ * 集市快应用的随机排序（2026-12-11 用户要求：不能每次都是同一个写死的顺序）。
+ *
+ * - 付费组优先，每组内人工置顶（sortOrder < 0）按 sortOrder 排；
+ * - 其余按「种子 ^ id 哈希」打分排序：分数只看自己的 id，
+ *   同一个种子下静默刷新（列表增减几条）其余条目的相对顺序不变；
+ * - 种子和表盘共用每小时轮换的时间窗。
+ */
+export function shuffleMarketApps(apps: MarketFace[], seed: number): MarketFace[] {
+  const pinned = apps
+    .filter(a => typeof a.sortOrder === "number" && a.sortOrder < 0)
+    .sort((a, b) => (a.sortOrder as number) - (b.sortOrder as number));
+  const rest = apps
+    .filter(a => !(typeof a.sortOrder === "number" && a.sortOrder < 0))
+    .map(a => ({ a, k: mulberry32((seed ^ hashStr32(a.id)) >>> 0)() }))
+    .sort((x, y) => x.k - y.k)
+    .map(x => x.a);
+  return [...pinned, ...rest].sort((a, b) => Number(isPaidMarketFace(b)) - Number(isPaidMarketFace(a)));
+}
+
 /** 5:1 穿插：每放 5 个主推，插 1 个次推；任一方放完就把另一方剩余依次接上 */
 export function interleaveRatio<T>(primary: T[], secondary: T[], ratio = 5): T[] {
   const out: T[] = [];

@@ -1,3 +1,6 @@
+import { motionList, usePreviewMotion } from "./hooks/listMotion"
+import { usePageMotion } from "./hooks/usePageMotion"
+import { PreviewGrid, usePreviewHeight } from "./components/PageElements"
 /**
  * 景深表盘制作页。
  *
@@ -40,8 +43,10 @@ import {
   ActionSheet,
   BottomBar,
   BusyOverlay,
+  UnsavedChangesSheet,
   ConfirmDialog,
   CreatorHomePage,
+  TemplateAccess,
   FlipToggleRow,
   MediaPicker,
   PfButton,
@@ -122,6 +127,7 @@ type TemplatesState = {
 
 type ModelStatus = {
   downloaded: boolean
+  downloadBytes?: number
   needsUpdate?: boolean
   size?: number
   res?: number
@@ -585,7 +591,7 @@ export default function DepthWatchface({
       ? "templates"
       : "home"
   const [screen, setScreen] = useState<Screen>(firstScreen)
-  const [screenSeq, setScreenSeq] = useState(0)
+  const { seq: screenSeq, className: screenAnimClass, move: moveScreen } = usePageMotion()
   const screensRef = useRef<Screen[]>([firstScreen])
   const openedFromDialRef = useRef("")
 
@@ -744,6 +750,7 @@ export default function DepthWatchface({
   const modelReady = !!model?.downloaded && !model?.needsUpdate
   const recRes = model?.recommended_res || model?.res || 512
   const modelBytes =
+    model?.downloadBytes ||
     model?.remote?.size ||
     model?.remote?.model?.size ||
     (model?.available === false ? 0 : model?.size) ||
@@ -792,6 +799,7 @@ export default function DepthWatchface({
   useEffect(() => {
     setSlotEditOpen(false)
   }, [styleId])
+  usePreviewMotion(frameRef, currentStyle?.id)
 
   useEffect(() => {
     if (screen !== "edit") {
@@ -825,9 +833,9 @@ export default function DepthWatchface({
     setEditDirty(true)
   }
 
-  const frame = useMemo(() => fitSize(cw, ch, 200, 260), [cw, ch])
+  const previewHeight = usePreviewHeight(260, 404)
+  const frame = useMemo(() => fitSize(cw, ch, 200, previewHeight), [cw, ch, previewHeight])
   const stageK = frame.w / cw
-  const screenAnimClass = screenSeq === 0 ? "" : "page-enter-anim"
   const maskFrame = useMemo(() => {
     const maxW = maskArea.w > 40 ? maskArea.w - 16 : 300
     const maxH = maskArea.h > 40 ? maskArea.h - 16 : 380
@@ -933,7 +941,7 @@ export default function DepthWatchface({
     if (screensRef.current[screensRef.current.length - 1] === next) return
     screensRef.current = [...screensRef.current, next]
     resetScroll(SCREEN_SCROLL_KEYS[next])
-    setScreenSeq((n) => n + 1)
+    moveScreen("forward")
     setScreen(next)
     try {
       window.history.pushState({ panfang: true, route: "depth-watchface" }, "", "#depth-watchface")
@@ -970,7 +978,7 @@ export default function DepthWatchface({
       maskGestureRef.current = null
     }
     screensRef.current = screensRef.current.slice(0, -1)
-    setScreenSeq((n) => n + 1)
+    moveScreen("back")
     setScreen(screensRef.current[screensRef.current.length - 1])
     onInternalDepthChange?.(-1)
     return true
@@ -1017,7 +1025,7 @@ export default function DepthWatchface({
       const stack = screensRef.current
       if (stack.length > 1) {
         screensRef.current = stack.slice(0, -1)
-        setScreenSeq((n) => n + 1)
+        moveScreen("back")
         setScreen(screensRef.current[screensRef.current.length - 1])
       }
       return
@@ -1357,6 +1365,7 @@ export default function DepthWatchface({
       }
     } else if (screensRef.current.length === 1 && screensRef.current[0] === "project") {
       screensRef.current = ["home"]
+      moveScreen("back")
       setScreen("home")
     }
   }, [initialProjectId, loadingProjects, projects])
@@ -2531,7 +2540,7 @@ export default function DepthWatchface({
         <h2 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight mt-4 text-center">
           AI 抠图组件
         </h2>
-        <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1 tabular-nums text-center">
+        <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1 tabular-nums text-center">
           {sizeText(modelBytes)}
         </p>
         {downloading ? (
@@ -2542,7 +2551,7 @@ export default function DepthWatchface({
                 style={{ width: `${downloadPct}%` }}
               />
             </div>
-            <p className="mt-2 text-center pf-fs-12 font-medium tabular-nums text-[var(--pf-i-50)]">
+            <p className="mt-2 text-center pf-fs-12 font-medium tabular-nums text-[var(--pf-muted)]">
               {downloadPct}%
             </p>
           </div>
@@ -2550,7 +2559,7 @@ export default function DepthWatchface({
           <button
             type="button"
             onClick={() => void startDownload()}
-            className="mt-5 w-full h-12 rounded-2xl bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-semibold active:scale-[0.99] transition-all cursor-pointer"
+            className="mt-5 w-full h-12 rounded-2xl bg-[var(--pf-primary-solid)] text-white pf-fs-16 font-semibold pf-press-card cursor-pointer"
           >
             {model?.needsUpdate ? "更新" : "下载"}
           </button>
@@ -2562,7 +2571,6 @@ export default function DepthWatchface({
   const saveButton = (
     <PfPillButton
       variant="primary"
-      className="-mr-1"
       disabled={
         !photo ||
         !currentStyle ||
@@ -2648,7 +2656,7 @@ export default function DepthWatchface({
               : [...prev, p.id],
           )
         }}
-        className="relative w-full min-w-0 flex flex-col items-center active:scale-[0.98] transition-all cursor-pointer"
+        className="relative w-full min-w-0 flex flex-col items-center pf-press cursor-pointer"
       >
         <div
           className={`relative ${
@@ -2696,7 +2704,7 @@ export default function DepthWatchface({
         {!p.has_bin && (
           <span
             aria-label="无表盘文件"
-            className="mt-1 h-5 px-2 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-35)] flex items-center justify-center"
+            className="mt-1 h-5 px-2 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-muted)] flex items-center justify-center"
           >
             <FileX className="w-3 h-3" />
           </span>
@@ -2711,7 +2719,7 @@ export default function DepthWatchface({
         <CreatorHomePage
           key={`home-${screenSeq}`}
           title="景深表盘"
-          heroTitle="制作景深表盘"
+          heroTitle="用照片制作景深效果"
           heroIcon={<Stack className="w-6 h-6" />}
           worksIcon={<Images className="w-6 h-6" />}
           worksCountLabel={
@@ -2774,14 +2782,14 @@ export default function DepthWatchface({
                   return (
                     <div key={group.key}>
                       <div className="flex items-center justify-between px-0.5 mb-2.5">
-                        <span className="pf-fs-12 font-semibold text-[var(--pf-i-55)]">
+                        <span className="pf-fs-12 font-semibold text-[var(--pf-muted)]">
                           {group.label}
                         </span>
-                        <span className="pf-fs-11 font-normal text-[var(--pf-i-35)] tabular-nums">
+                        <span className="pf-fs-11 font-normal text-[var(--pf-muted)] tabular-nums">
                           {group.items.length}
                         </span>
                       </div>
-                      <div className={layout.gridClass}>
+                      <div ref={motionList} className={layout.gridClass}>
                         {group.items.map((p) =>
                           renderProjectCard(p, layout.cellMaxW),
                         )}
@@ -2803,13 +2811,13 @@ export default function DepthWatchface({
                 type="button"
                 onClick={openTemplates}
                 aria-label="制作景深表盘"
-                className="w-20 h-28 rounded-3xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-card)] text-[var(--pf-i-40)] flex items-center justify-center active:scale-95 transition-all cursor-pointer"
+                className="w-20 h-28 rounded-3xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-card)] text-[var(--pf-muted)] flex items-center justify-center pf-press cursor-pointer"
               >
                 <Plus className="w-7 h-7 stroke-[2]" />
               </button>
             </div>
           ) : compatibleProjects.length > 0 ? (
-            <div className={mainLayout.gridClass}>
+            <div ref={motionList} className={mainLayout.gridClass}>
               {compatibleProjects.map((p) =>
                 renderProjectCard(p, mainLayout.cellMaxW),
               )}
@@ -2859,12 +2867,12 @@ export default function DepthWatchface({
             )
           }
           primaryLabel={
-            !unlocked && !currentProject?.has_bin ? "解锁后安装" : "安装到手表"
+            !unlocked && !currentProject?.has_bin ? "解锁" : "安装"
           }
           primaryIcon={<DeviceMobile className="w-5 h-5" />}
           primaryDisabled={!currentProject || installing}
           onPrimaryClick={() => void installSavedProject()}
-          secondaryLabel="继续编辑"
+          secondaryLabel="编辑"
           onSecondaryClick={() => {
             if (currentProject) void openEditorForProject(currentProject)
           }}
@@ -2910,7 +2918,7 @@ export default function DepthWatchface({
                     className="w-12 h-12 text-[var(--pf-i-25)]"
                     weight="duotone"
                   />
-                  <p className="pf-fs-14 font-normal text-[var(--pf-i-45)]">
+                  <p className="pf-fs-14 font-normal text-[var(--pf-muted)]">
                     {deviceConnected ? "当前设备暂未适配" : "请先连接或选择设备"}
                   </p>
                 </div>
@@ -2920,14 +2928,14 @@ export default function DepthWatchface({
                     className="w-12 h-12 text-[var(--pf-i-25)]"
                     weight="duotone"
                   />
-                  <p className="pf-fs-14 font-normal text-[var(--pf-i-45)]">
+                  <p className="pf-fs-14 font-normal text-[var(--pf-muted)]">
                     当前机型暂未适配
                   </p>
                   {loadError && (
                     <button
                       type="button"
                       onClick={() => void retryBoot()}
-                      className="mt-1 h-9 px-4 rounded-full bg-[var(--pf-bg-8)] pf-fs-13 font-medium text-[var(--pf-ink)] active:scale-95 transition-transform cursor-pointer"
+                      className="mt-1 h-9 px-4 rounded-full bg-[var(--pf-bg-8)] pf-fs-13 font-medium text-[var(--pf-ink)] pf-press cursor-pointer"
                     >
                       重试
                     </button>
@@ -2936,58 +2944,7 @@ export default function DepthWatchface({
               ) : (
                 <div className="flex flex-col gap-4">
                   {!unlocked && (
-                    <div className="flex flex-col gap-3 bg-[var(--pf-card)] pf-card-border rounded-2xl px-4 py-3">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <LockSimple className="w-4 h-4 shrink-0 text-[var(--pf-amber)]" />
-                        <div className="min-w-0">
-                          <p className="pf-fs-14 font-semibold text-[var(--pf-ink)] truncate">
-                            未解锁
-                          </p>
-                          <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
-                            {!paidBound && onOpenPaid
-                              ? "已购买 AWOS 的账号，绑定后即可解锁"
-                              : "购买后点刷新即可解锁"}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {!paidBound && onOpenPaid ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => onOpenPaid()}
-                              className="flex-1 h-9 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-13 font-semibold active:scale-95 transition-all cursor-pointer"
-                            >
-                              绑定爱发电解锁
-                            </button>
-                            <button
-                              type="button"
-                              onClick={goUnlock}
-                              className="h-9 px-4 shrink-0 rounded-full bg-[var(--pf-bg-8)] text-[var(--pf-ink)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                            >
-                              去爱发电购买
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              onClick={goUnlock}
-                              className="flex-1 h-9 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-13 font-semibold active:scale-95 transition-all cursor-pointer"
-                            >
-                              去爱发电购买
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void loadTemplates()}
-                              className="h-9 px-4 shrink-0 rounded-full bg-[var(--pf-bg-8)] text-[var(--pf-ink)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                            >
-                              刷新
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
+                    <TemplateAccess onBind={paidBound ? undefined : onOpenPaid} onRefresh={() => void loadTemplates()} />
                   )}
 
                   <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex flex-col gap-3">
@@ -2996,26 +2953,16 @@ export default function DepthWatchface({
                         <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] truncate">
                           AWOS
                         </h3>
-                        <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                        <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-0.5 truncate">
                           {galleryItems.length} 种样式
                         </p>
                       </div>
-                      {unlocked ? (
-                        <CheckCircle className="w-5 h-5 shrink-0 text-[var(--pf-ok)]" />
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={openUnlockAsk}
-                          className="h-8 px-3.5 shrink-0 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-semibold active:scale-95 transition-all cursor-pointer"
-                        >
-                          去解锁
-                        </button>
-                      )}
+                      {unlocked && <CheckCircle className="size-5 shrink-0 text-[var(--pf-ok)]" />}
                     </div>
 
-                    <div className="grid grid-cols-3 gap-x-3 gap-y-4">
-                      {galleryItems.map((st, i) => {
-                        const thumb = styleThumbSize(cw, ch)
+                    <PreviewGrid columns={3} maxWidth={84}>
+                      {cellWidth => galleryItems.map((st, i) => {
+                        const thumb = styleThumbSize(cw, ch, cellWidth)
                         return (
                           <button
                             key={st.id}
@@ -3027,9 +2974,9 @@ export default function DepthWatchface({
                               }
                               startNew(st)
                             }}
-                            className="min-w-0 flex flex-col items-center gap-1.5 active:scale-[0.97] transition-transform cursor-pointer"
+                            className="w-full min-w-0 flex flex-col items-center gap-1.5 pf-press cursor-pointer"
                           >
-                            <span className="flex h-[116px] w-full items-center justify-center">
+                            <span className="flex flex-1 w-full items-end justify-center">
                               <span className="relative inline-flex">
                                 <DialPreviewFrame
                                   screen={[cw, ch]}
@@ -3068,7 +3015,7 @@ export default function DepthWatchface({
                           </button>
                         )
                       })}
-                    </div>
+                    </PreviewGrid>
                   </div>
                 </div>
               )}
@@ -3113,14 +3060,14 @@ export default function DepthWatchface({
                 className="w-12 h-12 text-[var(--pf-i-25)]"
                 weight="duotone"
               />
-              <p className="pf-fs-14 font-normal text-[var(--pf-i-45)]">
+              <p className="pf-fs-14 font-normal text-[var(--pf-muted)]">
                 {resolvedScreen || deviceConnected ? "当前机型暂未适配" : "请先连接设备"}
               </p>
               {loadError && (
                 <button
                   type="button"
                   onClick={() => void retryBoot()}
-                  className="h-9 px-4 rounded-full bg-[var(--pf-bg-8)] pf-fs-13 font-medium text-[var(--pf-ink)] active:scale-95 transition-transform cursor-pointer"
+                  className="h-9 px-4 rounded-full bg-[var(--pf-bg-8)] pf-fs-13 font-medium text-[var(--pf-ink)] pf-press cursor-pointer"
                 >
                   重试
                 </button>
@@ -3133,7 +3080,7 @@ export default function DepthWatchface({
                 data-no-rb="1"
                 onTouchStart={(e) => e.stopPropagation()}
                 onTouchMove={(e) => e.stopPropagation()}
-                className="shrink-0 relative flex flex-col items-center justify-center touch-none overscroll-none px-6 subpage-top pb-3 bg-[var(--pf-page)] z-10"
+                className={`shrink-0 relative flex flex-col items-center justify-center touch-none overscroll-none px-6 subpage-top pb-3 bg-[var(--pf-page)] z-10 ${!photo && !slotEditOpen ? (galleryItems.length > 1 ? "h-[68%]" : "h-full pb-20") : ""}`}
               >
                 <div className="relative">
                   <DialPreviewFrame
@@ -3214,15 +3161,15 @@ export default function DepthWatchface({
                       </div>
                     </div>
                     {!photo && !segmenting && (
-                      <button
+                      <button aria-label="选择照片"
                         type="button"
                         onClick={openPicker}
-                        className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 text-white/85 active:bg-white/5 transition-colors cursor-pointer"
+                        className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 text-white bg-black/55 active:bg-black/65 transition-colors cursor-pointer"
                       >
                         <span className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center">
                           <Plus className="w-5 h-5" weight="bold" />
                         </span>
-                        <span className="pf-fs-13 font-medium">选择照片</span>
+                        <span className="pf-fs-13 font-medium">选图</span>
                       </button>
                     )}
                     {segmenting && (
@@ -3251,7 +3198,8 @@ export default function DepthWatchface({
                   </DialPreviewFrame>
 
                 </div>
-                {editableSlots.length > 0 && (
+                {!photo && !segmenting && <p className="pf-note mt-3 text-center">选好照片后自动识别主体，可手动修补</p>}
+                {photo && editableSlots.length > 0 && (
                   <div className="mt-2 flex items-center justify-center">
                     <SlotPreviewPill
                       active={slotEditOpen}
@@ -3271,7 +3219,7 @@ export default function DepthWatchface({
                   <button
                     type="button"
                     onClick={() => void retrySegment()}
-                    className="h-8 px-3 shrink-0 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-ink)] active:scale-95 transition-all cursor-pointer"
+                    className="h-8 px-3 shrink-0 rounded-full bg-[var(--pf-bg-5)] pf-fs-12 font-medium text-[var(--pf-ink)] pf-press cursor-pointer"
                   >
                     重试
                   </button>
@@ -3284,7 +3232,6 @@ export default function DepthWatchface({
                   onScroll={editScroll.onScroll}
                   data-rb="y"
                   data-rb-always="1"
-                  style={{ touchAction: "pan-y" }}
                   className="h-full overflow-y-auto no-scrollbar px-3.5 pt-1 pb-28 flex flex-col gap-3"
                 >
                   {slotEditOpen && editableSlots.length > 0 && (
@@ -3332,20 +3279,16 @@ export default function DepthWatchface({
                       }
                     />
 
-                    <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-2">
-                        <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)]">
-                          照片
-                        </h3>
+                    {photo && (
+                      <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-2">
                         <MediaPicker
                           hasMedia={!!photo}
-                          emptyLabel="选择照片"
+                          emptyLabel="选图"
                           replaceLabel="更换照片"
                           previewUrl={photo?.url}
                           onPick={openPicker}
                           disabled={segmenting}
                         />
-                        {photo && (
-                          <>
                         <GenSlider
                           icon={<ArrowsOutSimple className="w-4 h-4" />}
                           label="缩放"
@@ -3426,17 +3369,16 @@ export default function DepthWatchface({
                             setEditDirty(true)
                           }}
                         />
-                        <button
+                        <button aria-label="恢复默认"
                           type="button"
                           onClick={resetAdjust}
-                          className="w-full h-11 rounded-xl bg-[var(--pf-bg-5)] pf-fs-13 font-semibold text-[var(--pf-i-55)] flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all"
+                          className="w-full h-11 rounded-xl bg-[var(--pf-bg-5)] pf-fs-13 font-semibold text-[var(--pf-muted)] flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--pf-bg-10)] pf-press-card"
                         >
                           <ArrowCounterClockwise className="w-4 h-4" />
-                          恢复默认
+                          重置
                         </button>
-                          </>
-                        )}
                       </section>
+                    )}
 
                     {photo && (
                       <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
@@ -3445,7 +3387,7 @@ export default function DepthWatchface({
                             景深
                           </h3>
                           {segmenting ? (
-                            <span className="flex items-center gap-1.5 text-[var(--pf-i-45)] whitespace-nowrap shrink-0">
+                            <span className="flex items-center gap-1.5 text-[var(--pf-muted)] whitespace-nowrap shrink-0">
                               <CircleNotch className="w-4 h-4 animate-spin shrink-0" weight="bold" />
                               <span className="pf-fs-12 font-medium">抠图中</span>
                             </span>
@@ -3472,16 +3414,16 @@ export default function DepthWatchface({
                         </div>
 
                         {depthOn && hasFg && !segmenting && (
-                          <button
+                          <button aria-label="修补前景"
                             type="button"
                             onClick={openMaskEdit}
-                            className="w-full h-11 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all px-3.5 flex items-center justify-between cursor-pointer"
+                            className="w-full h-11 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] pf-press-card px-3.5 flex items-center justify-between cursor-pointer"
                           >
                             <span className="flex items-center gap-2 pf-fs-14 font-semibold text-[var(--pf-ink)]">
                               <PaintBrush className="w-4 h-4 text-[var(--pf-primary)]" />
-                              修补前景
+                              修补
                             </span>
-                            <CaretRight className="w-4 h-4 text-[var(--pf-i-30)] stroke-[2]" />
+                            <CaretRight className="w-4 h-4 text-[var(--pf-i-50)] stroke-[2]" />
                           </button>
                         )}
                       </section>
@@ -3490,7 +3432,7 @@ export default function DepthWatchface({
                 </div>
               </div>
 
-              <BottomBar className="flex-col">
+              {(photo || !unlocked) && <BottomBar className="flex-col">
                 {installing && installPct > 0 && (
                   <div className="w-full h-1 rounded-full bg-[var(--pf-bg-10)] overflow-hidden">
                     <div
@@ -3527,9 +3469,9 @@ export default function DepthWatchface({
                   ) : (
                     <DeviceMobile className="w-5 h-5" weight="duotone" />
                   )}
-                  {building ? "生成中" : !unlocked ? "解锁后安装" : "安装到手表"}
+                  {building ? "生成中" : !unlocked ? "解锁" : "安装"}
                 </PfButton>
-              </BottomBar>
+              </BottomBar>}
             </>
           )}
         </div>
@@ -3555,37 +3497,27 @@ export default function DepthWatchface({
             className="flex-1 min-h-0 flex flex-col"
             style={{ paddingTop: TOPBAR_H }}
           >
-            <div className="shrink-0 px-3.5 pt-2 flex items-center justify-end">
+            <div className="relative flex shrink-0 justify-center pt-2">
+              <div role="group" aria-label="修补视图" className="flex rounded-full bg-[var(--pf-bg-5)] p-0.5">
+                {(["mask", "preview"] as const).map(view => (
+                  <button key={view} type="button" aria-pressed={maskView === view}
+                    onClick={() => {
+                      if (maskView !== view) cancelMaskStroke()
+                      setMaskView(view)
+                    }}
+                    className={`inline-flex items-center justify-center gap-1.5 h-8 px-3 pf-fs-13 rounded-full ${maskView === view
+                      ? "bg-[var(--pf-card)] shadow-sm font-semibold text-[var(--pf-ink)]"
+                      : "text-[var(--pf-muted)]"}`}>
+                    {view === "mask" ? <><Stack className="size-4" />蒙版</> : <><Eye className="size-4" />预览</>}
+                  </button>
+                ))}
+              </div>
               {maskZoom > 1.05 && (
-                <button
-                  type="button"
-                  onClick={resetMaskViewport}
-                  className="mr-2 h-8 px-3 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-12 font-medium flex items-center active:scale-95 transition-all cursor-pointer"
-                >
-                  还原视图
+                <button type="button" onClick={resetMaskViewport} aria-label="还原视图"
+                  className="absolute right-3 top-1 inline-flex size-11 items-center justify-center rounded-full pf-fs-13 font-semibold text-[var(--pf-primary)]">
+                  复位
                 </button>
               )}
-              <button
-                type="button"
-                aria-label="切换视图"
-                onClick={() => {
-                  if (maskView === "mask") cancelMaskStroke()
-                  setMaskView((v) => (v === "mask" ? "preview" : "mask"))
-                }}
-                className="h-8 px-3 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-fs-12 font-medium flex items-center gap-1.5 active:scale-95 transition-all cursor-pointer"
-              >
-                {maskView === "mask" ? (
-                  <>
-                    <Eye className="w-4 h-4" />
-                    预览
-                  </>
-                ) : (
-                  <>
-                    <Stack className="w-4 h-4" />
-                    蒙版
-                  </>
-                )}
-              </button>
             </div>
             <div
               ref={maskAreaRef}
@@ -3723,36 +3655,40 @@ export default function DepthWatchface({
                   onChange={setBrushSize}
                 />
               </div>
-              <div className="grid grid-cols-4 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMaskTool("paint")}
-                  className={`h-11 rounded-2xl pf-fs-13 flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    maskTool === "paint"
-                      ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                      : "bg-[var(--pf-bg-5)] text-[var(--pf-i-60)] font-medium"
-                  }`}
-                >
-                  <PaintBrush className="w-4 h-4" />
-                  保留
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMaskTool("erase")}
-                  className={`h-11 rounded-2xl pf-fs-13 flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    maskTool === "erase"
-                      ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
-                      : "bg-[var(--pf-bg-5)] text-[var(--pf-i-60)] font-medium"
-                  }`}
-                >
-                  <Eraser className="w-4 h-4" />
-                  擦除
-                </button>
+              <div className="grid grid-cols-2 items-center gap-3">
+                <div role="group" aria-label="画笔模式" className="rounded-full bg-[var(--pf-bg-5)] p-1">
+                  <div className="relative grid grid-cols-2">
+                    <span
+                      aria-hidden="true"
+                      className={`pf-mask-slider absolute inset-y-0 left-0 w-1/2 rounded-full bg-[var(--pf-card)] shadow-sm transition-transform duration-200 motion-reduce:transition-none ${
+                        maskTool === "erase" ? "translate-x-full" : ""
+                      }`}
+                    />
+                    {(["paint", "erase"] as const).map(tool => {
+                      const Icon = tool === "paint" ? PaintBrush : Eraser
+                      return (
+                        <button
+                          key={tool}
+                          type="button"
+                          aria-pressed={maskTool === tool}
+                          onClick={() => { setMaskView("mask"); setMaskTool(tool) }}
+                          className={`relative flex h-9 items-center justify-center gap-1 rounded-full pf-fs-13 whitespace-nowrap cursor-pointer after:absolute after:-inset-y-1 after:inset-x-0 ${
+                            maskTool === tool ? "text-[var(--pf-primary)] font-semibold" : "text-[var(--pf-muted)] font-medium"
+                          }`}
+                        >
+                          <Icon className="size-4" />
+                          {tool === "paint" ? "保留" : "擦除"}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-1">
                 <button
                   type="button"
                   disabled={draftHistoryLen === 0}
                   onClick={undoDraft}
-                  className="h-11 rounded-2xl bg-[var(--pf-bg-5)] pf-fs-13 font-medium text-[var(--pf-i-60)] flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-35 disabled:cursor-default"
+                  className="h-11 rounded-full pf-fs-13 font-medium text-[var(--pf-muted)] flex items-center justify-center gap-1 transition-all cursor-pointer disabled:opacity-35 disabled:cursor-default"
                 >
                   <ArrowCounterClockwise className="w-4 h-4" />
                   撤销
@@ -3760,11 +3696,12 @@ export default function DepthWatchface({
                 <button
                   type="button"
                   onClick={resetDraftMask}
-                  className="h-11 rounded-2xl bg-[var(--pf-bg-5)] pf-fs-13 font-medium text-[var(--pf-i-60)] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  className="h-11 rounded-full pf-fs-13 font-medium text-[var(--pf-muted)] flex items-center justify-center gap-1 transition-all cursor-pointer"
                 >
                   <Broom className="w-4 h-4" />
                   重置
                 </button>
+                </div>
               </div>
             </div>
           </div>
@@ -3773,18 +3710,19 @@ export default function DepthWatchface({
 
       <ActionSheet
         open={batchDeleteAsk && selectedIds.length > 0}
-        title={`删除 ${selectedIds.length} 个作品`}
+        title={`已选 ${selectedIds.length} 个作品`}
+        description="删除会移除整个作品。清理只移除表盘文件，保留编辑素材。"
         onClose={() => setBatchDeleteAsk(false)}
         actions={[
           {
             key: "delete",
-            label: "删除作品",
+            label: "删除",
             tone: "danger",
             onClick: () => void batchDelete(false),
           },
           {
             key: "clear",
-            label: "仅清理表盘文件",
+            label: "清理",
             tone: "primary",
             onClick: () => void batchDelete(true),
           },
@@ -3800,21 +3738,19 @@ export default function DepthWatchface({
         onCancel={() => setDeleteAsk(false)}
       />
 
-      <ConfirmDialog
+      <UnsavedChangesSheet
         open={editDiscardAsk}
-        title="放弃未保存的改动"
-        confirmLabel="放弃"
-        danger
-        onConfirm={confirmDiscardEdit}
+        title="放弃更改？"
+        description="退出后，未保存的表盘改动将丢失。"
+        onDiscard={confirmDiscardEdit}
         onCancel={cancelDiscardEdit}
       />
 
-      <ConfirmDialog
+      <UnsavedChangesSheet
         open={discardMaskAsk}
-        title="放弃本次修补"
-        confirmLabel="放弃"
-        danger
-        onConfirm={confirmDiscardMask}
+        title="放弃修补？"
+        description="退出后，本次对前景的修补将丢失。"
+        onDiscard={confirmDiscardMask}
         onCancel={cancelDiscardMask}
       />
 

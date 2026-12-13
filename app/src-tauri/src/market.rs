@@ -116,16 +116,22 @@ async fn fetch_decrypt(
         body["device_code"] = target.device_code.as_str().into();
         body["device_firmware"] = target.firmware_version.as_str().into();
     }
+    crate::diag::trace::stage("download_authorize", Value::Null);
     let r = http()?
         .post(format!("{}/v1/{path}", base.trim_end_matches('/')))
+        .header("X-Install-Trace",crate::diag::trace::current_id().unwrap_or_default())
+        .timeout(paid::DOWNLOAD_IDLE_LIMIT)
         .json(&body)
         .send()
-        .await?;
+        .await
+        .map_err(|e| anyhow!("获取下载凭证失败: {}", e.without_url()))?;
     let status = r.status();
-    let d: Value = r.json().await.unwrap_or_else(|_| json!({}));
+    crate::diag::trace::stage("download_authorize_response", json!({"http_status": status.as_u16()}));
     if !status.is_success() {
+        let d: Value = r.json().await.unwrap_or_else(|_| json!({}));
         bail!("{}", paid::api_error_text(&d, "获取下载凭证失败"));
     }
+    let d: Value = r.json().await.map_err(|e| anyhow!("读取下载凭证失败: {}", e.without_url()))?;
     let url = d["url"].as_str().ok_or_else(|| anyhow!("响应缺少下载地址"))?;
     let sha_plain = d["file"]["sha256_plain"]
         .as_str()
@@ -133,20 +139,10 @@ async fn fetch_decrypt(
         .to_string();
     let total = d["file"]["size"].as_u64().unwrap_or(0);
 
-    let mut resp = http()?.get(url).send().await?;
-    if !resp.status().is_success() {
-        bail!("下载失败（HTTP {}）", resp.status().as_u16());
-    }
-    let mut cipher: Vec<u8> = Vec::with_capacity(total.min(MAX_BYTES) as usize + 32);
-    while let Some(chunk) = resp.chunk().await? {
-        cipher.extend_from_slice(&chunk);
-        if cipher.len() as u64 > MAX_BYTES {
-            bail!("文件过大，已停止下载");
-        }
-        on_progress(cipher.len() as u64, total);
-    }
+    let cipher = paid::download_cipher(&http()?, url, total, Some(MAX_BYTES), &mut on_progress).await?;
     on_progress(cipher.len() as u64, total.max(cipher.len() as u64));
 
+    crate::diag::trace::stage("verify_package", json!({"cipher_bytes": cipher.len()}));
     let plain = unwrap_and_decrypt(
         secret,
         &d["key_wrap"],
@@ -337,7 +333,41 @@ pub async fn market_install(
     firmware_target: Option<crate::bridge::FirmwareTarget>,
     device_code: Option<String>,
 ) -> Result<Option<String>, String> {
+    let metadata = json!({
+        "variant_id": crate::diag::trace::safe_text(&variant_id, 100),
+        "quickapp": restype.as_deref() == Some("quickapp"),
+    });
+    crate::diag::trace::run(
+        "install_market",
+        metadata,
+        market_install_inner(
+            app, state, addr, variant_id, product_id, device_name, device_model,
+            face_name, restype, firmware_target, device_code,
+        ),
+    )
+    .await
+}
+
+async fn market_install_inner(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    addr: String,
+    variant_id: String,
+    product_id: Option<String>,
+    device_name: Option<String>,
+    device_model: Option<String>,
+    face_name: Option<String>,
+    // 资源类型：watchface（缺省）/ quickapp。快应用按 rpk 交给安装通道，没有表盘 id。
+    restype: Option<String>,
+    firmware_target: Option<crate::bridge::FirmwareTarget>,
+    device_code: Option<String>,
+) -> Result<Option<String>, String> {
+    crate::diag::trace::stage("check_target", serde_json::Value::Null);
     let is_app = restype.as_deref() == Some("quickapp");
+    crate::diag::set_context("install", json!({
+        "source": "market", "restype": if is_app { "quickapp" } else { "watchface" },
+        "phase": "download", "variant_id": &variant_id,
+    }));
     if let Some(target) = &firmware_target {
         target.verify(&addr).await?;
     }
@@ -364,7 +394,7 @@ pub async fn market_install(
             &variant_id,
             None,
             |sent, total| {
-                if last_emit.elapsed().as_millis() >= 120 || sent == total {
+                if sent == 0 || last_emit.elapsed().as_millis() >= 120 || sent == total {
                     last_emit = std::time::Instant::now();
                     paid::emit_progress(&app2, "download", "下载中…", Some(sent), Some(total));
                 }

@@ -1,3 +1,5 @@
+import { usePreviewHeight } from "../components/PageElements";
+import { PfButton } from "../components/Button";
 import React, { useEffect, useMemo, useState } from "react";
 import DialPreviewFrame, { previewCornerRadius } from "../DialPreviewFrame";
 import { invoke, b64ToDataUrl, frameSizeFor } from "../tauri";
@@ -74,6 +76,15 @@ export function DialEditorPage() {
     handleAddWallpaper,
     handleApplyDialConfig,
   } = useAppCtx();
+
+  const adjustRef = React.useRef<HTMLButtonElement>(null);
+  const doneRef = React.useRef<HTMLButtonElement>(null);
+  const wasExpanded = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (editParamsExpanded) doneRef.current?.focus({ preventScroll: true });
+    else if (wasExpanded.current) adjustRef.current?.focus({ preventScroll: true });
+    wasExpanded.current = editParamsExpanded;
+  }, [editParamsExpanded]);
 
   const [activeParamTab, setActiveParamTab] = useState<ParamTab>("style");
   const [activeSlotIndex, setActiveSlotIndex] = useState<number>(0);
@@ -202,6 +213,8 @@ export function DialEditorPage() {
   }, [previewSlots, activeSlotIndex]);
 
   const isPhotoMainMode = !!(editingDial?.isPhotoDial && !editingVideoProject);
+  const previewHeight = usePreviewHeight(canvasFrame.h, isPhotoMainMode && editParamsExpanded ? 380 : 320);
+  const previewWidth = Math.max(1, Math.round(canvasFrame.w * previewHeight / canvasFrame.h));
   const showParamWorkbench = isPhotoMainMode ? editParamsExpanded : hasAnyParam;
   const showSlotOverlay =
     showParamWorkbench && activeParamTab === "components" && previewSlots.length > 0;
@@ -271,7 +284,7 @@ export function DialEditorPage() {
                     type="button"
                     aria-pressed={active}
                     onClick={() => setActiveParamTab(tab.id)}
-                    className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 transition-colors duration-150 active:scale-[0.97] ${
+                    className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 pf-press ${
                       active
                         ? "bg-[var(--pf-primary-solid)] font-semibold text-white"
                         : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
@@ -281,7 +294,7 @@ export function DialEditorPage() {
                     {tab.count != null && tab.count > 0 && (
                       <span
                         className={`tabular-nums pf-fs-10 leading-none ${
-                          active ? "text-white/75" : "text-[var(--pf-i-45)]"
+                          active ? "text-white/75" : "text-[var(--pf-muted)]"
                         }`}
                       >
                         {tab.count}
@@ -300,11 +313,12 @@ export function DialEditorPage() {
           {asSheet && (
             <button
               type="button"
+              ref={doneRef}
               onClick={() => setEditParamsExpanded(false)}
-              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[var(--pf-primary-solid)] px-3 font-semibold text-white transition-transform active:scale-[0.97]"
+              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[var(--pf-primary-solid)] px-3 font-semibold text-white pf-press"
             >
               <Check className="h-3.5 w-3.5" weight="bold" />
-              <span className="pf-fs-11 leading-none">完成</span>
+              <span className="pf-fs-12 leading-none">完成</span>
             </button>
           )}
         </div>
@@ -313,7 +327,7 @@ export function DialEditorPage() {
         <div
           key={activeParamTab}
           className={`mt-3 w-full pf-tab-fade ${
-            asSheet ? "h-[188px] overflow-y-auto no-scrollbar" : "min-h-[156px]"
+            asSheet ? "h-[clamp(88px,calc(100dvh-270px),188px)] overflow-y-auto no-scrollbar" : "min-h-[156px]"
           }`}
         >
           {/* 1. 样式：复用 DialPreviewFrame 贴合设备真实圆角，全宽通栏滚动无裁切 */}
@@ -321,7 +335,7 @@ export function DialEditorPage() {
             hasStyleThumbs ? (
               <div
                 className={`w-full overflow-x-auto overflow-y-hidden no-scrollbar px-4 py-2 ${
-                  asSheet ? "h-full flex items-center" : ""
+                  asSheet ? "min-h-full flex items-center" : ""
                 }`}
                 style={{ touchAction: "pan-x" }}
               >
@@ -335,7 +349,7 @@ export function DialEditorPage() {
                         type="button"
                         aria-pressed={isSelected}
                         onClick={() => handleSelectStyle(st)}
-                        className="flex shrink-0 flex-col items-center gap-1.5 cursor-pointer active:scale-95 transition-transform"
+                        className="flex shrink-0 flex-col items-center gap-1.5 cursor-pointer pf-press"
                         style={{ width: Math.max(styleThumbFrame.w + 10, 58) }}
                       >
                         <div
@@ -373,7 +387,7 @@ export function DialEditorPage() {
                           className={`w-full truncate text-center pf-fs-11 leading-tight ${
                             isSelected
                               ? "text-[var(--pf-primary)] font-semibold"
-                              : "text-[var(--pf-i-55)] font-medium"
+                              : "text-[var(--pf-muted)] font-medium"
                           }`}
                         >
                           {st}
@@ -393,7 +407,7 @@ export function DialEditorPage() {
                       type="button"
                       aria-pressed={isSelected}
                       onClick={() => handleSelectStyle(st)}
-                      className={`h-10 px-3 rounded-xl text-left flex items-center justify-between gap-2 pf-fs-13 transition-all cursor-pointer active:scale-[0.98] ${
+                      className={`h-10 px-3 rounded-xl text-left flex items-center justify-between gap-2 pf-fs-13 cursor-pointer pf-press ${
                         isSelected
                           ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-1.5 ring-[var(--pf-primary)] font-semibold"
                           : "bg-[var(--pf-bg-4)] hover:bg-[var(--pf-bg-6)] text-[var(--pf-i-80)] font-medium"
@@ -412,7 +426,7 @@ export function DialEditorPage() {
           {activeParamTab === "color" && (
             <div
               className={`w-full overflow-x-auto overflow-y-hidden no-scrollbar px-4 py-2 ${
-                asSheet ? "h-full flex items-center" : ""
+                asSheet ? "min-h-full flex items-center" : ""
               }`}
               style={{ touchAction: "pan-x" }}
             >
@@ -429,7 +443,7 @@ export function DialEditorPage() {
                         setDialEditDirty(true);
                         setSelectedColorName(col.name);
                       }}
-                      className="flex w-[56px] shrink-0 flex-col items-center gap-1.5 cursor-pointer active:scale-95 transition-transform"
+                      className="flex w-[56px] shrink-0 flex-col items-center gap-1.5 cursor-pointer pf-press"
                     >
                       <span
                         className={`relative w-11 h-11 rounded-full overflow-hidden flex items-center justify-center transition-all ${
@@ -457,7 +471,7 @@ export function DialEditorPage() {
                         className={`w-full truncate text-center pf-fs-11 leading-tight ${
                           isSelected
                             ? "text-[var(--pf-primary)] font-semibold"
-                            : "text-[var(--pf-i-55)] font-medium"
+                            : "text-[var(--pf-muted)] font-medium"
                         }`}
                       >
                         {col.name}
@@ -487,7 +501,7 @@ export function DialEditorPage() {
                           type="button"
                           aria-pressed={active}
                           onClick={() => setActiveSlotIndex(slotIdx)}
-                          className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 transition-colors duration-150 active:scale-[0.97] ${
+                          className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 pf-press ${
                             active
                               ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-1 ring-[var(--pf-primary)] font-semibold"
                               : "bg-[var(--pf-bg-4)] text-[var(--pf-i-65)] font-medium"
@@ -519,7 +533,7 @@ export function DialEditorPage() {
                       type="button"
                       aria-pressed={isSelected}
                       onClick={() => selectContainerAt(activeContainer.slot, activeContainer.label, oi)}
-                      className={`h-10 px-3 rounded-xl text-left flex items-center justify-between gap-2 pf-fs-13 transition-all cursor-pointer active:scale-[0.98] ${
+                      className={`h-10 px-3 rounded-xl text-left flex items-center justify-between gap-2 pf-fs-13 cursor-pointer pf-press ${
                         isSelected
                           ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-1.5 ring-[var(--pf-primary)] font-semibold"
                           : "bg-[var(--pf-bg-4)] hover:bg-[var(--pf-bg-6)] text-[var(--pf-i-80)] font-medium"
@@ -560,21 +574,21 @@ export function DialEditorPage() {
                   {!isDeviceConnected || !connected.current.addr ? (
                     <>
                       <div className="pf-fs-16 font-semibold text-[var(--pf-ink)]">设备未连接</div>
-                      <div className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5 leading-relaxed">
+                      <div className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1.5 leading-relaxed">
                         连接设备后即可编辑表盘。
                       </div>
-                      <button
+                      <button aria-label="去连接"
                         type="button"
                         onClick={openDeviceDrawer}
-                        className="w-full mt-4 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
+                        className="w-full mt-4 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 pf-press cursor-pointer"
                       >
-                        去连接
+                        连接
                       </button>
                     </>
                   ) : dialSessionState === "loading" || dialSessionState === "idle" ? (
                     <>
                       <div className="pf-fs-16 font-semibold text-[var(--pf-ink)]">正在载入表盘…</div>
-                      <div className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5 leading-relaxed">
+                      <div className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1.5 leading-relaxed">
                         正在读取本地文件，请稍候。
                       </div>
                     </>
@@ -583,15 +597,15 @@ export function DialEditorPage() {
                       <div className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
                         非盘坊安装的表盘暂不支持编辑
                       </div>
-                      <div className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-1.5 leading-relaxed">
+                      <div className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1.5 leading-relaxed">
                         这个表盘不是通过盘坊安装的，本地没有可编辑的文件。用盘坊重新安装后即可编辑。
                       </div>
-                      <button
+                      <button aria-label="去我的资源"
                         type="button"
                         onClick={() => pushRoute("paid/dials")}
-                        className="w-full mt-4 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
+                        className="w-full mt-4 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 pf-press cursor-pointer"
                       >
-                        去我的资源
+                        我的资源
                       </button>
                     </>
                   )}
@@ -618,8 +632,8 @@ export function DialEditorPage() {
               <div className="px-6 subpage-top pb-4 flex flex-col items-center shrink-0 z-10 relative">
                   <DialPreviewFrame
                     screen={[canvasScreen.width, canvasScreen.height]}
-                    width={canvasFrame.w}
-                    height={canvasFrame.h}
+                    width={previewWidth}
+                    height={previewHeight}
                     className="select-none"
                     innerClassName="bg-black flex flex-col justify-between p-3.5"
                   >
@@ -765,7 +779,7 @@ export function DialEditorPage() {
               </div>
 
               {/* 可滑动编辑主体区：按 ① 壁纸（照片表盘最顶上）→ ② 视频/景深 → ③ 样式与组件 严格排序 */}
-              <div className="flex-1 min-h-0 overflow-hidden relative">
+              <div inert={isPhotoMainMode && editParamsExpanded} className={`flex-1 min-h-0 overflow-hidden relative ${isPhotoMainMode && editParamsExpanded ? "invisible" : ""}`}>
                 <div data-rb="y" data-rb-always="1" className="h-full overflow-y-auto no-scrollbar px-3.5 pb-32">
                 <div className="flex flex-col gap-2.5">
                   
@@ -778,7 +792,7 @@ export function DialEditorPage() {
                             壁纸
                           </span>
                           {(wallpapers.length > 0 || dialDefaultPhoto) && (
-                            <span className="pf-fs-12 font-medium text-[var(--pf-i-35)]">
+                            <span className="pf-fs-12 font-medium text-[var(--pf-muted)]">
                               {wallpapers.length > 0 ? wallpapers.length : 1}
                             </span>
                           )}
@@ -787,29 +801,20 @@ export function DialEditorPage() {
                         {wallpapers.length > 0 && (
                           <div className="flex items-center gap-2">
                             {wallManaging && dialDefaultPhoto && (
-                              <button
-                                type="button"
+                              <PfButton aria-label="恢复默认" size="xs" variant="secondary"
                                 onClick={() => {
                                   setCurrentWallpaperIndex(-1);
                                   setWallManaging(false);
                                   showToast("已切回默认壁纸，点底部「应用」生效");
                                 }}
-                                className="px-3 h-[30px] rounded-full pf-fs-12 font-medium bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] hover:bg-[var(--pf-bg-10)] active:scale-95 transition-all cursor-pointer"
                               >
-                                恢复默认
-                              </button>
+                                重置
+                              </PfButton>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => setWallManaging(v => !v)}
-                              className={`px-3 h-[30px] rounded-full pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer ${
-                                wallManaging
-                                  ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
-                                  : "bg-[var(--pf-bg-5)] text-[var(--pf-i-65)] hover:bg-[var(--pf-bg-10)]"
-                              }`}
-                            >
+                            <PfButton size="xs" variant={wallManaging ? "primary-soft" : "secondary"}
+                              aria-pressed={wallManaging} onClick={() => setWallManaging(v => !v)}>
                               {wallManaging ? "完成" : "管理"}
-                            </button>
+                            </PfButton>
                           </div>
                         )}
                       </div>
@@ -830,7 +835,7 @@ export function DialEditorPage() {
                               onClick={() => setCurrentWallpaperIndex(-1)}
                               aria-label="默认壁纸"
                               style={{ borderRadius: wallTileRadius + 3 }}
-                              className={`relative p-[2px] transition-all cursor-pointer active:scale-95 ${
+                              className={`relative p-[2px] cursor-pointer pf-press ${
                                 isSelected
                                   ? "ring-2 ring-[var(--pf-primary)]"
                                   : "opacity-90 hover:opacity-100"
@@ -927,7 +932,7 @@ export function DialEditorPage() {
                               onClick={() => setCurrentWallpaperIndex(idx)}
                               aria-label={`壁纸 ${idx + 1}`}
                               style={{ borderRadius: wallTileRadius + 3 }}
-                              className={`relative p-[2px] transition-all cursor-pointer active:scale-95 ${
+                              className={`relative p-[2px] cursor-pointer pf-press ${
                                 isSelected
                                   ? "ring-2 ring-[var(--pf-primary)]"
                                   : "opacity-90 hover:opacity-100"
@@ -1000,7 +1005,7 @@ export function DialEditorPage() {
                                     e.stopPropagation();
                                     handleRemoveWallpaper(idx);
                                   }}
-                                  className="absolute -top-1 -right-1 z-10 w-6 h-6 rounded-full bg-[var(--pf-danger-solid)] text-white flex items-center justify-center shadow-sm active:scale-90 transition-transform cursor-pointer"
+                                  className="absolute -top-1 -right-1 z-10 w-6 h-6 rounded-full bg-[var(--pf-danger-solid)] text-white flex items-center justify-center shadow-sm pf-press cursor-pointer"
                                 >
                                   <X className="w-3.5 h-3.5 stroke-[2.5]" />
                                 </span>
@@ -1019,7 +1024,7 @@ export function DialEditorPage() {
                             height: wallTileFrame.h + 4,
                             borderRadius: wallTileRadius + 3
                           }}
-                          className="border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-bg-2)] hover:bg-[var(--pf-bg-5)] text-[var(--pf-i-40)] flex items-center justify-center active:scale-95 transition-all cursor-pointer"
+                          className="border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-bg-2)] hover:bg-[var(--pf-bg-5)] text-[var(--pf-muted)] flex items-center justify-center pf-press cursor-pointer"
                         >
                           <Plus className="w-6 h-6 stroke-[2]" />
                         </button>
@@ -1036,7 +1041,7 @@ export function DialEditorPage() {
                         setVideoOpenId(editingVideoProject.id);
                         pushRoute("video");
                       }}
-                      className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 active:scale-[0.99] transition-all cursor-pointer"
+                      className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 pf-press-card cursor-pointer"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
@@ -1047,13 +1052,13 @@ export function DialEditorPage() {
                             视频表盘编辑
                           </div>
                           {editingVideoProject.title && (
-                            <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                            <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5 truncate">
                               {editingVideoProject.title}
                             </p>
                           )}
                         </div>
                       </div>
-                      <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
+                      <CaretRight className="w-5 h-5 text-[var(--pf-i-50)] shrink-0" />
                     </button>
                   ) : (() => {
                     const showVideoEntry = !!(editingDialFeature?.videoTemplateId && deviceVendor() !== "vivo");
@@ -1077,7 +1082,7 @@ export function DialEditorPage() {
                                 视频表盘
                               </span>
                             </div>
-                            <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
+                            <CaretRight className="w-5 h-5 text-[var(--pf-i-50)] shrink-0" />
                           </button>
                         )}
 
@@ -1099,13 +1104,13 @@ export function DialEditorPage() {
                                     景深表盘编辑
                                   </div>
                                   {editingDepthProject.title && (
-                                    <p className="pf-fs-13 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                                    <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5 truncate">
                                       {editingDepthProject.title}
                                     </p>
                                   )}
                                 </div>
                               </div>
-                              <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
+                              <CaretRight className="w-5 h-5 text-[var(--pf-i-50)] shrink-0" />
                             </button>
                           ) : (
                             <button
@@ -1123,7 +1128,7 @@ export function DialEditorPage() {
                                   景深表盘
                                 </span>
                               </div>
-                              <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] shrink-0" />
+                              <CaretRight className="w-5 h-5 text-[var(--pf-i-50)] shrink-0" />
                             </button>
                           )
                         )}
@@ -1136,8 +1141,10 @@ export function DialEditorPage() {
                     isPhotoMainMode ? (
                       <button
                         type="button"
+                        ref={adjustRef}
+                        aria-expanded={editParamsExpanded}
                         onClick={() => setEditParamsExpanded(true)}
-                        className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 active:scale-[0.99] transition-all cursor-pointer"
+                        className="w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-center justify-between gap-3 pf-press-card cursor-pointer"
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <span className="w-10 h-10 shrink-0 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] flex items-center justify-center">
@@ -1148,13 +1155,13 @@ export function DialEditorPage() {
                               样式与组件
                             </div>
                             {paramSummaryText && (
-                              <p className="pf-fs-12 font-normal text-[var(--pf-i-45)] mt-0.5 truncate">
+                              <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-0.5 truncate">
                                 {paramSummaryText}
                               </p>
                             )}
                           </div>
                         </div>
-                        <span className="shrink-0 h-7 px-3 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-12 font-medium inline-flex items-center">
+                        <span className="shrink-0 h-8 px-3 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-70)] pf-fs-12 font-medium inline-flex items-center">
                           调整
                         </span>
                       </button>
@@ -1170,6 +1177,7 @@ export function DialEditorPage() {
               {/* 照片表盘的半屏无遮挡工作台：常驻挂载 + GPU 双向滑入滑出动效，不盖住上方表盘画布 */}
               {isPhotoMainMode && hasAnyParam && (
                 <div
+                  inert={!editParamsExpanded}
                   aria-hidden={!editParamsExpanded}
                   className={`absolute inset-x-0 bottom-0 z-40 will-change-transform ${
                     editParamsExpanded ? "pointer-events-auto" : "pointer-events-none"
@@ -1189,22 +1197,22 @@ export function DialEditorPage() {
               )}
 
               {/* 3. 底部固定主按钮「应用」（不透明纯色底 + 原有分隔线） */}
-              <div data-pf-bottombar className="absolute bottom-0 left-0 right-0 p-5 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col pt-3 z-30">
-                <button
+              <div inert={isPhotoMainMode && editParamsExpanded} data-pf-bottombar className="absolute bottom-0 left-0 right-0 p-5 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col pt-3 z-30">
+                <button aria-label={isApplying ? "同步中" : appliedSuccess ? "已应用到手表" : "应用到手表"}
                   type="button"
                   onClick={handleApplyDialConfig}
                   disabled={isApplying || appliedSuccess}
-                  className="w-full h-[52px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-ok-solid)] text-white font-semibold pf-fs-17 active:scale-[0.98] transition-all cursor-pointer flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(0,0,0,0.10)]"
+                  className="w-full h-[44px] rounded-full bg-[var(--pf-primary-solid)] disabled:bg-[var(--pf-ok-solid)] text-white font-semibold pf-fs-16 pf-press cursor-pointer flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(0,0,0,0.10)]"
                 >
                   {isApplying ? (
                     <>
                       <CircleNotch className="w-5 h-5 animate-spin" />
-                      <span>正在同步到手环...</span>
+                      <span>同步中</span>
                     </>
                   ) : appliedSuccess ? (
                     <>
                       <Check className="w-5 h-5 stroke-[2]" />
-                      <span>已应用至手环</span>
+                      <span>已应用</span>
                     </>
                   ) : (
                     <span>应用</span>

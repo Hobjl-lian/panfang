@@ -4,24 +4,24 @@ import {
 } from "@phosphor-icons/react"
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { getDiagTicket, sendDiagFeedback, type DiagTicket, type SavedDiagTicket } from "../smartDiag"
-import { PfButton } from "./Button"
+import { PfButton, PfIconButton } from "./Button"
 import { BottomSheet } from "./ModalSheet"
 
 const PROGRESS_STEPS = ["正在检查设备状态", "正在分析失败原因", "正在生成解决步骤"]
 const TICKET_STATUSES = {
-  waiting_human: { label: "已转交盘坊技术支持，等待排查", Icon: Clock },
-  human_replied: { label: "技术支持已回复", Icon: ChatCircleText },
+  waiting_human: { label: "系统正在跟进", Icon: Clock },
+  human_replied: { label: "有新的处理进展", Icon: ChatCircleText },
   solved: { label: "该排查单已标记解决", Icon: Check },
   ignored: { label: "该排查单已关闭", Icon: XCircle },
 }
 const TRANSFERRING_STATUS = { label: "正在转交技术支持…", Icon: CircleNotch }
 const DEFAULT_AFDIAN_URL = "https://afdian.com/a/Hobjl"
 const ACTION_LABELS = {
-  check_update: "检查更新",
-  open_bt_settings: "打开蓝牙设置",
-  open_app_settings: "去开启应用权限",
-  retry_connect: "重新连接",
-  retry_install: "重新安装",
+  check_update: { text: "更新", label: "检查更新" },
+  open_bt_settings: { text: "蓝牙", label: "打开蓝牙设置" },
+  open_app_settings: { text: "权限", label: "去开启应用权限" },
+  retry_connect: { text: "重连", label: "重新连接" },
+  retry_install: { text: "重装", label: "重新安装" },
 }
 type Action = keyof typeof ACTION_LABELS
 
@@ -60,9 +60,7 @@ export default function SmartDiagSheet({
   notify,
 }: SmartDiagSheetProps) {
   const titleId = useId()
-  const closeButton = useRef<HTMLButtonElement>(null)
   const copyOfflineButton = useRef<HTMLButtonElement>(null)
-  const content = useRef<HTMLDivElement>(null)
   const isOpen = useRef(false)
   const [loading, setLoading] = useState(initialTicket === undefined)
   const [progress, setProgress] = useState(0)
@@ -77,35 +75,8 @@ export default function SmartDiagSheet({
   useLayoutEffect(() => {
     isOpen.current = open
     if (!open) return
-    const trigger = document.activeElement
-    closeButton.current?.focus({ preventScroll: true })
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault()
-        event.stopPropagation()
-        onClose()
-      }
-      if (event.key !== "Tab" || !content.current) return
-      const buttons = content.current.querySelectorAll<HTMLElement>("button:not(:disabled), textarea")
-      const first = buttons[0]
-      const last = buttons[buttons.length - 1]
-      const focused = document.activeElement
-      if (!content.current.contains(focused) || focused === (event.shiftKey ? first : last)) {
-        event.preventDefault()
-        const next = event.shiftKey ? last : first
-        next?.focus()
-      }
-    }
-    document.addEventListener("keydown", onKeyDown, true)
-    return () => {
-      isOpen.current = false
-      document.removeEventListener("keydown", onKeyDown, true)
-      if (trigger instanceof HTMLElement && trigger.isConnected) {
-        trigger.focus({ preventScroll: true })
-      }
-    }
-  }, [open, onClose])
+    return () => { isOpen.current = false }
+  }, [open])
 
   useEffect(() => {
     if (initialTicket !== undefined) return
@@ -135,6 +106,26 @@ export default function SmartDiagSheet({
   useLayoutEffect(() => {
     if (offline && open) copyOfflineButton.current?.focus({ preventScroll: true })
   }, [offline, open])
+
+  // 排查页打开时接收处理进展，避免覆盖刚提交的用户反馈。
+  useEffect(() => {
+    if (!open || !ticket || activity || offline || ["solved", "ignored"].includes(ticket.status)) return
+    let stopped = false
+    let timer: number
+    const poll = async () => {
+      try {
+        if (!document.hidden) {
+          const latest = await getDiagTicket(ticket.ticket_code, ticket.access_token ?? savedTicket?.accessToken)
+          if (!stopped && JSON.stringify(ticket) !== JSON.stringify(latest)) setTicket(latest)
+        }
+      } catch {
+        // 保留已有建议，网络恢复后继续刷新。
+      }
+      if (!stopped) timer = window.setTimeout(poll, 30000)
+    }
+    timer = window.setTimeout(poll, 15000)
+    return () => { stopped = true; window.clearTimeout(timer) }
+  }, [open, ticket, activity, offline, savedTicket?.accessToken])
 
   const refresh = async (code: string) => {
     setError(null)
@@ -193,26 +184,25 @@ export default function SmartDiagSheet({
 
   return (
     <BottomSheet open={open} onClose={onClose} zIndexClass="z-[140]" maxWidthClass="max-w-md" labelledBy={titleId}>
-      <div ref={content} className="min-h-0 flex flex-col">
+      <div className="min-h-0 flex flex-col">
         <header className="grid shrink-0 grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2 px-5 pt-4 pb-3">
           <span aria-hidden="true" className="w-11" />
           <h2 id={titleId} className="text-center pf-fs-17 font-semibold leading-tight text-[var(--pf-ink)]">智能排查</h2>
           <button
-            ref={closeButton}
             type="button"
             aria-label="关闭智能排查"
-            className="grid size-11 place-items-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+            className="grid size-11 place-items-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-press focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
             onClick={onClose}
           >
             <X aria-hidden="true" className="size-4" weight="bold" />
           </button>
         </header>
-        <div className="min-h-0 overflow-y-auto overscroll-contain px-5 pb-5 pf-fs-14 leading-relaxed text-[var(--pf-ink)] [scrollbar-gutter:stable_both-edges]">
+        <div className="min-h-0 overflow-y-auto overscroll-contain px-4 pb-5 pf-fs-14 leading-relaxed text-[var(--pf-ink)] [overflow-wrap:anywhere]">
           {xiaomiRecovery && (
             <div className="mb-3 grid gap-2 rounded-2xl bg-[var(--pf-bg-5)] p-3">
               <p>{xiaomiRecovery.hint}</p>
               <PfButton fullWidth variant="primary-soft" disabled={xiaomiRecovery.busy} onClick={xiaomiRecovery.onReimport}>
-                {xiaomiRecovery.busy ? "正在重新导入…" : "重新导入小米设备"}
+                {xiaomiRecovery.busy ? "同步中" : "同步设备"}
               </PfButton>
             </div>
           )}
@@ -248,30 +238,30 @@ export default function SmartDiagSheet({
           )}
           {loading && !offline && canSwitchOffline && (
             <div className="mt-3 flex justify-center">
-              <PfButton size="sm" variant="secondary" className="px-4"
+              <PfButton aria-label="切换到离线排查" size="sm" variant="secondary" className="px-4"
                 onClick={() => { setError(null); setOffline(true) }}>
-                改用离线排查
+                离线
               </PfButton>
             </div>
           )}
 
           {showOffline && (
-            <div className="grid gap-2.5">
+            <div className="grid grid-cols-1 gap-3">
               <div className="mb-2 flex flex-col items-center gap-2 px-3 pt-1 text-center">
                 <span aria-hidden="true" className={`grid size-11 place-items-center rounded-full ${offline ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]"}`}>
                   {offline ? <Package className="size-5" weight="bold" /> : <WarningCircle className="size-5" weight="bold" />}
                 </span>
                 <p role="status" className="pf-fs-16 font-semibold leading-snug">
-                  {offline ? "离线排查" : "暂时连不上智能排查服务"}
+                  {offline ? "离线排查" : "智能排查暂不可用"}
                 </p>
-                <p className="text-[var(--pf-i-70)]">你还可以把排查信息发给盘坊技术支持。</p>
+                <p className="text-[var(--pf-i-70)]">可将排查信息发给技术支持</p>
               </div>
-              <PfButton fullWidth ref={copyOfflineButton} onClick={onCopyOffline}>
-                <CopySimple aria-hidden="true" className="size-4 shrink-0" />复制排查信息
+              <PfButton aria-label="复制排查信息" fullWidth ref={copyOfflineButton} onClick={onCopyOffline}>
+                <CopySimple aria-hidden="true" className="size-4 shrink-0" />复制
               </PfButton>
-              <PfButton fullWidth variant="secondary" disabled={exportBusy} onClick={onExportOffline}>
+              <PfButton aria-label="导出诊断包" fullWidth variant="secondary" disabled={exportBusy} onClick={onExportOffline}>
                 <DownloadSimple aria-hidden="true" className="size-4 shrink-0" />
-                {exportBusy ? "正在导出…" : "导出本地诊断包"}
+                {exportBusy ? "导出中" : "导出"}
               </PfButton>
               {offlineText && (
                 <textarea readOnly aria-label="排查信息" value={offlineText} rows={5}
@@ -282,12 +272,13 @@ export default function SmartDiagSheet({
 
           {!loading && !offline && !ticket && savedCode && (
             <PfButton fullWidth disabled={activity === "refresh"} onClick={() => void refresh(savedCode)}>
-              {activity === "refresh" ? "正在查询…" : "重新查询上次排查结果"}
+              {activity === "refresh" ? "查询中" : "查进度"}
             </PfButton>
           )}
 
           {ticket && !offline && (
-            <div className="grid gap-2.5">
+            <div className="grid grid-cols-1 gap-3">
+              {ticket.reused && <p className="text-center pf-fs-13 text-[var(--pf-i-70)]">本次记录与上次相同，已打开原排查单。</p>}
               {ticketStatus ? (
                 isWaitingHuman ? (
                   <>
@@ -299,25 +290,25 @@ export default function SmartDiagSheet({
                       type="button"
                       onClick={() => void copyCode(ticket.ticket_code)}
                       aria-label={`复制排查码 ${ticket.ticket_code}`}
-                      className="flex min-w-0 flex-col items-center gap-1 rounded-2xl bg-[var(--pf-primary-10)] p-4 text-center transition active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+                      className="flex min-w-0 flex-col items-center gap-1 rounded-2xl bg-[var(--pf-primary-10)] p-4 text-center transition pf-press-card focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
                     >
-                      <span className="pf-fs-13 font-medium text-[var(--pf-primary)]">排查码（点击复制）</span>
+                      <span className="pf-fs-13 font-medium text-[var(--pf-primary)]">排查码</span>
                       <span className="max-w-full select-all break-all pf-fs-24 font-bold leading-tight tabular-nums">#{ticket.ticket_code}</span>
                     </button>
                   </>
                 ) : (
-                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-2xl bg-[var(--pf-bg-5)] px-3.5 py-2.5">
+                  <div className="flex flex-wrap min-w-0 items-center justify-between gap-2 rounded-2xl bg-[var(--pf-bg-5)] px-3.5 py-2.5">
                     <p role="status" className="inline-flex min-w-0 items-center gap-1.5 pf-fs-13 font-medium leading-snug text-[var(--pf-i-75)]">
                       <ticketStatus.Icon aria-hidden="true" className="size-4 shrink-0 text-[var(--pf-primary)]" weight="bold" />
-                      <span className="truncate">{ticketStatus.label}</span>
+                      <span>{ticketStatus.label}</span>
                     </p>
                     <button
                       type="button"
                       onClick={() => void copyCode(ticket.ticket_code)}
                       aria-label={`复制排查码 ${ticket.ticket_code}`}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--pf-card)] px-2.5 py-1 pf-fs-12 font-semibold tabular-nums text-[var(--pf-i-75)] active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+                      className="inline-flex min-h-11 min-w-0 items-center gap-1 rounded-2xl bg-[var(--pf-card)] px-2.5 py-1 pf-fs-14 font-semibold tabular-nums text-[var(--pf-i-75)] pf-press focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
                     >
-                      <span>#{ticket.ticket_code}</span>
+                      <span className="break-all select-all">#{ticket.ticket_code}</span>
                       <CopySimple aria-hidden="true" className="size-3.5 shrink-0" />
                     </button>
                   </div>
@@ -337,63 +328,66 @@ export default function SmartDiagSheet({
                       ))}
                     </ol>
                   )}
-                  {Object.entries(ACTION_LABELS).map(([action, label]) => {
+                  {Object.entries(ACTION_LABELS).map(([action, { text, label }]) => {
                     const runAction = actions[action as Action]
                     if (!runAction || !ticket.quick_actions.includes(action)) return null
                     return (
-                      <PfButton fullWidth key={action} variant="primary-soft" disabled={activity !== null}
+                      <PfButton fullWidth key={action} aria-label={label} variant="primary-soft" disabled={activity !== null}
                         onClick={() => { onClose(); runAction() }}>
                         {action === "open_bt_settings" && <Bluetooth aria-hidden="true" className="size-4 shrink-0" />}
                         {action === "open_app_settings" && <GearSix aria-hidden="true" className="size-4 shrink-0" />}
-                        {label}
+                        {text}
                       </PfButton>
                     )
                   })}
                 </>
               )}
 
+              {ticket.progress && <p role="status" className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3">{ticket.progress}</p>}
               {hasHumanReply && (
                 <section
                   className={`rounded-2xl p-4 ${isHumanReplied ? "bg-[var(--pf-primary-10)]" : "bg-[var(--pf-bg-5)]"}`}
                   aria-live="polite"
                 >
-                  <h3 className="flex items-center gap-2 pf-fs-15 font-semibold">
+                  {!isHumanReplied && <h3 className="flex items-center gap-2 pf-fs-15 font-semibold">
                     <ChatCircleText aria-hidden="true" className="size-4 shrink-0 text-[var(--pf-primary)]" weight="bold" />
                     技术支持回复
-                  </h3>
-                  <p className="mt-2 whitespace-pre-wrap break-words">{ticket.human_reply}</p>
+                  </h3>}
+                  <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${isHumanReplied ? "" : "mt-2"}`}>{ticket.human_reply}</p>
                 </section>
               )}
 
               {isHumanReplied && (
                 <>
                   <PfButton fullWidth disabled={activity !== null} onClick={() => void feedback(ticket.ticket_code, true)}>
-                    {activity === "solve" ? "正在提交…" : "问题解决了"}
+                    {activity === "solve" ? "提交中" : "已解决"}
                   </PfButton>
+                  <PfButton fullWidth variant="secondary" disabled={activity !== null}
+                    onClick={() => void feedback(ticket.ticket_code, false)}>仍未解决，继续排查</PfButton>
                   <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-                    <PfButton fullWidth variant="secondary" className="px-3"
-                      onClick={() => void copyCode(ticket.ticket_code, ticket.afdian_url)}>
-                      <span className="truncate">还是没解决，去爱发电私聊</span>
+                    <PfButton aria-label="继续求助" fullWidth variant="secondary" className="px-3"
+                      onClick={() => void copyCode(ticket.ticket_code, ticket.afdian_url || DEFAULT_AFDIAN_URL)}>
+                      <span>求助</span>
                       <ArrowSquareOut aria-hidden="true" className="size-4 shrink-0" />
                     </PfButton>
-                    <PfButton variant="secondary" aria-label="刷新处理进度" disabled={activity !== null}
+                    <PfIconButton className="self-center bg-[var(--pf-bg-5)]" aria-label="刷新处理进度" disabled={activity !== null}
                       onClick={() => void refresh(ticket.ticket_code)}>
                       <ArrowClockwise aria-hidden="true" className={`size-4 shrink-0 ${activity === "refresh" ? "motion-safe:animate-spin" : ""}`} />
-                    </PfButton>
+                    </PfIconButton>
                   </div>
                 </>
               )}
 
               {isWaitingHuman && (
                 <>
-                  <PfButton fullWidth className="px-3" onClick={() => void copyCode(ticket.ticket_code, ticket.afdian_url)}>
-                    <span className="whitespace-normal text-center leading-tight">复制排查码并去爱发电私聊</span>
+                  <PfButton aria-label="联系技术支持" fullWidth className="px-3" onClick={() => void copyCode(ticket.ticket_code, ticket.afdian_url || DEFAULT_AFDIAN_URL)}>
+                    <span className="whitespace-normal text-center leading-tight">求助</span>
                     <ArrowSquareOut aria-hidden="true" className="size-4 shrink-0" />
                   </PfButton>
                   <PfButton fullWidth variant="secondary" disabled={activity !== null}
                     onClick={() => void refresh(ticket.ticket_code)}>
                     <ArrowClockwise aria-hidden="true" className="size-4 shrink-0" />
-                    {activity === "refresh" ? "正在刷新…" : "刷新处理进度"}
+                    {activity === "refresh" ? "刷新中" : "刷新"}
                   </PfButton>
                   {ticket.general_tips.length > 0 && (
                     <section className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3">
@@ -403,7 +397,7 @@ export default function SmartDiagSheet({
                         onClick={() => setTipsOpen(v => !v)}
                         className="flex w-full items-center justify-between gap-2 text-left pf-fs-14 font-medium text-[var(--pf-i-75)]"
                       >
-                        <span>等待期间也可以先试试</span>
+                        <span>自助建议</span>
                         <CaretDown aria-hidden="true" className={`size-4 shrink-0 transition-transform ${tipsOpen ? "rotate-180" : ""}`} />
                       </button>
                       {tipsOpen && (
@@ -421,11 +415,11 @@ export default function SmartDiagSheet({
               {!ticketStatus && (
                 <div className="grid gap-2.5 border-t border-[var(--pf-bd-10)] pt-3">
                   <PfButton fullWidth disabled={activity !== null} onClick={() => void feedback(ticket.ticket_code, true)}>
-                    {activity === "solve" ? "正在提交…" : "问题解决了"}
+                    {activity === "solve" ? "提交中" : "已解决"}
                   </PfButton>
-                  <PfButton fullWidth variant="secondary" disabled={activity !== null}
+                  <PfButton aria-label="仍未解决，继续排查" fullWidth variant="secondary" disabled={activity !== null}
                     onClick={() => void feedback(ticket.ticket_code, false)}>
-                    试了还是不行，转人工
+                    仍未解决，继续排查
                   </PfButton>
                 </div>
               )}

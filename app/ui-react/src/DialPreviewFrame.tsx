@@ -180,6 +180,8 @@ export interface DialPreviewFrameProps {
   /** 预览框显示宽高（px） */
   width: number;
   height: number;
+  /** 去掉外投影（如快应用画廊场景），保留真实圆角、玻璃反光与细边高光 */
+  flat?: boolean;
   className?: string;
   /** 外层容器的额外样式（宽高与圆角已由组件计算，可在这里覆盖） */
   style?: CSSProperties;
@@ -194,6 +196,7 @@ export interface DialPreviewFrameProps {
   onPointerUp?: PointerEventHandler<HTMLDivElement>;
   onPointerCancel?: PointerEventHandler<HTMLDivElement>;
   onPointerLeave?: PointerEventHandler<HTMLDivElement>;
+  actionLabel?: string;
   onClick?: MouseEventHandler<HTMLDivElement>;
 }
 
@@ -201,6 +204,7 @@ export default function DialPreviewFrame({
   screen,
   width,
   height,
+  flat = false,
   className,
   style,
   innerClassName = "bg-[var(--pf-media)]",
@@ -212,6 +216,7 @@ export default function DialPreviewFrame({
   onPointerUp,
   onPointerCancel,
   onPointerLeave,
+  actionLabel,
   onClick,
 }: DialPreviewFrameProps) {
   // 同一页面可能同时有几十个预览框：渐变 ID 必须唯一，否则 SVG 会互相串色
@@ -223,13 +228,22 @@ export default function DialPreviewFrame({
   return (
     <div
       ref={frameRef}
-      className={`pf-market-dial ${className ?? ""}`}
+      className={`${flat ? "" : "pf-market-dial "}${className ?? ""}`.trim()}
       style={{ width, height, borderRadius: cornerR, ...style }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
       onPointerLeave={onPointerLeave}
+      role={actionLabel ? "button" : undefined}
+      aria-label={actionLabel}
+      tabIndex={actionLabel ? 0 : undefined}
+      onKeyDown={actionLabel ? event => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          if (!event.repeat) event.currentTarget.click();
+        }
+      } : undefined}
       onClick={onClick}
     >
       <div

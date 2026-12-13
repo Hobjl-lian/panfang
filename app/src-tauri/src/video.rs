@@ -1377,12 +1377,17 @@ fn current_job_meta(dir: &Path, job_id: &str) -> Result<Value, String> {
 struct DlHead {
     size: u64,
     sha256: String,
+    cipher_sha256: Option<String>,
     file_nonce: String,
     key_wrap: Value,
 }
 
 fn part_etag(part: &Path) -> PathBuf {
     part.with_extension("part.etag")
+}
+
+fn part_generation(part: &Path) -> PathBuf {
+    part.with_extension("part.gen")
 }
 
 fn strong_etag(value: &str) -> bool {
@@ -1393,6 +1398,7 @@ fn strong_etag(value: &str) -> bool {
 fn discard_part(part: &Path) {
     let _ = std::fs::remove_file(part);
     let _ = std::fs::remove_file(part_etag(part));
+    let _ = std::fs::remove_file(part_generation(part));
 }
 
 fn cleanup_parts(dir: &Path, current: Option<&str>) {
@@ -1401,7 +1407,10 @@ fn cleanup_parts(dir: &Path, current: Option<&str>) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue; };
-            let name_without_etag = name.strip_suffix(".etag").unwrap_or(name);
+            let name_without_etag = name
+                .strip_suffix(".etag")
+                .or_else(|| name.strip_suffix(".gen"))
+                .unwrap_or(name);
             if name_without_etag.starts_with("bin-") && name_without_etag.ends_with(".part")
                 && keep.as_deref() != Some(name_without_etag)
             {
@@ -1470,6 +1479,7 @@ async fn fetch_cipher(url: &str, token: &str, part: &Path, limit: usize) -> Resu
     let head = DlHead {
         size: hdr("x-wf-size").parse().unwrap_or(0),
         sha256: hdr("x-wf-sha256").to_owned(),
+        cipher_sha256: None,
         file_nonce: hdr("x-wf-file-nonce").to_owned(),
         key_wrap: json!({
             "epk": hdr("x-wf-key-epk"), "salt": hdr("x-wf-key-salt"),
@@ -1502,6 +1512,201 @@ async fn fetch_cipher(url: &str, token: &str, part: &Path, limit: usize) -> Resu
     Ok(head)
 }
 
+/// 服务端下载清单：新版优先从私有 OSS 取密文，解密参数不再依赖响应头。
+#[derive(Debug, Deserialize)]
+struct DlManifest {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    generation: String,
+    #[serde(default)]
+    cipher_size: u64,
+    #[serde(default)]
+    cipher_sha256: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    file_nonce: String,
+    #[serde(default)]
+    key_wrap: Value,
+}
+
+async fn fetch_manifest(
+    base: &str,
+    token: &str,
+    job_id: &str,
+    limit: usize,
+) -> Result<Option<DlManifest>, VideoError> {
+    let client = http_long().map_err(|e| VideoError::local("NETWORK", e))?;
+    let resp = client
+        .get(format!(
+            "{}/v1/video/jobs/{job_id}/download-url",
+            base.trim_end_matches('/')
+        ))
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| VideoError::local("NETWORK", format!("读取下载清单失败: {e}")))?;
+    if !resp.status().is_success() {
+        // 旧服务端没有这个接口，或任务未就绪：走原流式下载。
+        return Ok(None);
+    }
+    let value: Value = resp
+        .json()
+        .await
+        .map_err(|e| VideoError::local("INVALID_RESPONSE", format!("下载清单无效: {e}")))?;
+    if value["mode"].as_str() != Some("oss") {
+        return Ok(None);
+    }
+    let manifest: DlManifest = serde_json::from_value(value)
+        .map_err(|e| VideoError::local("INVALID_RESPONSE", format!("下载清单字段无效: {e}")))?;
+    let valid = manifest.cipher_size > 16
+        && manifest.cipher_size <= limit as u64 + 64
+        && manifest.generation.len() == 32
+        && manifest.generation.bytes().all(|b| b.is_ascii_hexdigit())
+        && !manifest.url.is_empty()
+        && !manifest.file_nonce.is_empty()
+        && manifest.key_wrap["cipher"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty());
+    Ok(valid.then_some(manifest))
+}
+
+/// OSS 直链下载：清单已经给出长度和校验值，这里只负责断点续传和写盘。
+async fn fetch_cipher_oss(
+    url: &str,
+    part: &Path,
+    manifest: &DlManifest,
+) -> Result<DlHead, VideoError> {
+    use tokio::io::AsyncWriteExt;
+
+    let client = http_long().map_err(|e| VideoError::local("NETWORK", e))?;
+    let total = manifest.cipher_size;
+    let generation_side = part_generation(part);
+    let same_generation = std::fs::read_to_string(&generation_side)
+        .ok()
+        .is_some_and(|value| value.trim() == manifest.generation);
+    let mut offset = if same_generation {
+        std::fs::metadata(part)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+            .min(total)
+    } else {
+        discard_part(part);
+        0
+    };
+    let mut req = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(600));
+    if offset > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| VideoError::local("NETWORK", format!("下载连接失败: {e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        discard_part(part);
+        return Err(VideoError::local(
+            "RESTART_DOWNLOAD",
+            "下载版本已变化，正在从头重试",
+        ));
+    }
+    if !status.is_success() {
+        return Err(json_or_err(resp).await.unwrap_err());
+    }
+    // OSS 若忽略 Range 返回 200，必须从头覆盖，不能把两段拼在一起。
+    if status == reqwest::StatusCode::OK && offset > 0 {
+        discard_part(part);
+        offset = 0;
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let expected = format!("bytes {offset}-{}/{total}", total - 1);
+        let matches = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            == Some(expected.as_str());
+        if offset == 0 || !matches {
+            discard_part(part);
+            return Err(VideoError::local(
+                "RESTART_DOWNLOAD",
+                "续传位置不匹配，正在从头重试",
+            ));
+        }
+    } else if status != reqwest::StatusCode::OK {
+        discard_part(part);
+        return Err(VideoError::local(
+            "INVALID_RESPONSE",
+            format!("下载返回了异常状态: {status}"),
+        ));
+    } else if let Some(length) = resp.content_length() {
+        if length != total {
+            discard_part(part);
+            return Err(VideoError::local(
+                "INVALID_RESPONSE",
+                "下载长度与服务端清单不符",
+            ));
+        }
+    }
+
+    let file = if offset > 0 {
+        std::fs::OpenOptions::new().append(true).open(part)
+    } else {
+        let _ = std::fs::remove_file(&generation_side);
+        let file = std::fs::File::create(part);
+        if file.is_ok() {
+            let _ = paid::atomic_write(&generation_side, manifest.generation.as_bytes());
+        }
+        file
+    }
+    .map_err(|e| VideoError::local("DISK", format!("打开临时文件失败: {e}")))?;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut got = offset;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| VideoError::local("NETWORK", format!("接收数据中断: {e}")))?
+    {
+        got += chunk.len() as u64;
+        if got > total {
+            drop(file);
+            discard_part(part);
+            return Err(VideoError::local(
+                "INVALID_RESPONSE",
+                "下载长度超出服务端声明",
+            ));
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| VideoError::local("DISK", format!("写入临时文件失败: {e}")))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| VideoError::local("DISK", format!("写入临时文件失败: {e}")))?;
+    if got != total {
+        return Err(VideoError::local(
+            "NETWORK",
+            format!("下载不完整（{got}/{total}），继续重试"),
+        ));
+    }
+    Ok(DlHead {
+        size: total,
+        sha256: manifest.sha256.clone(),
+        cipher_sha256: (!manifest.cipher_sha256.is_empty())
+            .then(|| manifest.cipher_sha256.clone()),
+        file_nonce: manifest.file_nonce.clone(),
+        key_wrap: manifest.key_wrap.clone(),
+    })
+}
+
+fn verified_oss_cipher(part: &Path, want: &str) -> Result<Option<Vec<u8>>, String> {
+    let bytes = std::fs::read(part).map_err(|e| format!("读取下载文件失败: {e}"))?;
+    Ok(paid::sha256_hex(&bytes).eq_ignore_ascii_case(want).then_some(bytes))
+}
+
 #[tauri::command]
 pub async fn video_job_fetch(
     state: tauri::State<'_, AppState>,
@@ -1525,33 +1730,77 @@ pub async fn video_job_fetch(
     current_job_meta(&pdir, job_id)?;
     let account = video_account(&state).await?;
     check_owner(&meta, &account).map_err(VideoError::ipc)?;
-    let url = format!("{}/v1/video/jobs/{job_id}/download", account.base.trim_end_matches('/'));
+    let old_url = format!("{}/v1/video/jobs/{job_id}/download", account.base.trim_end_matches('/'));
     let part = pdir.join(format!("bin-{job_id}.part"));
     let limit = max_bin_for_canvas(
         meta["job_canvas_w"].as_u64().or_else(|| meta["canvas_w"].as_u64()).unwrap_or(0) as u32,
         meta["job_canvas_h"].as_u64().or_else(|| meta["canvas_h"].as_u64()).unwrap_or(0) as u32,
     );
-    let mut attempts = 0;
-    let head = loop {
-        attempts += 1;
-        match fetch_cipher(&url, &account.token, &part, limit).await {
-            Ok(head) => break head,
-            Err(error) if attempts < 3 &&
-                (matches!(error.code(), Some("NETWORK" | "RESTART_DOWNLOAD"))
-                    || matches!(error.status, Some(416 | 500..=599))) =>
-            {
-                tokio::time::sleep(std::time::Duration::from_secs(if attempts == 1 { 2 } else { 5 })).await;
-            }
+    // 新版优先走私有 OSS 直链；清单不可用、开关关闭或下载失败时回退主站流式。
+    let mut head = None;
+    let mut verified_cipher = None;
+    let mut oss_tried = false;
+    for _ in 0..2 {
+        let manifest = match fetch_manifest(&account.base, &account.token, job_id, limit).await {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => break,
             Err(error) => {
-                persist_download_error(&pdir, job_id, &account, &error)?;
-                return Err(error.ipc());
+                eprintln!("[video] 下载清单不可用，回退主站: {}", error.message);
+                break;
+            }
+        };
+        oss_tried = true;
+        match fetch_cipher_oss(&manifest.url, &part, &manifest).await {
+            Ok(value) => {
+                if let Some(want) = value.cipher_sha256.as_deref() {
+                    let path = part.clone();
+                    let want = want.to_owned();
+                    verified_cipher = tauri::async_runtime::spawn_blocking(move || {
+                        verified_oss_cipher(&path, &want)
+                    }).await.map_err(|e| format!("校验密文失败: {e}"))??;
+                    if verified_cipher.is_none() {
+                        // 完整但已损坏的文件不能续传，直接切换主站。
+                        break;
+                    }
+                }
+                head = Some(value);
+                break;
+            }
+            // 签名过期或网络抖动：重新拉一次清单，带上已有进度继续。
+            Err(error) => eprintln!("[video] OSS 直链下载失败，准备重试: {}", error.message),
+        }
+    }
+    if head.is_none() && oss_tried {
+        discard_part(&part);
+    }
+    let head = if let Some(head) = head {
+        head
+    } else {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match fetch_cipher(&old_url, &account.token, &part, limit).await {
+                Ok(head) => break head,
+                Err(error) if attempts < 3 &&
+                    (matches!(error.code(), Some("NETWORK" | "RESTART_DOWNLOAD"))
+                        || matches!(error.status, Some(416 | 500..=599))) =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(if attempts == 1 { 2 } else { 5 })).await;
+                }
+                Err(error) => {
+                    persist_download_error(&pdir, job_id, &account, &error)?;
+                    return Err(error.ipc());
+                }
             }
         }
     };
     let (secret, _, _) = paid::device_identity(&state).map_err(|e| format!("读取设备密钥失败: {e}"))?;
     let paid_dir = paid::paid_dir(&app_data(&state)?);
     let (sealed, size, sha, mut preview) = tauri::async_runtime::spawn_blocking(move || {
-        let cipher = std::fs::read(&part).map_err(|e| format!("读取下载文件失败: {e}"))?;
+        let cipher = match verified_cipher {
+            Some(bytes) => bytes,
+            None => std::fs::read(&part).map_err(|e| format!("读取下载文件失败: {e}"))?,
+        };
         let decoded = paid::unwrap_and_decrypt_owned(&secret, &head.key_wrap, &head.file_nonce, cipher);
         discard_part(&part);
         let bytes = decoded.map_err(|e| format!("解密成品失败: {e:#}"))?;
@@ -1659,6 +1908,17 @@ async fn delete_project_jobs(state: &AppState, meta: &Value) -> Result<(), Strin
 #[cfg(test)]
 mod project_tests {
     use super::*;
+
+    #[test]
+    fn corrupt_oss_cipher_is_not_accepted_for_decryption() {
+        let part = std::env::temp_dir().join(format!("video-cipher-{}", rand::random::<u64>()));
+        std::fs::write(&part, b"valid").unwrap();
+        let want = paid::sha256_hex(b"valid");
+        assert_eq!(verified_oss_cipher(&part, &want).unwrap().unwrap(), b"valid");
+        std::fs::write(&part, b"wrong").unwrap();
+        assert!(verified_oss_cipher(&part, &want).unwrap().is_none());
+        std::fs::remove_file(part).unwrap();
+    }
 
     #[test]
     fn old_video_bin_cannot_install_for_a_new_job_but_survives_unsent_draft() {

@@ -1,11 +1,128 @@
-import { CircleNotch } from "@phosphor-icons/react"
-import { useEffect, useState } from "react"
-import type { ReactNode } from "react"
-import { PfButton } from "./Button"
+import { CircleNotch, X } from "@phosphor-icons/react"
+import { cloneElement, isValidElement, useLayoutEffect, useRef, useState } from "react"
+import type { ReactElement, ReactNode } from "react"
+import { PfButton, PfButtonGroup, PfIconButton } from "./Button"
 import type { PfButtonVariant } from "./Button"
 
-/** 退场动画时长，与 index.css 的 .pf-sheet-out 保持一致 */
+// 与 index.css 中的 --pf-sheet-exit 同步。保留最后一次有效内容，业务状态和焦点立即释放。
 const SHEET_EXIT_MS = 170
+
+export function SheetPresence({ children }: { children: ReactNode }) {
+  const child = isValidElement<{ exiting?: boolean }>(children) ? children : null
+  const last = useRef<ReactElement<{ exiting?: boolean }> | null>(null)
+  const [mounted, setMounted] = useState(!!child)
+  const open = !!child
+  useLayoutEffect(() => {
+    if (child) last.current = child
+  }, [child])
+  useLayoutEffect(() => {
+    if (open) {
+      setMounted(true)
+      return
+    }
+    if (!mounted) return
+    const clear = () => {
+      last.current = null
+      setMounted(false)
+    }
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      clear()
+      return
+    }
+    const timer = window.setTimeout(clear, SHEET_EXIT_MS)
+    return () => window.clearTimeout(timer)
+  }, [open, mounted])
+
+  if (child) return child
+  return mounted && last.current ? cloneElement(last.current, { exiting: true }) : null
+}
+
+/** 共用悬浮层。焦点按视觉层级约束，避免叠加排查面板时 Tab 回到底层。 */
+export function SheetLayer({ children, className, onClick, onEscape = onClick, exiting = false, label }: {
+  children: ReactNode
+  className: string
+  onClick?: () => void
+  onEscape?: () => void
+  exiting?: boolean
+  label?: string
+}) {
+  const layer = useRef<HTMLDivElement>(null)
+  const dismiss = useRef(onEscape)
+  dismiss.current = onEscape
+
+  useLayoutEffect(() => {
+    const el = layer.current
+    if (!el || exiting) return
+    const panel = el.querySelector<HTMLElement>('[role="dialog"]') ?? el
+    if (!panel.hasAttribute("aria-labelledby") && !panel.hasAttribute("aria-label")) {
+      const heading = panel.querySelector("h2,h3")
+      if (heading?.textContent) panel.setAttribute("aria-label", heading.textContent)
+    }
+    const trigger = document.activeElement
+    const topmost = () => {
+      const layers = Array.from(document.querySelectorAll<HTMLElement>("[data-pf-layer]"))
+      const top = layers.reduce<HTMLElement | undefined>((a, b) =>
+        !a || Number(getComputedStyle(b).zIndex) >= Number(getComputedStyle(a).zIndex) ? b : a, undefined)
+      return top === el && !document.querySelector("dialog[open]")
+    }
+    const controls = () => Array.from(el.querySelectorAll<HTMLElement>(
+      "button, a[href], input, select, textarea, summary, [tabindex]"
+    )).filter(node => node.tabIndex >= 0 && !node.matches(":disabled") && node.getClientRects().length)
+    const focus = (target?: HTMLElement) => (target ?? el).focus({ preventScroll: true })
+    if (topmost()) focus(controls()[0])
+    function keydown(event: KeyboardEvent) {
+      if (event.isComposing || !topmost()) return
+      if (event.key === "Escape") {
+        event.preventDefault()
+        event.stopPropagation()
+        dismiss.current?.()
+        return
+      }
+      if (event.key !== "Tab") return
+      const items = controls()
+      const index = items.findIndex(item => item === document.activeElement)
+      if (index < 0 || index === (event.shiftKey ? 0 : items.length - 1)) {
+        event.preventDefault()
+        const next = items[event.shiftKey ? items.length - 1 : 0] ?? el
+        next.focus()
+      }
+    }
+    // 部分 WebView 只缩小 visualViewport，页面布局高度仍不变。
+    const viewport = window.visualViewport
+    const resize = () => {
+      if (!viewport || viewport.scale !== 1) return
+      const rect = el.getBoundingClientRect()
+      el.style.bottom = Math.max(0, rect.bottom + (parseFloat(el.style.bottom) || 0)
+        - viewport.offsetTop - viewport.height) + "px"
+    }
+    resize()
+    viewport?.addEventListener("resize", resize)
+    document.addEventListener("keydown", keydown, true)
+    return () => {
+      viewport?.removeEventListener("resize", resize)
+      document.removeEventListener("keydown", keydown, true)
+      if (trigger instanceof HTMLElement && trigger.isConnected &&
+          (el.contains(document.activeElement) || document.activeElement === document.body)) focus(trigger)
+    }
+  }, [exiting])
+
+  useLayoutEffect(() => {
+    const el = layer.current
+    if (!el || !el.matches(".pf-sheet-layer, .pf-device-layer")) return
+    // 首次挂载先建立起始样式。快速关闭/重开时 CSS 会从当前帧反向过渡。
+    if (!exiting && !el.hasAttribute("data-pf-shown")) void el.offsetHeight
+    el.toggleAttribute("data-pf-shown", !exiting)
+  }, [exiting])
+
+  return (
+    <div ref={layer} className={className} tabIndex={-1}
+      data-pf-layer={exiting ? undefined : ""} inert={exiting}
+      role={label ? "dialog" : undefined} aria-modal={label ? true : undefined}
+      aria-label={label} aria-hidden={exiting || undefined} onClick={exiting ? undefined : onClick}>
+      {children}
+    </div>
+  )
+}
 
 export interface BottomSheetProps {
   open: boolean
@@ -18,7 +135,7 @@ export interface BottomSheetProps {
   children?: ReactNode
 }
 
-/** 统一底部悬浮托盘：入场阻尼上浮，关闭时播完 170ms 退场再卸载 DOM */
+/** 统一底部悬浮托盘，退出时保留原内容到过渡结束 */
 export function BottomSheet({
   open,
   onClose,
@@ -29,61 +146,70 @@ export function BottomSheet({
   labelledBy,
   children,
 }: BottomSheetProps) {
-  // open 为 true 时立即挂载；变 false 后继续保持挂载，直到退场动画播完
-  const [mounted, setMounted] = useState(open)
-
-  useEffect(() => {
-    if (open) {
-      setMounted(true)
-      return
-    }
-    if (!mounted) return
-    const timer = window.setTimeout(() => setMounted(false), SHEET_EXIT_MS)
-    return () => window.clearTimeout(timer)
-  }, [open, mounted])
-
-  if (!open && !mounted) return null
-
-  const exiting = !open
-  const motionClass = exiting ? "pf-mask-out" : "pf-mask-in"
-  const cardMotionClass = exiting ? "pf-sheet-out" : "pf-sheet-in"
-
   return (
-    <div
-      className={`fixed inset-0 ${zIndexClass} bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer ${motionClass} ${
-        exiting ? "pointer-events-none" : ""
-      }`}
-      aria-hidden={exiting ? true : undefined}
-      onClick={() => {
-        if (!locked && !exiting) onClose()
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={labelledBy}
-        inert={exiting}
-        className={`w-full ${maxWidthClass} bg-[var(--pf-card)] pf-card-border rounded-[26px] shadow-2xl overflow-hidden max-h-[84vh] flex flex-col ${cardMotionClass} ${cardClassName}`}
-        onClick={(event) => event.stopPropagation()}
-      >
-        {children}
+    <SheetPresence>
+      {open && (
+        <SheetLayer
+          className={`fixed inset-0 ${zIndexClass} bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 safe-bottom pf-sheet-layer`}
+          onClick={locked ? undefined : onClose}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={labelledBy}
+            className={`w-full ${maxWidthClass} bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in ${cardClassName}`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            {children}
+          </div>
+        </SheetLayer>
+      )}
+    </SheetPresence>
+  )
+}
+
+/** 编辑器退出时统一使用相同的标题区和操作顺序。未完成的内容不能保存时只允许继续或放弃。 */
+export function UnsavedChangesSheet({ open, title = "保存更改？", description, onCancel, onDiscard, onSave }: {
+  open: boolean
+  title?: string
+  description: string
+  onCancel: () => void
+  onDiscard: () => void
+  onSave?: () => void
+}) {
+  return (
+    <BottomSheet open={open} onClose={onCancel}>
+      <div className="relative p-5 text-center">
+        <PfIconButton className="absolute top-2 right-2" aria-label="继续编辑" onClick={onCancel}>
+          <X className="size-5" />
+        </PfIconButton>
+        <h3 className="px-8 pf-fs-17 font-semibold text-[var(--pf-ink)]">{title}</h3>
+        <p className="pf-note mt-2 text-balance leading-relaxed">{description}</p>
+        <PfButtonGroup columns={2} className="mt-5">
+          <PfButton variant="danger-soft" onClick={onDiscard}>放弃</PfButton>
+          <PfButton onClick={onSave ?? onCancel}>{onSave ? "保存" : "继续"}</PfButton>
+        </PfButtonGroup>
       </div>
-    </div>
+    </BottomSheet>
   )
 }
 
 export interface ConfirmDialogProps {
+  itemName?: string
+  description?: string
   open: boolean
   title: string
   confirmLabel?: string
   cancelLabel?: string
-  danger?: boolean
+  danger?: boolean | "soft"
   onConfirm: () => void
   onCancel: () => void
 }
 
 /** 简洁底部确认弹窗 */
 export function ConfirmDialog({
+  itemName,
+  description,
   open,
   title,
   confirmLabel = "确定",
@@ -94,22 +220,23 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   return (
     <BottomSheet open={open} onClose={onCancel}>
-      <div className="p-5 text-center">
-        <h3 className="pf-fs-18 font-semibold text-[var(--pf-ink)] text-center">
+      <div className="p-5 text-center [overflow-wrap:anywhere]">
+        <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] text-center">
           {title}
         </h3>
-        <div className="grid grid-cols-2 gap-3 mt-5">
-          <PfButton size="lg" variant="secondary" onClick={onCancel}>
+        {itemName && <p className="mt-2 pf-scroll-name no-scrollbar pf-fs-15 font-medium text-[var(--pf-ink)]">{itemName}</p>}
+        {description && <p className="pf-note mt-2 text-balance">{description}</p>}
+        <PfButtonGroup columns={2} className="mt-5">
+          <PfButton variant="secondary" onClick={onCancel}>
             {cancelLabel}
           </PfButton>
           <PfButton
-            size="lg"
-            variant={danger ? "danger" : "primary"}
+            variant={danger === "soft" ? "danger-soft" : danger ? "danger" : "primary"}
             onClick={onConfirm}
           >
             {confirmLabel}
           </PfButton>
-        </div>
+        </PfButtonGroup>
       </div>
     </BottomSheet>
   )
@@ -127,6 +254,7 @@ export interface ActionSheetAction {
 export interface ActionSheetProps {
   open: boolean
   title: string
+  description?: string
   actions: ActionSheetAction[]
   cancelLabel?: string
   onClose: () => void
@@ -142,6 +270,7 @@ const TONE_VARIANT: Record<ActionSheetTone, PfButtonVariant> = {
 export function ActionSheet({
   open,
   title,
+  description,
   actions,
   cancelLabel = "取消",
   onClose,
@@ -152,6 +281,7 @@ export function ActionSheet({
         <h3 className="pf-fs-18 font-semibold text-[var(--pf-ink)] text-center mb-1.5">
           {title}
         </h3>
+        {description && <p className="pf-note text-center">{description}</p>}
         {actions.map((action) => (
           <PfButton
             key={action.key}
@@ -166,7 +296,7 @@ export function ActionSheet({
             {action.label}
           </PfButton>
         ))}
-        <PfButton size="sm" fullWidth variant="secondary" onClick={onClose}>
+        <PfButton size="md" fullWidth variant="secondary" onClick={onClose}>
           {cancelLabel}
         </PfButton>
       </div>

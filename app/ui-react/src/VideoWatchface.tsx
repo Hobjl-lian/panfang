@@ -1,3 +1,6 @@
+import { motionList, usePreviewMotion } from "./hooks/listMotion"
+import { scrollBehavior, usePageMotion } from "./hooks/usePageMotion"
+import { PreviewGrid, usePreviewHeight } from "./components/PageElements"
 /**
  * 视频表盘（动态表盘）制作页。
  *
@@ -30,10 +33,11 @@ import {
 import {
   ActionSheet,
   BottomBar,
-  BottomSheet,
+  UnsavedChangesSheet,
   BusyOverlay,
   ConfirmDialog,
   CreatorHomePage,
+  TemplateAccess,
   FlipToggleRow,
   MediaPicker,
   PfButton,
@@ -514,13 +518,13 @@ function videoWorkStatus(p: Project, download: BinDownloadState | undefined, sho
     return { title: statusLabel(p.job_status), tone: "text-[var(--pf-primary)]" };
   }
   if (p.pending_submit) {
-    return { title: "提交待确认", tone: "text-[var(--pf-i-55)]" };
+    return { title: "提交待确认", tone: "text-[var(--pf-muted)]" };
   }
   if (p.job_status === "failed" || p.job_status === "expired") {
     return { title: statusLabel(p.job_status), tone: "text-[var(--pf-danger)]" };
   }
   if (p.draft_changed && p.job_id && !p.has_bin) {
-    return { title: "待重新生成", tone: "text-[var(--pf-i-55)]" };
+    return { title: "待重新生成", tone: "text-[var(--pf-muted)]" };
   }
   if (p.has_bin) {
     return showCompletion && readyVideoJob(p)
@@ -532,7 +536,7 @@ function videoWorkStatus(p: Project, download: BinDownloadState | undefined, sho
     return { title: "制作完成", detail, tone: "text-[var(--pf-ink)]" };
   }
   if (p.job_status === "cleared") {
-    return { title: "成品已清理", tone: "text-[var(--pf-i-55)]" };
+    return { title: "成品已清理", tone: "text-[var(--pf-muted)]" };
   }
   return null;
 }
@@ -890,7 +894,7 @@ export default function VideoWatchface({
     initialProjectId ? "project" : initialTemplateId ? "templates" : "home",
   );
   /** 页内转场序号：每次前进/返回都换 key，保证缩放淡入动画重新播放 */
-  const [screenSeq, setScreenSeq] = useState(0);
+  const { seq: screenSeq, className: screenAnimClass, move: moveScreen } = usePageMotion();
   const [projects, setProjects] = useState<Project[]>([]);
   const projectListVersion = useRef(0);
   const appliedProjectVersion = useRef(0);
@@ -1024,8 +1028,7 @@ export default function VideoWatchface({
   const [manageMode, setManageMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchDeleteAsk, setBatchDeleteAsk] = useState(false);
-  /** 清理表盘文件前确认：删掉后编辑页读不到成品 bin，作品就不能继续编辑了 */
-  const [clearBinAsk, setClearBinAsk] = useState(false);
+  const [clearKind, setClearKind] = useState<"video" | "frames" | "bin" | null>(null);
   /** 本次新选的视频还没保存到历史记录（退出编辑页要问一下） */
   const [draftDirty, setDraftDirty] = useState(false);
   const [retrySlotSync, setRetrySlotSync] = useState<string | null>(null);
@@ -1069,6 +1072,7 @@ export default function VideoWatchface({
   /** GIF 解码结果：每帧完整画面，不保留原始文件就能重新裁剪和抽帧 */
   const gifDecodedRef = useRef<GifDecoded | null>(null);
   const cropRef = useRef<HTMLDivElement | null>(null);
+  usePreviewMotion(cropRef, style?.id)
   const fileRef = useRef<HTMLInputElement | null>(null);
   const bgFileRef = useRef<HTMLInputElement | null>(null);
   const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1154,7 +1158,7 @@ export default function VideoWatchface({
     screensRef.current = [...screensRef.current, next];
     // 前进进入新屏 = 从顶部开始；返回走 popScreen，不清位置
     resetScroll(SCREEN_SCROLL_KEYS[next]);
-    setScreenSeq((n) => n + 1);
+    moveScreen("forward");
     setScreen(next);
     try {
       window.history.pushState({ panfang: true, route: "video" }, "", "#video");
@@ -1168,7 +1172,7 @@ export default function VideoWatchface({
     screensRef.current = [...screensRef.current.slice(0, -1), next];
     // 就地换屏视同前进进入：新屏从顶部开始
     resetScroll(SCREEN_SCROLL_KEYS[next]);
-    setScreenSeq((n) => n + 1);
+    moveScreen("forward");
     setScreen(next);
     try {
       window.history.replaceState({ panfang: true, route: "video" }, "", "#video");
@@ -1201,13 +1205,13 @@ export default function VideoWatchface({
     if (screen === "job") {
       const depthBefore = stack.length - 1;
       screensRef.current = ["home", "projects"];
-      setScreenSeq((n) => n + 1);
+      moveScreen("back");
       setScreen("projects");
       onInternalDepthChange?.(1 - depthBefore);
       return true;
     }
     screensRef.current = stack.slice(0, -1);
-    setScreenSeq((n) => n + 1);
+    moveScreen("back");
     setScreen(screensRef.current[screensRef.current.length - 1]);
     onInternalDepthChange?.(-1);
     return true;
@@ -2795,6 +2799,16 @@ export default function VideoWatchface({
   }, [videoDim, cw, ch, slotConfig, zoom, panX, panY]);
 
   /** 预览框：按画布比例等比，最大 168×210（与表盘编辑页同一个 frameSizeFor） */
+  const previewHeight = usePreviewHeight(210, slotConfig ? 432 : 380);
+  const [showTrimHint, setShowTrimHint] = useState(() => {
+    try { return localStorage.getItem("pf.trim.learned") !== "1"; }
+    catch { return true; }
+  });
+  const dismissTrimHint = () => {
+    if (!showTrimHint) return;
+    setShowTrimHint(false);
+    try { localStorage.setItem("pf.trim.learned", "1"); } catch { /* 本次会话内生效 */ }
+  };
   const previewFrame = useMemo(() => {
     const radius = (() => {
       switch (`${cw}x${ch}`) {
@@ -2816,8 +2830,8 @@ export default function VideoWatchface({
       radius,
       shape: cw === ch ? "circle" : "square",
     };
-    return frameSizeFor(info, 168, 210);
-  }, [cw, ch]);
+    return frameSizeFor(info, 168, previewHeight);
+  }, [cw, ch, previewHeight]);
 
   /** 轨道视野：缩放后只显示 [viewStartSafe, viewEndSafe] 这一段 */
   const viewSpan = duration > 0 ? duration / tlZoom : 1;
@@ -3173,7 +3187,7 @@ export default function VideoWatchface({
     const useBg = slotConfig && dragTarget === "bg" && bgMode === "photo" && !!bgPhotoUrl;
     if (!useBg && !videoDim) {
       if (slotConfig && !bgReady) {
-        bgCardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+        bgCardRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
       }
       return;
     }
@@ -3909,7 +3923,7 @@ export default function VideoWatchface({
       if (stack.length > 1) {
         const next = stack.slice(0, -1);
         screensRef.current = next;
-        setScreenSeq((n) => n + 1);
+        moveScreen("back");
         setScreen(next[next.length - 1]);
       }
       return;
@@ -3935,7 +3949,7 @@ export default function VideoWatchface({
 
   const Empty = ({ text }: { text: string }) => (
     <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-6 text-center">
-      <p className="pf-fs-13 font-normal text-[var(--pf-i-40)]">{text}</p>
+      <p className="pf-fs-13 font-normal text-[var(--pf-muted)]">{text}</p>
     </div>
   );
 
@@ -4222,7 +4236,6 @@ export default function VideoWatchface({
     else v.pause();
   }, [screen, detailPlaying, detailVideoReady, detailLiveReady, detailVideoUrl]);
 
-  const screenAnimClass = screenSeq === 0 ? "" : "page-enter-anim";
 
   if (screen === "home") {
     const jobTime = (p: Project) => p.job_created_at ?? p.created_at ?? p.updated_at ?? 0;
@@ -4238,7 +4251,7 @@ export default function VideoWatchface({
       <CreatorHomePage
         key={`${screen}-${screenSeq}`}
         title="视频表盘"
-        heroTitle="制作视频表盘"
+        heroTitle="用视频或动图制作表盘"
         heroIcon={<VideoCamera className="w-6 h-6" />}
         worksIcon={<FilmStrip className="w-6 h-6" />}
         worksCountLabel={allVisibleProjects.length > 0 ? `${allVisibleProjects.length} 个` : projectsError ? "读取失败" : "暂无作品"}
@@ -4250,7 +4263,7 @@ export default function VideoWatchface({
             >
               <span className={`pf-fs-12 font-semibold ${latestStatus.tone}`}>{latestStatus.title}</span>
               {latestStatus.detail && (
-                <span className="pf-fs-11 text-[var(--pf-i-55)]">{latestStatus.detail}</span>
+                <span className="pf-fs-11 text-[var(--pf-muted)]">{latestStatus.detail}</span>
               )}
             </span>
           ) : undefined
@@ -4332,7 +4345,7 @@ export default function VideoWatchface({
               prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id]
             );
           }}
-          className="relative w-full min-w-0 flex flex-col items-center active:scale-[0.98] transition-all cursor-pointer"
+          className="relative w-full min-w-0 flex flex-col items-center pf-press cursor-pointer"
         >
           <div
             className={`relative ${
@@ -4403,12 +4416,12 @@ export default function VideoWatchface({
             >
               <span className={`pf-fs-11 font-semibold leading-tight ${status.tone}`}>{status.title}</span>
               {status.detail && (
-                <span className="pf-fs-10 leading-tight text-[var(--pf-i-55)]">{status.detail}</span>
+                <span className="pf-fs-10 leading-tight text-[var(--pf-muted)]">{status.detail}</span>
               )}
             </div>
           )}
           {manageMode && (
-            <span className="pf-fs-10 font-normal text-[var(--pf-i-40)] mt-1 max-w-full truncate">
+            <span className="pf-fs-10 font-normal text-[var(--pf-muted)] mt-1 max-w-full truncate">
               {fmtSize(total)}
             </span>
           )}
@@ -4452,14 +4465,14 @@ export default function VideoWatchface({
                 return (
                   <div key={group.key}>
                     <div className="flex items-center justify-between px-0.5 mb-2.5">
-                      <span className="pf-fs-12 font-semibold text-[var(--pf-i-55)]">
+                      <span className="pf-fs-12 font-semibold text-[var(--pf-muted)]">
                         {group.label}
                       </span>
-                      <span className="pf-fs-11 font-normal text-[var(--pf-i-35)] tabular-nums">
+                      <span className="pf-fs-11 font-normal text-[var(--pf-muted)] tabular-nums">
                         {group.items.length}
                       </span>
                     </div>
-                    <div className={layout.gridClass}>
+                    <div ref={motionList} className={layout.gridClass}>
                       {group.items.map((p) =>
                         renderProjectCard(p, layout.cellMaxW)
                       )}
@@ -4474,18 +4487,19 @@ export default function VideoWatchface({
         extraOverlay={
           <ActionSheet
             open={batchDeleteAsk && selectedIds.length > 0}
-            title={`删除 ${selectedIds.length} 个作品`}
+            title={`已选 ${selectedIds.length} 个作品`}
+            description="删除会移除整个作品。清理会移除素材和缓存，只保留安装包。"
             onClose={() => setBatchDeleteAsk(false)}
             actions={[
               {
                 key: "delete",
-                label: "删除作品",
+                label: "删除",
                 tone: "danger",
                 onClick: () => void batchDeleteAll(),
               },
               {
                 key: "keep-bin",
-                label: "仅保留安装包",
+                label: "清理",
                 tone: "primary",
                 onClick: () => void batchKeepBin(),
               },
@@ -4495,9 +4509,12 @@ export default function VideoWatchface({
         }
       >
         {projectsError && (
-          <button className="pf-fs-13 text-[var(--pf-primary)] py-3" onClick={() => void loadProjects()}>
-            {projectsError}，点击重试
-          </button>
+          <div className="text-center">
+            <p role="alert" className="pf-note">{projectsError}</p>
+            <button className="pf-fs-13 text-[var(--pf-primary)] py-3" onClick={() => void loadProjects()}>
+              重试
+            </button>
+          </div>
         )}
         {loadingProjects ? (
           <Empty text="读取中…" />
@@ -4507,13 +4524,13 @@ export default function VideoWatchface({
               type="button"
               onClick={openTemplates}
               aria-label="制作视频表盘"
-              className="w-20 h-28 rounded-3xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-card)] text-[var(--pf-i-40)] flex items-center justify-center active:scale-95 transition-all cursor-pointer"
+              className="w-20 h-28 rounded-3xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-card)] text-[var(--pf-muted)] flex items-center justify-center pf-press cursor-pointer"
             >
               <Plus className="w-7 h-7 stroke-[2]" />
             </button>
           </div>
         ) : compatibleProjects.length > 0 ? (
-          <div className={mainLayout.gridClass}>
+          <div ref={motionList} className={mainLayout.gridClass}>
             {compatibleProjects.map((p) =>
               renderProjectCard(p, mainLayout.cellMaxW)
             )}
@@ -4560,7 +4577,7 @@ export default function VideoWatchface({
           <Empty text="正在读取模板…" />
         ) : templatesError ? (
           <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 text-center">
-            <p className="pf-fs-13 font-medium text-[var(--pf-i-45)]">{templatesError}</p>
+            <p className="pf-fs-13 font-medium text-[var(--pf-muted)]">{templatesError}</p>
             <button
               type="button"
               onClick={() => {
@@ -4569,7 +4586,7 @@ export default function VideoWatchface({
               }}
               className="mt-3 h-11 px-5 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-14 font-semibold cursor-pointer"
             >
-              {templatesError.includes("绑定") ? "去绑定爱发电" : "重试"}
+              {templatesError.includes("绑定") ? "绑定" : "重试"}
             </button>
           </div>
         ) : shownTemplates.length === 0 ? (
@@ -4583,55 +4600,7 @@ export default function VideoWatchface({
         ) : (
           <div className="flex flex-col gap-4">
             {allLocked && (
-              <div className="flex flex-col gap-3 bg-[var(--pf-card)] pf-card-border rounded-2xl px-4 py-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <LockSimple className="w-4 h-4 shrink-0 text-[var(--pf-amber)]" />
-                  <div className="min-w-0">
-                    <p className="pf-fs-14 font-semibold text-[var(--pf-ink)] truncate">未解锁</p>
-                    <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
-                      {!paidBound ? "已购买的账号，绑定后即可解锁" : "购买后点刷新即可解锁"}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  {!paidBound ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={onOpenPaid}
-                        className="flex-1 h-9 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-13 font-semibold active:scale-95 transition-all cursor-pointer"
-                      >
-                        绑定爱发电解锁
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openExternal(buyUrl)}
-                        className="h-9 px-4 shrink-0 rounded-full bg-[var(--pf-bg-8)] text-[var(--pf-ink)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer"
-                      >
-                        去爱发电购买
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => openExternal(buyUrl)}
-                        className="flex-1 h-9 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-13 font-semibold active:scale-95 transition-all cursor-pointer"
-                      >
-                        去爱发电购买
-                      </button>
-                      <button
-                        type="button"
-                        disabled={loadingTemplates}
-                        onClick={() => void loadTemplates()}
-                        className="h-9 px-4 shrink-0 rounded-full bg-[var(--pf-bg-8)] text-[var(--pf-ink)] pf-fs-13 font-medium active:scale-95 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-default"
-                      >
-                        {loadingTemplates ? "刷新中…" : "刷新"}
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
+              <TemplateAccess onBind={paidBound ? undefined : onOpenPaid} onRefresh={() => void loadTemplates()} />
             )}
             {shownTemplates.map((tpl) => {
               const expanded = !!expandedTemplates[tpl.id];
@@ -4647,25 +4616,15 @@ export default function VideoWatchface({
                       <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] truncate">
                         {tpl.name}
                       </h3>
-                      <p className="pf-fs-12 font-normal text-[var(--pf-i-40)] mt-0.5 truncate">
+                      <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-0.5 truncate">
                         {tpl.styles.length} 种样式
                       </p>
                     </div>
-                    {tpl.unlocked ? (
-                      <CheckCircle className="w-5 h-5 shrink-0 text-[var(--pf-ok)]" />
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setUnlockTarget(tpl)}
-                        className="h-8 px-3.5 shrink-0 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-12 font-semibold active:scale-95 transition-all cursor-pointer"
-                      >
-                        去解锁
-                      </button>
-                    )}
+                    {tpl.unlocked && <CheckCircle className="size-5 shrink-0 text-[var(--pf-ok)]" />}
                   </div>
-                  <div className="grid grid-cols-3 gap-x-3 gap-y-4">
-                    {visibleStyles.map((st) => {
-                      const thumb = styleThumbSize(st.canvas_w, st.canvas_h);
+                  <PreviewGrid columns={3} maxWidth={84}>
+                    {cellWidth => visibleStyles.map((st) => {
+                      const thumb = styleThumbSize(st.canvas_w, st.canvas_h, cellWidth);
                       const imgScale = previewImageScale([st.canvas_w, st.canvas_h]);
                       return (
                         <button
@@ -4678,9 +4637,9 @@ export default function VideoWatchface({
                               setUnlockTarget(tpl);
                             }
                           }}
-                          className="min-w-0 flex flex-col items-center gap-1.5 active:scale-[0.97] transition-transform cursor-pointer"
+                          className="w-full min-w-0 flex flex-col items-center gap-1.5 pf-press cursor-pointer"
                         >
-                          <span className="flex h-[116px] w-full items-center justify-center">
+                          <span className="flex flex-1 w-full items-end justify-center">
                             <span className="relative inline-flex">
                               <DialPreviewFrame
                                 screen={[st.canvas_w, st.canvas_h]}
@@ -4719,7 +4678,7 @@ export default function VideoWatchface({
                         </button>
                       );
                     })}
-                  </div>
+                  </PreviewGrid>
                   {hiddenCount > 0 && (
                     <button
                       type="button"
@@ -4731,7 +4690,7 @@ export default function VideoWatchface({
                       }
                       className="self-center h-8 px-3 rounded-full text-[var(--pf-primary)] pf-fs-12 font-medium active:opacity-60 transition-opacity cursor-pointer"
                     >
-                      {expanded ? "收起" : `展开其余 ${hiddenCount} 个样式`}
+                      {expanded ? "收起" : `展开（${hiddenCount}）`}
                     </button>
                   )}
                 </div>
@@ -4770,6 +4729,8 @@ export default function VideoWatchface({
   if (screen === "edit") {
     const galleryCanvas: [number, number] | null =
       deviceScreen ?? (style ? [style.canvas_w, style.canvas_h] : null);
+    const showStyles = (activeTemplate?.styles ?? []).filter(st => !galleryCanvas ||
+      (st.canvas_w === galleryCanvas[0] && st.canvas_h === galleryCanvas[1])).length > 1;
     const canDragBg = bgMode === "photo" && !!bgPhotoUrl;
     const activePreviewMode = slotEditOpen && editableSlots.length > 0
       ? "slots" : canDragBg ? dragTarget : "video";
@@ -4795,7 +4756,7 @@ export default function VideoWatchface({
         {/* 顶部固定：设备预览（往下滚不会把画布带走）；顶部留出顶栏高度，避免被模糊层盖住 */}
         <div
           data-no-rb="1"
-          className="shrink-0 px-4 pb-1 relative z-10 touch-none"
+          className={`shrink-0 px-4 pb-2 relative z-10 touch-none ${!hasSource && !slotEditOpen ? (showStyles ? "flex flex-col justify-center h-[68%]" : "flex flex-col justify-center h-full pb-12") : ""}`}
           style={{ paddingTop: TOPBAR_H }}
         >
           <DialPreviewFrame
@@ -4879,13 +4840,13 @@ export default function VideoWatchface({
                     }}
                   />
                 ) : (
-                  <button
+                  <button aria-label="选择视频"
                     type="button"
                     onClick={() => fileRef.current?.click()}
                     className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1.5 text-white/80 bg-black/35 cursor-pointer"
                   >
                     <VideoCamera className="w-7 h-7" />
-                    <span className="pf-fs-13 font-medium">选择视频</span>
+                    <span className="pf-fs-13 font-medium">选视频</span>
                   </button>
                 )}
               </div>
@@ -4923,13 +4884,13 @@ export default function VideoWatchface({
                 }}
               />
             ) : (
-              <button
+              <button aria-label="选择视频"
                 type="button"
                 onClick={() => fileRef.current?.click()}
                 className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-white/70 cursor-pointer"
               >
                 <VideoCamera className="w-8 h-8" />
-                <span className="pf-fs-14 font-medium">选择视频</span>
+                <span className="pf-fs-14 font-medium">选视频</span>
               </button>
             )}
             {(hasSource || slotConfig) && framePreviewUrl && (
@@ -4977,12 +4938,15 @@ export default function VideoWatchface({
             )}
           </DialPreviewFrame>
 
-          {slotConfig ? (
+          {!hasSource && !slotEditOpen && (
+            <p className="pf-note mt-3 text-center">{slotConfig ? "先选视频，再设置底图" : "可从视频或动图中截取最多 5 秒"}</p>
+          )}
+          {hasSource && slotConfig ? (
             <div className="mt-1.5 flex items-center justify-center">
               <div role="group" aria-label="预览编辑模式" className="inline-flex rounded-full bg-[var(--pf-bg-5)] p-0.5">
                 {([
-                  { id: "video", label: "拖动视频" },
-                  { id: "bg", label: "拖动底图" },
+                  { id: "video", label: "视频" },
+                  { id: "bg", label: "底图" },
                   { id: "slots", label: "组件" },
                 ] as const).map(({ id, label }) => {
                   if (id === "slots" && editableSlots.length === 0) return null;
@@ -4991,6 +4955,7 @@ export default function VideoWatchface({
                     <button
                       key={id}
                       type="button"
+                      aria-label={id === "slots" ? label : `拖动${label}`}
                       disabled={id === "bg" && !canDragBg}
                       aria-pressed={active}
                       onClick={() => {
@@ -5001,10 +4966,10 @@ export default function VideoWatchface({
                           setDragTarget(id);
                         }
                       }}
-                      className={`h-6 cursor-pointer whitespace-nowrap rounded-full px-3 pf-fs-11 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)] disabled:cursor-default disabled:text-[var(--pf-i-25)] ${
+                      className={`h-8 cursor-pointer whitespace-nowrap rounded-full px-3 pf-fs-12 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)] disabled:cursor-default disabled:text-[var(--pf-i-25)] ${
                         active
                           ? "bg-[var(--pf-card)] font-semibold text-[var(--pf-ink)] shadow-sm"
-                          : "font-medium text-[var(--pf-i-50)]"
+                          : "font-medium text-[var(--pf-muted)]"
                       }`}
                     >
                       {label}
@@ -5013,7 +4978,7 @@ export default function VideoWatchface({
                 })}
               </div>
             </div>
-          ) : editableSlots.length > 0 ? (
+          ) : hasSource && editableSlots.length > 0 ? (
             <div className="mt-1.5 flex items-center justify-center">
               <SlotPreviewPill
                 active={slotEditOpen}
@@ -5045,7 +5010,6 @@ export default function VideoWatchface({
             data-rb="y"
             data-rb-always="1"
             className="h-full overflow-y-auto overflow-x-hidden no-scrollbar px-3.5 pt-1 pb-28"
-            style={{ touchAction: "pan-y" }}
           >
             {slotEditOpen && editableSlots.length > 0 && (
               <SlotPreviewPanel
@@ -5082,9 +5046,10 @@ export default function VideoWatchface({
                 fallbackIcon={<FilmStrip className="w-4 h-4" />}
               />
 
+              {hasSource && <>
               <MediaPicker
                 hasMedia={hasSource}
-                emptyLabel="选择视频"
+                emptyLabel="选视频"
                 replaceLabel="更换视频"
                 previewUrl={videoCover || undefined}
                 previewNode={
@@ -5119,7 +5084,7 @@ export default function VideoWatchface({
                   </div>
 
                   <div className="flex rounded-full bg-[var(--pf-bg-5)] p-1">
-                    <button
+                    <button aria-label="选照片"
                       type="button"
                       onClick={() => {
                         setBgMode("photo");
@@ -5128,12 +5093,12 @@ export default function VideoWatchface({
                       className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
                         bgMode === "photo"
                           ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold"
-                          : "text-[var(--pf-i-50)] font-medium"
+                          : "text-[var(--pf-muted)] font-medium"
                       }`}
                     >
-                      选照片
+                      照片
                     </button>
-                    <button
+                    <button aria-label="纯色背景"
                       type="button"
                       onClick={() => {
                         setBgMode("solid");
@@ -5142,10 +5107,10 @@ export default function VideoWatchface({
                       className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
                         bgMode === "solid"
                           ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold"
-                          : "text-[var(--pf-i-50)] font-medium"
+                          : "text-[var(--pf-muted)] font-medium"
                       }`}
                     >
-                      纯色背景
+                      纯色
                     </button>
                   </div>
 
@@ -5153,19 +5118,19 @@ export default function VideoWatchface({
                     <div className="flex flex-col gap-2">
                       <MediaPicker
                         hasMedia={!!bgPhotoUrl}
-                        emptyLabel="选择照片"
+                        emptyLabel="选图"
                         replaceLabel="更换照片"
                         previewUrl={bgPhotoUrl || undefined}
                         onPick={() => bgFileRef.current?.click()}
                       />
                       {videoReady && (
-                        <button
+                        <button aria-label="用视频首帧"
                           type="button"
                           onClick={() => void extractVideoFirstFrameAsBg()}
-                          className="w-full h-9 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] active:scale-[0.99] transition-all pf-fs-12 font-medium cursor-pointer flex items-center justify-center gap-1.5"
+                          className="w-full h-9 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-press-card pf-fs-12 font-medium cursor-pointer flex items-center justify-center gap-1.5"
                         >
                           <FilmStrip className="w-4 h-4" />
-                          用视频首帧
+                          取首帧
                         </button>
                       )}
                       {bgPhotoUrl && (
@@ -5221,7 +5186,7 @@ export default function VideoWatchface({
                             onToggleY={() => setBgFlipY((v) => !v)}
                             className="pt-1"
                           />
-                          <button
+                          <button aria-label="恢复默认"
                             type="button"
                             onClick={() => {
                               setBgScale(1);
@@ -5233,10 +5198,10 @@ export default function VideoWatchface({
                               setBgFlipX(false);
                               setBgFlipY(false);
                             }}
-                            className="w-full h-10 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] active:scale-[0.99] transition-all pf-fs-13 font-medium text-[var(--pf-i-55)] cursor-pointer flex items-center justify-center gap-1.5"
+                            className="w-full h-10 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] pf-press-card pf-fs-13 font-medium text-[var(--pf-muted)] cursor-pointer flex items-center justify-center gap-1.5"
                           >
                             <ArrowCounterClockwise className="w-4 h-4" />
-                            恢复默认
+                            重置
                           </button>
                         </>
                       )}
@@ -5284,7 +5249,7 @@ export default function VideoWatchface({
                     <Scissors className="w-4 h-4 text-[var(--pf-primary)]" />
                     截取片段
                   </h3>
-                  <span className="pf-fs-12 font-medium text-[var(--pf-i-40)]">
+                  <span className="pf-fs-12 font-medium text-[var(--pf-muted)]">
                     {duration > 0
                       ? tlZoom > 1.01
                         ? `${tlZoom.toFixed(1)}x，已选 ${fmtTime(clipLen)}`
@@ -5293,6 +5258,9 @@ export default function VideoWatchface({
                   </span>
                 </div>
 
+                {showTrimHint && videoReady && (
+                  <p className="pf-note">拖动两端截取片段，双指缩放时间轴</p>
+                )}
                 {/* 轨道：缩略图 + 选区；单指拖选区/平移，双指缩放 */}
                 <div
                   ref={trimTrackRef}
@@ -5300,6 +5268,7 @@ export default function VideoWatchface({
                   className="relative h-14 rounded-xl bg-[var(--pf-bg-6)]"
                   style={{ touchAction: "none" }}
                   onPointerDown={onTrackDown}
+                  onPointerUpCapture={() => { if (videoReady) dismissTrimHint(); }}
                   onPointerMove={onTrackMove}
                   onPointerUp={onTrackUp}
                   onPointerCancel={onTrackUp}
@@ -5399,7 +5368,7 @@ export default function VideoWatchface({
                     onClick={togglePlay}
                     className={`w-9 h-9 shrink-0 rounded-full flex items-center justify-center transition-all ${
                       videoReady
-                        ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] active:scale-95 active:bg-[var(--pf-primary-20)] cursor-pointer"
+                        ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-press active:bg-[var(--pf-primary-20)] cursor-pointer"
                         : "bg-[var(--pf-bg-5)] text-[var(--pf-i-25)]"
                     }`}
                   >
@@ -5421,7 +5390,7 @@ export default function VideoWatchface({
                     }}
                     onScrub={(v) => scrubTo(trimStart + v)}
                   />
-                  <span className="w-[84px] shrink-0 text-right pf-fs-11 font-mono font-medium text-[var(--pf-i-40)] tabular-nums">
+                  <span className="w-[84px] shrink-0 text-right pf-fs-11 font-mono font-medium text-[var(--pf-muted)] tabular-nums">
                     {fmtTime(Math.min(clipLen, Math.max(0, playhead - trimStart)))} / {fmtTime(clipLen)}
                   </span>
                 </div>
@@ -5490,10 +5459,11 @@ export default function VideoWatchface({
                   if (!customOpen) setCustomCount(String(count));
                   setCustomOpen(!customOpen);
                 }}
-                className={`h-7 px-3 rounded-full pf-fs-12 font-medium active:scale-95 transition-all cursor-pointer ${
+                aria-expanded={customOpen}
+                className={`min-h-8 min-w-16 px-3 rounded-full pf-fs-12 font-medium pf-press cursor-pointer ${
                   customOpen || quality === "custom"
                     ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
-                    : "bg-[var(--pf-bg-4)] text-[var(--pf-i-45)]"
+                    : "bg-[var(--pf-bg-4)] text-[var(--pf-muted)]"
                 }`}
               >
                 高级
@@ -5511,7 +5481,7 @@ export default function VideoWatchface({
                     setCustomCount(String(n));
                     setCustomOpen(false);
                   }}
-                  className={`relative h-10 rounded-xl pf-fs-13 active:scale-[0.98] transition-all cursor-pointer ${
+                  className={`relative h-10 rounded-xl pf-fs-13 pf-press cursor-pointer ${
                     quality === level.key
                       ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
                       : "bg-[var(--pf-bg-4)] text-[var(--pf-i-60)] font-medium"
@@ -5532,14 +5502,21 @@ export default function VideoWatchface({
                 </button>
               ))}
             </div>
+            {!customOpen && (
+              <p className="pf-note">{quality === "custom" ? `自定义 · ${count} 帧` : "越流畅，生成的文件通常越大"}</p>
+            )}
             {customOpen && (
               <div className="flex flex-col gap-1.5">
-                <span className="pf-fs-12 font-medium text-[var(--pf-i-50)]">自定义帧数</span>
+                <span className="pf-fs-12 font-medium text-[var(--pf-muted)]">自定义帧数</span>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
                     inputMode="numeric"
                     pattern="[0-9]*"
+                    id="video-custom-count"
+                    aria-label="自定义帧数"
+                    aria-invalid={fpsBad}
+                    aria-describedby={fpsBad ? "video-fps-warning" : undefined}
                     value={customCount}
                     onChange={(e) => {
                       const s = e.target.value.replace(/[^\d]/g, "").slice(0, 3);
@@ -5566,9 +5543,9 @@ export default function VideoWatchface({
                     className="w-full h-10 rounded-xl bg-[var(--pf-bg-4)] px-3 pf-fs-14 font-medium text-[var(--pf-ink)] outline-none"
                     placeholder="1~300"
                   />
-                  <span className="pf-fs-12 font-normal text-[var(--pf-i-35)] shrink-0">帧</span>
+                  <span className="pf-fs-12 font-normal text-[var(--pf-muted)] shrink-0">帧</span>
                 </div>
-                <p className="pf-fs-12 font-normal text-[var(--pf-i-35)]">
+                <p className="pf-fs-12 font-normal text-[var(--pf-muted)]">
                   {clipLen > 0
                     ? `每秒约 ${(count / clipLen).toFixed(1)} 帧，最多 ${maxFrames} 帧`
                     : "选择素材后可自定义帧数"}
@@ -5576,7 +5553,7 @@ export default function VideoWatchface({
               </div>
             )}
             {fpsBad && (
-              <p className="pf-fs-11 font-medium text-[var(--pf-danger)]">
+              <p id="video-fps-warning" role="alert" className="pf-fs-13 font-medium text-[var(--pf-danger)]">
                 {fpsTooHigh
                   ? "帧率超过 60，请减少帧数或拉长片段。"
                   : "帧数太少（每秒至少 1 帧），请增加帧数或缩短片段。"}
@@ -5588,38 +5565,55 @@ export default function VideoWatchface({
           <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
             <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">播放方式</h3>
             <div className="flex rounded-full bg-[var(--pf-bg-5)] p-1">
-              <button
+              <button aria-label="循环播放"
                 type="button"
                 onClick={() => setMode("loop")}
                 className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
-                  mode === "loop" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold" : "text-[var(--pf-i-50)] font-medium"
+                  mode === "loop" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold" : "text-[var(--pf-muted)] font-medium"
                 }`}
               >
-                循环播放
+                循环
               </button>
-              <button
+              <button aria-label="播放一次"
                 type="button"
                 onClick={() => setMode("once")}
                 className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
-                  mode === "once" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold" : "text-[var(--pf-i-50)] font-medium"
+                  mode === "once" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold" : "text-[var(--pf-muted)] font-medium"
                 }`}
               >
-                播放一次
+                单次
               </button>
               </div>
             </section>
+              </>}
             </div>
           </div>
         </div>
 
-        <BottomBar>
+        {hasSource && <BottomBar>
           <div className="w-full">
+            {videoReady && fpsBad && !busy && (
+              <div className="flex items-center justify-center gap-2 pf-fs-13">
+                <span role="alert" className="text-[var(--pf-danger)]">帧数超出范围</span>
+                <button type="button" className="min-h-11 px-2 font-medium text-[var(--pf-primary)]"
+                  onClick={() => {
+                    setSlotEditOpen(false);
+                    setCustomCount(String(count));
+                    setCustomOpen(true);
+                    requestAnimationFrame(() => {
+                      const field = document.getElementById("video-custom-count");
+                      field?.scrollIntoView({ block: "center" });
+                      field?.focus({ preventScroll: true });
+                    });
+                  }}>调整</button>
+              </div>
+            )}
             {slotConfig && videoReady && !bgReady && !busy && (
               <p className="mb-1.5 text-center pf-fs-11 font-medium text-[var(--pf-amber)]">
                 请先在上方「底部背景」选择照片或纯色
               </p>
             )}
-            <PfButton
+            <PfButton aria-label="生成视频表盘"
               size="lg"
               fullWidth
               disabled={
@@ -5634,14 +5628,10 @@ export default function VideoWatchface({
               onPointerDown={onGenDown}
               onPointerUp={onGenUp}
             >
-              {busy
-                ? busy.startsWith("正在抽帧") && progress > 0
-                  ? `正在抽帧 ${progress}%`
-                  : busy
-                : "生成视频表盘"}
+              生成
             </PfButton>
           </div>
-        </BottomBar>
+        </BottomBar>}
 
         <BusyOverlay
           text={
@@ -5653,32 +5643,13 @@ export default function VideoWatchface({
           }
         />
 
-        <BottomSheet open={exitAsk} onClose={cancelExitAsk}>
-          <div className="p-5 text-center">
-            <h3 className="pf-fs-18 font-semibold text-[var(--pf-ink)]">
-              当前表盘还未保存
-            </h3>
-            <p className="pf-fs-13 text-[var(--pf-i-45)] font-normal mt-1.5">
-              是否保存到我的作品？
-            </p>
-            <div className="grid grid-cols-2 gap-3 mt-5">
-              <PfButton
-                size="lg"
-                variant="danger"
-                onClick={() => void confirmExit("discard")}
-              >
-                不保存
-              </PfButton>
-              <PfButton
-                size="lg"
-                variant="primary"
-                onClick={() => void confirmExit("save")}
-              >
-                保存
-              </PfButton>
-            </div>
-          </div>
-        </BottomSheet>
+        <UnsavedChangesSheet
+          open={exitAsk}
+          description="保存后可在「我的作品」继续编辑。"
+          onCancel={cancelExitAsk}
+          onDiscard={() => void confirmExit("discard")}
+          onSave={() => void confirmExit("save")}
+        />
       </div>
     );
   }
@@ -5696,8 +5667,8 @@ export default function VideoWatchface({
     if (done) {
       if (ready) taskDescription = "成品已下载，可以安装到手表。";
       else if (download === "retry") taskDescription = jobNotices[job?.id ?? ""] || "成品已生成。下载失败，请重试。";
-      else if (download === "downloading") taskDescription = "正在下载成品…";
-      else taskDescription = "成品已生成，等待下载。";
+      else if (download === "downloading") taskDescription = "下载完成后即可安装到手表。";
+      else taskDescription = "成品已生成，下载后即可安装。";
     } else if (failed) {
       taskDescription = friendlyJobError(current?.job_error ?? job?.error, current?.job_error_code ?? job?.error_code, current?.job_error_message);
     } else if (job?.id && jobNotices[job.id]) {
@@ -5711,48 +5682,48 @@ export default function VideoWatchface({
         <TopBar title="制作进度" onBack={backFromScreen} />
         <div className="flex-1 min-h-0 overflow-hidden relative">
           <div
-            className="h-full overflow-y-auto no-scrollbar px-6 pb-[116px] flex flex-col items-center justify-center"
+            className="h-full overflow-y-auto no-scrollbar px-6 safe-bottom flex flex-col items-center"
             style={{ paddingTop: TOPBAR_H }}
           >
-          <div className="w-full flex flex-col items-center">
+          <div className="my-auto py-5 shrink-0 w-full flex flex-col items-center">
             <div
               className={`w-16 h-16 rounded-full flex items-center justify-center ${
-                done ? "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]" : failed ? "bg-[var(--pf-danger-10)] text-[var(--pf-danger)]" : "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
+                done && ready ? "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]" : failed || download === "retry" ? "bg-[var(--pf-danger-10)] text-[var(--pf-danger)]" : "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
               }`}
             >
-              {done ? (
+              {done && ready ? (
                 <CheckCircle className="w-8 h-8" />
-              ) : failed ? (
+              ) : failed || download === "retry" ? (
                 <WarningCircle className="w-8 h-8" />
               ) : (
                 <ArrowClockwise className="w-8 h-8 animate-spin" />
               )}
             </div>
             <h2 className="pf-fs-20 font-semibold text-[var(--pf-ink)] mt-4 text-center">
-              {statusLabel(st)}
+              {done && !ready ? (download === "retry" ? "下载失败" : download === "downloading" ? "下载中" : "等待下载") : statusLabel(st)}
             </h2>
-            <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] mt-2 text-center leading-relaxed">
+            <p className="pf-note mt-2 text-center leading-relaxed [overflow-wrap:anywhere]">
               {taskDescription}
             </p>
             {done && download === "retry" && current && needsVideoBin(current) ? (
-              <PfButton size="md" className="mt-6 w-full max-w-xs" onClick={() => void refetchBin(current)}>
-                重试下载
+              <PfButton aria-label="重试下载" size="md" className="mt-6 w-full max-w-xs" onClick={() => void refetchBin(current)}>
+                重试
               </PfButton>
-            ) : done && (
-              <PfButton
+            ) : done && ready && (
+              <PfButton aria-label="安装到手表"
                 size="md"
                 className="mt-6 w-full max-w-xs"
                 disabled={!ready}
                 onClick={() => projectId && void installBin(projectId, job?.id)}
               >
                 <DeviceMobile className="w-5 h-5" />
-                安装到手表
+                安装
               </PfButton>
             )}
             {deviceConnected && projectId && recoveryFor === deviceAddr + ":" + projectId && (
-              <PfButton size="md" variant="secondary" className="mt-3 w-full max-w-xs"
+              <PfButton aria-label="恢复旧版到手表" size="md" variant="secondary" className="mt-3 w-full max-w-xs"
                 onClick={() => void installBin(projectId, undefined, true)}>
-                恢复旧版到手表
+                恢复旧版
               </PfButton>
             )}
             {(failed || done) && (
@@ -5770,7 +5741,7 @@ export default function VideoWatchface({
                   else backFromScreen();
                 }}
               >
-                {failed ? "调整后重试" : "再做一个"}
+                {failed ? "调整" : "新建"}
               </PfButton>
             )}
           </div>
@@ -6081,7 +6052,7 @@ export default function VideoWatchface({
               重试同步组件
             </PfButton>
           )}
-          {p.draft_changed && <p className="pf-fs-13 text-[var(--pf-i-55)]">作品已修改，请编辑并重新生成</p>}
+          {p.draft_changed && <p className="pf-fs-13 text-[var(--pf-muted)]">作品已修改，请编辑并重新生成</p>}
           {deviceConnected && recoveryFor === deviceAddr + ":" + p.id && (
             <PfButton size="sm" variant="secondary" onClick={() => void installBin(p.id, undefined, true)}>
               恢复旧版到手表
@@ -6095,13 +6066,13 @@ export default function VideoWatchface({
           {(p.job_status === "failed" || p.job_status === "expired") && (
             <div className="w-full max-w-xs bg-[var(--pf-danger-8)] rounded-2xl px-4 py-3 text-center">
               <p className="pf-fs-12 font-medium text-[var(--pf-danger)]">{statusLabel(p.job_status)}</p>
-              <p className="pf-fs-12 font-normal text-[var(--pf-i-55)] mt-0.5">
+              <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-0.5">
                 {friendlyJobError(p.job_error, p.job_error_code, p.job_error_message)}
               </p>
             </div>
           )}
           {p.job_id && (jobActive || needsVideoBin(p)) && jobNotices[p.job_id] && (
-            <p className="pf-fs-13 text-[var(--pf-i-55)]">{jobNotices[p.job_id]}</p>
+            <p className="pf-fs-13 text-[var(--pf-muted)]">{jobNotices[p.job_id]}</p>
           )}
           {jobActive && (
             <button
@@ -6118,19 +6089,19 @@ export default function VideoWatchface({
               <button
                 type="button"
                 onClick={() => void refetchBin(p)}
-                className="h-10 px-5 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-13 font-semibold cursor-pointer active:scale-95 transition-all"
+                className="h-10 px-5 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-13 font-semibold cursor-pointer pf-press"
               >
                 重试下载
               </button>
             ) : (
-              <p className="pf-fs-13 text-[var(--pf-i-55)]">
+              <p className="pf-fs-13 text-[var(--pf-muted)]">
                 {downloadStates[p.job_id ?? ""] === "downloading" ? "制作完成，正在下载成品…" : "制作完成，等待下载成品。"}
               </p>
             )
           )}
         </>
       }
-      primaryLabel="安装到手表"
+      primaryLabel="安装"
       primaryIcon={<DeviceMobile className="w-5 h-5" />}
       primaryDisabled={!p.has_bin}
       onPrimaryClick={() => void installBin(p.id)}
@@ -6143,14 +6114,14 @@ export default function VideoWatchface({
           label: p.source_kind === "gif" ? "动图" : "视频",
           sizeText: fmtSize(p.video_size),
           has: !!p.has_video,
-          onClear: () => void clearKinds(p.id, ["video"]),
+          onClear: () => { setDetailMoreOpen(false); setClearKind("video"); },
         },
         {
           key: "frames",
           label: "制作缓存",
           sizeText: fmtSize(p.frames_size),
           has: !!p.has_frames,
-          onClear: () => void clearKinds(p.id, ["frames"]),
+          onClear: () => { setDetailMoreOpen(false); setClearKind("frames"); },
         },
         {
           key: "bin",
@@ -6159,7 +6130,7 @@ export default function VideoWatchface({
           has: !!p.has_bin,
           onClear: () => {
             setDetailMoreOpen(false);
-            setClearBinAsk(true);
+            setClearKind("bin");
           },
         },
       ]}
@@ -6185,15 +6156,20 @@ export default function VideoWatchface({
             onCancel={() => setConfirmDelete(false)}
           />
           <ConfirmDialog
-            open={clearBinAsk}
-            title="清理安装包"
+            open={!!clearKind}
+            title={clearKind === "video" ? "清理作品素材？" : clearKind === "frames" ? "清理制作缓存？" : "清理安装包？"}
+            description={clearKind === "video"
+              ? "将删除作品内的素材副本，重新剪辑时需再次选择素材。手机相册不受影响。"
+              : clearKind === "frames"
+                ? "只删除制作时保存的画面缓存，保留原素材和安装包。"
+                : "清理后无法直接安装这个版本，需要重新制作。"}
             confirmLabel="清理"
             danger
             onConfirm={() => {
-              setClearBinAsk(false);
-              void clearKinds(p.id, ["bin"]);
+              if (clearKind) void clearKinds(p.id, [clearKind]);
+              setClearKind(null);
             }}
-            onCancel={() => setClearBinAsk(false)}
+            onCancel={() => setClearKind(null)}
           />
         </>
       }

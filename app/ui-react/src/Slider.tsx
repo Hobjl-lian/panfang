@@ -16,6 +16,8 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from
 import type { GenNumCtl } from "./tauri";
 
 export function DragSlider(props: {
+  label: string;
+  valueText?: string;
   value: number;
   min: number;
   max: number;
@@ -51,6 +53,7 @@ export function DragSlider(props: {
   /** 拖拽中高亮：只改内联样式，不触发重渲染 */
   const setDotActive = (on: boolean) => {
     const el = dotRef.current;
+    el?.toggleAttribute("data-pf-sliding", on);
     if (el) el.style.borderColor = on ? "var(--pf-primary)" : "";
   };
 
@@ -106,18 +109,34 @@ export function DragSlider(props: {
         {/* 指示点：视觉 + 无障碍语义；指针事件交给整行，避免只有 44px 热区能拖 */}
         <div
           role="slider"
+          aria-label={props.label}
+          aria-valuetext={props.valueText}
+          tabIndex={disabled ? -1 : 0}
+          onKeyDown={e => {
+            if (disabled) return;
+            let next: number;
+            switch (e.key) {
+              case "ArrowLeft": case "ArrowDown": next = cur - st; break;
+              case "ArrowRight": case "ArrowUp": next = cur + st; break;
+              case "Home": next = lo; break;
+              case "End": next = hi; break;
+              default: return;
+            }
+            e.preventDefault();
+            onChange(Math.min(hi, Math.max(lo, Number(next.toFixed(6)))));
+          }}
           aria-valuemin={lo}
           aria-valuemax={hi}
           aria-valuenow={cur}
           aria-disabled={disabled || undefined}
-          className={`pointer-events-none absolute top-1/2 w-11 h-11 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center ${
+          className={`focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)] rounded-full pointer-events-none absolute top-1/2 w-11 h-11 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center ${
             disabled ? "cursor-not-allowed" : "cursor-grab active:cursor-grabbing"
           }`}
           style={{ left: `${pct * 100}%` }}
         >
           <div
             ref={dotRef}
-            className="w-5 h-5 rounded-full bg-[var(--pf-card)] border-2 border-[var(--pf-bd-15)] shadow-[0_1px_4px_rgba(0,0,0,0.2)] transition-colors"
+            className="pf-thumb w-5 h-5 rounded-full bg-[var(--pf-card)] border-2 border-[var(--pf-bd-15)] shadow-[0_1px_4px_rgba(0,0,0,0.2)] transition-colors"
           />
         </div>
       </div>
@@ -146,11 +165,13 @@ export function GenSlider(props: {
       data-no-rb="1"
       style={{ touchAction: "pan-y" }}
     >
-      <div className="flex items-center gap-1 w-[52px] shrink-0 text-[var(--pf-i-45)] whitespace-nowrap">
+      <div className="flex items-center gap-1 w-[52px] shrink-0 text-[var(--pf-muted)] whitespace-nowrap">
         {icon}
         <span className="pf-fs-12 font-medium">{label}</span>
       </div>
       <DragSlider
+        label={label}
+        valueText={text}
         value={value}
         min={ctl.min}
         max={ctl.max}
@@ -158,7 +179,7 @@ export function GenSlider(props: {
         onChange={onChange}
         disabled={disabled}
       />
-      <span className="pf-fs-12 font-mono font-medium text-[var(--pf-i-55)] w-[44px] text-right shrink-0">
+      <span className="pf-fs-12 font-mono font-medium text-[var(--pf-i-55)] w-[52px] text-right whitespace-nowrap shrink-0">
         {text}
       </span>
     </div>
@@ -263,16 +284,17 @@ export function GenCustomColorPanel(props: {
       {hasVal ? (
         <div className="h-12 rounded-2xl border border-[var(--pf-bd-5)] mb-3" style={{ background: value }} />
       ) : (
-        <div className="h-12 rounded-2xl border border-dashed border-[var(--pf-bd-15)] mb-3 flex items-center justify-center pf-fs-12 font-normal text-[var(--pf-i-40)]">
+        <div className="h-12 rounded-2xl border border-dashed border-[var(--pf-bd-15)] mb-3 flex items-center justify-center pf-fs-12 font-normal text-[var(--pf-muted)]">
           {placeholder || "拖动下方滑杆选择颜色"}
         </div>
       )}
 
       <div className="flex items-center gap-2.5 h-10">
-        <span className="pf-fs-12 font-medium text-[var(--pf-i-45)] w-[52px] shrink-0 whitespace-nowrap">
+        <span className="pf-fs-12 font-medium text-[var(--pf-muted)] w-[52px] shrink-0 whitespace-nowrap">
           颜色
         </span>
         <DragSlider
+          label="颜色"
           value={hue}
           min={0}
           max={360}
@@ -283,10 +305,11 @@ export function GenCustomColorPanel(props: {
       </div>
 
       <div className="flex items-center gap-2.5 h-10">
-        <span className="pf-fs-12 font-medium text-[var(--pf-i-45)] w-[52px] shrink-0 whitespace-nowrap">
+        <span className="pf-fs-12 font-medium text-[var(--pf-muted)] w-[52px] shrink-0 whitespace-nowrap">
           深浅
         </span>
         <DragSlider
+          label="深浅"
           value={Math.round(shade * 100)}
           min={0}
           max={100}
@@ -295,7 +318,7 @@ export function GenCustomColorPanel(props: {
           trackStyle={{ background: shadeTrack }}
         />
       </div>
-      <div className="flex justify-between pf-fs-10 font-normal text-[var(--pf-i-35)] px-1 -mt-1">
+      <div className="flex justify-between pf-fs-10 font-normal text-[var(--pf-muted)] px-1 -mt-1">
         <span className="w-[52px]">黑</span>
         <span>白</span>
       </div>

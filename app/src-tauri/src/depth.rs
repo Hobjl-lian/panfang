@@ -559,12 +559,25 @@ pub fn repack_depth_bin(
         let pos = records_off + i * 16;
         let idx = u16le(tpl, pos)?;
         let off = u32le(tpl, pos + 8)? as usize;
-        if off < tpl.len() {
-            if idx == bg_idx {
-                bg_fmt = tpl[off];
-            } else if idx == fg_idx {
-                fg_fmt = tpl[off];
-            }
+        if idx != bg_idx && idx != fg_idx {
+            continue;
+        }
+        // 防呆：模板重打包后图片序号会变，清单里的 bg_idx / fg_idx 一旦过时，
+        // 会把用户照片塞进小图标位。这里要求两条记录必须是整张画布大小。
+        if off + 8 > tpl.len() {
+            bail!("模板图片记录 idx {idx} 越界");
+        }
+        let (rw, rh) = (u16le(tpl, off + 4)? as u32, u16le(tpl, off + 6)? as u32);
+        let role = if idx == bg_idx { "底图" } else { "前景" };
+        if (rw, rh) != (cw, ch) {
+            bail!(
+                "模板{role}记录 idx {idx} 是 {rw}×{rh}，不是画布 {cw}×{ch}；模板清单的 bg_idx/fg_idx 可能与 .bin 不匹配"
+            );
+        }
+        if idx == bg_idx {
+            bg_fmt = tpl[off];
+        } else {
+            fg_fmt = tpl[off];
         }
     }
 
@@ -797,6 +810,18 @@ fn recommended_res(ram_mb: u64) -> u32 {
 
 // ---------------------------------------------------------------- 模型状态 / 下载
 
+mod model_prefix;
+
+fn model_apk(_app: &tauri::AppHandle) -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        use matting::MattingExt;
+        _app.matting().model_apk()
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
 /// 查询模型状态：本地是否已下载 + 服务端 model-info（断网时只返回本地状态）。
 #[tauri::command]
 pub async fn depth_model_status(
@@ -829,12 +854,13 @@ pub async fn depth_model_status(
             let remote_sha = pick_string(&info, &["sha256", "sha", "hash"])
                 .map(|s| s.to_ascii_lowercase())
                 .filter(|s| valid_sha256(s));
+            let total = pick_u64(&info, &["size", "bytes", "sizeBytes"]);
             out["remote"] = info;
             if size > 0 {
-                if let Some(remote_sha) = remote_sha {
+                if let Some(remote_sha) = remote_sha.as_ref() {
                     let same = matches!(
                         local_sha.as_deref(),
-                        Some(local) if local.eq_ignore_ascii_case(&remote_sha)
+                        Some(local) if local.eq_ignore_ascii_case(remote_sha)
                     );
                     if !same {
                         // 服务端换了模型包：老设备上的旧文件不能继续用，标成待更新
@@ -843,6 +869,11 @@ pub async fn depth_model_status(
                     }
                 }
             }
+            if out["downloaded"] == false && total > 0 {
+                let offset = model_prefix::Prefix::find(model_apk(&app), remote_sha.as_deref(), total)
+                    .map_or(0, |p| p.len);
+                out["downloadBytes"] = json!(total - offset);
+            }
         }
         Ok(Err(e)) => out["serverError"] = json!(e),
         Err(_) => out["serverError"] = json!("查询模型信息超时，已使用本地状态"),
@@ -850,43 +881,66 @@ pub async fn depth_model_status(
     Ok(out)
 }
 
-/// 流式下载模型到 `.part`，边下边算 sha256，校验通过后原子重命名。
-///
-/// 进度事件：`depth-model-progress` → `{ downloaded, total, percent }`。
-#[tauri::command]
-pub async fn depth_model_download(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<Value, String> {
+fn model_origin_url(base: &str, url: &str) -> Option<String> {
+    let mut link = url::Url::parse(url).ok()?;
+    if link.origin() != url::Url::parse(base).ok()?.origin()
+        || !link.path().starts_with("/app/models/")
+        || link.query_pairs().any(|(key, _)| key == "mirror_origin")
+    {
+        return None;
+    }
+    link.query_pairs_mut().append_pair("mirror_origin", "1");
+    Some(link.to_string())
+}
+
+async fn download_model_part(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    part_path: &Path,
+    mut expected_sha: Option<String>,
+    size_hint: u64,
+) -> Result<(String, u64, u64, u64), String> {
     use std::io::Write as _;
 
-    let info = fetch_model_info(&state).await?;
-    let base = crate::paid::service_base(&state)?;
-    let raw_url = pick_string(&info, &["url", "downloadUrl", "download_url"])
-        .ok_or_else(|| "服务端没有给出模型下载地址".to_string())?;
-    let url = absolute_url(&base, &raw_url)?;
-    let mut expected_sha = pick_string(&info, &["sha256", "sha", "hash"])
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| valid_sha256(s));
-    let size_hint = pick_u64(&info, &["size", "bytes", "sizeBytes"]);
-
-    let dir = model_dir(&state)?;
-    let final_path = dir.join(MODEL_FILE);
-    let part_path = dir.join(format!("{MODEL_FILE}.part"));
-    let _ = std::fs::remove_file(&part_path);
-
-    let mut req = download_client()?.get(&url);
-    if let Some(token) = auth_token(&state) {
-        req = req.bearer_auth(token);
+    let prefix = model_prefix::Prefix::find(model_apk(app), expected_sha.as_deref(), size_hint);
+    let path = part_path.to_owned();
+    let (mut file, mut hasher, mut offset) = tauri::async_runtime::spawn_blocking(move || {
+        model_prefix::seed(&path, prefix)
+    })
+    .await
+    .map_err(|e| format!("准备抠图组件失败: {e}"))?
+    .map_err(|e| format!("创建模型临时文件失败: {e}"))?;
+    let request = |start| {
+        let mut req = client.get(url);
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        if start > 0 {
+            req = req.header("Range", format!("bytes={start}-")).header("Accept-Encoding", "identity");
+        }
+        req.send()
+    };
+    let mut resp = request(offset).await.map_err(|_| "下载模型失败，请检查网络后重试".to_string())?;
+    if offset > 0 && !model_prefix::valid_tail(&resp, offset, size_hint) {
+        // 旧镜像忽略 Range 时直接复用 200 的完整响应。错误分段只重试一次全量请求。
+        if matches!(resp.status().as_u16(), 206 | 416) {
+            drop(resp);
+            resp = request(0).await.map_err(|_| "重新下载完整模型失败，请重试".to_string())?;
+        }
+        if resp.status().as_u16() == 200 {
+            (file, hasher, offset) = model_prefix::seed(part_path, None)
+                .map_err(|e| format!("重置模型临时文件失败: {e}"))?;
+        }
     }
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|_| "下载模型失败，请检查网络后重试".to_string())?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(server_error(status, &body));
+    }
+    if status.as_u16() != if offset > 0 { 206 } else { 200 } {
+        return Err(format!("模型下载响应异常（HTTP {status}）"));
     }
     if expected_sha.is_none() {
         expected_sha = resp
@@ -899,28 +953,24 @@ pub async fn depth_model_download(
     let expected_sha = expected_sha
         .ok_or_else(|| "服务端未提供模型 sha256，已拒绝下载".to_string())?;
     let total = if size_hint > 0 {
-        size_hint
+        size_hint - offset
     } else {
         resp.content_length().unwrap_or(0)
     };
 
-    let mut file =
-        std::fs::File::create(&part_path).map_err(|e| format!("创建模型临时文件失败: {e}"))?;
-    let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut last_percent: u64 = u64::MAX;
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
-                if let Err(e) = file.write_all(&chunk) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&part_path);
-                    return Err(format!("写入模型文件失败: {e}"));
+                if total > 0 && downloaded + chunk.len() as u64 > total {
+                    return Err("模型下载大小超出预期，请重试".to_string());
                 }
+                file.write_all(&chunk).map_err(|e| format!("写入模型文件失败: {e}"))?;
                 hasher.update(&chunk);
                 downloaded += chunk.len() as u64;
                 let percent = if total > 0 {
-                    (downloaded.saturating_mul(100) / total).min(100)
+                    (downloaded.saturating_mul(100) / total).min(99)
                 } else {
                     0
                 };
@@ -937,21 +987,57 @@ pub async fn depth_model_download(
                 }
             }
             Ok(None) => break,
-            Err(_) => {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err("模型下载中断，请重试".to_string());
-            }
+            Err(_) => return Err("模型下载中断，请重试".to_string()),
         }
     }
-    let _ = file.sync_all();
+    file.sync_all().map_err(|e| format!("保存模型失败: {e}"))?;
     drop(file);
 
     let got_sha = hex::encode(hasher.finalize());
-    if got_sha != expected_sha {
-        let _ = std::fs::remove_file(&part_path);
+    if got_sha != expected_sha || (total > 0 && downloaded != total) {
         return Err("模型校验失败（下载内容与服务端不一致），请重试".to_string());
     }
+    Ok((got_sha, downloaded, total, offset))
+}
+
+/// 流式下载模型到 `.part`，边下边算 sha256，校验通过后原子重命名。
+///
+/// 进度事件：`depth-model-progress` → `{ downloaded, total, percent }`。
+#[tauri::command]
+pub async fn depth_model_download(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Value, String> {
+    static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = DOWNLOAD.try_lock().map_err(|_| "抠图组件正在下载，请稍候".to_string())?;
+    let info = fetch_model_info(&state).await?;
+    let base = crate::paid::service_base(&state)?;
+    let raw_url = pick_string(&info, &["url", "downloadUrl", "download_url"])
+        .ok_or_else(|| "服务端没有给出模型下载地址".to_string())?;
+    let url = absolute_url(&base, &raw_url)?;
+    let expected_sha = pick_string(&info, &["sha256", "sha", "hash"])
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| valid_sha256(s));
+    let size_hint = pick_u64(&info, &["size", "bytes", "sizeBytes"]);
+
+    let dir = model_dir(&state)?;
+    let final_path = dir.join(MODEL_FILE);
+    let part_path = dir.join(format!("{MODEL_FILE}.part"));
+    let _cleanup = model_prefix::PartialFile(part_path.clone());
+    let client = download_client()?;
+    let token = auth_token(&state);
+    let fetch = |link| download_model_part(
+        &app, &client, link, token.as_deref(), &part_path, expected_sha.clone(), size_hint,
+    );
+    let (got_sha, downloaded, total, offset) = match fetch(&url).await {
+        Ok(result) => result,
+        Err(error) => {
+            // 重新创建临时文件和摘要，仍可复用已核验的 APK 内置片段。
+            let origin = model_origin_url(&base, &url).ok_or(error)?;
+            fetch(&origin).await?
+        }
+    };
+    #[cfg(windows)]
     if final_path.exists() {
         let _ = std::fs::remove_file(&final_path);
     }
@@ -978,7 +1064,7 @@ pub async fn depth_model_download(
 
     Ok(json!({
         "path": final_path.to_string_lossy(),
-        "size": downloaded,
+        "size": downloaded + offset,
         "sha256": got_sha,
     }))
 }
@@ -2135,6 +2221,16 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
+    #[test]
+    fn model_origin_is_same_host_and_keeps_existing_query() {
+        let base = "https://shop.example";
+        let url = "https://shop.example/app/models/a?ver=1";
+        let fallback = model_origin_url(base, url).unwrap();
+        assert_eq!(fallback, format!("{url}&mirror_origin=1"));
+        assert!(model_origin_url(base, &fallback).is_none());
+        assert!(model_origin_url("https://other.example", url).is_none());
+    }
+
     fn ctx_rgba(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
         let mut out = Vec::with_capacity(w as usize * h as usize * 4);
         for y in 0..h {
@@ -2424,6 +2520,27 @@ mod tests {
         assert!(mean_err < 16.0, "平均量化误差过大: {mean_err}");
     }
 
+    /// 模板重打包后清单里的 fg_idx 过时、指向一张小图标时，必须报错而不是悄悄塞进去。
+    #[test]
+    fn repack_rejects_idx_pointing_to_non_canvas_image() {
+        let mut template = synthetic_template();
+        let (cw, ch) = (16u32, 24u32);
+        // 把 idx 2 那张图的头部宽高改成 38×34，模拟“序号漂移到小图标”
+        let rec2 = 0x148 + 32;
+        let off = u32::from_le_bytes(template[rec2 + 8..rec2 + 12].try_into().unwrap()) as usize;
+        template[off + 4..off + 6].copy_from_slice(&38u16.to_le_bytes());
+        template[off + 6..off + 8].copy_from_slice(&34u16.to_le_bytes());
+
+        let bg = ctx_rgba(cw, ch, |_, _| [1, 2, 3, 255]);
+        let fg = ctx_rgba(cw, ch, |_, _| [0, 0, 0, 0]);
+        let preview = ctx_rgb(PREVIEW_W, PREVIEW_H, |_, _| [9, 9, 9]);
+        let err = repack_depth_bin(&template, &bg, &fg, &preview, cw, ch, 1, 2, "719999999996", "x")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("38×34"), "{err}");
+        assert!(err.contains("不是画布"), "{err}");
+    }
+
     #[test]
     fn repack_depth_bin_synthetic_roundtrip() {
         let template = synthetic_template();
@@ -2637,13 +2754,31 @@ mod tests {
             r"D:\wfbuild\depth-poc\dist_n67\awos_depth_n67_s1.bin",
             r"D:\wfbuild\depth-poc\outputs\awos_depth_n67_s1_template.bin",
         ];
-        let Some(template) = candidates
+        let Some((tpl_path, template)) = candidates
             .iter()
-            .find_map(|p| std::fs::read(p).ok())
+            .find_map(|p| std::fs::read(p).ok().map(|d| (std::path::Path::new(p), d)))
         else {
             eprintln!("跳过：本机没有 AWOS 景深真实模板");
             return;
         };
+        // 模板重打包后图片序号会变（如 N67 样式 1 前景从 idx 9 变成 idx 4），
+        // 优先读同目录 manifest.json 里的 bg_idx / fg_idx，读不到才回落旧模板的 1 / 9。
+        let (bg_idx, fg_idx) = tpl_path
+            .parent()
+            .and_then(|dir| std::fs::read_to_string(dir.join("manifest.json")).ok())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|m| {
+                let file = tpl_path.file_name()?.to_str()?;
+                let style = m["styles"]
+                    .as_array()?
+                    .iter()
+                    .find(|s| s["bin_file"].as_str() == Some(file))?;
+                Some((
+                    style["bg_idx"].as_u64()? as u16,
+                    style["fg_idx"].as_u64()? as u16,
+                ))
+            })
+            .unwrap_or((1, 9));
         let header = crate::watchface_bin::parse_header(&template).unwrap();
         let style0 = crate::watchface_bin::parse_style(&template, &header, 0).unwrap();
         let recs = crate::watchface_bin::block_records(
@@ -2651,8 +2786,8 @@ mod tests {
             style0.blocks[2].count,
             style0.blocks[2].offset,
         );
-        let bg_rec = recs.iter().find(|r| r.idx == 1).unwrap();
-        let fg_rec = recs.iter().find(|r| r.idx == 9).unwrap();
+        let bg_rec = recs.iter().find(|r| r.idx == bg_idx).unwrap();
+        let fg_rec = recs.iter().find(|r| r.idx == fg_idx).unwrap();
         let (cw, ch, mut bg) = decode_bgra_at(&template, bg_rec.data_offset as usize);
         let (_, _, mut fg) = decode_bgra_at(&template, fg_rec.data_offset as usize);
         assert!(cw > 0 && ch > 0);
@@ -2679,8 +2814,8 @@ mod tests {
             &preview_rgb,
             cw,
             ch,
-            1,
-            9,
+            bg_idx,
+            fg_idx,
             "719999999997",
             "景深-真机模板",
         )
@@ -2698,18 +2833,18 @@ mod tests {
         );
         let (_, _, got_bg) = decode_bgra_at(
             &out,
-            out_recs.iter().find(|r| r.idx == 1).unwrap().data_offset as usize,
+            out_recs.iter().find(|r| r.idx == bg_idx).unwrap().data_offset as usize,
         );
         let (_, _, got_fg) = decode_bgra_at(
             &out,
-            out_recs.iter().find(|r| r.idx == 9).unwrap().data_offset as usize,
+            out_recs.iter().find(|r| r.idx == fg_idx).unwrap().data_offset as usize,
         );
         assert_eq!(got_bg, bg);
         assert_eq!(got_fg, fg);
 
         // 其它图片记录原样保留
         for (old, new) in recs.iter().zip(out_recs.iter()) {
-            if old.idx == 1 || old.idx == 9 {
+            if old.idx == bg_idx || old.idx == fg_idx {
                 continue;
             }
             assert_eq!(old.idx, new.idx);

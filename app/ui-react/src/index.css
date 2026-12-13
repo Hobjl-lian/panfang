@@ -51,6 +51,15 @@ body {
   contain: layout style paint;
 }
 /* 集市卡片不能带 paint：预览屏面的柔和外投影会被裁掉 */
+/* 四边等宽透明边框保持两端为正半圆，36px 胶囊保留 44px 触控区。 */
+.pf-compact-action {
+  min-width: 88px;
+  min-height: 44px;
+  border: 4px solid transparent;
+  background-clip: padding-box;
+  border-radius: 9999px;
+}
+
 .pf-market-item {
   contain: layout style;
 }
@@ -74,23 +83,34 @@ body {
   scrollbar-width: none;
 }
 
-/* 页面切换微动效 (View Transition / Fade Scale)
-   注意：动画结束后不再用 forwards 保留 transform —— 保留的 transform 会让该容器成为
-   定位包含块/层叠上下文，导致「⋯」菜单那层全屏遮罩（fixed/absolute 整屏）被裁剪或压到卡片下面。
-   末帧与基础样式完全一致（opacity 1 / 无位移），去掉 forwards 视觉上无差别。 */
+/* 页面与滚动回弹分层，结束后释放合成层。 */
+:root {
+  --pf-ease-out: cubic-bezier(.23, 1, .32, 1);
+  --pf-glide: cubic-bezier(.16, 1, .3, 1);
+  --pf-settle: cubic-bezier(.2, 1.12, .36, 1);
+  --pf-enter: 280ms;
+  --pf-sheet-exit: 170ms;
+}
 @keyframes pageEnter {
-  0% {
-    opacity: 0;
-    transform: scale(0.985) translateY(6px);
+  from { opacity: 0; transform: translateY(6px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+.page-enter-anim, .page-return-anim { animation: pageEnter var(--pf-enter) var(--pf-glide); }
+
+/* 小按钮与大卡片的按压幅度分开，避免大卡片边缘移动太远。 */
+.pf-press, .pf-press-card {
+  transition: transform 160ms var(--pf-ease-out), opacity 120ms var(--pf-ease-out);
+}
+.pf-press { --pf-press-scale: .97; }
+.pf-press-card { --pf-press-scale: .99; }
+@media (prefers-reduced-motion: no-preference) {
+  .pf-press:active:not(:disabled), .pf-press-card:active:not(:disabled) {
+    transform: scale(var(--pf-press-scale, .97));
+    transition-duration: 80ms;
   }
-  100% {
-    opacity: 1;
+  .pf-press:focus-visible:active, .pf-press-card:focus-visible:active {
     transform: none;
   }
-}
-
-.page-enter-anim {
-  animation: pageEnter 0.28s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* 景深抠图扫描光带：柔和光带在预览画布内上下往复 */
@@ -140,14 +160,7 @@ body {
   will-change: transform, opacity;
 }
 
-/* —— 全站浮层动效：遮罩淡入淡出 + 底部卡片阻尼升降 ——
-   入场用带轻微缩放与上浮的「落定」曲线（先快后慢，尾部有回弹感），
-   退场更短更快（170ms）避免拖泥带水。所有动画只动 transform / opacity，
-   提前 will-change 提层，避免安卓 WebView 每帧重新光栅化。
-   fill-mode 说明：
-   - 入场用 backwards：动画结束后回到「无 transform」，不会盖掉后续写在
-     style 上的拖动位移；
-   - 退场用 forwards：保持末帧直到 React 卸载 DOM，避免闪回原位。 */
+/* 遮罩与轻提示 */
 @keyframes pfMaskIn {
   0% {
     opacity: 0;
@@ -166,28 +179,6 @@ body {
   }
 }
 
-@keyframes pfSheetIn {
-  0% {
-    opacity: 0;
-    transform: translateY(32px) scale(0.97);
-  }
-  100% {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes pfSheetOut {
-  0% {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-  100% {
-    opacity: 0;
-    transform: translateY(22px) scale(0.98);
-  }
-}
-
 /* 轻加载胶囊（BusyOverlay）的轻微缩放淡入，不抢主流程注意力 */
 @keyframes pfToastPopIn {
   0% {
@@ -200,47 +191,114 @@ body {
   }
 }
 
-.pf-mask-in {
-  animation: pfMaskIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  will-change: opacity;
+.pf-mask-in { animation: pfMaskIn 160ms var(--pf-ease-out); }
+.pf-mask-out { animation: pfMaskOut 160ms var(--pf-ease-out) forwards; }
+.pf-pop-in { animation: pfToastPopIn 200ms var(--pf-ease-out); }
+
+/* SheetPresence 在退场时保持同一个节点，快速开关可从当前帧反向。 */
+.pf-sheet-layer, .pf-device-mask {
+  opacity: 0;
+  transition: opacity var(--pf-sheet-exit) var(--pf-ease-out);
+}
+.pf-sheet-layer[data-pf-shown], .pf-device-layer[data-pf-shown] > .pf-device-mask {
+  opacity: var(--pf-dim, 1);
+  transition: opacity var(--pf-enter) var(--pf-glide);
+}
+.pf-sheet-layer > .pf-sheet-in {
+  transform: translateY(32px) scale(.97);
+  transition: transform var(--pf-sheet-exit) var(--pf-ease-out);
+}
+.pf-sheet-layer[data-pf-shown] > .pf-sheet-in {
+  transform: none;
+  transition: transform var(--pf-enter) var(--pf-settle);
+}
+.pf-sheet-layer[inert] > .pf-sheet-in { transform: translateY(22px) scale(.98); }
+.pf-sheet-layer[inert], .pf-device-layer[inert] { pointer-events: none; }
+
+/* 限定起步距离，设备越多也不会在第一帧跨过大半屏。拖拽关闭继续向下。 */
+.pf-device-panel {
+  /* 保持整组透明度合成到最后一张卡片停稳，避免中途拆层。 */
+  --pf-drawer-enter: 400ms;
+  opacity: 0;
+  transform: translateY(40px);
+  transition: transform var(--pf-sheet-exit) ease-out, opacity var(--pf-sheet-exit) ease-out;
+}
+.pf-device-layer[inert] > .pf-device-panel[data-dismiss] {
+  transform: translateY(100%);
+}
+.pf-device-layer[data-pf-shown] > .pf-device-panel {
+  opacity: 1;
+  /* 面板停稳后仍有卡片在入场，保持同一合成层直到托盘卸载。 */
+  transform: translate3d(0, var(--pf-drag, 0px), 0);
+  transition: transform var(--pf-enter) cubic-bezier(.24,.78,.28,1), opacity var(--pf-drawer-enter) cubic-bezier(.16,.88,.25,1);
+}
+/* 回位只在面板内部小幅回弹，不把底边拉离屏幕。 */
+.pf-device-layer[data-pf-shown] > .pf-device-panel[data-returning] {
+  transition-timing-function: linear(0, .52 15%, .84 30%, .98 48%, 1 56%, .974 72%, 1);
+}
+.pf-device-layer[data-dragging] > .pf-device-mask,
+.pf-device-layer[data-dragging] > .pf-device-panel { transition: none; }
+.pf-device-handle { transition: transform 140ms var(--pf-ease-out); }
+.pf-device-layer[data-dragging] .pf-device-handle {
+  transform: scaleX(1.2);
+  background-color: var(--pf-bd-15);
 }
 
-.pf-mask-out {
-  animation: pfMaskOut 170ms ease-in forwards;
-  will-change: opacity;
-}
-
-.pf-sheet-in {
-  animation: pfSheetIn 280ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
-  will-change: transform, opacity;
-}
-
-.pf-sheet-out {
-  animation: pfSheetOut 170ms cubic-bezier(0.4, 0, 1, 1) forwards;
-  will-change: transform, opacity;
-}
-
-.pf-pop-in {
-  animation: pfToastPopIn 200ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
-  will-change: transform, opacity;
-}
-
-/* 旧类名兼容：仍按「从底部丝滑弹入」表现，新代码优先用 .pf-sheet-in */
-@keyframes sheetUp {
-  0% {
-    opacity: 0;
-    transform: translateY(40px);
+/* 主标签切换。translate 与触摸回弹写入的 transform 独立，旧内核只淡入。 */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes pfTabEnter {
+    from { opacity: 0; translate: 0 6px; scale: .985; }
+    to { opacity: 1; translate: none; scale: none; }
   }
-  100% {
-    opacity: 1;
-    transform: translateY(0);
+  [data-tab-motion] [data-rb-tab] {
+    animation: pfTabEnter var(--pf-enter) var(--pf-glide);
+  }
+  @keyframes pfCardIn {
+    from { opacity: 0; transform: translateY(12px); }
+    to { opacity: 1; transform: none; }
+  }
+  .pf-device-panel .pf-device-card:nth-child(-n+5) {
+    /* 统一收尾，避免前几张卡片先后退出合成时打断后面的卡片。 */
+    animation: pfCardIn calc(var(--pf-drawer-enter) - var(--pf-delay, 24ms)) var(--pf-ease-out) backwards;
+    animation-delay: var(--pf-delay, 24ms);
+  }
+  .pf-device-card:nth-child(2) { --pf-delay: 48ms; }
+  .pf-device-card:nth-child(3) { --pf-delay: 72ms; }
+  .pf-device-card:nth-child(4) { --pf-delay: 96ms; }
+  .pf-device-card:nth-child(5) { --pf-delay: 120ms; }
+
+  @keyframes pfTabSelect {
+    0% { transform: scale(.95); }
+    48% { transform: translateY(-2px) scale(1.08); }
+    100% { transform: scale(1); }
+  }
+  .pf-bottombar[data-pf-bottombar] button svg {
+    transition: transform 140ms var(--pf-ease-out);
+  }
+  .pf-bottombar[data-pf-bottombar] button:active svg {
+    transform: scale(.95);
+    transition-duration: 70ms;
+  }
+  [data-tab-motion] .pf-bottombar[data-pf-bottombar] [aria-current="page"] svg {
+    animation: pfTabSelect 260ms ease-out;
   }
 }
 
-.sheet-up {
-  animation: sheetUp 280ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
-  will-change: transform, opacity;
+/* 新画面实时渲染，旧画面在上层淡出。Tab 底栏单独合成，避免旧选中态重影。 */
+:root[data-pf-nav]::view-transition { pointer-events: none; }
+:root[data-pf-nav]::view-transition-group(*) { animation: none; }
+:root[data-pf-nav]::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+:root[data-pf-nav]::view-transition-old(root) {
+  z-index: 1;
+  mix-blend-mode: normal;
+  animation: pfRecede 180ms var(--pf-ease-out) both;
 }
+:root[data-pf-nav="back"]::view-transition-old(root) { animation-name: pfRetreat; }
+:root[data-pf-nav="tab"] .pf-bottombar[data-pf-bottombar] { view-transition-name: pf-nav-bar; }
+:root[data-pf-nav]::view-transition-old(pf-nav-bar) { display: none; }
+:root[data-pf-nav]::view-transition-new(pf-nav-bar) { animation: none; }
+@keyframes pfRecede { to { opacity: 0; transform: scale(.982); } }
+@keyframes pfRetreat { to { opacity: 0; transform: translateY(12px) scale(.99); } }
 
 @keyframes pfTabFade {
   0% {
@@ -254,34 +312,9 @@ body {
 }
 
 .pf-tab-fade {
-  animation: pfTabFade 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: pfTabFade 180ms var(--pf-ease-out);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .pf-tab-fade,
-  .pf-mask-in,
-  .pf-mask-out,
-  .pf-sheet-in,
-  .pf-sheet-out,
-  .pf-pop-in,
-  .sheet-up {
-    animation-duration: 0.01ms !important;
-    animation-delay: 0ms !important;
-  }
-}
-
-@keyframes cardIn {
-  0% {
-    opacity: 0;
-    transform: translateY(18px);
-  }
-  100% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-/* 视频表盘「制作中」的不确定进度条（服务端不返回百分比，用滑动条表示还在动） */
 @keyframes wfIndeterminate {
   0% {
     transform: translateX(-110%);
@@ -309,10 +342,63 @@ body {
   animation: wfShimmer 1.15s linear infinite;
 }
 
-.card-in {
-  animation: cardIn 0.3s cubic-bezier(0.16, 1, 0.3, 1) backwards;
-  will-change: transform, opacity;
-  backface-visibility: hidden;
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes wallpaper-in {
+    from { opacity: 0; transform: translateY(-8px) scale(.72); }
+    70% { opacity: 1; transform: scale(1.06); }
+    to { transform: scale(1); }
+  }
+
+  .pf-wallpaper-in {
+    animation: wallpaper-in 320ms var(--pf-settle);
+  }
+}
+
+.pf-reveal { display: grid; grid-template-rows: 0fr; opacity: 0; }
+.pf-reveal[data-open="true"] { grid-template-rows: 1fr; opacity: 1; }
+.pf-progress { overflow: hidden; margin-top: 1.25rem; height: .375rem; }
+.pf-progress[data-done="true"] { height: 0; margin-top: 0; opacity: 0; }
+.pf-progress-fill { transform-origin: left; }
+.pf-progress-fill[data-pending="true"] { opacity: .45; }
+@media (prefers-reduced-motion: no-preference) {
+  .pf-progress-fill[data-pending="true"] { opacity: 1; animation: pfPending 1.3s ease-in-out infinite alternate; }
+  @keyframes pfPending {
+    from { transform: translateX(0) scaleX(.32); }
+    to { transform: translateX(68%) scaleX(.32); }
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pf-reveal { transition: grid-template-rows 220ms var(--pf-glide), opacity 160ms ease-out; }
+  .pf-light { transition: background-color 240ms ease-out; }
+  .pf-thumb { transition: transform 240ms var(--pf-settle), border-color 140ms ease-out; }
+  .pf-thumb[data-pf-sliding] { transform: scale(1.18); transition-duration: 90ms; }
+  .pf-mask-slider { transition-timing-function: var(--pf-settle); }
+  .pf-segments button {
+    transition: scale 260ms var(--pf-settle), background-color 180ms ease-out,
+                color 160ms ease-out, box-shadow 180ms ease-out;
+  }
+  .pf-segments button[aria-pressed="true"] { animation: pfSelect 240ms var(--pf-settle); }
+  .pf-segments button:active { scale: .96; transition-duration: 80ms; }
+  .pf-choice[aria-pressed="true"] > :first-child { animation: pfSelect 260ms var(--pf-settle); }
+  @keyframes pfSelect { from { scale: .92; opacity: .8; } }
+  .pf-progress-fill { transition: transform 240ms var(--pf-ease-out); }
+  .pf-progress[data-done="true"] .pf-progress-fill { transition-duration: 140ms; }
+  .pf-progress[data-done="true"] {
+    transition: height 160ms 140ms, margin-top 160ms 140ms, opacity 140ms 140ms;
+  }
+  .pf-complete { animation: pfCheck 300ms 100ms var(--pf-settle) backwards; }
+  @keyframes pfCheck {
+    from { opacity: 0; transform: scale(.64); }
+    65% { opacity: 1; transform: scale(1.09); }
+    to { transform: none; }
+  }
+  [data-pf-toast] { animation: pfTabFade 200ms var(--pf-glide); }
+  [data-pf-toast="success"] svg { animation: pfCheck 280ms var(--pf-settle); }
+  [data-pf-toast="error"] svg { animation: pfAlert 240ms ease-out; }
+  @keyframes pfAlert {
+    25% { transform: translateX(-2px); }
+    60% { transform: translateX(2px); }
+  }
 }
 
 /* —— 系统安全区 ——
@@ -395,6 +481,15 @@ body {
     opacity 220ms cubic-bezier(0, 0, 0.2, 1),
     transform 220ms cubic-bezier(0, 0, 0.2, 1);
 }
+/* 随管理页折叠标题一起淡入，隔开下方滚过的设备名和表盘图片。 */
+.pf-title-small[data-tab="manage"]::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: calc(-12px - var(--pf-status-bar-h, 38px)) 0 -25px;
+  background: linear-gradient(to bottom, var(--pf-page) calc(100% - 22px), var(--pf-page-veil-0));
+}
+
 .pf-title-small[data-show="1"] {
   opacity: 1;
   transform: scale(1);
@@ -425,6 +520,13 @@ body {
   background: var(--pf-bar-fill);
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
+}
+
+/* 设备托盘覆盖底栏时，省去下面一层全宽的背景模糊。 */
+.pf-bottombar[data-drawer-covered] {
+  background: var(--pf-card);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 /* 底部 Tab 栏（第四轮：再往下沉一点——手势区只避让 70%，视觉上离手势条更近，
@@ -528,3 +630,50 @@ body {
 /* 色球逐个弹出：**已停用**。
    每个球挂 will-change 会把它提成独立合成层，十几个层叠在一起，
    滚动时明显发涩（用户报「滑动很不流畅」）。色板只是静态选项，不需要动效。 */
+
+:root { --pf-gutter: 20px; }
+@media (max-width: 359px) {
+  :root { --pf-gutter: 16px; }
+}
+.pf-gutter { padding-left: var(--pf-gutter); padding-right: var(--pf-gutter); }
+/* 静止时提示后面还有内容，横向滑动可读到末尾。 */
+.pf-scroll-name {
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* WebView 会把省略号之后的字形一并裁掉，横滑后改用普通裁切。 */
+.pf-scroll-name[data-scrolled] { text-overflow: clip; }
+.pf-panel {
+  padding: 16px;
+  border-radius: 20px;
+  background: var(--pf-card);
+  border: 1px solid var(--pf-bd-5);
+}
+.pf-sheet-layer > .pf-sheet-in {
+  max-height: min(84vh, 100%);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 24px;
+}
+.pf-sheet-layer > .pf-sheet-in > * { flex-shrink: 0; }
+.pf-sheet-layer > .pf-sheet-in > .min-h-0,
+.pf-sheet-layer > .pf-sheet-in > .shrink { flex-shrink: 1; }
+.pf-sheet-layer > .pf-sheet-in > .safe-bottom { padding-bottom: 20px; }
+button:focus-visible, input:focus-visible, [tabindex]:focus-visible, a:focus-visible {
+  outline: 2px solid var(--pf-primary);
+  outline-offset: -2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .page-enter-anim, .page-return-anim, .pf-tab-fade, .pf-mask-in, .pf-mask-out,
+  .pf-pop-in, .wf-scan-beam, .wf-shimmer, .wf-indeterminate, .animate-pulse {
+    animation: none !important;
+  }
+  .pf-sheet-layer, .pf-sheet-layer > .pf-sheet-in, .pf-device-panel, .pf-device-mask,
+  .pf-device-handle, .pf-press, .pf-press-card, .transition-transform {
+    transition: none !important;
+  }
+  :root[data-pf-nav]::view-transition-old(root) { animation: none; opacity: 0; }
+  .pf-press:active:not(:disabled), .pf-press-card:active:not(:disabled) { opacity: .78; }
+}

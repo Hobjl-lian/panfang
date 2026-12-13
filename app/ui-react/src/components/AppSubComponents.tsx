@@ -1,15 +1,16 @@
+import { TopBar } from "./TopBar";
 import React, { useState, useId } from "react";
 import {
-  ArrowsClockwise, CaretDown, CaretLeft, CaretRight, Check, CircleNotch,
+  ArrowsClockwise, CaretDown, CaretRight, Check, CircleNotch,
   CopySimple, DotsThree, DownloadSimple, FileText, IconContext,
   MagnifyingGlass, Package, ChatCircleDots, Watch,
 } from "@phosphor-icons/react";
-import { openWebViewSettings, type MarketFace } from "../tauri";
+import { invoke, openWebViewSettings, type MarketFace } from "../tauri";
 import { PfButton } from "./index";
 import {
   DIAG_SUPPORT_CARD, DIAG_SUPPORT_ICON, DIAG_SUPPORT_ROW,
   DIAG_SUPPORT_SUBTITLE, DIAG_SUPPORT_TITLE, DIAG_SUPPORT_TRAILING,
-  TOPBAR_H, WEBVIEW_MIN_MAJOR,
+  WEBVIEW_MIN_MAJOR,
 } from "../app/constants";
 import { formatCleanDeviceName, formatDeviceAddr } from "../app/helpers";
 import { marketPriceLabel } from "../app/marketUtils";
@@ -23,7 +24,7 @@ export function DiagSupportActions({
   exportBusy,
   diagText,
 }: {
-  onStart: () => void;
+  onStart: (scene: "install" | "connect" | "other") => void;
   onViewLast?: () => void;
   onCopy: () => void;
   onExport: () => void;
@@ -31,9 +32,16 @@ export function DiagSupportActions({
   diagText: string | null;
 }) {
   const [offlineDiagOpen, setOfflineDiagOpen] = useState(false);
+  const [localCheck, setLocalCheck] = useState<"checking" | "clear" | "found" | "unknown" | null>(null);
+  const checkLocal = async () => {
+    if (localCheck) { setLocalCheck(null); return; }
+    setLocalCheck("checking");
+    const result = await invoke?.("diag_local_check").catch(() => null);
+    setLocalCheck(result === true ? "found" : result === false ? "clear" : "unknown");
+  };
   const offlinePanelId = useId();
   const rows = [
-    { title: "一键智能排查", subtitle: "自动分析失败原因", Icon: MagnifyingGlass, onClick: onStart, primary: true },
+    { title: "一键智能排查", subtitle: "先在本机检查最近的异常", Icon: MagnifyingGlass, onClick: checkLocal, primary: true },
     ...(onViewLast ? [{ title: "查看上次排查结果", subtitle: "查看步骤和处理进度", Icon: FileText, onClick: onViewLast }] : []),
     {
       title: "离线排查工具",
@@ -53,7 +61,8 @@ export function DiagSupportActions({
             type="button"
             className={DIAG_SUPPORT_ROW}
             onClick={onClick}
-            aria-expanded={disclosure ? offlineDiagOpen : undefined}
+            disabled={primary && localCheck === "checking"}
+            aria-expanded={disclosure ? offlineDiagOpen : primary ? !!localCheck : undefined}
             aria-controls={disclosure ? offlinePanelId : undefined}
           >
             <span className={`${DIAG_SUPPORT_ICON} ${primary ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "bg-[var(--pf-bg-5)] text-[var(--pf-i-70)]"}`}>
@@ -75,15 +84,35 @@ export function DiagSupportActions({
           </button>
         ))}
       </div>
+      {localCheck && (
+        <div className="grid gap-2.5 border-t border-[var(--pf-bd-5)] p-4">
+          <p role="status" className="font-medium">
+            {localCheck === "checking" ? "正在本机检查…" : localCheck === "found" ? "最近半小时有异常记录" :
+              localCheck === "clear" ? "最近半小时未发现异常" : "暂时无法完成本机检查"}
+          </p>
+          {localCheck !== "checking" && <>
+            <p className="pf-fs-13 leading-relaxed text-[var(--pf-i-70)]">
+              尚未上传排查信息。如果问题仍存在，请选择遇到的问题，上传脱敏日志继续排查。
+            </p>
+            {([["connect", "连接失败"], ["install", "安装失败"], ["other", "其他问题"]] as const).map(([scene, label]) =>
+              <PfButton key={scene} fullWidth variant="primary-soft" onClick={() => {
+                setLocalCheck(null);
+                onStart(scene);
+              }}>{label}</PfButton>
+            )}
+            <PfButton fullWidth variant="secondary" onClick={() => setLocalCheck(null)}>关闭</PfButton>
+          </>}
+        </div>
+      )}
       {offlineDiagOpen && (
-        <div id={offlinePanelId} className="grid gap-2.5 border-t border-[var(--pf-bd-5)] px-4.5 py-3.5">
-          <PfButton fullWidth variant="secondary" onClick={onCopy}>
+        <div id={offlinePanelId} className="grid gap-2.5 border-t border-[var(--pf-bd-5)] pf-gutter py-3.5">
+          <PfButton aria-label="复制排查信息" fullWidth variant="secondary" onClick={onCopy}>
             <CopySimple aria-hidden="true" className="size-4 shrink-0" />
-            <span>复制排查信息</span>
+            <span>复制</span>
           </PfButton>
-          <PfButton fullWidth variant="secondary" disabled={exportBusy} onClick={onExport}>
+          <PfButton aria-label="导出诊断包" fullWidth variant="secondary" disabled={exportBusy} onClick={onExport}>
             <DownloadSimple aria-hidden="true" className="size-4 shrink-0" />
-            <span>{exportBusy ? "正在导出…" : "导出本地诊断包"}</span>
+            <span>{exportBusy ? "导出中" : "导出"}</span>
           </PfButton>
           {diagText && (
             <textarea
@@ -118,7 +147,7 @@ export function GenSwatchGrid(props: {
             type="button"
             onClick={() => onPick(it.key)}
             title={it.name || it.color}
-            className={`w-10 h-10 rounded-full transition-transform duration-150 cursor-pointer active:scale-90 ${
+            className={`w-10 h-10 rounded-full cursor-pointer pf-press ${
               it.on ? "ring-2 ring-[var(--pf-primary)] ring-offset-1 ring-offset-white" : "ring-1 ring-[var(--pf-bd-10)]"
             }`}
             style={{ background: it.color }}
@@ -142,39 +171,11 @@ export function SubPageTopBar({
   action?: { label: string; onClick: () => void };
 }) {
   return (
-    <div className="absolute top-0 left-0 right-0 z-40 pointer-events-none" style={{ height: TOPBAR_H }}>
-      <div className="pf-topbar-blur" style={{ height: TOPBAR_H }} aria-hidden="true">
-        <span className="pf-frost pf-frost-1" />
-        <span className="pf-frost pf-frost-2" />
-      </div>
-      <div
-        className="relative z-40 h-full px-6"
-        style={{ paddingTop: "var(--pf-status-bar-h, 38px)" }}
-      >
-        <div className="relative flex h-11 items-center">
-          <button
-            type="button"
-            onClick={onBack}
-            aria-label="返回"
-            className="pointer-events-auto w-11 h-11 -ml-2.5 rounded-full flex items-center justify-center text-[var(--pf-i-80)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer shrink-0"
-          >
-            <CaretLeft className="w-6 h-6 stroke-[2]" />
-          </button>
-          <span className="pointer-events-none absolute inset-x-0 text-center pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-none">
-            {title}
-          </span>
-          {action && (
-            <button
-              type="button"
-              onClick={action.onClick}
-              className="pointer-events-auto ml-auto -mr-1 h-9 px-1.5 rounded-lg pf-fs-13 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
-            >
-              {action.label}
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
+    <TopBar title={title} onBack={onBack} right={action && (
+      <button type="button" onClick={action.onClick} className="min-h-11 pf-fs-14 font-medium text-[var(--pf-primary)] cursor-pointer">
+        {action.label}
+      </button>
+    )} />
   );
 }
 
@@ -189,7 +190,7 @@ export function MarketCardPrice(props: {
   if (ownedPaid) {
     return <div className="pf-fs-13 font-medium text-[var(--pf-ok)]">已解锁</div>;
   }
-  return <div className="pf-fs-13 font-medium text-[var(--pf-i-40)]">{marketPriceLabel(face, memberTier)}</div>;
+  return <div className="pf-fs-13 font-medium text-[var(--pf-muted)]">{marketPriceLabel(face, memberTier)}</div>;
 }
 
 /**
@@ -210,6 +211,7 @@ export function DeviceCard({
   isConnecting,
   isConnected,
   surface = "sheet",
+  showAddress = false,
   onSelect,
   onMore
 }: {
@@ -223,11 +225,12 @@ export function DeviceCard({
    * 不区分的话，整页那种情况下卡片会和页面底色糊成一片（浏览器里实测过）。
    */
   surface?: "sheet" | "page";
+  showAddress?: boolean;
   onSelect: (device: DeviceItem) => void;
   /** 右侧「⋯」：带元素本身，用来把菜单贴着它弹出来 */
   onMore: (device: DeviceItem, anchor: HTMLElement) => void;
 }) {
-  const addr = formatDeviceAddr(device.id);
+  const addr = showAddress ? formatDeviceAddr(device.id) : null;
   const status = isConnecting ? "正在连接" : isConnected ? "已连接" : "未连接";
   // 状态色按用户要求：未连接红、已连接绿（连接中给蓝，跟转圈同一个色）
   const statusColor = isConnecting
@@ -241,7 +244,7 @@ export function DeviceCard({
       : "bg-[var(--pf-page)]";
   return (
     <div
-      className={`w-full rounded-2xl px-4 py-3.5 transition-colors ${
+      className={`pf-device-card w-full rounded-2xl px-4 py-3.5 transition-colors ${
         isCurrent ? "bg-[var(--pf-primary-5)] ring-1 ring-[var(--pf-primary-25)]" : surfaceClass
       }`}
     >
@@ -249,24 +252,24 @@ export function DeviceCard({
         <button
           type="button"
           onClick={() => onSelect(device)}
-          aria-label={`${device.name}：${isConnected ? "点击断开连接" : "点击连接"}`}
-          className="min-w-0 flex-1 text-left cursor-pointer active:opacity-60 transition-opacity"
+          aria-label={`${device.name} ${addr ?? ""}，${isConnecting || isConnected ? status : "点击连接"}`}
+          className="min-w-0 min-h-11 flex-1 text-left cursor-pointer active:opacity-60 transition-opacity"
         >
           {isCurrent && (
             <span className="block pf-fs-12 font-medium mb-1">
-              <span className="text-[var(--pf-i-45)]">当前设备 / </span>
+              <span className="text-[var(--pf-muted)]">当前设备 / </span>
               <span className={statusColor}>{status}</span>
             </span>
           )}
           <span
-            className={`block truncate pf-fs-16 font-semibold tracking-tight ${
+            className={`block [overflow-wrap:anywhere] pf-fs-16 font-semibold tracking-tight ${
               isConnected ? "text-[var(--pf-primary)]" : "text-[var(--pf-ink)]"
             }`}
           >
             {device.name}
           </span>
           {addr && (
-            <span className="block mt-1 pf-fs-12 font-normal tracking-wide text-[var(--pf-i-35)]">
+            <span className="block mt-1 pf-meta [overflow-wrap:anywhere]">
               {addr}
             </span>
           )}
@@ -279,7 +282,7 @@ export function DeviceCard({
             type="button"
             onClick={event => onMore(device, event.currentTarget)}
             aria-label={`${device.name}：更多操作`}
-            className="w-8 h-8 -mr-1.5 -mt-0.5 shrink-0 rounded-full flex items-center justify-center text-[var(--pf-i-30)] hover:bg-[var(--pf-bg-5)] active:scale-95 transition-all cursor-pointer"
+            className="size-11 -mr-1.5 shrink-0 rounded-full flex items-center justify-center text-[var(--pf-muted)] hover:bg-[var(--pf-bg-5)] pf-press cursor-pointer"
           >
             <DotsThree className="w-5 h-5" strokeWidth={2.5} />
           </button>
@@ -309,25 +312,25 @@ export function WebViewGateScreen({ major, onContinue }: { major: number; onCont
                 <ArrowsClockwise size={26} className="text-[var(--pf-i-40)]" />
               </div>
               <h2 className="pf-fs-18 font-semibold text-[var(--pf-ink)] mt-4">系统组件版本过旧</h2>
-              <p className="pf-fs-13 font-normal text-[var(--pf-i-45)] leading-relaxed mt-2 max-w-[280px]">
+              <p className="pf-fs-13 font-normal text-[var(--pf-muted)] leading-relaxed mt-2 max-w-[280px]">
                 这台手机的系统 WebView 版本较低（Chrome {major}），盘坊的界面可能显示不全。
                 更新手机系统后重新打开盘坊。
               </p>
             </div>
             <div className="flex flex-col gap-3">
-              <button
+              <button aria-label="去更新系统 WebView"
                 type="button"
                 onClick={() => openWebViewSettings()}
-                className="w-full h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
+                className="w-full h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 pf-press cursor-pointer"
               >
-                去更新系统 WebView
+                更新
               </button>
-              <button
+              <button aria-label="仍然继续（界面可能异常）"
                 type="button"
                 onClick={onContinue}
-                className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-60)] font-medium pf-fs-16 active:scale-[0.98] transition-all cursor-pointer"
+                className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-60)] font-medium pf-fs-16 pf-press cursor-pointer"
               >
-                仍然继续（界面可能异常）
+                继续
               </button>
             </div>
           </div>

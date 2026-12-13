@@ -1,5 +1,5 @@
 import { ImageSquare } from "@phosphor-icons/react"
-import { useMemo } from "react"
+import { useLayoutEffect, useMemo, useRef } from "react"
 import type { ReactNode } from "react"
 import DialPreviewFrame from "../DialPreviewFrame"
 
@@ -53,15 +53,36 @@ export function StyleGallery({
     )
   }, [items, filterW, filterH])
 
+  const strip = useRef<HTMLDivElement>(null)
+  const selected = visible.findIndex(item => item.id === activeId)
+  useLayoutEffect(() => {
+    const row = strip.current
+    const tile = row?.querySelector<HTMLElement>('[aria-pressed="true"]')
+    if (!row || !tile) return
+    const reveal = () => {
+      const bounds = row.getBoundingClientRect()
+      const rect = tile.getBoundingClientRect()
+      if (rect.left < bounds.left + 2 || rect.right > bounds.right - 2) {
+        row.scrollLeft += rect.left + rect.width / 2 - bounds.left - bounds.width / 2
+      }
+    }
+    reveal()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(reveal)
+    observer.observe(row)
+    return () => observer.disconnect()
+  }, [selected, visible.length])
+
   if (visible.length <= 1) return null
 
   return (
     <div
+      ref={strip}
       data-no-rb="1"
-      className="shrink-0 w-full overflow-x-auto overflow-y-hidden no-scrollbar -mx-0.5 px-0.5 py-0.5"
+      className="shrink-0 w-full overflow-x-auto overflow-y-hidden no-scrollbar p-0.5"
       style={{ touchAction: "pan-x" }}
     >
-      <div className="flex items-start gap-2.5 w-max">
+      <div className="flex items-start justify-center gap-2.5 w-max min-w-full">
         {visible.map((item) => {
           const active = item.id === activeId
           const thumb = thumbSize(item.screen[0], item.screen[1])
@@ -72,7 +93,7 @@ export function StyleGallery({
               type="button"
               aria-pressed={active}
               onClick={() => onSelect(item.id)}
-              className={`w-[64px] shrink-0 flex flex-col items-center gap-1.5 rounded-xl p-1.5 transition-all cursor-pointer active:scale-[0.97] ${
+              className={`pf-choice w-[64px] shrink-0 flex flex-col items-center gap-1.5 rounded-xl p-1.5 cursor-pointer pf-press ${
                 active
                   ? "ring-2 ring-[var(--pf-primary)] bg-[var(--pf-primary-10)]"
                   : "bg-[var(--pf-bg-3)]"

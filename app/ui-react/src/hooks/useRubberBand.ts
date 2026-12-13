@@ -5,6 +5,7 @@ export function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
   onTabOverscrollRef.current = onTabOverscroll;
 
   useEffect(() => {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
     type SpringState = {
       anim: Animation;
       A: number;
@@ -70,8 +71,11 @@ export function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
       }
     };
 
-    const rangeOf = (el: HTMLElement, ax: "x" | "y") =>
-      ax === "y" ? Math.max(360, el.clientHeight) : Math.max(240, el.clientWidth);
+    const rangeOf = (el: HTMLElement, ax: "x" | "y") => {
+      if (ax === "x") return Math.max(240, el.clientWidth);
+      // 局部列表最多拉出自身高度的三分之一，短弹窗不沿用整页的最小回弹距离。
+      return Math.max(el.dataset.rbBounded === "1" ? 1 : 360, el.clientHeight);
+    };
 
     /** Miuix SpringMath.obtainDampingDistance: (x - x^2 + x^3/3) * range, x in [0, 1] */
     const miuixDamping = (raw: number, range: number) => {
@@ -503,6 +507,9 @@ export function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
     };
 
     const onStart = (event: TouchEvent) => {
+      if (reduced.matches) return;
+      // 第二根手指或中途换目标时，先复位上一次尚未松手的滚动节点。
+      if (node) cancelGesture();
       detach();
       stopFlingWatch();
       stopOwnFling();
@@ -765,7 +772,11 @@ export function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
       if (el.dataset.rbTab === "1" && axis === "y") notifyTabOffset(nextPos);
     };
 
-    const onEnd = () => {
+    const onEnd = (event: TouchEvent) => {
+      if (event.type === "touchcancel") {
+        cancelGesture();
+        return;
+      }
       target = null;
       const el = node;
       node = null;
@@ -818,23 +829,28 @@ export function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
       detach();
     };
 
-    document.addEventListener("touchstart", onStart, { passive: true });
-    return () => {
-      document.removeEventListener("touchstart", onStart);
+    function cancelGesture() {
       stopFlingWatch();
       stopOwnFling();
       releaseOwn();
-      runningSet.forEach(el => {
-        const st = activeSprings.get(el);
-        if (st) {
-          if (st.headerTimer !== null) window.clearTimeout(st.headerTimer);
-          st.anim.cancel();
-        }
-        activeSprings.delete(el);
-      });
-      runningSet.clear();
-      notifyTabOffset(0);
       detach();
+      if (node) {
+        node.style.transition = "";
+        node.style.transform = "";
+      }
+      node = null;
+      target = null;
+      runningSet.forEach(el => stopSpring(el));
+      notifyTabOffset(0);
+    }
+
+    // 保留 WebView 原生滚动和惯性，关闭额外的越界位移与碰边回弹。
+    reduced.addEventListener("change", cancelGesture);
+    document.addEventListener("touchstart", onStart, { passive: true });
+    return () => {
+      document.removeEventListener("touchstart", onStart);
+      reduced.removeEventListener("change", cancelGesture);
+      cancelGesture();
     };
   }, []);
 }
