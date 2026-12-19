@@ -1,0 +1,176 @@
+.pf-c { overflow: hidden; }
+.pf-c button {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.pf-c-stage { position: relative; height: 236px; isolation: isolate; }
+.pf-c-track {
+  position: absolute;
+  inset: 0;
+  transition: opacity .36s ease .22s, transform .62s cubic-bezier(.22,1,.36,1);
+}
+.pf-c-track.is-picking {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(.72);
+  transition: none;
+}
+.pf-c-track.is-picking .pf-c-item { pointer-events: none; }
+
+/* 顶层卡片独立跟手拖拽：松手平滑弹切，拖拽中禁用 transition 保证 60fps 零滞后 */
+.pf-c-track.is-dragging .pf-c-item[data-pos="center"] {
+  transition: none !important;
+  transform: translate3d(var(--card-x, 0px), 0, 0) rotate(var(--card-rot, 0deg)) scale(var(--card-scale, 1));
+  opacity: var(--card-op, 1);
+}
+/* 底下左右侧露卡片稳在原地不动，只对即将翻上来的那一侧做轻微浮起预备 */
+.pf-c-track.is-dragging .pf-c-item[data-pos="left"] {
+  transition: transform .18s ease-out, opacity .18s ease-out;
+  transform: translate3d(calc(var(--sc-off) * -1), 2px, 0) scale(var(--lift-l, 0.75));
+  opacity: var(--op-l, 0.42);
+}
+.pf-c-track.is-dragging .pf-c-item[data-pos="right"] {
+  transition: transform .18s ease-out, opacity .18s ease-out;
+  transform: translate3d(var(--sc-off), 2px, 0) scale(var(--lift-r, 0.75));
+  opacity: var(--op-r, 0.42);
+}
+
+.pf-c-selection {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 22;
+  width: 56px;
+  height: 68px;
+  border-radius: 10px;
+  pointer-events: none;
+}
+.pf-c-selection img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  border-radius: inherit;
+  object-fit: cover;
+}
+.pf-c-selection.pf-c-start { transform: translate(-50%, calc(-50% + 96px)); }
+.pf-c-selection.pf-c-scroll { transition: transform 1.4s cubic-bezier(.2,.88,.28,1); }
+.pf-c-selection.pf-c-dial,
+.pf-c-selection.pf-c-trim {
+  width: var(--sc-w);
+  height: var(--sc-h);
+  border-radius: var(--radius);
+  opacity: 0;
+  transition: width .58s cubic-bezier(.22,1,.36,1), height .58s cubic-bezier(.22,1,.36,1),
+    border-radius .58s ease, opacity .32s ease .24s, transform .58s cubic-bezier(.22,1,.36,1);
+}
+.pf-c-selection.pf-c-trim {
+  transform: translate(-50%, calc(-50% - 22px)) scale(.76);
+}
+.pf-c-dial .pf-sc-vid-play,
+.pf-c-trim .pf-sc-vid-play { display: none; }
+
+/* 完整保留 DialPreviewFrame 的外投影、平滑圆角 SVG 边框与钢化玻璃斜向高光；
+   底图与所有可点击槽位共用同一个缩放容器，保证 192/212 胶囊屏 1.03x 缩放下组件 1:1 严丝合缝对齐 */
+.pf-c .pf-c-scaled {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: scale(var(--scale));
+}
+.pf-c .pf-c-item[data-pos="left"], .pf-c .pf-c-item[data-pos="right"] { opacity: .42; }
+/* 绕环卡片（如 3 卡片循环时从最右直接换到最左）静音瞬间归位，不横穿屏幕正中 */
+.pf-c .pf-c-item.is-wrap-jump {
+  transition: none !important;
+  z-index: 1 !important;
+}
+.pf-c .pf-c-away { opacity: 0; pointer-events: none; }
+.pf-c-surface { position: absolute; inset: 0; width: 100%; height: 100%; }
+.pf-c-plate { transition: opacity .42s ease; }
+.pf-c-night { pointer-events: none; background: #000; animation: pf-c-fade .5s ease-out; }
+@keyframes pf-c-fade { from { opacity: 0; } }
+
+/* 可点击组件槽位：时间只做 AWOS 同款平滑淡入微移，不抖动/不缩放背景；普通功能组件仅局部轻弹 */
+.pf-c-control {
+  position: absolute;
+  z-index: 4;
+  overflow: visible;
+}
+.pf-c-control.is-passive {
+  pointer-events: none;
+}
+.pf-c-control-img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.pf-c-control.is-clock .pf-c-control-img.is-enter {
+  animation: pf-c-clock-in .42s cubic-bezier(.22, 1, .36, 1) forwards;
+}
+.pf-c-control.is-clock .pf-c-control-img.is-leave {
+  animation: pf-c-clock-out .34s cubic-bezier(.22, 1, .36, 1) forwards;
+}
+.pf-c-control.is-widget .pf-c-control-img.is-enter {
+  animation: pf-c-widget-in .32s cubic-bezier(.22, 1, .36, 1) forwards;
+}
+.pf-c-control.is-widget .pf-c-control-img.is-leave {
+  animation: pf-c-clock-out .24s ease-out forwards;
+}
+@keyframes pf-c-clock-in {
+  from { opacity: 0; transform: translate3d(0, 7px, 0) scale(0.985); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes pf-c-clock-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(0, -5px, 0) scale(0.985); }
+}
+@keyframes pf-c-widget-in {
+  from { opacity: 0; transform: scale(0.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+/* 多样式画廊底部圆点进度指示器 */
+.pf-c-dots {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  height: 18px;
+  margin-top: 2px;
+  transition: opacity .28s ease;
+}
+.pf-c button.pf-c-dot {
+  position: relative;
+  height: 5px;
+  width: 5px;
+  border-radius: 999px;
+  background: var(--pf-i-25, rgba(0, 0, 0, 0.25));
+  transition: width .32s cubic-bezier(.22, 1, .36, 1), background-color .28s ease, transform .28s ease, opacity .28s ease;
+  padding: 0;
+  flex-shrink: 0;
+}
+/* 扩大圆点可点击热区但不破坏视觉间距 */
+.pf-c button.pf-c-dot::after {
+  content: "";
+  position: absolute;
+  inset: -6px -3px;
+}
+.pf-c button.pf-c-dot.is-active {
+  width: 14px;
+  background: var(--pf-i-80, var(--pf-ink));
+}
+.pf-c button.pf-c-dot.is-edge {
+  transform: scale(0.72);
+  opacity: 0.65;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-c *, .pf-c *::after { animation: none !important; transition: none !important; }
+}

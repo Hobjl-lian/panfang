@@ -51,18 +51,25 @@ export function BoundedScroll({
 }
 
 /** 按实际容器宽度留出选中环和网格间距。预览尺寸使用同一次测量的结果。 */
+let lastPreviewGridWidth = 0;
+
 export function PreviewGrid({ maxWidth, columns: fixedColumns, children }: {
   columns?: 2 | 3
   maxWidth: number
   children: (cellWidth: number) => ReactNode
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  const [width, setWidth] = useState(0)
+  const [width, setWidth] = useState(() => lastPreviewGridWidth)
   useLayoutEffect(() => {
     const node = ref.current
     if (!node) return
     const release = motionList(node)
-    const measure = () => setWidth(node.clientWidth)
+    const measure = () => {
+      if (node.clientWidth > 0) {
+        lastPreviewGridWidth = node.clientWidth
+        setWidth(node.clientWidth)
+      }
+    }
     measure()
     if (typeof ResizeObserver === "undefined") {
       window.addEventListener("resize", measure)
@@ -75,7 +82,7 @@ export function PreviewGrid({ maxWidth, columns: fixedColumns, children }: {
   const columns = fixedColumns ?? (width >= 3 * (maxWidth + 6) + 24 ? 3 : 2)
   const cell = Math.max(1, Math.floor((width - 12 * (columns - 1)) / columns) - 8)
   return (
-    <div ref={ref} className={`grid gap-x-3 gap-y-4 justify-items-center ${columns === 3 ? "grid-cols-3" : "grid-cols-2"}`}>
+    <div ref={ref} data-tab-list="" className={`grid gap-x-3 gap-y-4 justify-items-center ${columns === 3 ? "grid-cols-3" : "grid-cols-2"}`}>
       {children(Math.min(maxWidth, cell))}
     </div>
   )

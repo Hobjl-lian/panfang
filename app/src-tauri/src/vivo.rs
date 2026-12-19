@@ -10,7 +10,7 @@
 //! 只读探测不发 BindBindRequest，对已绑定的手表没有副作用。
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bluetooth::btinterface::{self, ConnectType};
@@ -29,6 +29,8 @@ use corelib::device::vivo::{
 use corelib::device::{DeviceConnectionInfo, DeviceKind, create_vivo_device};
 use corelib::ecs::{self, runtime::Runtime};
 
+use crate::bridge::disconnect_transport as transport_close;
+use crate::conn::ConnectionAttempt;
 use crate::diag;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -212,54 +214,52 @@ fn attempts_for_device(app: &AppHandle, addr: &str) -> Vec<&'static str> {
 
 // ---------- 只读探测：从 BindInitResponse 抄手表记录的 openId ----------
 
-static SNOOP: LazyLock<Mutex<HashMap<u8, Vec<u8>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct BindSnoop(Mutex<HashMap<u8, Vec<u8>>>);
 
-fn snoop_reset() {
-    SNOOP.lock().unwrap().clear();
-}
-
-/// 从一条 VSCP 原始帧里抄下绑定域（BID 15）响应的业务载荷。
-fn snoop_record(data: &[u8]) {
-    let Ok(pdu) = VscpV2Pdu::parse(data) else { return };
-    if pdu.frame_index() != 0 {
-        return;
-    }
-    let (Some(bid), Some(cid)) = (pdu.bid(), pdu.cid()) else {
-        return;
-    };
-    if bid != BID_BIND {
-        return;
-    }
-    let chunk = pdu.chunk();
-    if chunk.len() < 3 {
-        return;
-    }
-    SNOOP.lock().unwrap().insert(cid, chunk[3..].to_vec());
-}
-
-fn snoop_take(cid: u8) -> Option<Vec<u8>> {
-    SNOOP.lock().unwrap().remove(&cid)
-}
-
-async fn snoop_wait(cid: u8, timeout: Duration) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(payload) = snoop_take(cid) {
-            return Some(payload);
+impl BindSnoop {
+    /// 从一条 VSCP 原始帧里抄下绑定域（BID 15）响应的业务载荷。
+    fn record(&self, data: &[u8]) {
+        let Ok(pdu) = VscpV2Pdu::parse(data) else { return };
+        if pdu.frame_index() != 0 {
+            return;
         }
-        if Instant::now() >= deadline {
-            return None;
+        let (Some(bid), Some(cid)) = (pdu.bid(), pdu.cid()) else {
+            return;
+        };
+        if bid != BID_BIND {
+            return;
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let chunk = pdu.chunk();
+        if chunk.len() < 3 {
+            return;
+        }
+        self.0.lock().unwrap().insert(cid, chunk[3..].to_vec());
     }
-}
 
-fn snoop_watch_open_id() -> Option<String> {
-    let payload = snoop_take(BindInitResponse::CID)?;
-    let resp = BindInitResponse::decode(&payload).ok()?;
-    let open_id = resp.open_id.trim().to_string();
-    (!open_id.is_empty()).then_some(open_id)
+    fn take(&self, cid: u8) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().remove(&cid)
+    }
+
+    async fn wait(&self, cid: u8, timeout: Duration) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(payload) = self.take(cid) {
+                return Some(payload);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    fn watch_open_id(&self) -> Option<String> {
+        let payload = self.take(BindInitResponse::CID)?;
+        let resp = BindInitResponse::decode(&payload).ok()?;
+        let open_id = resp.open_id.trim().to_string();
+        (!open_id.is_empty()).then_some(open_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -272,10 +272,17 @@ pub struct WatchBindInfo {
 
 // ---------- 传输 ----------
 
-async fn transport_connect(addr: &str, ct: ConnectType) -> Result<(), String> {
+async fn transport_connect(addr: &str, ct: ConnectType, attempt: &ConnectionAttempt) -> Result<(), String> {
+    if attempt.is_cancelled() {
+        return Err(crate::bridge::CONNECT_CANCELLED.into());
+    }
     let addr_owned = addr.to_string();
     let display_addr = addr.to_string();
-    let fut = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    let native_attempt = attempt.clone();
+    let mut fut = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        if native_attempt.is_cancelled() {
+            return Err(crate::bridge::CONNECT_CANCELLED.into());
+        }
         let iface = bt().map_err(|e| e.to_string())?;
         // Some(false)=保留已有配对直接连接
         iface.connect(addr_owned, ct, vec![], Some(false)).map_err(|e| match e {
@@ -291,20 +298,16 @@ async fn transport_connect(addr: &str, ct: ConnectType) -> Result<(), String> {
             other => format!("蓝牙连接失败（{display_addr}）：{other}"),
         })
     });
-    tokio::time::timeout(Duration::from_secs(20), fut)
-        .await
-        .map_err(|_| format!("连接手表超时（{addr}），请确认手表在附近并重新尝试"))?
-        .map_err(|e| e.to_string())?
-}
-
-async fn transport_close(addr: &str) {
-    let a = addr.to_string();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(iface) = bt() {
-            let _ = iface.disconnect(&a);
-        }
-    })
-    .await;
+    let result = attempt.run(async {
+        tokio::time::timeout(Duration::from_secs(20), &mut fut).await
+            .map_err(|_| format!("连接手表超时（{addr}），请确认手表在附近并重新尝试"))
+    }).await;
+    if result.is_err() {
+        crate::bridge::interrupt_transport(addr, ct).await;
+        let _ = fut.await;
+        transport_close(addr).await;
+    }
+    result?.map_err(|e| e.to_string())?
 }
 
 fn attempts_for(mode: &str) -> Vec<&'static str> {
@@ -333,36 +336,34 @@ fn vivo_connect_type_for(attempt: &str) -> VivoConnectType {
 }
 
 /// 只读探测：完成 BindAuth + BindInit 两条消息即停，不发绑定确认。
-pub async fn probe_bind_info(name: &str, addr: &str, mode: &str) -> Result<WatchBindInfo, String> {
+async fn probe_bind_info(name: &str, addr: &str, mode: &str, generation: &ConnectionAttempt) -> Result<WatchBindInfo, String> {
     let mut last_err = String::new();
     for attempt in attempts_for(mode) {
         let ct = connect_type_for(attempt);
-        snoop_reset();
-        if let Err(err) = transport_connect(addr, ct).await {
+        let snoop = Arc::new(BindSnoop::default());
+        if let Err(err) = transport_connect(addr, ct, generation).await {
+            if generation.is_cancelled() {
+                return Err(crate::bridge::CONNECT_CANCELLED.into());
+            }
             last_err = err;
             continue;
         }
 
         let probe_handle = tokio::runtime::Handle::current();
         let probe_addr = addr.to_string();
+        let callback_snoop = snoop.clone();
         let sub_cb: Arc<dyn Fn(Result<Vec<u8>, String>) + Send + Sync> =
             Arc::new(move |res| match res {
                 Ok(data) => {
-                    snoop_record(&data);
+                    callback_snoop.record(&data);
                     vivo_packet::on_packet(probe_handle.clone(), probe_addr.clone(), data);
                 }
                 Err(err) => log::warn!("[vivo/probe] notify error: {err}"),
             });
-        let sub_addr = addr.to_string();
-        if let Err(err) = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            let iface = bt().map_err(|e| e.to_string())?;
-            iface
-                .subscribe(&sub_addr, sub_cb, None)
-                .map_err(|e| format!("订阅蓝牙通知失败: {e}"))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        {
+        if let Err(err) = crate::bridge::subscribe_transport(addr, ct, generation, sub_cb).await {
+            if generation.is_cancelled() {
+                return Err(crate::bridge::CONNECT_CANCELLED.into());
+            }
             last_err = err;
             transport_close(addr).await;
             continue;
@@ -415,14 +416,14 @@ pub async fn probe_bind_info(name: &str, addr: &str, mode: &str) -> Result<Watch
             last_err = "编码绑定请求失败".to_string();
             continue;
         };
-        if let Err(err) = send_frames(BID_BIND, CID_AUTH, auth_payload).await {
+        if let Err(err) = generation.run(send_frames(BID_BIND, CID_AUTH, auth_payload)).await {
             last_err = err;
             transport_close(addr).await;
             continue;
         }
 
         // ② 等 BindAuthResponse 取 seq
-        let Some(raw) = snoop_wait(BindAuthResponse::CID, PROBE_REPLY_TIMEOUT).await else {
+        let Some(raw) = generation.run(async { Ok(snoop.wait(BindAuthResponse::CID, PROBE_REPLY_TIMEOUT).await) }).await? else {
             last_err = "手表未响应绑定握手（5 秒超时）".to_string();
             transport_close(addr).await;
             continue;
@@ -453,14 +454,14 @@ pub async fn probe_bind_info(name: &str, addr: &str, mode: &str) -> Result<Watch
             last_err = "编码绑定信息请求失败".to_string();
             continue;
         };
-        if let Err(err) = send_frames(BID_BIND, CID_INIT, init_payload).await {
+        if let Err(err) = generation.run(send_frames(BID_BIND, CID_INIT, init_payload)).await {
             last_err = err;
             transport_close(addr).await;
             continue;
         }
 
         // ④ BindInitResponse 里就是手表记录的 openId 与绑定状态
-        let Some(raw) = snoop_wait(BindInitResponse::CID, PROBE_REPLY_TIMEOUT).await else {
+        let Some(raw) = generation.run(async { Ok(snoop.wait(BindInitResponse::CID, PROBE_REPLY_TIMEOUT).await) }).await? else {
             last_err = "手表未返回绑定信息（5 秒超时）".to_string();
             transport_close(addr).await;
             continue;
@@ -492,47 +493,52 @@ async fn connect_once(
     addr: &str,
     open_id: &str,
     attempt: &str,
+    generation: &ConnectionAttempt,
+    snoop: Arc<BindSnoop>,
 ) -> Result<DeviceConnectionInfo, String> {
     let ct = connect_type_for(attempt);
-    transport_connect(addr, ct).await?;
+    transport_connect(addr, ct, generation).await?;
     log::info!("[vivo] transport connected via {attempt}");
 
     // 订阅通知：入站帧先抄进嗅探缓存，再喂给 corelib 分发器
     let packet_handle = handle.clone();
     let sub_addr = addr.to_string();
     let lost_addr = addr.to_string();
+    let subscription_attempt = generation.clone();
     let sub_cb: Arc<dyn Fn(Result<Vec<u8>, String>) + Send + Sync> =
-        Arc::new(move |res| match res {
-            Ok(data) => {
-                snoop_record(&data);
-                vivo_packet::on_packet(packet_handle.clone(), sub_addr.clone(), data);
+        Arc::new(move |res| {
+            if subscription_attempt.is_cancelled() {
+                return;
             }
-            Err(err) => {
-                log::warn!("[vivo] notify error: {err}");
-                if let Some(sup) = crate::conn::get() {
-                    sup.note_lost(&lost_addr, &format!("蓝牙通道断开: {err}"), true);
+            match res {
+                Ok(data) => {
+                    snoop.record(&data);
+                    vivo_packet::on_packet(packet_handle.clone(), sub_addr.clone(), data);
+                }
+                Err(err) => {
+                    log::warn!("[vivo] notify error: {err}");
+                    if let Some(sup) = crate::conn::get() {
+                        sup.note_lost(&lost_addr, &format!("蓝牙通道断开: {err}"), true);
+                    }
                 }
             }
         });
-    let sub_addr2 = addr.to_string();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let iface = bt().map_err(|e| e.to_string())?;
-        iface
-            .subscribe(&sub_addr2, sub_cb, None)
-            .map_err(|e| format!("订阅蓝牙通知失败: {e}"))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    crate::bridge::subscribe_transport(addr, ct, generation, sub_cb).await?;
 
     let send_addr = addr.to_string();
+    let send_attempt = generation.clone();
     let sender = move |data: Vec<Vec<u8>>| {
         let addr = send_addr.clone();
+        let send_attempt = send_attempt.clone();
         async move {
+            if send_attempt.is_cancelled() {
+                return Err(VivoSend::Disconnected);
+            }
             let Some(iface) = bluetooth::get_interface() else {
                 return Err(VivoSend::Disconnected);
             };
             let result = iface.send_many_async(&addr, data, None).await;
-            if let Err(e) = &result {
+            if !send_attempt.is_cancelled() && let Err(e) = &result {
                 if let Some(sup) = crate::conn::get() {
                     sup.note_lost(&addr, &format!("发送失败: {e:?}"), true);
                 }
@@ -549,7 +555,7 @@ async fn connect_once(
         ..Default::default()
     };
 
-    let info = tokio::time::timeout(
+    let info = generation.run(async { tokio::time::timeout(
         AUTH_TIMEOUT,
         create_vivo_device(
             handle.clone(),
@@ -562,19 +568,32 @@ async fn connect_once(
     )
     .await
     .map_err(|_| "绑定握手超时（30 秒内手表未完成绑定）".to_string())?
-    .map_err(|e| format!("绑定握手失败: {e}"))?;
+    .map_err(|e| format!("绑定握手失败: {e}")) }).await?;
     Ok(info)
 }
 
 /// 连接 vivo 手表。openId 的取法（按优先级）：
 /// 1. 调用方给的 hint；2. 本地已记录；3. 只读探测手表记录的 openId。
 /// 握手因 openId 不一致失败时，会自动改用手表记录的值重试一次。
-pub async fn connect(
+pub(crate) async fn connect(
     app: &AppHandle,
     handle: &Handle,
     name: &str,
     addr: &str,
     hint: Option<&str>,
+    generation: &ConnectionAttempt,
+) -> Result<DeviceConnectionInfo, String> {
+    let result = connect_session(app, handle, name, addr, hint, generation).await;
+    if generation.is_cancelled() {
+        crate::bridge::teardown_device(addr).await;
+        return Err(crate::bridge::CONNECT_CANCELLED.into());
+    }
+    result
+}
+
+async fn connect_session(
+    app: &AppHandle, handle: &Handle, name: &str, addr: &str,
+    hint: Option<&str>, generation: &ConnectionAttempt,
 ) -> Result<DeviceConnectionInfo, String> {
     let mut open_id = hint
         .map(str::trim)
@@ -584,7 +603,7 @@ pub async fn connect(
 
     if open_id.is_empty() {
         log::info!("[vivo] 本地没有 openId，先做只读探测 addr={addr}");
-        let info = probe_bind_info(name, addr, "auto")
+        let info = probe_bind_info(name, addr, "auto", generation)
             .await
             .map_err(|e| humanize_connect_error(&e))?;
         save_device_meta(app, addr, Some(info.state), None);
@@ -605,12 +624,20 @@ pub async fn connect(
     let mut last_err = String::new();
     let attempts = attempts_for_device(app, addr);
     for pass in 0..2 {
+        let mut watch_open_id = None;
         for (idx, attempt) in attempts.iter().copied().enumerate() {
             if idx > 0 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            snoop_reset();
-            match connect_once(handle, name, addr, &open_id, attempt).await {
+            if generation.is_cancelled() {
+                return Err(crate::bridge::CONNECT_CANCELLED.into());
+            }
+            let snoop = Arc::new(BindSnoop::default());
+            let result = connect_once(handle, name, addr, &open_id, attempt, generation, snoop.clone()).await;
+            if generation.is_cancelled() {
+                return Err(crate::bridge::CONNECT_CANCELLED.into());
+            }
+            match result {
                 Ok(info) => {
                     save_open_id(app, addr, &open_id);
                     save_device_meta(app, addr, None, Some(attempt));
@@ -639,11 +666,12 @@ pub async fn connect(
                     log::warn!("[vivo] pass={pass} mode={attempt} 失败: {err}");
                     last_err = err;
                     transport_close(addr).await;
+                    watch_open_id = snoop.watch_open_id();
                 }
             }
         }
         if pass == 0 {
-            if let Some(watch_open_id) = snoop_watch_open_id() {
+            if let Some(watch_open_id) = watch_open_id {
                 if watch_open_id != open_id {
                     log::info!("[vivo] 改用手表记录的 openId 重试");
                     open_id = watch_open_id;

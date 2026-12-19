@@ -24,7 +24,7 @@ export const DIAG_SUPPORT_ICON = "grid size-9 place-items-center rounded-xl";
 export const DIAG_SUPPORT_TITLE = "block pf-fs-16 font-semibold leading-tight text-[var(--pf-ink)]";
 export const DIAG_SUPPORT_SUBTITLE = "mt-0.5 block pf-fs-13 leading-normal text-[var(--pf-muted)]";
 export const DIAG_SUPPORT_TRAILING = "size-5 text-[var(--pf-i-50)] group-hover:text-[var(--pf-i-60)]";
-export const DIALOG_ACTION_PAIR = "grid shrink-0 grid-cols-2 gap-3 border-t border-[var(--pf-bd-5)] p-3";
+export const DIALOG_ACTION_PAIR = "grid shrink-0 grid-cols-2 gap-3 px-5 pb-5";
 
 
 export const DEVICE_CODE_LABELS: Record<string, string> = {
@@ -34,7 +34,11 @@ export const DEVICE_CODE_LABELS: Record<string, string> = {
   xmb10: "小米手环 10",
   xmb9: "小米手环 9",
   xmrw5: "红米手表 5",
-  xmrw6: "红米手表 6"
+  xmrw5xring: "红米手表 5 eSIM",
+  xmrw6: "红米手表 6",
+  xmws3: "Xiaomi Watch S3",
+  xmws4: "Xiaomi Watch S4",
+  xmws5: "小米 Watch S5"
 };
 
 /** 代号 → 展示名；认不出回落到「当前设备」（只用于文案，不参与任何匹配） */
@@ -227,7 +231,7 @@ export const SECONDARY_PAGES: Record<string, { title: string; back: string }> = 
   onboarding_guide: { title: "使用指引", back: "main/home" },
   paid_bind: { title: "绑定爱发电", back: "main/home" },
   paid_dials: { title: "我的资源", back: "main/home" },
-  photo_templates: { title: "照片表盘", back: "main/home" },
+  photo_templates: { title: "相册表盘", back: "main/home" },
   market_detail: { title: "资源详情", back: "main/market" },
   install_confirm: { title: "确认安装", back: "main/home" },
   about_app: { title: "关于应用", back: "main/settings" },
@@ -275,6 +279,7 @@ export const ROUTES = {
   devices: { step: "device_select", tab: "home", persist: true },
   paid: { step: "paid_bind", tab: "home", persist: true },
   "paid/dials": { step: "paid_dials", tab: "home", persist: true },
+  "photo-trial": { step: "photo_trial", tab: "home", persist: false },
   "photo-templates": { step: "photo_templates", tab: "home", persist: true },
   "settings/account": { step: "settings_account", tab: "settings", persist: true },
   "settings/device": { step: "settings_device", tab: "settings", persist: true },

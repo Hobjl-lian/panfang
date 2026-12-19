@@ -20,6 +20,7 @@ struct Trace {
     id: String,
     started: Instant,
     finished: bool,
+    connection: bool,
 }
 
 fn history() -> &'static Mutex<VecDeque<Value>> {
@@ -46,6 +47,15 @@ fn persist(history: &VecDeque<Value>) {
 impl Trace {
     fn new(operation: &'static str, metadata: Value) -> Self {
         let id = format!("{:016x}", rand::random::<u64>());
+        let connection = operation == "device_connect";
+        if connection {
+            let mut target = metadata.clone();
+            target["trace_id"] = json!(id);
+            target["last_stage"] = json!("begin");
+            target["last_error_code"] = Value::Null;
+            target["last_error"] = Value::Null;
+            super::set_context("connection", redact_json(target));
+        }
         if let Ok(mut history) = history().lock() {
             history.push_front(redact_json(json!({
                 "id": id, "operation": operation, "started_at_ms": unix_now_ms(),
@@ -73,6 +83,7 @@ impl Trace {
             id,
             started: Instant::now(),
             finished: false,
+            connection,
         }
     }
 
@@ -88,6 +99,13 @@ impl Trace {
     }
 
     fn point(&self, phase: &'static str, details: Value, progress: bool) {
+        if self.connection {
+            let mut context = json!({"last_stage": phase, "elapsed_ms": self.started.elapsed().as_millis() as u64});
+            if let Some(transport) = details.get("transport") {
+                context["transport"] = transport.clone();
+            }
+            super::update_connection_attempt(&self.id, context);
+        }
         self.update(
             |trace| {
                 let Some(steps) = trace["steps"].as_array_mut() else {
@@ -114,6 +132,15 @@ impl Trace {
 
     fn finish(&mut self, outcome: &'static str, error: Option<&str>) {
         self.finished = true;
+        if self.connection {
+            let code = error.map(crate::bridge::connection_error_code);
+            super::update_connection_attempt(&self.id, json!({
+                "outcome": outcome,
+                "elapsed_ms": self.started.elapsed().as_millis() as u64,
+                "last_error_code": code,
+                "last_error": error.map(|message| safe_text(message, 600)),
+            }));
+        }
         if let Ok(mut history) = history().lock() {
             let Some(trace) = history.iter_mut().find(|trace| trace["id"] == self.id) else {
                 return;
@@ -122,6 +149,9 @@ impl Trace {
             trace["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
             if let Some(error) = error {
                 trace["error"] = json!(safe_text(error, 600));
+                if self.connection {
+                    trace["error_code"] = json!(crate::bridge::connection_error_code(error));
+                }
             }
             if matches!(outcome, "ok" | "failed")
                 && trace["operation"]
@@ -208,6 +238,18 @@ pub(crate) fn safe_text(text: &str, limit: usize) -> String {
         .filter(|line| {
             let lower = line.to_ascii_lowercase();
             ![
+                "authkey:",
+                "authkey=",
+                "\"authkey\"",
+                "auth_key",
+                "auth key:",
+                "auth key=",
+                "beaconkey:",
+                "beaconkey=",
+                "token:",
+                "token=",
+                "token\"",
+                "ssecurity",
                 "authorization:",
                 "authorization=",
                 "bearer ",

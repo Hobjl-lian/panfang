@@ -9,6 +9,10 @@ export interface DiagTicket {
   access_token?: string | null
   status: "auto_answered" | "waiting_human" | "human_replied" | "solved" | "ignored"
   verdict: "self_fix" | "escalate"
+  triage_state?: string | null
+  reply_source?: "triage" | "ai" | "human" | string | null
+  triage_reply?: string | null
+  ai_reply?: string | null
   user_title: string
   user_steps: string[]
   quick_actions: string[]

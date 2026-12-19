@@ -40,6 +40,7 @@ export function readScroll(key: string): number {
 type ScrollMemoryOptions = {
   /** 容器当前是否挂在页面上：条件渲染的 Tab / 二级页靠它触发恢复 */
   active?: boolean;
+  retained?: boolean;
   /** 异步列表是否已拿到数据：false → true 时再补一次恢复 */
   ready?: boolean;
   /** 列表条目数量：变化时再补一次恢复（首帧内容不够高、位置被夹住的情况） */
@@ -53,7 +54,7 @@ type ScrollMemoryOptions = {
  *   <div ref={page.ref} onScroll={page.onScroll} ... />
  */
 export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) {
-  const { active = true, ready = true, itemCount } = options;
+  const { active = true, ready = true, itemCount, retained = false } = options;
   const ref = useRef<HTMLDivElement | null>(null);
   /** 还没恢复成功的目标位置（null = 没有待恢复） */
   const pendingRef = useRef<number | null>(null);
@@ -84,10 +85,11 @@ export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) 
       cancelFrame();
       return;
     }
-    // 内容还没铺满，scrollTop 被浏览器夹住：数据没来时下一帧再试；
-    // 数据已经到了仍不够高就停下，等 itemCount 变化时再补
+    // 内容还没铺满，scrollTop 被浏览器夹住：数据未到最多试 20 帧；
+    // 数据已到也允许再补试 8 帧，兜住首帧网格/Banner 延迟撑高引起的位移
     attemptsRef.current += 1;
-    if (!readyRef.current && attemptsRef.current <= 20) {
+    const limit = readyRef.current ? 8 : 20;
+    if (attemptsRef.current <= limit) {
       frameRef.current = requestAnimationFrame(applyPending);
     } else {
       cancelFrame();
@@ -103,11 +105,11 @@ export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) 
     }
     if (!ref.current) return;
     const saved = scrollPositions.get(key) ?? 0;
-    pendingRef.current = saved > 0 ? saved : null;
+    pendingRef.current = saved > 0 || retained ? saved : null;
     appliedRef.current = null;
     attemptsRef.current = 0;
     if (pendingRef.current !== null) applyPending();
-  }, [key, active, applyPending, cancelFrame]);
+  }, [key, active, retained, applyPending, cancelFrame]);
 
   // 异步数据到达 / 列表长度变化：还没恢复成功就再补一次
   useLayoutEffect(() => {
@@ -139,6 +141,7 @@ export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) 
 
   const onScroll = useCallback(
     (e: UIEvent<HTMLDivElement>) => {
+      if (!active) return;
       const el = e.currentTarget;
       const top = el.scrollTop;
       const applied = appliedRef.current;
@@ -154,7 +157,7 @@ export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) 
       }
       scrollPositions.set(key, top);
     },
-    [key, cancelFrame]
+    [key, active, cancelFrame]
   );
 
   return { ref, onScroll };

@@ -6,14 +6,14 @@ import {
   MagnifyingGlass, Package, ChatCircleDots, Watch,
 } from "@phosphor-icons/react";
 import { invoke, openWebViewSettings, type MarketFace } from "../tauri";
-import { PfButton } from "./index";
+import { PfButton, PfPillButton } from "./Button";
 import {
   DIAG_SUPPORT_CARD, DIAG_SUPPORT_ICON, DIAG_SUPPORT_ROW,
   DIAG_SUPPORT_SUBTITLE, DIAG_SUPPORT_TITLE, DIAG_SUPPORT_TRAILING,
   WEBVIEW_MIN_MAJOR,
 } from "../app/constants";
 import { formatCleanDeviceName, formatDeviceAddr } from "../app/helpers";
-import { marketPriceLabel } from "../app/marketUtils";
+import { resolveMarketPrice } from "../app/marketUtils";
 import type { DeviceItem, PaidProduct } from "../app/types";
 
 export function DiagSupportActions({
@@ -33,8 +33,10 @@ export function DiagSupportActions({
 }) {
   const [offlineDiagOpen, setOfflineDiagOpen] = useState(false);
   const [localCheck, setLocalCheck] = useState<"checking" | "clear" | "found" | "unknown" | null>(null);
+  const [forceSubmit, setForceSubmit] = useState(false);
   const checkLocal = async () => {
     if (localCheck) { setLocalCheck(null); return; }
+    setForceSubmit(false);
     setLocalCheck("checking");
     const result = await invoke?.("diag_local_check").catch(() => null);
     setLocalCheck(result === true ? "found" : result === false ? "clear" : "unknown");
@@ -85,23 +87,36 @@ export function DiagSupportActions({
         ))}
       </div>
       {localCheck && (
-        <div className="grid gap-2.5 border-t border-[var(--pf-bd-5)] p-4">
-          <p role="status" className="font-medium">
+        <div className="grid gap-2.5 border-t border-[var(--pf-bd-5)] p-4 text-center">
+          <p role="status" className="font-semibold text-[var(--pf-ink)]">
             {localCheck === "checking" ? "正在本机检查…" : localCheck === "found" ? "最近半小时有异常记录" :
               localCheck === "clear" ? "最近半小时未发现异常" : "暂时无法完成本机检查"}
           </p>
-          {localCheck !== "checking" && <>
-            <p className="pf-fs-13 leading-relaxed text-[var(--pf-i-70)]">
-              尚未上传排查信息。如果问题仍存在，请选择遇到的问题，上传脱敏日志继续排查。
+          {localCheck !== "checking" && (localCheck === "clear" && !forceSubmit ? <>
+            <p className="pf-fs-13 leading-relaxed text-[var(--pf-i-70)] text-balance">
+              最近半小时没有失败或崩溃记录，可能只是偶发。先不用提交，避免占用排查资源；如果确实还有问题，再点下面。
+            </p>
+            <PfButton fullWidth variant="secondary" onClick={() => setForceSubmit(true)}>
+              确实还有问题
+            </PfButton>
+            <PfButton fullWidth variant="secondary" onClick={() => { setForceSubmit(false); setLocalCheck(null) }}>
+              关闭
+            </PfButton>
+          </> : <>
+            <p className="pf-fs-13 leading-relaxed text-[var(--pf-i-70)] text-balance">
+              {localCheck === "clear"
+                ? "没有异常也可以提交，系统会先做规则判断，不会直接占用人工排查。"
+                : "尚未上传排查信息。如果问题仍存在，请选择遇到的问题，上传脱敏日志继续排查。"}
             </p>
             {([["connect", "连接失败"], ["install", "安装失败"], ["other", "其他问题"]] as const).map(([scene, label]) =>
               <PfButton key={scene} fullWidth variant="primary-soft" onClick={() => {
                 setLocalCheck(null);
+                setForceSubmit(false);
                 onStart(scene);
               }}>{label}</PfButton>
             )}
-            <PfButton fullWidth variant="secondary" onClick={() => setLocalCheck(null)}>关闭</PfButton>
-          </>}
+            <PfButton fullWidth variant="secondary" onClick={() => { setLocalCheck(null); setForceSubmit(false) }}>关闭</PfButton>
+          </>)}
         </div>
       )}
       {offlineDiagOpen && (
@@ -140,15 +155,15 @@ export function GenSwatchGrid(props: {
     <div className="gen-swatch-scroll">
       {/* 6 列 + 大圆点：8 列时每个格子里圆点几乎顶满，选中环会被容器边缘切掉。
           列间距给足，圆点缩在格子中间，环怎么都不会碰到裁剪边界。 */}
-      <div className="grid grid-cols-6 gap-x-3 gap-y-3 justify-items-center">
+      <div className="grid grid-cols-6 gap-x-1 gap-y-3 justify-items-center">
         {items.map(it => (
           <button
             key={it.key}
             type="button"
             onClick={() => onPick(it.key)}
-            title={it.name || it.color}
-            className={`w-10 h-10 rounded-full cursor-pointer pf-press ${
-              it.on ? "ring-2 ring-[var(--pf-primary)] ring-offset-1 ring-offset-white" : "ring-1 ring-[var(--pf-bd-10)]"
+            title={it.name || it.color} aria-pressed={it.on}
+            className={`w-full max-w-10 aspect-square rounded-full cursor-pointer pf-press ${
+              it.on ? "ring-2 ring-[var(--pf-primary)] ring-offset-1 ring-offset-[var(--pf-card)]" : "ring-1 ring-[var(--pf-bd-10)]"
             }`}
             style={{ background: it.color }}
           />
@@ -163,19 +178,21 @@ export function GenSwatchGrid(props: {
 export function SubPageTopBar({
   title,
   onBack,
-  action
+  action,
+  right,
 }: {
   title: string;
   onBack: () => void;
   /** 右侧文字动作（目前只有「使用指引」用：重看界面引导） */
   action?: { label: string; onClick: () => void };
+  right?: React.ReactNode;
 }) {
   return (
-    <TopBar title={title} onBack={onBack} right={action && (
-      <button type="button" onClick={action.onClick} className="min-h-11 pf-fs-14 font-medium text-[var(--pf-primary)] cursor-pointer">
+    <TopBar title={title} onBack={onBack} right={right ?? (action && (
+      <PfPillButton variant="primary-soft" onClick={action.onClick}>
         {action.label}
-      </button>
-    )} />
+      </PfPillButton>
+    ))} />
   );
 }
 
@@ -187,10 +204,25 @@ export function MarketCardPrice(props: {
   memberTier: "top" | "basic" | null;
 }) {
   const { face, ownedPaid, memberTier } = props;
-  if (ownedPaid) {
-    return <div className="pf-fs-13 font-medium text-[var(--pf-ok)]">已解锁</div>;
+  if (ownedPaid) return <div className="pf-fs-13 font-medium text-[var(--pf-ok)]">已解锁</div>;
+  const info = resolveMarketPrice(face, memberTier);
+  switch (info.kind) {
+    case "member_free":
+      return <div className="pf-fs-13 font-medium text-[var(--pf-amber)]">{info.label}</div>;
+    case "member_discount":
+      return (
+        <div className="flex flex-wrap items-baseline justify-center gap-x-1 pf-fs-13 font-medium text-[var(--pf-amber)] tabular-nums">
+          <span>{info.price ? `¥${info.price}` : "付费"}</span>
+          {info.listPrice && (
+            <span className="pf-fs-12 font-normal text-[var(--pf-i-30)] line-through">¥{info.listPrice}</span>
+          )}
+        </div>
+      );
+    case "paid":
+      return <div className="pf-fs-13 font-medium text-[var(--pf-muted)] tabular-nums">{info.price ? `¥${info.price}` : "付费"}</div>;
+    case "free":
+      return <div className="pf-fs-13 font-medium text-[var(--pf-muted)]">{info.label}</div>;
   }
-  return <div className="pf-fs-13 font-medium text-[var(--pf-muted)]">{marketPriceLabel(face, memberTier)}</div>;
 }
 
 /**

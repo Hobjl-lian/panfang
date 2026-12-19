@@ -1,5 +1,6 @@
 import { flushSync } from "react-dom"
 import { useLayoutEffect, useRef, useState } from "react"
+import { useListEntry } from "./listMotion"
 import type { TabKey } from "../app/types"
 
 type Direction = "forward" | "back"
@@ -19,9 +20,10 @@ export function usePageMotion() {
 
 const tabOrder: TabKey[] = ["home", "market", "manage", "settings"]
 
-/** 只在相邻两次提交都是主界面时启用。每个 Tab 的滚动容器按 key 重建，底栏常驻。 */
-export function useTabMotion(tab: TabKey | null) {
+/** 只在相邻两次提交都是主界面时启用。仅对可见 Tab 播放列表入场，底栏常驻。 */
+export function useTabMotion(tab: TabKey | null, marketMode: string, marketReady: boolean) {
   const viewport = useRef<HTMLDivElement>(null)
+  useListEntry(viewport, tab === "market" ? marketMode : tab, tab !== "market" || marketReady)
   const previous = useRef(tab)
   useLayoutEffect(() => {
     const from = previous.current

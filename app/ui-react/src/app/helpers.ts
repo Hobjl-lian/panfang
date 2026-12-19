@@ -88,18 +88,20 @@ export function formatCleanDeviceName(name?: string | null, model?: string | nul
     return `红米手表 ${variant[1]} ${suffix}`;
   }
   const rules: Array<[RegExp, string]> = [
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*10\s*pro/i, "小米手环 10 Pro"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\s*pro|\bm2402|\bn67\b/i, "小米手环 9 Pro"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*8\s*pro|\bm2333|\bm67\b/i, "小米手环 8 Pro"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*10\b|\bm2457|\bo62\b/i, "小米手环 10"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\b|\bm2345|\bn62\b/i, "小米手环 9"],
-    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*8\b|\bm2239/i, "小米手环 8"],
-    [/(?:红米|redmi)\s*(?:手表|watch)\s*6\b|\bm2445|\bxmrw6\b/i, "红米手表 6"],
+    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*10\s*pro|\bp67/i, "小米手环 10 Pro"],
+    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\s*pro|\bm2402|\bn67/i, "小米手环 9 Pro"],
+    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*8\s*pro|\bm2333|\bm67/i, "小米手环 8 Pro"],
+    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*11\b|\bq66|\bxmb11\b/i, "小米手环 11"],
+    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*10\b|\bm2457|\bo66|\bxmb10\b/i, "小米手环 10"],
+    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\b|\bm2345|\bn66|\bxmb9\b/i, "小米手环 9"],
+    [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*8\b|\bm2239|\bm66/i, "小米手环 8"],
+    [/(?:红米|redmi)\s*(?:手表|watch)\s*6\b|\bm2445|\bp65|\bxmrw6\b/i, "红米手表 6"],
     [/(?:红米|redmi)\s*(?:手表|watch)\s*5\s*esim|\bo65m(?:cn)?\b|\bxmrw5xring\b/i, "红米手表 5 eSIM"],
-    [/(?:红米|redmi)\s*(?:手表|watch)\s*5\b|\bm2428|\bxmrw5\b/i, "红米手表 5"],
-    [/(?:红米|redmi)\s*(?:手表|watch)\s*4\b|\bm2315/i, "红米手表 4"],
-    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s4\b/i, "小米手表 S4"],
-    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s3\b/i, "小米手表 S3"],
+    [/(?:红米|redmi)\s*(?:手表|watch)\s*5\b|\bm2428|\bo65|\bxmrw5\b/i, "红米手表 5"],
+    [/(?:红米|redmi)\s*(?:手表|watch)\s*4\b|\bm2315|\bn65/i, "红米手表 4"],
+    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s?5\b|\bp62|\bxmws5\b|\bxms5\b/i, "小米 Watch S5"],
+    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s4\b|\bo62|\bxmws4\b/i, "Xiaomi Watch S4"],
+    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s3\b|\bn62|\bxmws3\b/i, "Xiaomi Watch S3"],
     [/iqoo\s*watch\s*gt\s*2/i, "iQOO Watch GT 2"],
     [/iqoo\s*watch\s*gt/i, "iQOO Watch GT"],
     [/vivo\s*watch\s*gt\s*2/i, "vivo Watch GT 2"],
@@ -129,23 +131,35 @@ export function inferDeviceScreen(
     return { width: 410, height: 502, radius: 116, shape: "square" };
   }
   if (variant) return null;
-  if (REDMI_WATCH_STANDARD.test(normalized) || /m2428|m2445|o65m?|p65|(?:vivo|iqoo) watch/.test(raw)) {
-    return { width: 432, height: 514, radius: 112, shape: "square" };
+  if (/(?:vivo|iqoo)\s*watch\s*gt\s*2|wa2536/.test(raw)) {
+    return { width: 432, height: 514, radius: 104, shape: "square" };
   }
-  if (/redmi watch 4|红米手表\s*4|m2315/.test(raw)) {
+  if (/(?:vivo|iqoo)\s*watch\s*gt\b/.test(raw)) {
     return { width: 390, height: 450, radius: 90, shape: "square" };
   }
-  if (/band\s*(8|9|10)\s*pro|手环\s*(8|9|10)\s*pro|m2333|m2402|n67|m67/.test(raw)) {
-    return { width: 336, height: 480, radius: 52, shape: "square" };
-  }
-  if (/band\s*(9|10)|手环\s*(9|10)|m2345|m2457|n62|o62/.test(raw)) {
-    return { width: 212, height: 520, radius: 106, shape: "square" };
-  }
-  if (/band\s*8|手环\s*8|m2239/.test(raw)) {
-    return { width: 192, height: 490, radius: 96, shape: "square" };
-  }
-  if (/watch\s*s[34]|手表\s*s[34]/.test(raw)) {
+  if (/vivo\s*watch\s*[356]\b|iqoo\s*watch\b/.test(raw)) {
     return { width: 466, height: 466, radius: 233, shape: "circle" };
+  }
+  if (REDMI_WATCH_STANDARD.test(normalized) || /m2428|m2445|o65m?|p65/.test(raw)) {
+    return { width: 432, height: 514, radius: 104, shape: "square" };
+  }
+  if (/redmi watch 4|红米手表\s*4|m2315|n65(?!a|b)/.test(raw)) {
+    return { width: 390, height: 450, radius: 90, shape: "square" };
+  }
+  if (/band\s*(8|9|10)\s*pro|手环\s*(8|9|10)\s*pro|m2333|m2402|n67|m67|p67|xmb(?:8|9|10)p/.test(raw)) {
+    return { width: 336, height: 480, radius: 45, shape: "square" };
+  }
+  if (/band\s*(10|11)|手环\s*(10|11)|m2457|o66|q66|xmb1[01]/.test(raw)) {
+    return { width: 212, height: 520, radius: 106, shape: "run" };
+  }
+  if (/band\s*[89]\b|手环\s*[89](?!\d)|m2239|m2345|m66|n66|xmb9\b/.test(raw)) {
+    return { width: 192, height: 490, radius: 96, shape: "run" };
+  }
+  if (/(?:小米|xiaomi)\s*(?:手表|watch)\s*s?5\b|p62|o61|q61|l61|xmws5|xms5/.test(raw)) {
+    return { width: 480, height: 480, radius: 240, shape: "circle" };
+  }
+  if (/watch\s*s[34]|手表\s*s[34]|n62|o62|o63|q63|xmws[34]/.test(raw)) {
+    return { width: 464, height: 464, radius: 232, shape: "circle" };
   }
   return null;
 }

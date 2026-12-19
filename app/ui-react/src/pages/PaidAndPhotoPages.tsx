@@ -1,15 +1,16 @@
-import { motionList } from "../hooks/listMotion"
+import { PhotoWorks } from "./PhotoTrialPage"
+import { motionList, useListEntry } from "../hooks/listMotion"
 import React from "react";
 import afdianIcon from "../assets/afdian-icon.svg";
 import DialPreviewFrame, { AppIconFrame, previewImageScale } from "../DialPreviewFrame";
 import { isFirmwareBound, isMarketQuickApp, isPaidMarketFace, resourceCreator } from "../app/firmwareResources";
-import { invoke, frameSizeFor, type MarketFace } from "../tauri";
-import { Check, Watch, CircleNotch, ArrowsClockwise, CaretDown, LockSimple, Copy, Package } from "@phosphor-icons/react";
+import { invoke, type MarketFace } from "../tauri";
+import { Check, Watch, CircleNotch, ArrowsClockwise, CaretDown, Copy, Package } from "@phosphor-icons/react";
 import type { PaidVariant, PaidProduct, InstalledDial } from "../app/types";
-import { LEGAL_BASE } from "../app/constants";
+import { LEGAL_BASE, PREVIEW_MAX_H } from "../app/constants";
 import { PfButton, PfButtonGroup, PfIconButton, PfTextButton } from "../components/Button";
 import { EmptyState, LoadingState, LoadError, PreviewGrid, Reveal } from "../components/PageElements";
-import { marketPriceLabel, findOwnedPaidForMarketFace } from "../app/marketUtils";
+import { isAlbumFace, findOwnedPaidForMarketFace } from "../app/marketUtils";
 import { useAppCtx } from "../app/AppContext";
 
 export function PaidAndPhotoPages() {
@@ -58,7 +59,7 @@ export function PaidAndPhotoPages() {
     handleOpenDialEdit,
     goToList,
     openMarketTab,
-    setOrderClaimOpen,
+    requestOrderClaim,
     copyPaidOauthUrl,
     restartPaidOauth,
     checkPaidAuthorization,
@@ -67,6 +68,7 @@ export function PaidAndPhotoPages() {
     loadPaidList,
     loadMarket,
     openMarketFace,
+    openPhotoTrial,
     deviceVendor,
     variantMatchesVendor,
     matchPaidVariant,
@@ -77,6 +79,7 @@ export function PaidAndPhotoPages() {
     paidBindForTemplate,
     paidAwaiting,
   } = useAppCtx();
+  useListEntry(paidDialsScroll.ref, currentStep === "paid_dials" ? paidFilter : null);
 
   return (
     <>
@@ -157,17 +160,21 @@ export function PaidAndPhotoPages() {
                     "绑定爱发电账号"
                   )}
                 </PfButton>
-                <PfButton size="lg" fullWidth variant="secondary" className="mt-3"
-                  disabled={paidChecking || (paidBusy && !paidOauthUrl)}
-                  onClick={() => void openOrderActivation()}>
-                  使用订单号激活
-                </PfButton>
-                <p className="pf-note text-center mt-2">输入爱发电订单号，激活该订单对应的资源。</p>
+                <div className="mt-1.5 text-center">
+                  <button
+                    type="button"
+                    disabled={paidChecking || (paidBusy && !paidOauthUrl)}
+                    onClick={requestOrderClaim}
+                    className="pf-press inline-flex min-h-10 items-center justify-center px-3 pf-fs-13 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-i-75)] active:opacity-60 disabled:opacity-40 cursor-pointer"
+                  >
+                    用订单号激活
+                  </button>
+                </div>
                 {paidAwaiting && (
                   <details className="mt-3 text-center">
                     <summary className="py-3 pf-fs-14 text-[var(--pf-primary)] cursor-pointer">授权遇到问题？</summary>
                     <p className="pf-note mb-3">复制链接到浏览器中打开，或重新授权。</p>
-                    <PfButtonGroup>
+                    <PfButtonGroup columns={2}>
                       <PfButton variant="secondary" aria-label="复制授权链接" onClick={() => void copyPaidOauthUrl()}>
                         {paidOauthCopied ? <Check /> : <Copy />}{paidOauthCopied ? "已复制" : "复制"}
                       </PfButton>
@@ -225,25 +232,41 @@ export function PaidAndPhotoPages() {
                 <LoadingState label="正在同步资源…" centered />
               ) : paidProducts.length === 0 ? (
                 <EmptyState title="暂未找到已购资源" note={paidAfdianBound
-                  ? "请确认当前绑定的是购买时使用的爱发电账号。刚购买的资源可能需要稍后再同步，也可以使用订单号激活。"
-                  : "请登录购买时使用的爱发电账号，或使用爱发电订单号激活资源。"}
+                  ? "请确认当前绑定的是购买时使用的爱发电账号，刚购买的资源可稍后再同步。"
+                  : "请先绑定购买时使用的爱发电账号，自动同步已购资源。"}
                   icon={<Package className="size-10" weight="duotone" />}>
-                  <PfButtonGroup size="lg">
-                    <PfButton onClick={() => void loadPaidList()}>重新同步资源</PfButton>
-                    <PfButton variant="secondary" onClick={() => setOrderClaimOpen(true)}>使用订单号激活</PfButton>
-                  </PfButtonGroup>
-                  <PfTextButton className="mt-2" onClick={() => paidAfdianBound ? setPaidAccountConfirm("switch") : goPaidBindPage(true)}>
-                      {paidAfdianBound ? "切换爱发电账号" : "登录爱发电账号"}
-                  </PfTextButton>
-                  <div><PfTextButton aria-label="去集市看看" className="mt-3" onClick={openMarketTab}>去集市看看</PfTextButton></div>
+                  {paidAfdianBound ? (
+                    <PfButton fullWidth size="lg" onClick={() => void loadPaidList()}>重新同步资源</PfButton>
+                  ) : (
+                    <PfButton fullWidth size="lg" onClick={() => goPaidBindPage(true)}>登录爱发电账号</PfButton>
+                  )}
+                  <div className="mt-1.5 text-center">
+                    <button
+                      type="button"
+                      onClick={requestOrderClaim}
+                      className="pf-press inline-flex min-h-10 items-center justify-center px-3 pf-fs-13 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-i-75)] active:opacity-60 cursor-pointer"
+                    >
+                      用订单号激活
+                    </button>
+                  </div>
+                  <div className="mt-1 flex items-center justify-center gap-3">
+                    {paidAfdianBound && (
+                      <PfTextButton onClick={() => setPaidAccountConfirm("switch")}>切换爱发电账号</PfTextButton>
+                    )}
+                    <PfTextButton aria-label="去集市看看" onClick={openMarketTab}>去集市看看</PfTextButton>
+                  </div>
                 </EmptyState>
               ) : null}
               {!paidError && paidLoaded && paidProducts.length > 0 && (() => {
+                const isPaidNative = (p: PaidProduct, v?: PaidVariant | null) =>
+                  v ? isFirmwareBound(v) : (isFirmwareBound(p) || p.variants.some(isFirmwareBound));
+                const isPaidAppEntry = (p: PaidProduct, v?: PaidVariant | null) =>
+                  isPaidQuickApp(p, v ?? undefined) || isPaidNative(p, v);
                 /** 只有「已连接且认得出屏幕」时才谈适配：没连设备就把已购资源全部正常列出 */
                 const linkedScreen = isDeviceConnected && !!paidScreen;
-                const hasQuickApps = paidProducts.some(p => isPaidQuickApp(p));
+                const hasQuickApps = paidProducts.some(p => isPaidAppEntry(p));
                 const rows = paidProducts.filter(p => !hasQuickApps || paidFilter === "all" ||
-                  isPaidQuickApp(p) === (paidFilter === "quickapp")).map(p => {
+                  isPaidAppEntry(p) === (paidFilter === "quickapp")).map(p => {
                   const firmware = paidFirmwareMatch(p);
                   const v = firmware ? firmware.variant : isDeviceConnected ? matchPaidVariant(p).variant : null;
                   return { p, v, face: findMarketFaceForPaid(p, v), firmwareReason: firmware?.reason };
@@ -260,10 +283,12 @@ export function PaidAndPhotoPages() {
                   firmwareReason?: string | null;
                 }) => {
                   const { p, v, face, firmwareReason } = row;
-                  const isApp = isPaidQuickApp(p, v ?? undefined);
+                  const isNative = isPaidNative(p, v);
+                  const isAppVisual = isPaidQuickApp(p, v ?? undefined) || isNative;
                   const creator = (v && resourceCreator(v)) || resourceCreator(p);
                   const fallback = p.variants.find(variant => variant.screen?.[0] && variant.screen?.[1]);
-                  const cover = face?.coverUrl || v?.coverUrl || v?.cover_url ||
+                  const variantCover = v?.coverUrl || v?.cover_url;
+                  const cover = (creator && variantCover) || face?.coverUrl || variantCover ||
                     p.coverUrl || p.cover_url || (!v && (fallback?.coverUrl || fallback?.cover_url));
                   const [width, height] = face?.screen ?? v?.screen ?? fallback?.screen ?? [];
                   const screen: [number, number] | null = width && height ? [width, height] : null;
@@ -283,7 +308,7 @@ export function PaidAndPhotoPages() {
                         : "";
                   const preparing = installPreparing === p.product_id;
                   const status = firmwareReason || (!isDeviceConnected
-                    ? (isApp ? "快应用" : "表盘")
+                    ? (isNative ? "原生应用" : isAppVisual ? "快应用" : "表盘")
                     : !v ? paidScreen ? "暂不支持当前设备" : "暂时无法识别当前设备"
                     : v.has_update ? versionText || "有新版本"
                     : v.installed ? "已安装" : versionText);
@@ -291,7 +316,7 @@ export function PaidAndPhotoPages() {
                   return (
                     <div key={p.product_id} className="relative mb-3 flex items-center gap-3 max-[359px]:gap-2 rounded-[20px] bg-[var(--pf-card)] pf-card-border p-3">
                       <div className="flex w-14 shrink-0 items-center justify-center">
-                        {cover && isApp ? (
+                        {cover && isAppVisual ? (
                           <AppIconFrame src={cover} size={56} />
                         ) : cover && screen ? (
                           <DialPreviewFrame screen={screen} width={thumbW} height={thumbH}>
@@ -307,7 +332,7 @@ export function PaidAndPhotoPages() {
                           </DialPreviewFrame>
                         ) : (
                           <div className="w-12 h-[68px] rounded-xl bg-[var(--pf-bg-5)] text-[var(--pf-i-25)] flex items-center justify-center">
-                            {isApp ? <Package className="w-6 h-6" /> : <Watch className="w-6 h-6" />}
+                            {isAppVisual ? <Package className="w-6 h-6" /> : <Watch className="w-6 h-6" />}
                           </div>
                         )}
                       </div>
@@ -357,7 +382,7 @@ export function PaidAndPhotoPages() {
                         {paidFilter === "quickapp" ? "暂无已购快应用" : paidFilter === "watchface" ? "暂无已购表盘" : "暂无已购资源"}
                       </p>
                     )}
-                    <div ref={motionList}>{supported.map(row => renderCard(row))}</div>
+                    <div key={paidFilter} data-tab-list="" ref={motionList}>{supported.map(row => renderCard(row))}</div>
 
                     {unsupported.length > 0 && (
                       <div className="mt-1">
@@ -377,14 +402,20 @@ export function PaidAndPhotoPages() {
                           />
                         </button>
                         <Reveal open={paidUnsupportedOpen}>
-                          <div className="pt-0.5">{unsupported.map(row => renderCard(row))}</div>
+                          <div data-tab-list={paidUnsupportedOpen ? "" : undefined} className="pt-0.5">{unsupported.map(row => renderCard(row))}</div>
                         </Reveal>
                       </div>
                     )}
 
                     <div className="pt-1 text-center">
                       <p className="pf-note">找不到其他已购资源？</p>
-                      <PfTextButton onClick={() => setOrderClaimOpen(true)}>使用订单号激活</PfTextButton>
+                      <button
+                        type="button"
+                        onClick={requestOrderClaim}
+                        className="pf-press inline-flex min-h-10 items-center justify-center px-3 pf-fs-13 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-i-75)] active:opacity-60 cursor-pointer"
+                      >
+                        用订单号激活
+                      </button>
                     </div>
                   </div>
                 );
@@ -420,8 +451,7 @@ export function PaidAndPhotoPages() {
             const seenWatchfaceIds = new Set<string>();
             for (const face of marketFaces) {
               if (isMarketQuickApp(face) || isFirmwareBound(face)) continue;
-              if ((face.source || "own") !== "own") continue;
-              if (!(face.tags || []).some(t => t === "照片表盘" || t.includes("照片"))) continue;
+              if (!isAlbumFace(face)) continue;
               if ((!!face.block9Pro && marketNinePro) || marketBlockedForDevice(face)) continue;
               if (face.watchfaceId) seenWatchfaceIds.add(face.watchfaceId);
               const isPaid = isPaidMarketFace(face);
@@ -492,8 +522,8 @@ export function PaidAndPhotoPages() {
                 if (item.dial) handleOpenDialEdit(item.dial, "photo-templates");
                 return;
               }
-              if (item.state === "locked") {
-                if (item.face) openMarketFace(item.face);
+              if (item.state === "locked" || (!isDeviceConnected && item.face)) {
+                if (item.face) openPhotoTrial(item.face);
                 return;
               }
               const face = item.face;
@@ -521,7 +551,7 @@ export function PaidAndPhotoPages() {
                   onScroll={photoTemplatesScroll.onScroll}
                   data-rb="y"
                   data-rb-always="1"
-                  className="flex-1 overflow-y-auto no-scrollbar subpage-top px-3.5 pb-10"
+                  className="flex-1 overflow-y-auto no-scrollbar subpage-top pf-gutter pb-10"
                 >
                   {marketLoading && list.length === 0 ? (
                     <LoadingState label="正在加载…" />
@@ -529,24 +559,17 @@ export function PaidAndPhotoPages() {
                     <LoadError message={marketError} onRetry={() => void loadMarket(false)} />
                   ) : list.length === 0 ? (
                     <div className="min-h-full flex flex-col">
-                      <EmptyState title="暂无照片表盘">
+                      <EmptyState title="暂无相册表盘">
                         <PfButton size="sm" variant="secondary" onClick={() => void loadMarket(false)}>刷新</PfButton>
                       </EmptyState>
                     </div>
                   ) : (
-                    <PreviewGrid maxWidth={104}>
+                    <PreviewGrid columns={3} maxWidth={PREVIEW_MAX_H}>
                       {cellWidth => list.map(item => {
                         const s = item.screen;
-                        const frame = frameSizeFor(
-                          {
-                            width: s[0],
-                            height: s[1],
-                            radius: Math.round(Math.min(s[0], s[1]) * 0.13),
-                            shape: "square"
-                          },
-                          cellWidth,
-                          146
-                        );
+                        const naturalW = Math.max(1, Math.round((s[0] * PREVIEW_MAX_H) / s[1]));
+                        const previewW = Math.min(naturalW, cellWidth);
+                        const previewH = Math.max(1, Math.round((previewW * s[1]) / s[0]));
                         const imgScale = previewImageScale(s);
                         return (
                           <button
@@ -556,13 +579,13 @@ export function PaidAndPhotoPages() {
                             className="w-full min-w-0 flex flex-col items-center text-center cursor-pointer pf-press"
                           >
                             <div className="relative shrink-0">
-                              <DialPreviewFrame screen={s} width={frame.w} height={frame.h}>
+                              <DialPreviewFrame screen={s} width={previewW} height={previewH}>
                                 {item.preview ? (
                                   <img
                                     src={item.preview}
                                     alt={item.name}
-                                    width={frame.w}
-                                    height={frame.h}
+                                    width={previewW}
+                                    height={previewH}
                                     loading="lazy"
                                     decoding="async"
                                     style={
@@ -578,13 +601,8 @@ export function PaidAndPhotoPages() {
                                   </div>
                                 )}
                               </DialPreviewFrame>
-                              {item.state === "locked" && (
-                                <span className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/55 backdrop-blur-sm text-white flex items-center justify-center">
-                                  <LockSimple className="w-3.5 h-3.5" weight="bold" />
-                                </span>
-                              )}
                             </div>
-                            <div className="mt-2 w-full pf-fs-12 font-semibold text-[var(--pf-ink)] truncate text-center">
+                            <div className="mt-2 w-full pf-fs-13 font-semibold text-[var(--pf-ink)] leading-snug truncate text-center">
                               {item.name}
                             </div>
                             {item.state === "editable" ? (
@@ -596,12 +614,12 @@ export function PaidAndPhotoPages() {
                                 需重装
                               </span>
                             ) : item.state === "install" ? (
-                              <span className="pf-fs-12 font-medium text-[var(--pf-muted)]">
-                                未安装
+                              <span className={`pf-fs-12 font-medium ${isDeviceConnected ? "text-[var(--pf-muted)]" : "text-[var(--pf-primary)]"}`}>
+                                {isDeviceConnected ? "未安装" : "选图试看"}
                               </span>
                             ) : (
-                              <span className="pf-fs-12 font-medium text-[var(--pf-muted)]">
-                                {item.face ? marketPriceLabel(item.face, memberTier) : "付费"}
+                              <span className="pf-fs-12 font-medium text-[var(--pf-primary)]">
+                                选图试看
                               </span>
                             )}
                           </button>
@@ -609,6 +627,7 @@ export function PaidAndPhotoPages() {
                       })}
                     </PreviewGrid>
                   )}
+                  <PhotoWorks />
                 </div>
               </div>
             );

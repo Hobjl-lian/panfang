@@ -1,14 +1,58 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import afdianIcon from "../assets/afdian-icon.svg";
 import { invoke } from "../tauri";
 import { PfButton, PfButtonGroup, PfSwitch } from "../components";
 import { BoundedScroll } from "../components/PageElements";
-import { OnboardingGuideWizard } from "../components/OnboardingGuideWizard";
 import { CaretRight, Check, Watch, MagnifyingGlass, User } from "@phosphor-icons/react";
-import { DIALOG_ACTION_PAIR } from "../app/constants";
 import { formatCleanDeviceName } from "../app/helpers";
 import { storeFlag, readOnboarding } from "../app/storage";
 import { useAppCtx } from "../app/AppContext";
+
+type WearableSlot = { id: number; name: string; model: string; seen: number };
+
+function WearableManager() {
+  const [rows, setRows] = React.useState<WearableSlot[] | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState("");
+  async function load() {
+    if (!invoke || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await invoke("paid_wearables");
+      setRows(result.rows);
+    } catch (err) {
+      setMessage(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="pf-gutter py-4 border-t border-[var(--pf-bd-5)]">
+      <button type="button" disabled={busy} aria-expanded={rows !== null}
+        className="flex w-full items-center justify-between pf-fs-15 font-medium"
+        onClick={() => {
+          if (!rows) void load();
+          else { setRows(null); setMessage(""); }
+        }}>
+        查看穿戴设备<span className="pf-note">{busy ? "处理中…" : rows ? "收起" : "查看"}</span>
+      </button>
+      {message && <p role="status" className="pf-note mt-2">{message}</p>}
+      {rows && <p className="pf-note mt-2">{rows.length
+        ? "每份资源绑定一块手环或手表。换手机无需解绑，更换穿戴设备请联系技术支持。"
+        : "暂无绑定记录。首次获取已购资源下载授权时绑定穿戴设备，换手机无需解绑。"}</p>}
+      {rows?.map(r => (
+        <div className="mt-3 py-2 border-t border-[var(--pf-bd-5)]" key={r.id}>
+          <p className="pf-fs-15 font-medium">{r.name} · {r.model} #{r.id}</p>
+          <p className="pf-note">最近请求 {new Date(r.seen * 1000).toLocaleString()}</p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const OnboardingGuideWizard = lazy(() => import("../components/OnboardingGuideWizard")
+  .then(module => ({ default: module.OnboardingGuideWizard })));
 
 export function SettingsSubPages() {
   const {
@@ -38,7 +82,7 @@ export function SettingsSubPages() {
     settingsAccountScroll,
     settingsDeviceScroll,
     setShowLogoutConfirm,
-    setPaidAccountConfirm, setOrderClaimOpen, setMiLogSheetOpen,
+    setPaidAccountConfirm, requestOrderClaim, requestMiKeyImport,
     connectError,
     helpRetried,
     setHelpRetried,
@@ -176,7 +220,7 @@ export function SettingsSubPages() {
                       <>
                         <p className="pf-fs-22 font-bold text-[var(--pf-ink)] mt-3">仅订单号激活</p>
                         <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1">
-                          尚未绑定爱发电，绑定后可将已激活资源合并同步
+                          换手机前请先绑定购买时使用的爱发电账号，以便同步权益
                         </p>
                       </>
                     ) : (
@@ -188,64 +232,34 @@ export function SettingsSubPages() {
                       </>
                     )}
                   </div>
-                  <div
-                    className={`grid gap-3 border-t border-[var(--pf-bd-5)] p-3 ${paidBound ? "grid-cols-2" : ""}`}
-                  >
-                    {paidAfdianBound ? (
-                      <>
-                        <PfButton aria-label="重新绑定"
-                          type="button"
-                          onClick={() => setPaidAccountConfirm("switch")}
-                          size="lg"
-                          variant="secondary"
-                        >
+                  <div className="border-t border-[var(--pf-bd-5)] px-4 pt-2.5 pb-1.5 text-center">
+                    <PfButtonGroup size="card" columns={paidBound ? 2 : 1}>
+                      {paidAfdianBound ? (
+                        <PfButton aria-label="重新绑定" variant="secondary" onClick={() => setPaidAccountConfirm("switch")}>
                           换绑
                         </PfButton>
-                        <PfButton aria-label="退出绑定"
-                          type="button"
-                          onClick={() => setPaidAccountConfirm("logout")}
-                          size="lg"
-                          variant="danger-soft"
-                        >
-                          退出
-                        </PfButton>
-                      </>
-                    ) : paidBound ? (
-                      <>
-                        <PfButton aria-label="绑定爱发电"
-                          type="button"
-                          onClick={() => goPaidBindPage()}
-                          size="lg"
-                        >
+                      ) : (
+                        <PfButton aria-label="绑定爱发电账号" onClick={() => goPaidBindPage()}
+                          className={paidBound ? undefined : "max-w-40 justify-self-center"}>
                           绑定
                         </PfButton>
-                        <PfButton aria-label="退出临时激活"
-                          type="button"
-                          onClick={() => setPaidAccountConfirm("logout")}
-                          size="lg"
-                          variant="danger-soft"
-                        >
+                      )}
+                      {paidBound && (
+                        <PfButton aria-label={paidAfdianBound ? "退出绑定" : "退出临时激活"}
+                          variant="danger-soft" onClick={() => setPaidAccountConfirm("logout")}>
                           退出
                         </PfButton>
-                      </>
-                    ) : (
-                      <PfButton aria-label="绑定爱发电账号"
-                        type="button"
-                        onClick={() => goPaidBindPage()}
-                        size="lg"
-                      >
-                        绑定
-                      </PfButton>
-                    )}
+                      )}
+                    </PfButtonGroup>
+                    <button
+                      type="button"
+                      onClick={requestOrderClaim}
+                      className="pf-press mt-0.5 inline-flex min-h-9 items-center justify-center px-3 pf-fs-13 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-i-75)] active:opacity-60 cursor-pointer"
+                    >
+                      用订单号激活
+                    </button>
                   </div>
-                  <button type="button" onClick={() => setOrderClaimOpen(true)}
-                    className="w-full border-t border-[var(--pf-bd-5)] pf-gutter py-3 flex items-center gap-3 text-left cursor-pointer pf-press">
-                    <span className="flex-1">
-                      <span className="block pf-fs-15 font-medium">使用订单号激活</span>
-                      <span className="block pf-note mt-0.5">激活爱发电订单对应的资源</span>
-                    </span>
-                    <CaretRight className="size-5 text-[var(--pf-muted)]" />
-                  </button>
+                  {paidBound && invoke && <WearableManager key={paidAfdianId || paidDisplay} />}
                 </div>
 
                 {/* ② 小米账号（可选）：只为连接小米设备。放在爱发电下面、做成紧凑卡，
@@ -270,44 +284,36 @@ export function SettingsSubPages() {
                     )}
                     {!userProfile.nickname && (
                       <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5">
-                        登录可同步小米设备，也可直接导入手环 Key
+                        登录后可自动同步已绑定的小米设备
                       </p>
                     )}
                   </div>
-                  {userProfile.nickname ? (
-                    <div className={DIALOG_ACTION_PAIR}>
-                      <PfButton aria-label="切换账号"
-                        type="button"
-                        onClick={() => pushRoute("login")} // 登录页压在账号页上，返回能回账号页
-                        size="lg"
-                        variant="secondary"
-                      >
-                        切换
-                      </PfButton>
-                      <PfButton aria-label="退出登录"
-                        type="button"
-                        onClick={() => setShowLogoutConfirm(true)}
-                        size="lg"
-                        variant="danger-soft"
-                      >
-                        退出
-                      </PfButton>
-                    </div>
-                  ) : (
-                    <div className="border-t border-[var(--pf-bd-5)] p-3">
-                      <PfButton aria-label="去登录小米账号" size="lg" variant="primary-soft" fullWidth onClick={() => pushRoute("login")}>
-                        登录
-                      </PfButton>
-                    </div>
-                  )}
-                  <button type="button" onClick={() => setMiLogSheetOpen(true)}
-                    className="w-full border-t border-[var(--pf-bd-5)] pf-gutter py-3 flex items-center gap-3 text-left cursor-pointer pf-press">
-                    <span className="flex-1">
-                      <span className="block pf-fs-15 font-medium">导入手环 Key</span>
-                      <span className="block pf-note mt-0.5">从小米运动健康导入设备密钥</span>
-                    </span>
-                    <CaretRight className="size-5 text-[var(--pf-muted)]" />
-                  </button>
+                  <div className="border-t border-[var(--pf-bd-5)] px-4 pt-2.5 pb-1.5 text-center">
+                    <PfButtonGroup size="card" columns={userProfile.nickname ? 2 : 1}>
+                      {userProfile.nickname ? (
+                        <>
+                          <PfButton aria-label="切换账号" variant="secondary" onClick={() => pushRoute("login")}>
+                            切换
+                          </PfButton>
+                          <PfButton aria-label="退出登录" variant="danger-soft" onClick={() => setShowLogoutConfirm(true)}>
+                            退出
+                          </PfButton>
+                        </>
+                      ) : (
+                        <PfButton aria-label="去登录小米账号" variant="primary-soft" className="max-w-40 justify-self-center"
+                          onClick={() => pushRoute("login")}>
+                          登录
+                        </PfButton>
+                      )}
+                    </PfButtonGroup>
+                    <button
+                      type="button"
+                      onClick={() => requestMiKeyImport(false)}
+                      className="pf-press mt-0.5 inline-flex min-h-9 items-center justify-center px-3 pf-fs-13 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-i-75)] active:opacity-60 cursor-pointer"
+                    >
+                      导入手环 Key
+                    </button>
+                  </div>
                 </div>
 
                 {/* ③ vivo 设备（无需账号）：只在本机记着设备、没有云端账号 —— 对应小米账号的「身份」位置。
@@ -535,57 +541,49 @@ export function SettingsSubPages() {
                 >
                   <div className="min-h-full flex flex-col justify-center py-4">
                     {needsXiaomiReimport ? (
-                      <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4">
-                        <p role="status" className="pf-fs-14 text-[var(--pf-i-75)] leading-relaxed">{connectError}</p>
+                      <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 text-center">
+                        <p role="status" className="pf-fs-14 text-[var(--pf-i-75)] leading-relaxed text-balance">{connectError}</p>
                       </div>
-                    ) : <div className="space-y-3">
+                    ) : <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl px-5 py-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)] space-y-5 text-center">
                       {steps.map((s, i) => (
-                        <div
-                          key={i}
-                          className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] flex items-start gap-3.5"
-                        >
-                          <span className="w-8 h-8 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-14 font-medium flex items-center justify-center shrink-0">
-                            {i + 1}
-                          </span>
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                                {s.title}
-                              </h3>
-                              {i === 0 && connectHelpFitness.stopped && (
-                                <span className="inline-flex items-center h-5 px-1.5 rounded-full bg-[var(--pf-ok-12)] text-[var(--pf-ok)] pf-fs-11 font-medium">
-                                  已强停
-                                </span>
-                              )}
-                            </div>
-                            <p className="pf-note mt-1 text-balance">
-                              {s.desc}
-                            </p>
-                            {i === 0 && connectHelpFitness.detected && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const ok = await connectHelpFitness.openSettings();
-                                  if (!ok) {
-                                    showToast(
-                                      `打不开「${connectHelpFitness.appName}」的应用信息，请在系统设置里手动打开`,
-                                      "error"
-                                    );
-                                  }
-                                }}
-                                className="mt-1 min-h-11 inline-flex items-center pf-fs-14 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
-                              >
-                                设置
-                              </button>
+                        <div key={i} className="space-y-1">
+                          <div className="flex items-center justify-center gap-2 flex-wrap">
+                            <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
+                              {i + 1}. {s.title}
+                            </h3>
+                            {i === 0 && connectHelpFitness.stopped && (
+                              <span className="inline-flex items-center h-5 px-1.5 rounded-full bg-[var(--pf-ok-12)] text-[var(--pf-ok)] pf-fs-11 font-medium">
+                                已强停
+                              </span>
                             )}
                           </div>
+                          <p className="pf-note text-balance">
+                            {s.desc}
+                          </p>
+                          {i === 0 && connectHelpFitness.detected && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const ok = await connectHelpFitness.openSettings();
+                                if (!ok) {
+                                  showToast(
+                                    `打不开「${connectHelpFitness.appName}」的应用信息，请在系统设置里手动打开`,
+                                    "error"
+                                  );
+                                }
+                              }}
+                              className="mt-0.5 min-h-10 inline-flex items-center justify-center pf-fs-14 font-medium text-[var(--pf-primary)] active:opacity-60 transition-opacity cursor-pointer"
+                            >
+                              前往设置
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>}
 
 
                     {!needsXiaomiReimport && helpRetried && connectError && !connecting && (
-                      <p className="pf-fs-13 font-medium text-[var(--pf-danger)] mt-4">
+                      <p className="pf-fs-13 font-medium text-[var(--pf-danger)] mt-4 text-center text-balance">
                         {connectError}
                       </p>
                     )}
@@ -603,7 +601,7 @@ export function SettingsSubPages() {
                   </div>
                 </BoundedScroll>
                 <div className="shrink-0 bg-[var(--pf-page)] pf-gutter pt-2 safe-bottom-panel">
-                  <PfButtonGroup>
+                  <PfButtonGroup columns={2}>
                     <PfButton aria-label="智能排查" onClick={() => startSmartDiag("connect")}>
                       <MagnifyingGlass aria-hidden="true" className="size-4" />排查
                     </PfButton>
@@ -646,19 +644,21 @@ export function SettingsSubPages() {
                 ? "手表"
                 : "手环";
             return (
-              <OnboardingGuideWizard
-                vendor={guideVendor}
-                devWord={guideDevWord}
-                isDeviceConnected={isDeviceConnected}
-                paidBound={paidBound}
-                hasInstalledDials={dials.length > 0}
-                onOpenDeviceDrawer={openDeviceDrawer}
-                onOpenPaidFlow={openPaidFlow}
-                onOpenManage={() => switchTab("manage")}
-                onOpenConnectHelp={() => pushRoute("connect-help")}
-                onFinish={() => resetStackTo("main/home")}
-                onToast={showToast}
-              />
+              <Suspense fallback={null}>
+                <OnboardingGuideWizard
+                  vendor={guideVendor}
+                  devWord={guideDevWord}
+                  isDeviceConnected={isDeviceConnected}
+                  paidBound={paidBound}
+                  hasInstalledDials={dials.length > 0}
+                  onOpenDeviceDrawer={openDeviceDrawer}
+                  onOpenPaidFlow={openPaidFlow}
+                  onOpenManage={() => switchTab("manage")}
+                  onOpenConnectHelp={() => pushRoute("connect-help")}
+                  onFinish={() => resetStackTo("main/home")}
+                  onToast={showToast}
+                />
+              </Suspense>
             );
           })()}
 

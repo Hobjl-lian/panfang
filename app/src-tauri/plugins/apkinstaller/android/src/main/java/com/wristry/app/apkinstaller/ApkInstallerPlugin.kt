@@ -13,9 +13,11 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
+import java.io.InputStream
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.security.MessageDigest
 
 @InvokeArg
@@ -87,30 +89,82 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(ret)
     }
 
-    /** 诊断导出：抓本应用 tag 的 logcat 尾部（读不到就返回空串，不当作失败）。 */
+    /** The Rust command reads this envelope through the existing text field. */
     @Command
     fun readLogcat(invoke: Invoke) {
-        val args = invoke.parseArgs(LogcatArg::class.java)
-        val lines = if (args.lines in 100..20000) args.lines else 2000
-        val text = try {
-            val proc = Runtime.getRuntime().exec(
-                // `rust:*` 是 Rust 自己的 panic 文本（线程名 / 文件:行:列 / 消息），
-                // `DEBUG`/`libc` 是原生崩溃时 debuggerd 写的 Abort message 与 tombstone。
-                // 以前只抓 WFInstaller，买家发来的包永远看不到「为什么崩」。
-                arrayOf(
-                    "logcat", "-d", "-t", lines.toString(),
-                    "-s", "WFInstaller:*", "rust:*", "DEBUG:*", "libc:*"
-                ),
-            )
-            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            proc.waitFor()
-            out
-        } catch (_: Exception) {
-            ""
+        val lines = invoke.parseArgs(LogcatArg::class.java).lines.coerceIn(100, 2000)
+        Thread({
+            val native = try {
+                val text = listOf("bt-ring.previous.log", "bt-ring.log")
+                    .map { File(activity.filesDir, it) }
+                    .filter { it.isFile }
+                    .joinToString("") { it.inputStream().use { input -> readBounded(input, 512 * 1024) } }
+                logSource(text, if (text.isBlank()) "no_native_records" else null)
+            } catch (_: Exception) {
+                logSource("", "private_log_read_failed")
+            }
+            val result = JSObject().put("btspp", native).put("logcat", collectLogcat(lines))
+            invoke.resolve(JSObject().put("text", result.toString()))
+        }, "wf-diagnostics").apply { isDaemon = true }.start()
+    }
+
+    private fun logSource(text: String, missing: String?, exit: Int? = null, stderr: String = "") =
+        JSObject().put("text", text).put("status", JSObject()
+            .put("status", if (missing == null) "ok" else if (text.isBlank()) "missing" else "partial")
+            .put("bytes", text.toByteArray().size)
+            .put("missing_reason", missing ?: org.json.JSONObject.NULL)
+            .put("exit_code", exit ?: org.json.JSONObject.NULL)
+            .put("stderr", stderr))
+
+    private fun readBounded(stream: InputStream, limit: Int): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val count = stream.read(buffer)
+            if (count < 0) break
+            out.write(buffer, 0, minOf(count, limit - out.size()))
         }
-        val ret = JSObject()
-        ret.put("text", text)
-        invoke.resolve(ret)
+        return out.toString("UTF-8")
+    }
+
+    private fun <T> diagnosticTask(work: () -> T): FutureTask<T> =
+        FutureTask<T> { work() }.also { task -> Thread(task).apply { isDaemon = true }.start() }
+
+    private fun collectLogcat(lines: Int): JSObject {
+        val proc = try {
+            ProcessBuilder(
+                "logcat", "-d", "-t", lines.toString(), "--pid=" + android.os.Process.myPid(),
+                "-s", "WFInstaller:*", "BTSpp:I", "rust:*", "DEBUG:*", "libc:*",
+            ).start()
+        } catch (_: Exception) {
+            return logSource("", "logcat_start_failed")
+        }
+        val start = android.os.SystemClock.elapsedRealtime()
+        fun remaining() = (2000 - (android.os.SystemClock.elapsedRealtime() - start)).coerceAtLeast(1)
+        val stdout = diagnosticTask { proc.inputStream.use { readBounded(it, 96 * 1024) } }
+        val stderr = diagnosticTask { proc.errorStream.use { readBounded(it, 2048) } }
+        val completion = diagnosticTask { proc.waitFor() }
+        var exit: Int? = null
+        return try {
+            exit = completion.get(remaining(), TimeUnit.MILLISECONDS)
+            val error = stderr.get(remaining(), TimeUnit.MILLISECONDS)
+            val text = stdout.get(remaining(), TimeUnit.MILLISECONDS)
+                .lineSequence().filterNot { it.startsWith("---------") }.joinToString("\n")
+            logSource(text, when {
+                exit != 0 -> "logcat_exit_nonzero"
+                text.isBlank() -> "logcat_empty"
+                else -> null
+            }, exit, error)
+        } catch (_: TimeoutException) {
+            logSource("", "logcat_timeout", exit, if (stderr.isDone) runCatching { stderr.get() }.getOrDefault("") else "")
+        } catch (_: Exception) {
+            logSource("", "logcat_read_failed", exit)
+        } finally {
+            proc.destroy()
+            completion.cancel(true)
+            stdout.cancel(true)
+            stderr.cancel(true)
+        }
     }
 
     /** 分享诊断包：校验源路径必须在应用私有数据/缓存目录内，复制到内部 cacheDir/diag 后分享。 */

@@ -1,6 +1,6 @@
-import { CircleNotch, X } from "@phosphor-icons/react"
+import { CircleNotch } from "@phosphor-icons/react"
 import { BottomSheet } from "./ModalSheet"
-import { PfButton, PfButtonGroup } from "./Button"
+import { PfButton, PfButtonGroup, SheetCloseButton } from "./Button"
 import { StopFitnessAppIllustration } from "./GuideIllustrations"
 import { useFitnessAppStatus, type FitnessAppVendor } from "./useFitnessAppStatus"
 
@@ -58,33 +58,31 @@ export function FlapRescueSheet({
 
   return (
     <BottomSheet open={open} onClose={onClose}>
-      <div className="max-h-[86vh] overflow-y-auto no-scrollbar px-5 pt-5 pb-5 safe-bottom">
-        <div className="flex items-start gap-3">
-          <div className="min-w-0 flex-1">
-            <h2 className="pf-fs-20 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-              {devWord}反复断开
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭"
-            className="-mr-2 -mt-1 size-11 rounded-full flex items-center justify-center text-[var(--pf-i-40)] active:bg-[var(--pf-bg-5)] pf-press cursor-pointer shrink-0"
-          >
-            <X className="w-5 h-5 stroke-[2]" />
-          </button>
-        </div>
-        <p role="status" className="pf-note mt-2 flex items-center gap-2">
-          {checking && <CircleNotch className="size-4 animate-spin shrink-0" />}
-          {subtitle}
-        </p>
+      <div className="max-h-[86vh] overflow-y-auto no-scrollbar px-5 pt-4 pb-5 safe-bottom text-center">
+        <header className="grid grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2">
+          <span aria-hidden="true" className="w-11" />
+          <h2 className="text-center pf-fs-18 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
+            {devWord}反复断开
+          </h2>
+          <SheetCloseButton onClick={onClose} />
+        </header>
+        {checking || (detected && stopped) ? (
+          <p role="status" className="pf-note mt-3 flex items-center justify-center gap-2 px-1 text-center text-balance leading-relaxed">
+            {checking && <CircleNotch className="size-4 animate-spin shrink-0" />}
+            <span>{subtitle}</span>
+          </p>
+        ) : (
+          <p role="status" className="pf-note mt-3 rounded-2xl bg-[var(--pf-bg-4)] px-3.5 py-2.5 text-left leading-relaxed">
+            {subtitle}
+          </p>
+        )}
         {detected && !stopped && (
-          <div className="mt-3">
+          <div className="mt-3.5">
             <StopFitnessAppIllustration appName={appName} stopped={stopped} />
           </div>
         )}
 
-        <PfButtonGroup className="mt-5">
+        <PfButtonGroup columns={2} className="mt-5">
           <PfButton disabled={checking} onClick={handlePrimary}>
             {primaryLabel}
           </PfButton>

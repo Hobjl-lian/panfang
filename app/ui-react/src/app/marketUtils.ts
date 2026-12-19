@@ -1,15 +1,14 @@
-import { isPaidMarketFace, resourceCreator } from "./firmwareResources";
+import { isPaidMarketFace, resourceCreator, resourceKind, resourcePackage } from "./firmwareResources";
+import type { AppCtx } from "../App";
 import type { MarketFace } from "../tauri";
 import { MARKET_ROTATE_MS } from "./constants";
+import type { PaidDisplayProduct } from "./paidCache";
 import type { PaidProduct } from "./types";
 
 let marketRotateState: { win: number; seed: number } | null = null;
 
 export function marketAppBrief(desc?: string | null): string {
-  const s = (desc || "").replace(/\s+/g, " ").trim();
-  if (!s) return "";
-  const first = s.split(/[。！？!?]/)[0] || s;
-  return first.length > 42 ? `${first.slice(0, 42)}…` : first;
+  return (desc ?? "").trim().split(/\r\n?|\n/, 1)[0].trim();
 }
 
 
@@ -19,8 +18,8 @@ export function marketTagOptions(faces: MarketFace[]): string[] {
   for (const f of faces) {
     for (const t of visibleMarketTags(f)) counts.set(t, (counts.get(t) || 0) + 1);
   }
-  // 前三颗固定：付费/免费是资源性质，照片表盘按用户要求紧跟其后
-  const head = ["付费", "免费", "照片表盘"];
+  // 前三颗固定：付费/免费是资源性质，相册表盘按用户要求紧跟其后
+  const head = ["付费", "免费", "相册表盘"];
   const rank = (t: string) => {
     const i = head.indexOf(t);
     return i < 0 ? head.length : i;
@@ -36,20 +35,62 @@ export function marketTagOptions(faces: MarketFace[]): string[] {
  */
 
 export const isOwnMarketFace = (face: MarketFace) =>
-  face.source === "own" && !resourceCreator(face);
+  (!face.source || face.source === "own") && !resourceCreator(face);
+
+export function marketAuthorName(face: MarketFace): string {
+  const sourceAuthor = face.source === "ext"
+    ? face.sourceLabel?.split(/[｜\u00B7]/)[0]?.trim()
+    : undefined;
+  return resourceCreator(face) || face.author?.trim() || sourceAuthor ||
+    (isOwnMarketFace(face) ? "Hobjl" : "");
+}
+
+export const isAwosWatchface = (face: MarketFace) =>
+  face.paidProductId === "p_jgrf0i51hcyt" && isOwnMarketFace(face) && isPaidMarketFace(face);
+
+export const isAlbumFace = (face: MarketFace) =>
+  (face.source || "own") === "own" && !resourceCreator(face) &&
+  face.tags?.some(tag => tag.includes("相册") || tag.includes("照片"));
+
+const HIDDEN_MARKET_TAGS = new Set(["会员尊享"]);
 
 export const visibleMarketTags = (face: MarketFace) =>
-  (face.tags || []).filter(tag => tag.trim() !== "会员尊享");
+  (face.tags || []).filter(tag => !HIDDEN_MARKET_TAGS.has(tag.trim()));
 
-export function marketPriceLabel(face: MarketFace, memberTier: "top" | "basic" | null): string {
-  if (!isPaidMarketFace(face)) return "免费";
+type MarketPrice =
+  | { kind: "free"; label: "免费" }
+  | { kind: "member_free"; label: "会员免费" }
+  | { kind: "member_discount"; price: string; listPrice?: string }
+  | { kind: "paid"; price: string };
+
+export function resolveMarketPrice(face: MarketFace, memberTier: "top" | "basic" | null): MarketPrice {
+  if (!isPaidMarketFace(face)) return { kind: "free", label: "免费" };
   const price = (face.price || "").trim();
   const listPrice = (face.listPrice || "").trim();
-  const useMemberPrice = isOwnMarketFace(face) && (memberTier === "top" || (memberTier === "basic" && !face.memberOnly));
-  const displayPrice = useMemberPrice
-    ? price || listPrice
-    : listPrice || (!memberTier && face.listPrice === undefined ? price : "");
-  return displayPrice === "0" ? "免费" : displayPrice ? `¥${displayPrice}` : "付费";
+  if (!isOwnMarketFace(face)) return { kind: "paid", price: listPrice || price };
+
+  // 新列表按当前档位计算会员价，旧列表沿用服务端下发的标价。
+  const hasMemberOnly = typeof face.memberOnly === "boolean";
+  if ((memberTier === "top" && face.memberOnly === true) ||
+      (memberTier !== null && !hasMemberOnly && price === "0")) {
+    return { kind: "member_free", label: "会员免费" };
+  }
+  if (memberTier === "top" || (memberTier === "basic" && !face.memberOnly)) {
+    const discountPrice = hasMemberOnly ? "1" : price || listPrice;
+    const original = listPrice || (price !== discountPrice ? price : "");
+    return {
+      kind: "member_discount",
+      price: discountPrice,
+      listPrice: original && original !== discountPrice ? original : undefined,
+    };
+  }
+  return { kind: "paid", price: listPrice || price };
+}
+
+export function marketPriceLabel(face: MarketFace, memberTier: "top" | "basic" | null): string {
+  const info = resolveMarketPrice(face, memberTier);
+  if ("label" in info) return info.label;
+  return info.price ? `¥${info.price}` : "付费";
 }
 
 /**
@@ -67,6 +108,56 @@ export function findOwnedPaidForMarketFace(
   if (resourceCreator(face) || (face.source && face.source !== "own")) return undefined;
   const name = face.name.trim();
   return paidProducts.find(p => !resourceCreator(p) && !p.variants.some(resourceCreator) && p.name?.trim() === name);
+}
+
+export function isMarketFaceOwned(face: MarketFace, products: PaidDisplayProduct[]): boolean {
+  if (!isPaidMarketFace(face)) return false;
+  const productId = (face.paidProductId || "").trim();
+  if (productId) return products.some(product => product.product_id === productId);
+  if (resourceCreator(face) || (face.source && face.source !== "own")) return false;
+  return products.some(product => !product.hasCreator && product.name.trim() === face.name.trim());
+}
+
+export function isMarketQuickAppInstalled(
+  pkg: string | null | undefined,
+  recorded: boolean,
+  ctx: Pick<AppCtx, "quickApps" | "quickAppsLive">
+) {
+  return pkg && ctx.quickAppsLive ? ctx.quickApps.some(app => app.packageName === pkg) : recorded;
+}
+
+/** 列表与详情共用授权和适配判断，避免把已购但不适配的资源再送去购买。 */
+export function marketInstallState(face: MarketFace, ctx: Pick<AppCtx,
+  "paidProducts" | "paidFirmwareMatch" | "marketFirmwareMatch" | "isDeviceConnected" |
+  "matchPaidVariant" | "variantMatchesVendor" | "deviceVendor" | "marketMatchesDevice" |
+  "marketNinePro" | "marketBlockedForDevice"
+>) {
+  const ownedPaid = findOwnedPaidForMarketFace(face, ctx.paidProducts);
+  const paidFirmware = ownedPaid ? ctx.paidFirmwareMatch(ownedPaid) : null;
+  const marketFirmware = ctx.marketFirmwareMatch(face);
+  const isCanopus =
+    resourceKind(face) === "canopus_module" ||
+    (!!ownedPaid && ownedPaid.variants.length > 0 && ownedPaid.variants.every(v => resourceKind(v) === "canopus_module"));
+  // 未连接设备时读不到机型与固件，不能提前把原生应用判成「不支持」并置灰；
+  // 让按钮保持可点，点安装后再拉起设备连接抽屉，连上后再按真实固件决定是否置灰。
+  const rawFirmwareReason = paidFirmware ? paidFirmware.reason
+    : ownedPaid && marketFirmware
+      ? marketFirmware.reason ?? "暂无当前固件的已购安装包"
+      : marketFirmware?.reason;
+  const firmwareReason = !ctx.isDeviceConnected && !isCanopus ? null : rawFirmwareReason;
+  const ownedVariant = paidFirmware
+    ? (paidFirmware.variant ?? (!ctx.isDeviceConnected && !isCanopus && ownedPaid ? (ownedPaid.variants[0] ?? null) : null))
+    : ownedPaid && (ctx.isDeviceConnected
+      ? ctx.matchPaidVariant(ownedPaid).variant
+      : ownedPaid.variants.find(v =>
+          v.screen?.[0] === face.screen[0] && v.screen?.[1] === face.screen[1] &&
+          ctx.variantMatchesVendor(v, ctx.deviceVendor())
+        ));
+  const compatible = (paidFirmware || marketFirmware)
+    ? (!ctx.isDeviceConnected && !isCanopus ? true : !firmwareReason)
+    : ctx.marketMatchesDevice(face);
+  const blockedHere = (!!face.block9Pro && ctx.marketNinePro) || ctx.marketBlockedForDevice(face);
+  return { ownedPaid, ownedVariant, marketFirmware, firmwareReason, compatible, blockedHere };
 }
 
 export function marketDeviceSeed(): number {
@@ -119,27 +210,6 @@ export function hashStr32(s: string): number {
 }
 
 /**
- * 加权确定性排序：新品、下载热度、人工置顶 + 每台设备固定的抖动。
- * 同一 seed 下顺序稳定；换窗口 seed 整体换一批，但权重高的更容易留在前排。
- */
-export function weightedShuffleBySeed(arr: MarketFace[], seed: number): MarketFace[] {
-  const nowSec = Date.now() / 1000;
-  const scored = arr.map(f => {
-    let newBoost = 0;
-    if (typeof f.createdAt === "number" && f.createdAt > 0) {
-      const ageDays = Math.max(0, (nowSec - f.createdAt) / 86400);
-      if (ageDays < 14) newBoost = 3.0 * (1 - ageDays / 14);
-    }
-    const hotBoost = Math.min(1.6, Math.log10((f.downloads || 0) + 1) * 0.7);
-    const pinBoost = typeof f.sortOrder === "number" && f.sortOrder < 0 ? 5.0 : 0;
-    const jitter = mulberry32((seed ^ hashStr32(f.id)) >>> 0)() * 2.2;
-    return { f, score: newBoost + hotBoost + pinBoost + jitter };
-  });
-  scored.sort((a, b) => b.score - a.score);
-  return scored.map(x => x.f);
-}
-
-/**
  * 集市快应用的随机排序（2026-12-11 用户要求：不能每次都是同一个写死的顺序）。
  *
  * - 付费组优先，每组内人工置顶（sortOrder < 0）按 sortOrder 排；
@@ -159,48 +229,73 @@ export function shuffleMarketApps(apps: MarketFace[], seed: number): MarketFace[
   return [...pinned, ...rest].sort((a, b) => Number(isPaidMarketFace(b)) - Number(isPaidMarketFace(a)));
 }
 
-/** 5:1 穿插：每放 5 个主推，插 1 个次推；任一方放完就把另一方剩余依次接上 */
-export function interleaveRatio<T>(primary: T[], secondary: T[], ratio = 5): T[] {
-  const out: T[] = [];
-  let pi = 0;
-  let si = 0;
-  while (pi < primary.length || si < secondary.length) {
-    for (let k = 0; k < ratio && pi < primary.length; k++) out.push(primary[pi++]);
-    if (si < secondary.length) out.push(secondary[si++]);
-  }
-  return out;
+const PAID_ROTATION = 0.35;
+const FACE_FREE_ROTATION = 0.2;
+const APP_FREE_ROTATION = 0.85;
+
+const downloadCount = (face: MarketFace) => Math.max(0, face.downloads || 0);
+const downloadBaseline = (face: MarketFace) => Math.log1p(downloadCount(face)) * 0.7;
+const isPinned = (face: MarketFace) => (face.sortOrder ?? 0) < 0;
+
+function newBoost(face: MarketFace, nowSec: number, max: number) {
+  if (!face.createdAt || face.createdAt < 0) return 0;
+  const ageDays = Math.max(0, (nowSec - face.createdAt) / 86400);
+  return max * Math.max(0, 1 - ageDays / 14);
 }
 
-/**
- * 集市排序：**自家付费优先，其次自家免费，最后第三方免费**。
- *
- * 用户要求（2026-11-13）：
- *   1. 自家付费表盘尽量多推、排在最前；
- *   2. 其次是自家做的免费表盘；
- *   3. 第三方免费表盘尽量往后靠。
- *
- * 默认推荐流（没选标签、没搜索）在分组基础上再叠推流权重：
- *   未购自家付费按 5:1 穿插自家免费，已购付费与第三方免费排在后面；
- *   新品 / 热度 / 人工置顶都参与加权，组内仍按窗口种子确定性排序。
- */
-export function marketGroup(f: MarketFace): number {
-  const isOwn = (f.source || "own") === "own";
-  if (isOwn && isPaidMarketFace(f)) return 0;
-  if (isOwn) return 1;
-  return 2;
+function marketHeat(nowSec: number) {
+  return {
+    paid: (face: MarketFace) => face.orderScore ?? newBoost(face, nowSec, 1.6),
+    free: (face: MarketFace) => face.downloadScore ?? (downloadBaseline(face) + newBoost(face, nowSec, 0.8)),
+  };
+}
+
+function rankByHeat(
+  faces: MarketFace[],
+  weight: (face: MarketFace) => number,
+  seed: number,
+  rotation = 0,
+  honorPins = false,
+): MarketFace[] {
+  return faces.map(face => ({
+    face,
+    pin: honorPins && isPinned(face) ? 1 : 0,
+    score: weight(face) + mulberry32((seed ^ hashStr32(face.id)) >>> 0)() * rotation,
+  })).sort((a, b) => b.pin - a.pin || b.score - a.score || a.face.id.localeCompare(b.face.id))
+    .map(({ face }) => face);
+}
+
+function popularFree(faces: MarketFace[], weight: (face: MarketFace) => number, limit: number) {
+  // 5 分约相当于 10 次近期下载及对应的累计下载。
+  const slots = Math.min(limit, 6);
+  if (slots <= 0) return [];
+  return rankByHeat(faces, weight, 0)
+    .slice(0, Math.ceil(faces.length * 0.3))
+    .filter(face => downloadCount(face) >= 50 || (face.downloadScore ?? 0) >= 5)
+    .slice(0, slots);
+}
+
+function interleavePromoted(primary: MarketFace[], promoted: MarketFace[], ratio: number) {
+  const result: MarketFace[] = [];
+  for (const [index, face] of primary.entries()) {
+    result.push(face);
+    const next = promoted[Math.floor(index / ratio)];
+    if ((index + 1) % ratio === 0 && next) result.push(next);
+  }
+  return result;
 }
 
 /**
  * 按标签 + 搜索词筛（空选 = 全部），再按推荐流 / 筛选流排序。
  * 多选标签按交集（AND）过滤：表盘必须同时包含所有已选标签。
  * 筛选在本地做，集市条目只有几十个。
- * 搜索匹配表盘名与标签（关键字），不分大小写。
+ * 搜索匹配表盘名、作者名与标签（关键字），不分大小写。
  */
 export function filterMarketFaces(
   faces: MarketFace[],
   selectedTags: string[],
   query = "",
-  paidProducts: PaidProduct[] = []
+  paidProducts: PaidDisplayProduct[] = []
 ): MarketFace[] {
   const q = query.trim().toLowerCase();
   const hit = faces.filter(f => {
@@ -208,42 +303,82 @@ export function filterMarketFaces(
     if (!selectedTags.every(t => tags.includes(t))) return false;
     if (!q) return true;
     const hay = [f.name || "", ...tags].join(" ").toLowerCase();
-    return hay.includes(q);
+    return hay.includes(q) || marketAuthorName(f).toLowerCase().includes(q);
   });
   const seed = marketRotateSeed();
-
-  // 默认推荐流：自家未购付费 + 自家免费（5:1 穿插），已购与第三方免费靠后
-  if (selectedTags.length === 0 && !q) {
-    const ownUnpaidPaid: MarketFace[] = [];
-    const ownFree: MarketFace[] = [];
-    const ownOwnedPaid: MarketFace[] = [];
-    const extFree: MarketFace[] = [];
-    for (const f of hit) {
-      const isOwn = (f.source || "own") === "own";
-      if (!isOwn) {
-        extFree.push(f);
-      } else if (isPaidMarketFace(f)) {
-        if (findOwnedPaidForMarketFace(f, paidProducts)) ownOwnedPaid.push(f);
-        else ownUnpaidPaid.push(f);
-      } else {
-        ownFree.push(f);
-      }
-    }
-    return [
-      ...interleaveRatio(
-        weightedShuffleBySeed(ownUnpaidPaid, seed),
-        weightedShuffleBySeed(ownFree, seed),
-        5
-      ),
-      ...weightedShuffleBySeed(ownOwnedPaid, seed),
-      ...weightedShuffleBySeed(extFree, seed)
-    ];
+  const recommend = selectedTags.length === 0 && !q;
+  const heat = marketHeat(Date.now() / 1000);
+  const awos: MarketFace[] = [];
+  const ownPaid: MarketFace[] = [];
+  const creatorPaid: MarketFace[] = [];
+  const free: MarketFace[] = [];
+  const owned: MarketFace[] = [];
+  for (const face of hit) {
+    if (!isPaidMarketFace(face)) free.push(face);
+    else if (isMarketFaceOwned(face, paidProducts)) owned.push(face);
+    else if (isAwosWatchface(face)) awos.push(face);
+    else if (isOwnMarketFace(face)) ownPaid.push(face);
+    else creatorPaid.push(face);
   }
 
-  // 有标签或搜索词：保留原来的三组结构，组内按推流权重排
-  const groups: MarketFace[][] = [[], [], []];
-  for (const f of hit) groups[marketGroup(f)].push(f);
-  return groups.flatMap(g => weightedShuffleBySeed(g, seed));
+  const paidHeat = (face: MarketFace) => face.orderScore ??
+    (heat.paid(face) + downloadBaseline(face));
+  const paidRotation = recommend ? PAID_ROTATION : 0;
+  const lead = [...awos, ...rankByHeat(ownPaid, paidHeat, seed, paidRotation, recommend)];
+  const promoted = recommend
+    ? popularFree(free, heat.free, Math.floor((lead.length - 1) / 5))
+    : [];
+  const promotedIds = new Set(promoted.map(face => face.id));
+  const remainingFree = rankByHeat(
+    free.filter(face => !promotedIds.has(face.id)), heat.free, seed, recommend ? FACE_FREE_ROTATION : 0,
+  );
+  return [
+    ...interleavePromoted(lead, promoted, 5),
+    ...remainingFree.filter(isOwnMarketFace),
+    ...rankByHeat(creatorPaid, paidHeat, seed, paidRotation),
+    ...remainingFree.filter(face => !isOwnMarketFace(face)),
+    ...rankByHeat(owned, paidHeat, seed),
+  ];
+}
+
+export function rankMarketApps(apps: MarketFace[], {
+  seed, ownedProducts, installedPkgs, search = "",
+}: {
+  seed: number;
+  ownedProducts: PaidDisplayProduct[];
+  installedPkgs: ReadonlySet<string> | null;
+  search?: string;
+}): MarketFace[] {
+  const heat = marketHeat(Date.now() / 1000);
+  const pinned: MarketFace[] = [];
+  const ownPaid: MarketFace[] = [];
+  const creatorPaid: MarketFace[] = [];
+  const uninstalled: MarketFace[] = [];
+  const owned: MarketFace[] = [];
+  const installed: MarketFace[] = [];
+  for (const app of apps) {
+    if (isPinned(app)) pinned.push(app);
+    else if (isMarketFaceOwned(app, ownedProducts)) owned.push(app);
+    else if (isPaidMarketFace(app)) (isOwnMarketFace(app) ? ownPaid : creatorPaid).push(app);
+    else {
+      const pkg = resourcePackage(app);
+      const isInstalled = pkg && installedPkgs ? installedPkgs.has(pkg) : !!app.installed;
+      (isInstalled ? installed : uninstalled).push(app);
+    }
+  }
+  const paid = [
+    ...rankByHeat(ownPaid, heat.paid, seed, PAID_ROTATION),
+    ...rankByHeat(creatorPaid, heat.paid, seed, PAID_ROTATION),
+  ];
+  const promoted = search.trim() ? [] : popularFree(uninstalled, heat.free, Math.floor(paid.length / 2));
+  const promotedIds = new Set(promoted.map(app => app.id));
+  return [
+    ...pinned.sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)),
+    ...interleavePromoted(paid, promoted, 2),
+    ...rankByHeat(uninstalled.filter(app => !promotedIds.has(app.id)), heat.free, seed, APP_FREE_ROTATION),
+    ...rankByHeat(owned, heat.paid, seed),
+    ...rankByHeat(installed, heat.free, seed),
+  ];
 }
 
 /**

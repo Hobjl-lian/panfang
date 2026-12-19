@@ -1,12 +1,12 @@
 import { createContext, forwardRef, useContext, type ReactNode } from "react"
 import type { ButtonHTMLAttributes } from "react"
-import { DotsThree, FlipHorizontal, FlipVertical } from "@phosphor-icons/react"
+import { DotsThree, FlipHorizontal, FlipVertical, X } from "@phosphor-icons/react"
 
 /** 块级按钮的视觉层级 */
-export type PfButtonVariant = "primary" | "secondary" | "danger" | "danger-soft" | "primary-soft" | "inverse"
+export type PfButtonVariant = "owned" | "primary" | "secondary" | "danger" | "danger-soft" | "primary-soft" | "gold-soft" | "inverse"
 
-/** lg 用于底部主操作，md 用于常规操作，media 与素材缩略图等高，sm 用于紧凑操作，xs 用于列表行和卡片标题操作 */
-export type PfButtonSize = "lg" | "md" | "sm" | "xs" | "media"
+/** lg 用于底部主操作，md 用于常规操作，card 用于卡内操作，media 与素材缩略图等高，sm 用于紧凑操作，xs 用于列表行和卡片标题操作 */
+export type PfButtonSize = "lg" | "md" | "card" | "sm" | "xs" | "media"
 
 export interface PfButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: PfButtonVariant
@@ -14,16 +14,18 @@ export interface PfButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   fullWidth?: boolean
 }
 
-const CONTENT_CLASS = "inline-flex items-center justify-center gap-2 rounded-full px-3 py-1 text-center font-semibold leading-tight whitespace-normal [overflow-wrap:anywhere] [&>svg]:size-4 [&>svg]:shrink-0"
-export const PF_LARGE_ACTION_CLASS = `${CONTENT_CLASS} min-h-[52px] min-w-[104px] pf-fs-16`
+const CONTENT_CLASS = "inline-flex items-center justify-center gap-2 px-3 py-1 text-center leading-tight whitespace-normal [overflow-wrap:anywhere] [&>svg]:size-4 [&>svg]:shrink-0"
+const PILL_CLASS = `${CONTENT_CLASS} rounded-full font-semibold`
+export const PF_LARGE_ACTION_CLASS = `${PILL_CLASS} min-h-[52px] min-w-[104px] pf-fs-16`
 
 const SIZE_CLASS: Record<PfButtonSize, string> = {
   // 视觉尺寸沿用管理页卸载按钮，纵向扩展点击区域。
   xs: "relative inline-flex shrink-0 items-center justify-center min-h-8 min-w-16 px-3 rounded-full pf-fs-12 font-medium leading-tight whitespace-nowrap after:absolute after:inset-x-0 after:-inset-y-1.5",
   lg: PF_LARGE_ACTION_CLASS,
-  md: `${CONTENT_CLASS} min-h-11 min-w-[92px] border-2 border-transparent bg-clip-padding pf-fs-15`,
-  media: `${CONTENT_CLASS} h-11 min-w-[88px] pf-fs-14`,
-  sm: `${CONTENT_CLASS} pf-compact-action pf-fs-14`,
+  md: `${CONTENT_CLASS} min-h-11 min-w-[92px] rounded-[14px] font-semibold pf-fs-15`,
+  card: `${CONTENT_CLASS} min-h-11 min-w-[84px] rounded-[14px] border-2 border-transparent bg-clip-padding font-medium pf-fs-14`,
+  media: `${PILL_CLASS} h-11 min-w-[88px] pf-fs-14`,
+  sm: `${PILL_CLASS} pf-compact-action pf-fs-14`,
 }
 
 const GroupSize = createContext<PfButtonSize | undefined>(undefined)
@@ -36,7 +38,7 @@ export function PfButtonGroup({ children, size = "md", columns = 1, className = 
 }) {
   return (
     <GroupSize.Provider value={size}>
-      <div data-pf-button-group={size} className={`grid auto-rows-fr items-stretch gap-3 ${columns === 2 ? "grid-cols-2" : "grid-cols-1"} ${className}`}>
+      <div data-pf-button-group={size} className={`grid auto-rows-fr items-stretch ${columns === 2 ? "grid-cols-2 gap-2" : "grid-cols-1 gap-3"} ${className}`}>
         {children}
       </div>
     </GroupSize.Provider>
@@ -74,6 +76,7 @@ export function PfSwitch({ label, checked, disabled, onChange }: {
 }
 
 const VARIANT_CLASS: Record<PfButtonVariant, string> = {
+  owned: "bg-[#08765a] text-white",
   primary: "bg-[var(--pf-primary-solid)] text-white",
   secondary:
     "bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-10)]",
@@ -82,6 +85,7 @@ const VARIANT_CLASS: Record<PfButtonVariant, string> = {
     "bg-[var(--pf-danger-8)] text-[var(--pf-danger)]",
   "primary-soft":
     "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]",
+  "gold-soft": "bg-[var(--pf-gold-soft)] text-[var(--pf-gold-ink)]",
   inverse: "bg-[var(--pf-inverse)] text-[var(--pf-inverse-ink)]",
 }
 
@@ -102,46 +106,84 @@ export const PfButton = forwardRef<HTMLButtonElement, PfButtonProps>(
     ref,
   ) {
     const groupSize = useContext(GroupSize)
+    const isSoftDisabled = rest["aria-disabled"] === true || rest["aria-disabled"] === "true"
+    const toneClass = isSoftDisabled
+      ? "bg-[var(--pf-bg-5)] text-[var(--pf-i-55)] shadow-none"
+      : VARIANT_CLASS[variant]
     return (
       <button
         ref={ref}
         type={type}
         data-pf-size={groupSize ?? size}
-        className={`${BASE_CLASS} ${SIZE_CLASS[groupSize ?? size]} ${VARIANT_CLASS[variant]} ${fullWidth || groupSize ? "w-full" : ""} ${className ?? ""}`}
+        className={`${BASE_CLASS} ${SIZE_CLASS[groupSize ?? size]} ${toneClass} ${fullWidth || groupSize ? "w-full" : ""} ${className ?? ""}`}
         {...rest}
       />
     )
   },
 )
 
-/** 管理列表每行只留一个文字操作，其他操作可从更多菜单进入。 */
-export function PfListActions({ name, label, onAction, onMore, danger, disabled }: {
+export type PfListActionVariant = "owned" | "primary" | "secondary" | "danger-soft" | "primary-soft" | "gold-soft"
+
+/** 列表行右侧操作区：仅允许 xs 文字按钮与可选「⋯」图标，禁止外部混拼其他尺寸。 */
+export function PfListActions({
+  name,
+  label,
+  onAction,
+  onMore,
+  variant,
+  danger,
+  disabled,
+  softDisabled,
+  moreDisabled,
+  title,
+  className = "",
+}: {
   name: string
-  label: string
-  onAction: NonNullable<ButtonProps["onClick"]>
+  label?: string
+  onAction?: ButtonProps["onClick"]
   onMore?: ButtonProps["onClick"]
+  variant?: PfListActionVariant
   danger?: boolean
   disabled?: boolean
+  softDisabled?: boolean
+  moreDisabled?: boolean
+  title?: string
+  className?: string
 }) {
+  const resolvedVariant: PfListActionVariant = variant ?? (danger ? "danger-soft" : "secondary")
+  const onlyMore = !label && !!onMore
   return (
     <GroupSize.Provider value={undefined}>
-      <div data-pf-list-actions className="flex items-center gap-1.5 shrink-0">
+      <div data-pf-list-actions className={`flex items-center gap-1.5 shrink-0 ${className}`}>
         {onMore && (
-          <PfIconButton onClick={onMore} aria-label={`更多操作 ${name}`}
-            className="text-[var(--pf-muted)] hover:bg-[var(--pf-bg-5)]">
+          <PfIconButton
+            onClick={onMore}
+            disabled={moreDisabled}
+            aria-label={`更多操作 ${name}`}
+            className={`text-[var(--pf-muted)] hover:bg-[var(--pf-bg-5)] ${onlyMore ? "-mr-2" : ""}`}
+          >
             <DotsThree className="size-5 stroke-[2]" />
           </PfIconButton>
         )}
-        <PfButton size="xs" variant={danger ? "danger-soft" : "secondary"}
-          aria-label={`${label} ${name}`} disabled={disabled} onClick={onAction}>
-          {label}
-        </PfButton>
+        {label && onAction && (
+          <PfButton
+            size="xs"
+            variant={resolvedVariant}
+            aria-label={`${label} ${name}`}
+            aria-disabled={softDisabled || undefined}
+            disabled={disabled}
+            title={title}
+            onClick={onAction}
+          >
+            {label}
+          </PfButton>
+        )}
       </div>
     </GroupSize.Provider>
   )
 }
 
-export type PfPillButtonVariant = "primary" | "secondary" | "danger"
+export type PfPillButtonVariant = "primary" | "primary-soft" | "secondary" | "danger"
 
 export interface PfPillButtonProps
   extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -149,16 +191,18 @@ export interface PfPillButtonProps
 }
 
 const PILL_VARIANT_CLASS: Record<PfPillButtonVariant, string> = {
-  primary: "bg-[var(--pf-primary-solid)] text-white font-semibold",
+  primary: "bg-[var(--pf-primary-solid)] text-white",
+  "primary-soft": "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]",
   secondary:
-    "bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-10)] font-medium",
-  danger: "bg-[var(--pf-danger-8)] text-[var(--pf-danger)] font-medium",
+    "bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-10)]",
+  danger: "bg-[var(--pf-danger-8)] text-[var(--pf-danger)]",
 }
 
+// 顶栏及紧凑操作统一胶囊规格：视觉 34px 高、上下透明热区保 44px 触控区，统一 13px 半粗与圆角。
 const PILL_BASE_CLASS =
-  "inline-flex items-center justify-center gap-1.5 min-h-9 min-w-[80px] px-3 rounded-full pf-fs-14 leading-tight whitespace-nowrap shrink-0 pf-press cursor-pointer disabled:cursor-default disabled:bg-[var(--pf-bg-5)] disabled:text-[var(--pf-i-55)]"
+  "relative inline-flex items-center justify-center gap-1.5 h-[34px] min-w-[60px] px-3.5 rounded-full pf-fs-13 font-semibold leading-none whitespace-nowrap shrink-0 pf-press cursor-pointer [&>svg]:size-3.5 [&>svg]:shrink-0 after:absolute after:inset-x-0 after:-inset-y-1.5 disabled:cursor-default disabled:bg-[var(--pf-bg-5)] disabled:text-[var(--pf-i-55)]"
 
-/** 顶栏与紧凑区域的胶囊按钮，左右尺寸完全一致 */
+/** 顶栏与紧凑区域的唯一胶囊按钮，全站统一高度、字号、圆角与语义配色 */
 export const PfPillButton = forwardRef<HTMLButtonElement, PfPillButtonProps>(
   function PfPillButton(
     { variant = "primary", className, type = "button", ...rest },
@@ -168,12 +212,31 @@ export const PfPillButton = forwardRef<HTMLButtonElement, PfPillButtonProps>(
       <button
         ref={ref}
         type={type}
+        data-pf-pill={variant}
         className={`${PILL_BASE_CLASS} ${PILL_VARIANT_CLASS[variant]} ${className ?? ""}`}
         {...rest}
       />
     )
   },
 )
+
+/** 弹窗右上角统一关闭钮：视觉 36px 灰底圆钮，保留 44px 触控热区 */
+export function SheetCloseButton({
+  className = "",
+  "aria-label": ariaLabel = "关闭",
+  ...props
+}: ButtonProps & { "aria-label"?: string }) {
+  return (
+    <PfIconButton
+      compact
+      aria-label={ariaLabel}
+      className={`bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] ${className}`}
+      {...props}
+    >
+      <X aria-hidden="true" className="size-4" weight="bold" />
+    </PfIconButton>
+  )
+}
 
 export interface FlipToggleRowProps {
   flipX: boolean

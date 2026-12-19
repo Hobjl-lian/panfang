@@ -10,6 +10,16 @@ import {
 import { LEGAL_BASE, APP_BEIAN_NO, BEIAN_URL, ECOSYSTEM_PARTNER, SETTINGS_ROW } from "../app/constants";
 import { useAppCtx } from "../app/AppContext";
 
+const licenses = [
+  { title: "盘坊源码", detail: "GNU AGPL-3.0", icon: Code, href: "https://github.com/Hobjl-lian/panfang" },
+  { title: "GNU AGPL-3.0", detail: "查看许可全文", icon: ShieldCheck, href: "https://www.gnu.org/licenses/agpl-3.0.html" },
+  {
+    title: "AstroBox-NG", detail: "AstralSight Studios · AGPL-3.0 + 附加署名条款", icon: Code,
+    href: "https://github.com/AstralSightStudios/AstroBox-NG", showUrl: true,
+  },
+  { title: "Noto Serif SC 字体", detail: "SIL OFL 1.1", icon: FileText, href: "https://openfontlicense.org/open-font-license-official-text/" },
+];
+
 const contacts = [
   {
     title: "功能交流 QQ 群",
@@ -82,7 +92,6 @@ export function AboutPages() {
     appUpdateKnown,
     runAppUpdateCheck,
     pushRoute,
-    goBackOr,
     appVersion,
     openLink,
     diagSupportActions,
@@ -127,7 +136,7 @@ export function AboutPages() {
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)]">
                   <SettingsRow icon={<ArrowClockwise size={20} />} title="检查更新"
                     highlighted={!!appUpdateKnown}
-                    detail={appUpdateKnown ? `有新版本 v${appUpdateKnown}` : `当前版本 v${appVersion ?? "0.4.51"}`}
+                    detail={appUpdateKnown ? `有新版本 v${appUpdateKnown}` : `当前版本 v${appVersion ?? "0.5.1"}`}
                     onClick={() => void runAppUpdateCheck("manual")} />
                   <SettingsRow avatar icon={<img src={developerAvatar} alt="" className="size-9 object-cover" />}
                     title="关于开发者" detail="Hobjl，独立设计与开发" onClick={() => pushRoute("about/developer")} />
@@ -142,22 +151,7 @@ export function AboutPages() {
                 <FeedbackContacts />
               </div>
 
-              {/* 底部极简版权 + 备案号（工信部要求：显著位置标明编号并链接备案管理系统） */}
               <div className="text-center pt-6 pb-2">
-                <div>
-                  <a
-                    href="https://github.com/Hobjl-lian/panfang"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => {
-                      openLink(e, "https://github.com/Hobjl-lian/panfang");
-                    }}
-                    className="inline-flex min-h-11 items-center gap-1 pf-fs-12 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-primary)] transition-colors group cursor-pointer"
-                  >
-                    <span className="whitespace-nowrap">按 AGPL-3.0 分发，查看源码</span>
-                    <ArrowSquareOut className="w-3 h-3 stroke-[2] text-[var(--pf-muted)] group-hover:text-[var(--pf-primary)]" />
-                  </a>
-                </div>
                 <a
                   href={BEIAN_URL}
                   target="_blank"
@@ -167,12 +161,8 @@ export function AboutPages() {
                   }}
                   className="inline-flex min-h-11 items-center gap-1 pf-fs-12 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-primary)] transition-colors cursor-pointer"
                 >
-                  <span>{APP_BEIAN_NO}</span>
-                  <ArrowSquareOut className="w-3 h-3 stroke-[2]" />
+                  {APP_BEIAN_NO}
                 </a>
-                <p className="pf-fs-12 font-normal text-[var(--pf-muted)] mt-1.5">
-                  Designed & Developed by Hobjl
-                </p>
               </div>
             </div>
           )}
@@ -231,143 +221,24 @@ export function AboutPages() {
             </div>
           )}
 
-          {/* 10. 开源许可与致谢（二级页：长文本可滚动、严格规范排版） */}
           {currentStep === "open_source_licenses" && (
-            <div data-rb="y" data-rb-always="1" className="flex-1 flex flex-col justify-between overflow-y-auto no-scrollbar pf-gutter pb-10 subpage-top">
-              <div>
-                {/* 顶部返回导航 */}
-
-                <div className="space-y-4 mt-3">
-                  {/* 致谢项目：AstroBox-NG */}
-                  <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                    <div className="flex items-center justify-between pb-3 border-b border-[var(--pf-bd-5)]">
-                      <div>
-                        <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight">
-                          AstroBox-NG
-                        </h3>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-primary)] mt-0.5">
-                          AGPL-3.0 + 附加署名条款
-                        </p>
-                      </div>
-                      <div className="w-8 h-8 rounded-full bg-[var(--pf-primary-10)] flex items-center justify-center text-[var(--pf-primary)]">
-                        <Code className="w-4 h-4 stroke-[2]" />
-                      </div>
-                    </div>
-
-                    <div className="pt-3.5 space-y-2.5 pf-fs-13">
-                      <div>
-                        <span className="text-[var(--pf-muted)] block pf-fs-12 font-medium">作者</span>
-                        <span className="font-medium text-[var(--pf-i-80)]">AstralSight Studios</span>
-                      </div>
-                      <div>
-                        <span className="text-[var(--pf-muted)] block pf-fs-12 font-medium">仓库地址</span>
-                        <a
-                          href="https://github.com/AstralSightStudios/AstroBox-NG"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => {
-                            openLink(e, "https://github.com/AstralSightStudios/AstroBox-NG");
-                          }}
-                          className="font-medium text-[var(--pf-primary)] break-all inline-flex items-center gap-1 hover:underline"
-                        >
-                          <span>https://github.com/AstralSightStudios/AstroBox-NG</span>
-                          <ArrowSquareOut className="w-3.5 h-3.5 stroke-[2] shrink-0" />
-                        </a>
-                      </div>
-                      <div className="bg-[var(--pf-page)] rounded-2xl p-3 pf-fs-13 text-[var(--pf-muted)] leading-relaxed mt-2">
-                        遵循其 AGPL-3.0 附加署名条款，特此明确保留原项目仓库地址及作者 AstralSight Studios 署名，由衷感谢开源社区的杰出贡献。
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 本项目源码许可：GNU AGPL-3.0 */}
-                  <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                    <div className="flex items-center justify-between pb-3 border-b border-[var(--pf-bd-5)]">
-                      <div>
-                        <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight">
-                          GNU AGPL-3.0
-                        </h3>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-muted)] mt-0.5">
-                          GNU Affero General Public License v3.0
-                        </p>
-                      </div>
-                      <div className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-muted)]">
-                        <ShieldCheck className="w-4 h-4 stroke-[2]" />
-                      </div>
-                    </div>
-
-                    <div className="pt-3.5 pf-fs-13 text-[var(--pf-muted)] leading-relaxed space-y-2.5">
-                      <p>
-                        本项目「盘坊」源码遵循 GNU Affero General Public License v3.0 协议分发。
-                      </p>
-                      <p>
-                        任何人均有权自由运行、研究、修改及分发本软件代码。若通过网络向用户提供修改后的版本服务，必须向该网络服务的所有使用者公开对应版本的完整源代码。
-                      </p>
-                      <div className="pt-1">
-                        <a
-                          href="https://www.gnu.org/licenses/agpl-3.0.html"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => openLink(e, "https://www.gnu.org/licenses/agpl-3.0.html")}
-                          className="inline-flex items-center gap-1 pf-fs-13 font-medium text-[var(--pf-primary)] hover:underline"
-                        >
-                          <span>阅读 GNU AGPL-3.0 完整条款 (gnu.org)</span>
-                          <ArrowSquareOut className="w-3.5 h-3.5 stroke-[2]" />
-                        </a>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 内嵌字体：思源宋体子集（只用于首屏卡片标题） */}
-                  <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                    <div className="flex items-center justify-between pb-3 border-b border-[var(--pf-bd-5)]">
-                      <div>
-                        <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight">
-                          Noto Serif SC
-                        </h3>
-                        <p className="pf-fs-12 font-medium text-[var(--pf-muted)] mt-0.5">
-                          SIL Open Font License 1.1
-                        </p>
-                      </div>
-                      <div className="w-8 h-8 rounded-full bg-[var(--pf-bg-5)] flex items-center justify-center text-[var(--pf-muted)]">
-                        <FileText className="w-4 h-4 stroke-[2]" />
-                      </div>
-                    </div>
-
-                    <div className="pt-3.5 pf-fs-13 text-[var(--pf-muted)] leading-relaxed space-y-2.5">
-                      <p>
-                        首屏卡片标题内嵌的思源宋体子集仅包含标题用字，遵循 SIL Open Font License 1.1 分发，许可全文随源码仓库提供。
-                      </p>
-                      <div className="pt-1">
-                        <a
-                          href="https://openfontlicense.org/open-font-license-official-text/"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) =>
-                            openLink(e, "https://openfontlicense.org/open-font-license-official-text/")
-                          }
-                          className="inline-flex items-center gap-1 pf-fs-13 font-medium text-[var(--pf-primary)] hover:underline"
-                        >
-                          <span>阅读 SIL OFL 1.1 完整条款</span>
-                          <ArrowSquareOut className="w-3.5 h-3.5 stroke-[2]" />
-                        </a>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-              <div className="pt-6">
-                <button aria-label="返回关于应用"
-                  type="button"
-                  onClick={() => goBackOr("about")}
-                  className="w-full h-[44px] rounded-full bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] pf-press text-[var(--pf-i-75)] font-medium pf-fs-16 cursor-pointer flex items-center justify-center tracking-tight"
-                >
-                  返回
-                </button>
+            <div data-rb="y" data-rb-always="1" className="flex-1 overflow-y-auto no-scrollbar pf-gutter pb-10 subpage-top">
+              <div className="mt-3 bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden divide-y divide-[var(--pf-bd-5)]">
+                {licenses.map(({ title, detail, icon: Icon, href, showUrl }) => (
+                  <a key={href} href={href} target="_blank" rel="noopener noreferrer"
+                    onClick={e => openLink(e, href)} className={`${SETTINGS_ROW} py-3.5`}>
+                    <Icon aria-hidden="true" className="size-9 p-2 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" />
+                    <span className="min-w-0">
+                      <span className="block pf-fs-16 font-semibold text-[var(--pf-ink)]">{title}</span>
+                      <span className="block pf-fs-13 text-[var(--pf-muted)]">{detail}</span>
+                      {showUrl && <span className="block pf-fs-12 break-all text-[var(--pf-primary)]">{href}</span>}
+                    </span>
+                    <ArrowSquareOut aria-hidden="true" className="size-5 text-[var(--pf-i-50)]" />
+                  </a>
+                ))}
               </div>
             </div>
           )}
-
     </>
   );
 }

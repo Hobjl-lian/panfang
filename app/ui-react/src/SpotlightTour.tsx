@@ -217,10 +217,10 @@ export default function SpotlightTour(props: {
             跳过
           </button>
         </div>
-        <h3 className="mt-2.5 pf-fs-18 font-semibold text-[var(--pf-ink)] leading-snug tracking-tight">
+        <h3 className="mt-2.5 text-center pf-fs-18 font-semibold text-[var(--pf-ink)] leading-snug tracking-tight">
           {step.title}
         </h3>
-        <p className="mt-1.5 pf-note">{step.desc}</p>
+        <p className="mt-1.5 text-center pf-note text-balance">{step.desc}</p>
         <PfButton fullWidth className="mt-4" onClick={next}>
           {isLast ? "开始" : "下一步"}
         </PfButton>

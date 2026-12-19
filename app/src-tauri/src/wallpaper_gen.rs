@@ -204,6 +204,8 @@ pub struct GenFrame {
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct GenConfig {
+    #[serde(default)]
+    pub frame_behind_photo: bool,
     #[serde(default = "default_version")]
     pub version: i64,
     pub canvas: GenCanvas,
@@ -354,7 +356,20 @@ pub fn compose(
         _ => None,
     };
 
+    // 零 UI 相框窗口含半透明像素，先铺相框再画框内原图。
+    let draw_frame = |canvas: &mut [u8]| {
+        if let Some((f, fw, fh)) = frame_asset {
+            let x = ((cw as i32 - fw as i32) as f32 / 2.0).round() as i32;
+            let y = ((ch as i32 - fh as i32) as f32 / 2.0).round() as i32;
+            blit(canvas, cw, ch, f, fw, fh, x, y);
+        }
+    };
+    let mut frame_drawn = false;
     for (i, p) in cfg.photos.iter().enumerate() {
+        if cfg.frame_behind_photo && !frame_drawn && p.base == "frame" {
+            draw_frame(&mut canvas);
+            frame_drawn = true;
+        }
         let Some(inp) = inputs.get(i) else { continue };
         // 参考框：底图 = 整张画布；框内照片 = 相框窗口（位置/倾角都听配置的）
         let (ref_rect, base_rot, clip) = match p.base.as_str() {
@@ -388,11 +403,8 @@ pub fn compose(
         )?;
     }
 
-    // 相框素材盖在最上层（尺寸与画布一致时就是 (0,0)，不一致则居中）
-    if let Some((f, fw, fh)) = frame_asset {
-        let x = ((cw as i32 - fw as i32) as f32 / 2.0).round() as i32;
-        let y = ((ch as i32 - fh as i32) as f32 / 2.0).round() as i32;
-        blit(&mut canvas, cw, ch, f, fw, fh, x, y);
+    if !frame_drawn {
+        draw_frame(&mut canvas);
     }
     Ok((canvas, cw, ch))
 }
@@ -816,6 +828,36 @@ mod tests {
         let l2 = out2[mid - 40 * 4];
         let r2 = out2[mid + 40 * 4];
         assert!(l2.abs_diff(left) > 100 && r2.abs_diff(right) > 100, "翻转后应互换");
+    }
+
+    #[test]
+    fn zero_ui_preserves_inner_photo_and_filters_only_background() {
+        let cfg: GenConfig = serde_json::from_value(serde_json::json!({
+            "canvas":{"w":128,"h":128}, "frameBehindPhoto":true,
+            "photos":[{"id":"bg","base":"canvas"},{"id":"inner","base":"frame"}],
+            "frame":{"window":{"x":32,"y":32,"w":64,"h":64,"radius":4,"rot":0},
+                     "colors":[{"i":1,"name":"gray","src":"1.png"}]}
+        })).unwrap();
+        let mut bg = [255,255,255,255u8].repeat(128*128);
+        for row in bg.chunks_exact_mut(128*4) {
+            for pixel in row[64*4..].chunks_exact_mut(4) {
+                pixel[..3].fill(0);
+            }
+        }
+        let inner = [255,0,0,255u8].repeat(128*128);
+        let mut frame = vec![0u8;128*128*4];
+        let center = (64*128+64)*4;
+        frame[center+3] = 58;
+        let inputs = [
+            PhotoInput { rgba: Some((&bg,128,128)), params: GenParams {
+                blur: Some(8.0), darken: Some(0.15), ..Default::default()
+            }},
+            PhotoInput { rgba: Some((&inner,128,128)), params: GenParams::default() },
+        ];
+        let (out,_,_) = compose(&cfg,&inputs,Some((&frame,128,128))).unwrap();
+        assert_eq!(&out[center..center+4], &[255,0,0,255]);
+        assert!((215..=218).contains(&out[(16*128+16)*4]));
+        assert!((70..=145).contains(&out[(16*128+64)*4]));
     }
 
     /// 相框：框内照片裁进窗口，画框外看不到它

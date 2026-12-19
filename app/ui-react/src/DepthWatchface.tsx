@@ -1,6 +1,9 @@
 import { motionList, usePreviewMotion } from "./hooks/listMotion"
 import { usePageMotion } from "./hooks/usePageMotion"
 import { PreviewGrid, usePreviewHeight } from "./components/PageElements"
+import { useCreatorMarketFaces } from "./app/useCreatorMarketFaces"
+import AwosCover from "./components/AwosCover"
+import CollectionCover from "./components/CollectionCover"
 /**
  * 景深表盘制作页。
  *
@@ -29,10 +32,9 @@ import {
   Drop,
   Eraser,
   Eye,
-  FileX,
   ImageSquare,
   Images,
-  LockSimple,
+  Check,
   PaintBrush,
   Plus,
   Sparkle,
@@ -46,9 +48,13 @@ import {
   UnsavedChangesSheet,
   ConfirmDialog,
   CreatorHomePage,
-  TemplateAccess,
+  CreatorShowcaseCarousel,
+  TrialBadge,
+  TrialCanvasPicker,
   FlipToggleRow,
   MediaPicker,
+  EditorCard,
+  EditorResetButton,
   PfButton,
   PfPillButton,
   SlotCanvasOverlay,
@@ -119,6 +125,7 @@ type DepthStyle = {
 }
 
 type TemplatesState = {
+  canvases?: [number, number][]
   unlocked: boolean
   unlock_product_name?: string
   afdian_url?: string
@@ -203,6 +210,7 @@ type Props = {
   /** 从表盘管理页点某个已装的景深作品进来时，直接打开这个作品 */
   initialProjectId?: string
   /** 从编辑页或安装完成浮层快捷进入时，直接落到「选择模板」页 */
+  initialCanvas?: [number, number]
   initialScreen?: "home" | "templates"
   paidBound?: boolean
   onOpenPaid?: () => void
@@ -567,6 +575,8 @@ function paintMaskHighlight(
   ctx.globalCompositeOperation = "source-over"
 }
 
+const cachedDepthTemplates = new Map<string, TemplatesState>()
+
 export default function DepthWatchface({
   onBack,
   deviceAddr,
@@ -574,6 +584,7 @@ export default function DepthWatchface({
   deviceModel,
   deviceConnected,
   initialProjectId,
+  initialCanvas,
   initialScreen,
   paidBound,
   onOpenPaid,
@@ -591,15 +602,18 @@ export default function DepthWatchface({
       ? "templates"
       : "home"
   const [screen, setScreen] = useState<Screen>(firstScreen)
+  const marketFaces = useCreatorMarketFaces(screen === "home", `${deviceConnected}:${deviceAddr}:${deviceModel}`)
   const { seq: screenSeq, className: screenAnimClass, move: moveScreen } = usePageMotion()
   const screensRef = useRef<Screen[]>([firstScreen])
   const openedFromDialRef = useRef("")
 
   const [booting, setBooting] = useState(true)
+  const [loadingTemplates, setLoadingTemplates] = useState(false)
   const [loadError, setLoadError] = useState("")
   const [model, setModel] = useState<ModelStatus | null>(null)
-  const [templates, setTemplates] = useState<TemplatesState | null>(null)
-  const [styleId, setStyleId] = useState("")
+  const initialCanvasKey = (resolvedScreen ?? [336, 480]).join("x")
+  const [templates, setTemplates] = useState<TemplatesState | null>(() => cachedDepthTemplates.get(initialCanvasKey) ?? null)
+  const [styleId, setStyleId] = useState(() => cachedDepthTemplates.get(initialCanvasKey)?.items?.[0]?.id || "")
   const [fallbackStyle, setFallbackStyle] = useState<DepthStyle | null>(null)
   // 组件预览选择按样式 ID 记忆，各槽位默认第 0 个变体
   const [slotSelectionByStyle, setSlotSelectionByStyle] = useState<
@@ -619,7 +633,7 @@ export default function DepthWatchface({
   const [batchDeleteAsk, setBatchDeleteAsk] = useState(false)
   const [deleteAsk, setDeleteAsk] = useState(false)
   const [detailMoreOpen, setDetailMoreOpen] = useState(false)
-  /** 未解锁点击「去解锁」/锁定样式时弹确认托盘 */
+  /** 未解锁作品在详情页点击安装时弹出确认托盘 */
   const [unlockAsk, setUnlockAsk] = useState(false)
 
   const [photo, setPhoto] = useState<PhotoState | null>(null)
@@ -713,10 +727,17 @@ export default function DepthWatchface({
   const exitPoppedHistoryRef = useRef(false)
   const skipExitGuardRef = useRef(false)
 
-  const cw = resolvedScreen?.[0] ?? 336
-  const ch = resolvedScreen?.[1] ?? 480
-  const canvasKey = `${cw}x${ch}`
-  const items = templates?.items ?? []
+  const [trialSize, setTrialSize] = useState<[number, number] | undefined>(initialCanvas)
+  const [editingSize, setEditingSize] = useState<[number, number]>()
+  const editing = screen === "edit" || screen === "mask_edit"
+  const savedSize: [number, number] | undefined = screen === "project" && currentProject?.canvas_w && currentProject.canvas_h
+    ? [currentProject.canvas_w, currentProject.canvas_h] : undefined
+  const targetScreen: [number, number] = (editing && editingSize) || savedSize ||
+    (!deviceConnected && trialSize) || resolvedScreen || [336, 480]
+  const [cw, ch] = targetScreen
+  const canvasKey = targetScreen.join("x")
+  const canBrowse = editing || !!savedSize || (!resolvingScreen && (!deviceConnected || !!resolvedScreen))
+  const items = (templates?.items ?? []).filter(st => !st.screen?.length || (st.screen[0] === cw && st.screen[1] === ch))
   const matchedStyle = items.find((s) => s.id === styleId) ?? null
   const currentStyle =
     matchedStyle ??
@@ -726,20 +747,8 @@ export default function DepthWatchface({
   const currentStyleIndex = currentStyle
     ? items.findIndex((s) => s.id === currentStyle.id)
     : -1
-  // 样式画廊与模板页都只展示当前设备画布适配的样式
-  const targetScreen =
-    resolvedScreen ??
-    (currentStyle?.screen && currentStyle.screen.length >= 2
-      ? [currentStyle.screen[0], currentStyle.screen[1]]
-      : null)
-  const galleryItems = targetScreen
-    ? items.filter(
-        (st) =>
-          st.screen &&
-          st.screen[0] === targetScreen[0] &&
-          st.screen[1] === targetScreen[1],
-      )
-    : items
+  // 编辑中的尺寸始终跟随作品，连接设备只改变安装校验。
+  const galleryItems = items.filter(st => st.screen?.length)
   const styleTitle =
     currentStyleIndex >= 0
       ? `AWOS 样式 ${currentStyleIndex + 1}`
@@ -833,8 +842,8 @@ export default function DepthWatchface({
     setEditDirty(true)
   }
 
-  const previewHeight = usePreviewHeight(260, 404)
-  const frame = useMemo(() => fitSize(cw, ch, 200, previewHeight), [cw, ch, previewHeight])
+  const previewHeight = usePreviewHeight(210, 412)
+  const frame = useMemo(() => fitSize(cw, ch, 168, previewHeight), [cw, ch, previewHeight])
   const stageK = frame.w / cw
   const maskFrame = useMemo(() => {
     const maxW = maskArea.w > 40 ? maskArea.w - 16 : 300
@@ -914,28 +923,36 @@ export default function DepthWatchface({
     }
   }, [])
 
+  const requestSeq = useRef(0)
   const loadTemplates = useCallback(async () => {
     const inv = invoke
+    if (!inv || !canBrowse) setLoadingTemplates(false)
     if (!inv) {
       setTemplates({ unlocked: false, items: [] })
       return null
     }
-    // 没拿到真实手表分辨率前不请求模板，避免拿手机屏幕尺寸误判机型
-    if (!resolvedScreen || resolvingScreen) return null
+    if (!canBrowse) return null
+    const seq = ++requestSeq.current
+    setLoadingTemplates(true)
     try {
       const v = (await inv("depth_templates", {
         canvas: canvasKey,
       })) as TemplatesState
+      if (seq !== requestSeq.current) return null
       const list = Array.isArray(v?.items) ? v.items : []
-      setTemplates({ ...v, items: list })
+      const next = { ...v, items: list }
+      cachedDepthTemplates.set(canvasKey, next)
+      setTemplates(next)
       setStyleId((prev) => prev || list[0]?.id || "")
       setLoadError("")
-      return { ...v, items: list }
+      return next
     } catch (e) {
-      setLoadError(shortError(e))
+      if (seq === requestSeq.current) setLoadError(shortError(e))
       return null
+    } finally {
+      if (seq === requestSeq.current) setLoadingTemplates(false)
     }
-  }, [canvasKey, resolvedScreen, resolvingScreen])
+  }, [canvasKey, canBrowse, paidBound])
 
   const pushScreen = (next: Screen) => {
     if (screensRef.current[screensRef.current.length - 1] === next) return
@@ -1034,59 +1051,30 @@ export default function DepthWatchface({
     backFromScreen()
   }
 
-  // 启动：模型状态与模板列表一次拉齐；作品列表单独刷新，首页先可用。
   useEffect(() => {
     let alive = true
     setBooting(true)
     setLoadError("")
-    void (async () => {
-      try {
-        const inv = invoke
-        if (!inv) {
-          if (alive) {
-            setTemplates({ unlocked: false, items: [] })
-            setLoadingProjects(false)
-          }
-          return
-        }
-        const [m, t] = await Promise.all([
-          inv("depth_model_status").catch((e: unknown) => {
-            if (alive) setLoadError(shortError(e))
-            return null
-          }),
-          resolvedScreen
-            ? inv("depth_templates", { canvas: canvasKey }).catch(
-                (e: unknown) => {
-                  if (alive) setLoadError(shortError(e))
-                  return null
-                },
-              )
-            : Promise.resolve(null),
-        ])
-        if (!alive) return
-        if (m) setModel(m as ModelStatus)
-        if (t) {
-          const v = t as TemplatesState
-          const list = Array.isArray(v?.items) ? v.items : []
-          setTemplates({ ...v, items: list })
-          setStyleId((prev) => prev || list[0]?.id || "")
-        }
-      } finally {
-        if (alive) setBooting(false)
-      }
-    })()
-    return () => {
-      alive = false
-    }
-  }, [canvasKey, resolvedScreen])
+    void Promise.all([loadModel().catch(e => {
+      if (alive) setLoadError(shortError(e))
+    }), loadTemplates()]).finally(() => {
+      if (alive) setBooting(false)
+    })
+    return () => { alive = false; requestSeq.current++ }
+  }, [loadTemplates, loadModel])
 
   useEffect(() => {
-    if (screen === "home" || screen === "projects") void loadProjects()
-  }, [screen, loadProjects])
+    if (deviceConnected || !canBrowse || booting || editing || screen === "project" || !templates?.canvases?.length) return
+    if (!templates.canvases.some(s => s.join("x") === canvasKey)) setTrialSize(templates.canvases[0])
+  }, [deviceConnected, canBrowse, booting, editing, screen, templates, canvasKey])
 
   useEffect(() => {
-    if (screen === "templates") void loadTemplates()
-  }, [screen, loadTemplates])
+    if (screen === "home" || screen === "projects" || (initialProjectId && !openedFromDialRef.current)) void loadProjects()
+  }, [screen, loadProjects, initialProjectId])
+
+  useEffect(() => {
+    if (unlocked) setUnlockAsk(false)
+  }, [unlocked])
 
   useEffect(() => {
     if (screen !== "projects" || projects.length === 0) {
@@ -1333,6 +1321,7 @@ export default function DepthWatchface({
 
   const startNew = (st: DepthStyle) => {
     resetEditorState()
+    setEditingSize([cw, ch])
     setEditingProjectId("")
     setCurrentProject(null)
     setFallbackStyle(null)
@@ -1489,6 +1478,7 @@ export default function DepthWatchface({
       setHasFg(!!working)
       setMaskVersion((n) => n + 1)
 
+      setEditingSize([p.canvas_w || cw, p.canvas_h || ch])
       setEditingProjectId(p.id)
       setCurrentProject({
         ...meta,
@@ -2076,7 +2066,8 @@ export default function DepthWatchface({
       (maskCanvasRef.current ? toB64(maskCanvasRef.current) : undefined)
 
     const raw = (await inv("depth_project_save", {
-      projectId: editingProjectId || null,
+      // 未解锁续编旧成品时另存草稿，保留原作品的安装包。
+      projectId: !unlocked && currentProject?.has_bin ? null : editingProjectId || null,
       styleId: currentStyle.id,
       styleName,
       templateName: "AWOS",
@@ -2108,7 +2099,7 @@ export default function DepthWatchface({
     return saved
   }
 
-  const saveWork = async () => {
+  const saveWork = async (showResult = false) => {
     if (
       !photo ||
       !geom ||
@@ -2146,7 +2137,15 @@ export default function DepthWatchface({
         }
       }
       await persistProject(photo, assets.previewB64, buildId)
-      showToast("已保存", "success")
+      if (showResult) {
+        if (screensRef.current[screensRef.current.length - 2] === "project") backFromScreen()
+        else {
+          screensRef.current = [...screensRef.current.slice(0, -1), "project"]
+          moveScreen("forward")
+          setScreen("project")
+        }
+      }
+      else showToast("已保存", "success")
     } catch (e) {
       showToast(shortError(e), "error")
     } finally {
@@ -2156,12 +2155,13 @@ export default function DepthWatchface({
   }
 
   const buildAndInstall = async () => {
+    if (!unlocked) return saveWork(true)
     if (deviceConnected && !resolvedScreen) {
       showToast(unsupportedDeviceMessage, "error")
       return
     }
-    if (!unlocked) {
-      openUnlockAsk()
+    if (deviceConnected && resolvedScreen && (cw !== resolvedScreen[0] || ch !== resolvedScreen[1])) {
+      showToast("该作品与当前设备尺寸不匹配，可先保存草稿", "info")
       return
     }
     const inv = invoke
@@ -2170,11 +2170,6 @@ export default function DepthWatchface({
     const g = geom
     if (!inv || !src || !g || !style) return
     if (saving || building || installing || segmenting || savingProjectRef.current) return
-    if (deviceConnected && resolvedScreen && style.screen &&
-        (style.screen[0] !== resolvedScreen[0] || style.screen[1] !== resolvedScreen[1])) {
-      showToast("该作品不适配当前设备尺寸，请重新制作", "error")
-      return
-    }
     savingProjectRef.current = true
     const displayName = currentProject?.title?.trim() || styleTitle
 
@@ -2414,16 +2409,17 @@ export default function DepthWatchface({
     const inv = invoke
     const p = currentProject
     if (!inv || !p || installing) return
+    if (!p.has_bin && !unlocked) {
+      if (!templates) { showToast(loadError || "正在读取模板，请稍后重试", "info"); return }
+      openUnlockAsk()
+      return
+    }
     if (!deviceConnected || !deviceAddr) {
       showToast("请先连接设备", "error")
       return
     }
     if (!resolvedScreen) {
       showToast(unsupportedDeviceMessage, "error")
-      return
-    }
-    if (!p.has_bin && !unlocked) {
-      openUnlockAsk()
       return
     }
     const pW = Number(p.canvas_w) || 0
@@ -2702,16 +2698,27 @@ export default function DepthWatchface({
           {p.title?.trim() || "景深表盘"}
         </span>
         {!p.has_bin && (
-          <span
-            aria-label="无表盘文件"
-            className="mt-1 h-5 px-2 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-muted)] flex items-center justify-center"
-          >
-            <FileX className="w-3 h-3" />
-          </span>
+          <span className="mt-1 pf-fs-11 text-[var(--pf-muted)]">本地作品</span>
         )}
       </button>
     )
   }
+
+  const depthFaces = screen === "home" ? marketFaces.filter(face => face.supportsDepth) : []
+  const firstStyle = galleryItems[0]
+  const singleDepthFace = depthFaces.find(face => face.showcaseUrl)
+  const showcaseItems = screen !== "home" || !canBrowse || !firstStyle ? [] : depthFaces.length > 1
+    ? depthFaces.map(face => ({
+        id: face.id, name: face.name, screen: face.screen, face,
+        // 景深接口目前只下发当前画布的样式列表，识别不到款式前缀时试做该画布的首样式。
+        st: (face.videoTemplateId && galleryItems.find(st => st.id.startsWith(`${face.videoTemplateId}_`))) || firstStyle,
+      }))
+    : galleryItems.map((st, index) => {
+        const face = index === 0 && navigator.onLine ? singleDepthFace : undefined
+        return { id: st.id, name: `样式 ${index + 1}`, screen: face?.screen ?? targetScreen, st, face }
+      })
+
+  const showShowcase = showcaseItems.length > 0 || (resolvingScreen || (canBrowse && (booting || loadingTemplates || templates === null) && !loadError))
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative">
@@ -2720,6 +2727,24 @@ export default function DepthWatchface({
           key={`home-${screenSeq}`}
           title="景深表盘"
           heroTitle="用照片制作景深效果"
+          showcase={showShowcase && (
+            <CreatorShowcaseCarousel
+              items={showcaseItems}
+              loading={booting || loadingTemplates || templates === null}
+              fallbackScreen={targetScreen}
+              onSelect={({ st }) => startNew(st)}
+              renderCover={({ st, face }, active) => {
+                const fallback = (depthFaces.length > 1 ? face?.coverUrl : assetUrl(st.thumb_url)) || face?.coverUrl
+                const url = face?.showcaseUrl
+                const Cover = depthFaces.length === 1 || face?.paidProductId === "p_jgrf0i51hcyt" ||
+                  face?.videoTemplateId === "awos" ? AwosCover : CollectionCover
+                return navigator.onLine && url
+                  ? <Cover key={url} url={url} fallback={fallback || ""} forceActive={active} loop />
+                  : fallback && <img src={fallback} alt="" className="size-full object-cover" />
+              }}
+            />
+          )}
+          trial={templates?.unlocked === false}
           heroIcon={<Stack className="w-6 h-6" />}
           worksIcon={<Images className="w-6 h-6" />}
           worksCountLabel={
@@ -2866,16 +2891,11 @@ export default function DepthWatchface({
               />
             )
           }
-          primaryLabel={
-            !unlocked && !currentProject?.has_bin ? "解锁" : "安装"
-          }
+          primaryLabel={!currentProject?.has_bin && !unlocked ? "解锁并安装" : "安装"}
           primaryIcon={<DeviceMobile className="w-5 h-5" />}
-          primaryDisabled={!currentProject || installing}
+          primaryDisabled={!currentProject || installing || booting}
           onPrimaryClick={() => void installSavedProject()}
-          secondaryLabel="编辑"
-          onSecondaryClick={() => {
-            if (currentProject) void openEditorForProject(currentProject)
-          }}
+          onSecondaryClick={() => { if (currentProject) void openEditorForProject(currentProject) }}
           storageTotalText={
             detailBinBytes > 0 ? sizeText(detailBinBytes) : "0 B"
           }
@@ -2899,7 +2919,19 @@ export default function DepthWatchface({
           key={`templates-${screenSeq}`}
           className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
         >
-          <TopBar title="选择模板" onBack={backFromScreen} />
+          <TopBar
+            title="选择模板"
+            onBack={backFromScreen}
+            right={!unlocked && canBrowse && galleryItems.length > 0 && !booting && !resolvingScreen && !loadingTemplates && !loadError && (
+              <PfPillButton
+                variant="secondary"
+                aria-label={paidBound ? "同步已购" : "已购绑定"}
+                onClick={paidBound ? () => void loadTemplates() : onOpenPaid}
+              >
+                {paidBound ? "同步已购" : "已购绑定"}
+              </PfPillButton>
+            )}
+          />
           <div className="flex-1 min-h-0 overflow-hidden relative">
             <div
               ref={templatesScroll.ref}
@@ -2908,11 +2940,15 @@ export default function DepthWatchface({
               data-rb-always="1"
               className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
             >
+              {!deviceConnected && !resolvingScreen && (
+                <TrialCanvasPicker sizes={templates?.canvases ?? [[192, 490], [212, 520], [336, 480], [432, 514]]}
+                  value={targetScreen} onChange={size => { setTrialSize(size); setStyleId("") }} />
+              )}
               {booting || resolvingScreen ? (
                 <div className="h-full min-h-[320px] flex items-center justify-center">
                   <CircleNotch className="w-7 h-7 text-[var(--pf-primary)] animate-spin" />
                 </div>
-              ) : !resolvedScreen ? (
+              ) : !canBrowse ? (
                 <div className="h-full min-h-[320px] flex flex-col items-center justify-center gap-3 pb-16">
                   <DeviceMobile
                     className="w-12 h-12 text-[var(--pf-i-25)]"
@@ -2943,10 +2979,6 @@ export default function DepthWatchface({
                 </div>
               ) : (
                 <div className="flex flex-col gap-4">
-                  {!unlocked && (
-                    <TemplateAccess onBind={paidBound ? undefined : onOpenPaid} onRefresh={() => void loadTemplates()} />
-                  )}
-
                   <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex flex-col gap-3">
                     <div className="flex items-center justify-between gap-3">
                       <div className="min-w-0">
@@ -2957,7 +2989,7 @@ export default function DepthWatchface({
                           {galleryItems.length} 种样式
                         </p>
                       </div>
-                      {unlocked && <CheckCircle className="size-5 shrink-0 text-[var(--pf-ok)]" />}
+                      {unlocked ? <CheckCircle className="size-5 shrink-0 text-[var(--pf-ok)]" /> : <TrialBadge />}
                     </div>
 
                     <PreviewGrid columns={3} maxWidth={84}>
@@ -2967,13 +2999,7 @@ export default function DepthWatchface({
                           <button
                             key={st.id}
                             type="button"
-                            onClick={() => {
-                              if (!unlocked) {
-                                openUnlockAsk()
-                                return
-                              }
-                              startNew(st)
-                            }}
+                            onClick={() => startNew(st)}
                             className="w-full min-w-0 flex flex-col items-center gap-1.5 pf-press cursor-pointer"
                           >
                             <span className="flex flex-1 w-full items-end justify-center">
@@ -3002,11 +3028,6 @@ export default function DepthWatchface({
                                     </div>
                                   )}
                                 </DialPreviewFrame>
-                                {!unlocked && (
-                                  <span className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.12)] text-[var(--pf-i-45)] flex items-center justify-center z-10">
-                                    <LockSimple className="w-3 h-3" />
-                                  </span>
-                                )}
                               </span>
                             </span>
                             <span className="w-full text-center pf-fs-12 font-semibold text-[var(--pf-ink)] truncate">
@@ -3032,7 +3053,7 @@ export default function DepthWatchface({
           <TopBar
             title={styleTitle}
             onBack={backFromScreen}
-            right={saveButton}
+            right={photo ? saveButton : undefined}
           />
           <input
             ref={photoInputRef}
@@ -3041,12 +3062,12 @@ export default function DepthWatchface({
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0]
-              e.target.value = ""
-              void pickPhoto(f)
+              const input = e.currentTarget
+              void pickPhoto(f).finally(() => { input.value = "" })
             }}
           />
 
-          {booting || resolvingScreen ? (
+          {booting && !photo ? (
             <div className="flex-1 min-h-0 flex items-center justify-center">
               <CircleNotch className="w-7 h-7 text-[var(--pf-primary)] animate-spin" />
             </div>
@@ -3080,7 +3101,7 @@ export default function DepthWatchface({
                 data-no-rb="1"
                 onTouchStart={(e) => e.stopPropagation()}
                 onTouchMove={(e) => e.stopPropagation()}
-                className={`shrink-0 relative flex flex-col items-center justify-center touch-none overscroll-none px-6 subpage-top pb-3 bg-[var(--pf-page)] z-10 ${!photo && !slotEditOpen ? (galleryItems.length > 1 ? "h-[68%]" : "h-full pb-20") : ""}`}
+                className={`shrink-0 relative flex flex-col items-center justify-center touch-none overscroll-none px-6 subpage-top pb-3 bg-[var(--pf-page)] z-10 ${!photo && !slotEditOpen ? (galleryItems.length > 1 ? "flex-1 min-h-0" : "h-full pb-20") : ""}`}
               >
                 <div className="relative">
                   <DialPreviewFrame
@@ -3112,7 +3133,7 @@ export default function DepthWatchface({
                           height={ch}
                           className="absolute inset-0 w-full h-full"
                         />
-                        {useSlotLayers
+                        {photo && (useSlotLayers
                           ? behindFgUrls.map((url, i) => (
                               <img
                                 key={`behind-${i}-${url}`}
@@ -3131,14 +3152,14 @@ export default function DepthWatchface({
                                 draggable={false}
                                 className="absolute inset-0 w-full h-full pointer-events-none"
                               />
-                            )}
+                            ))}
                         <canvas
                           ref={fgCanvasRef}
                           width={cw}
                           height={ch}
                           className="absolute inset-0 w-full h-full pointer-events-none"
                         />
-                        {useSlotLayers
+                        {photo && (useSlotLayers
                           ? aboveFgUrls.map((url, i) => (
                               <img
                                 key={`above-${i}-${url}`}
@@ -3157,19 +3178,17 @@ export default function DepthWatchface({
                                 draggable={false}
                                 className="absolute inset-0 w-full h-full pointer-events-none"
                               />
-                            )}
+                            ))}
                       </div>
                     </div>
-                    {!photo && !segmenting && (
+                    {!photo && !segmenting && !slotEditOpen && (
                       <button aria-label="选择照片"
                         type="button"
                         onClick={openPicker}
-                        className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 text-white bg-black/55 active:bg-black/65 transition-colors cursor-pointer"
+                        className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 text-white/90 bg-[#30343e] active:bg-[#262a33] transition-colors cursor-pointer"
                       >
-                        <span className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center">
-                          <Plus className="w-5 h-5" weight="bold" />
-                        </span>
-                        <span className="pf-fs-13 font-medium">选图</span>
+                        <Plus className="size-7" />
+                        <span className="pf-fs-14 font-medium">选照片</span>
                       </button>
                     )}
                     {segmenting && (
@@ -3226,7 +3245,34 @@ export default function DepthWatchface({
                 </div>
               )}
 
-              <div className="flex-1 min-h-0 overflow-hidden relative">
+              {!photo && !slotEditOpen && (
+                <div className="shrink-0 px-4 pb-6 safe-bottom-panel">
+                  <StyleGallery
+                    items={galleryItems.map((st, i) => ({
+                      id: st.id,
+                      name: st.name?.trim() || `样式 ${i + 1}`,
+                      thumbUrl: st.thumb_url
+                        ? assetUrl(st.thumb_url)
+                        : undefined,
+                      screen: (st.screen && st.screen.length >= 2
+                        ? [st.screen[0], st.screen[1]]
+                        : [cw, ch]) as [number, number],
+                    }))}
+                    activeId={currentStyle?.id ?? ""}
+                    filterScreen={targetScreen}
+                    crossOrigin="anonymous"
+                    onSelect={(id) => {
+                      setFallbackStyle(null)
+                      setStyleId(id)
+                      setEditDirty(true)
+                    }}
+                    fallbackIcon={
+                      <Stack className="w-4 h-4" weight="duotone" />
+                    }
+                  />
+                </div>
+              )}
+              <div className={photo ? "flex-1 min-h-0 overflow-hidden relative" : "hidden"}>
                 <div
                   ref={editScroll.ref}
                   onScroll={editScroll.onScroll}
@@ -3255,32 +3301,34 @@ export default function DepthWatchface({
                       slotEditOpen && editableSlots.length > 0 ? "hidden" : ""
                     }`}
                   >
-                    <StyleGallery
-                      items={galleryItems.map((st, i) => ({
-                        id: st.id,
-                        name: st.name?.trim() || `样式 ${i + 1}`,
-                        thumbUrl: st.thumb_url
-                          ? assetUrl(st.thumb_url)
-                          : undefined,
-                        screen: (st.screen && st.screen.length >= 2
-                          ? [st.screen[0], st.screen[1]]
-                          : [cw, ch]) as [number, number],
-                      }))}
-                      activeId={currentStyle?.id ?? ""}
-                      filterScreen={targetScreen}
-                      crossOrigin="anonymous"
-                      onSelect={(id) => {
-                        setFallbackStyle(null)
-                        setStyleId(id)
-                        setEditDirty(true)
-                      }}
-                      fallbackIcon={
-                        <Stack className="w-4 h-4" weight="duotone" />
-                      }
-                    />
+                    {photo && (
+                      <StyleGallery
+                        items={galleryItems.map((st, i) => ({
+                          id: st.id,
+                          name: st.name?.trim() || `样式 ${i + 1}`,
+                          thumbUrl: st.thumb_url
+                            ? assetUrl(st.thumb_url)
+                            : undefined,
+                          screen: (st.screen && st.screen.length >= 2
+                            ? [st.screen[0], st.screen[1]]
+                            : [cw, ch]) as [number, number],
+                        }))}
+                        activeId={currentStyle?.id ?? ""}
+                        filterScreen={targetScreen}
+                        crossOrigin="anonymous"
+                        onSelect={(id) => {
+                          setFallbackStyle(null)
+                          setStyleId(id)
+                          setEditDirty(true)
+                        }}
+                        fallbackIcon={
+                          <Stack className="w-4 h-4" weight="duotone" />
+                        }
+                      />
+                    )}
 
                     {photo && (
-                      <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-2">
+                      <EditorCard title="照片" status="照片">
                         <MediaPicker
                           hasMedia={!!photo}
                           emptyLabel="选图"
@@ -3369,49 +3417,38 @@ export default function DepthWatchface({
                             setEditDirty(true)
                           }}
                         />
-                        <button aria-label="恢复默认"
-                          type="button"
-                          onClick={resetAdjust}
-                          className="w-full h-11 rounded-xl bg-[var(--pf-bg-5)] pf-fs-13 font-semibold text-[var(--pf-muted)] flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[var(--pf-bg-10)] pf-press-card"
-                        >
-                          <ArrowCounterClockwise className="w-4 h-4" />
-                          重置
-                        </button>
-                      </section>
+                        <EditorResetButton onClick={resetAdjust} />
+                      </EditorCard>
                     )}
 
                     {photo && (
-                      <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
-                        <div className="flex items-center justify-between">
-                          <h3 className="pf-fs-16 font-bold text-[var(--pf-ink)]">
-                            景深
-                          </h3>
-                          {segmenting ? (
-                            <span className="flex items-center gap-1.5 text-[var(--pf-muted)] whitespace-nowrap shrink-0">
-                              <CircleNotch className="w-4 h-4 animate-spin shrink-0" weight="bold" />
-                              <span className="pf-fs-12 font-medium">抠图中</span>
-                            </span>
-                          ) : hasFg ? (
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={depthOn}
-                              aria-label="景深"
-                              onClick={toggleDepth}
-                              className={`w-[52px] h-[30px] rounded-full p-1 transition-colors duration-200 flex items-center shrink-0 cursor-pointer ${
-                                depthOn
-                                  ? "bg-[var(--pf-ok-solid)]"
-                                  : "bg-[var(--pf-bg-10)]"
+                      <EditorCard title="景深" headerRight={
+                        segmenting ? (
+                          <span className="flex items-center gap-1.5 text-[var(--pf-muted)] whitespace-nowrap shrink-0">
+                            <CircleNotch className="w-4 h-4 animate-spin shrink-0" weight="bold" />
+                            <span className="pf-fs-12 font-medium">抠图中</span>
+                          </span>
+                        ) : hasFg ? (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={depthOn}
+                            aria-label="景深"
+                            onClick={toggleDepth}
+                            className={`w-[52px] h-[30px] rounded-full p-1 transition-colors duration-200 flex items-center shrink-0 cursor-pointer ${
+                              depthOn
+                                ? "bg-[var(--pf-ok-solid)]"
+                                : "bg-[var(--pf-bg-10)]"
+                            }`}
+                          >
+                            <div
+                              className={`w-[22px] h-[22px] rounded-full bg-white shadow-xs transition-transform duration-200 ${
+                                depthOn ? "translate-x-[22px]" : "translate-x-0"
                               }`}
-                            >
-                              <div
-                                className={`w-[22px] h-[22px] rounded-full bg-white shadow-xs transition-transform duration-200 ${
-                                  depthOn ? "translate-x-[22px]" : "translate-x-0"
-                                }`}
-                              />
-                            </button>
-                          ) : null}
-                        </div>
+                            />
+                          </button>
+                        ) : null
+                      }>
 
                         {depthOn && hasFg && !segmenting && (
                           <button aria-label="修补前景"
@@ -3426,13 +3463,13 @@ export default function DepthWatchface({
                             <CaretRight className="w-4 h-4 text-[var(--pf-i-50)] stroke-[2]" />
                           </button>
                         )}
-                      </section>
+                      </EditorCard>
                     )}
                   </div>
                 </div>
               </div>
 
-              {(photo || !unlocked) && <BottomBar className="flex-col">
+              {photo && <BottomBar className="flex-col">
                 {installing && installPct > 0 && (
                   <div className="w-full h-1 rounded-full bg-[var(--pf-bg-10)] overflow-hidden">
                     <div
@@ -3455,21 +3492,22 @@ export default function DepthWatchface({
                     building ||
                     installing ||
                     segmenting ||
-                    (unlocked && (!photo || !currentStyle))
+                    !currentStyle
                   }
+                  aria-label="生成作品"
                   onClick={() => void buildAndInstall()}
                 >
-                  {building ? (
+                  {building || saving ? (
                     <CircleNotch
                       className="w-5 h-5 animate-spin"
                       weight="bold"
                     />
                   ) : !unlocked ? (
-                    <LockSimple className="w-5 h-5" weight="duotone" />
+                    <Check className="w-5 h-5" />
                   ) : (
                     <DeviceMobile className="w-5 h-5" weight="duotone" />
                   )}
-                  {building ? "生成中" : !unlocked ? "解锁" : "安装"}
+                  {building || saving ? "生成中" : "生成作品"}
                 </PfButton>
               </BottomBar>}
             </>
@@ -3756,6 +3794,11 @@ export default function DepthWatchface({
 
       <UnlockSheet
         open={unlockAsk}
+        preview={currentProject?.preview_b64 && (
+          <DialPreviewFrame screen={projectScreen} width={Math.round(124 * projectScreen[0] / projectScreen[1])} height={124}>
+            <img src={`data:image/png;base64,${currentProject.preview_b64}`} alt="作品预览" className="size-full object-cover" />
+          </DialPreviewFrame>
+        )}
         title={templates?.unlock_product_name || "AWOS"}
         paidBound={!!paidBound}
         onClose={() => setUnlockAsk(false)}
@@ -3763,7 +3806,8 @@ export default function DepthWatchface({
         onBuy={goUnlock}
         onRefresh={async () => {
           const v = await loadTemplates()
-          return !!v?.unlocked
+          if (!v) throw new Error("刷新失败")
+          return v.unlocked
         }}
         showToast={showToast}
       />

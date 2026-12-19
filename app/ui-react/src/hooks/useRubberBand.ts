@@ -1,8 +1,13 @@
-import { useRef, useEffect } from "react";
+import { useRef, useEffect, useLayoutEffect } from "react";
 
-export function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
+export function useRubberBand(onTabOverscroll: (offsetY: number) => void, route: string) {
   const onTabOverscrollRef = useRef(onTabOverscroll);
   onTabOverscrollRef.current = onTabOverscroll;
+
+  const cancelRef = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    cancelRef.current?.();
+  }, [route]);
 
   useEffect(() => {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -845,11 +850,13 @@ export function useRubberBand(onTabOverscroll: (offsetY: number) => void) {
     }
 
     // 保留 WebView 原生滚动和惯性，关闭额外的越界位移与碰边回弹。
+    cancelRef.current = cancelGesture;
     reduced.addEventListener("change", cancelGesture);
     document.addEventListener("touchstart", onStart, { passive: true });
     return () => {
       document.removeEventListener("touchstart", onStart);
       reduced.removeEventListener("change", cancelGesture);
+      cancelRef.current = null;
       cancelGesture();
     };
   }, []);

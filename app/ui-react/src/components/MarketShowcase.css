@@ -1,0 +1,906 @@
+/* 集市付费表盘统一动态展柜样式（1:1 对齐定稿原型，兼容 Android WebView 83+，浅/深模式共用 --pf-* 变量） */
+
+.pf-sc-root {
+  position: relative;
+  width: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y;
+}
+
+/* 按住或页面滚动期间暂停内部 CSS 动画，把 100% 合成预算让给页面滚动 */
+.pf-sc-root.is-paused *,
+.pf-sc-root.is-paused *::before,
+.pf-sc-root.is-paused *::after {
+  animation-play-state: paused !important;
+}
+
+/* 2px 极细 Stories 进度线（单幕时自动不渲染） */
+.pf-sc-bars {
+  display: flex;
+  gap: 5px;
+  padding: 2px 16px 6px;
+}
+
+.pf-sc-bar-track {
+  position: relative;
+  flex: 1;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--pf-bg-10);
+  overflow: hidden;
+  cursor: pointer;
+}
+
+/* 用 scaleX 替代 width：纯 GPU 合成层更新，零 Layout 重排 */
+.pf-sc-bar-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--pf-i-70);
+  transform-origin: left center;
+  transform: scaleX(0);
+  will-change: transform;
+}
+
+/* 展柜主舞台：直接融在 --pf-page 底色上，无外框 */
+.pf-sc-viewport {
+  position: relative;
+  width: 100%;
+  height: 244px;
+  overflow: hidden;
+  contain: layout paint style;
+  transform: translate3d(0, 0, 0);
+}
+
+.pf-sc-track {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  will-change: transform;
+  transition: transform 0.48s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-track.is-dragging {
+  transition: none;
+}
+
+.pf-sc-pane {
+  position: relative;
+  flex: 0 0 100%;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+/* ---------------- 瀑布流相册墙（中心空位留给真机缩放形变展开） ---------------- */
+.pf-sc-album {
+  position: absolute;
+  inset: 4px 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 8;
+  opacity: 1;
+  transform: scale(1);
+  -webkit-mask-image: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(0, 0, 0, 0.55) 18%,
+    #000 34%,
+    #000 68%,
+    rgba(0, 0, 0, 0.55) 84%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(0, 0, 0, 0.55) 18%,
+    #000 34%,
+    #000 68%,
+    rgba(0, 0, 0, 0.55) 84%,
+    transparent 100%
+  );
+  transition: opacity 0.5s cubic-bezier(0.22, 1, 0.36, 1), transform 0.66s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-album.is-away {
+  opacity: 0;
+  transform: scale(1.42);
+}
+
+.pf-sc-album-grid {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.pf-sc-album-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  will-change: transform;
+}
+
+.pf-sc-album.is-pre-scroll .pf-sc-album-col {
+  transition: none !important;
+}
+
+.pf-sc-album.is-pre-scroll .pf-sc-album-col.col-0 { transform: translate3d(0, 112px, 0); }
+.pf-sc-album.is-pre-scroll .pf-sc-album-col.col-1 { transform: translate3d(0, 96px, 0); }
+.pf-sc-album.is-pre-scroll .pf-sc-album-col.col-2 { transform: translate3d(0, 108px, 0); }
+
+.pf-sc-album:not(.is-pre-scroll) .pf-sc-album-col.col-0 {
+  transform: translate3d(0, -9px, 0);
+  transition: transform 1.48s cubic-bezier(0.2, 0.88, 0.28, 1);
+}
+
+.pf-sc-album:not(.is-pre-scroll) .pf-sc-album-col.col-1 {
+  transform: translate3d(0, 0, 0);
+  transition: transform 1.40s cubic-bezier(0.2, 0.88, 0.28, 1);
+}
+
+.pf-sc-album:not(.is-pre-scroll) .pf-sc-album-col.col-2 {
+  transform: translate3d(0, -7px, 0);
+  transition: transform 1.45s cubic-bezier(0.2, 0.88, 0.28, 1);
+}
+
+.pf-sc-cell {
+  position: relative;
+  width: 56px;
+  border-radius: 10px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--pf-bg-6);
+}
+
+.pf-sc-cell.is-center-slot {
+  background: transparent !important;
+}
+
+.pf-sc-cell img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0.78;
+}
+
+.pf-sc-vid-play {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  color: rgba(255, 255, 255, 0.92);
+  pointer-events: none;
+}
+
+/* 相册蓝框选定 + 右上角蓝色打勾角标 */
+.pf-sc-pick-ring {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+  color: var(--pf-primary-solid, #4361ee);
+  z-index: 28;
+  animation: pf-sc-pick-in .18s ease-out;
+}
+
+@keyframes pf-sc-pick-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ---------------- 表盘真机主体 & 紧凑 3D 侧露 ---------------- */
+.pf-sc-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pf-sc-slide {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  margin-left: calc(var(--sc-w) * -0.5);
+  margin-top: calc(var(--sc-h) * -0.5);
+  width: var(--sc-w);
+  height: var(--sc-h);
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(0, -4px, 0) scale(0.68);
+  transition:
+    transform 0.64s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
+  z-index: 5;
+}
+
+/* 相册选图阶段圆角矩形卡片（与相册网格同形，绝不套椭圆） */
+.pf-sc-pick-card {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 56px;
+  height: 68px;
+  border-radius: 10px;
+  z-index: 22;
+  pointer-events: none;
+}
+
+.pf-sc-pick-card img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  border-radius: inherit;
+  object-fit: cover;
+}
+
+.pf-sc-pick-card.is-pre {
+  transform: translate(-50%, calc(-50% + 96px));
+  opacity: 0.12;
+  transition: none !important;
+}
+
+.pf-sc-pick-card.is-scroll {
+  transform: translate(-50%, -50%);
+  opacity: 1;
+  transition: transform 1.40s cubic-bezier(0.2, 0.88, 0.28, 1), opacity 0.56s ease;
+}
+
+.pf-sc-pick-card.is-pick {
+  transform: translate(-50%, -50%) scale(1.04);
+  opacity: 1;
+  transition: transform 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.pf-sc-pick-card.is-away {
+  transform: translate(-50%, -50%) scale(1.42);
+  opacity: 0;
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.28s ease;
+}
+
+.pf-sc-slide[data-pos="center"].is-pick-hidden {
+  transform: translate3d(0, 0, 0) scale(0.72);
+  opacity: 0;
+  pointer-events: none;
+  transition: none !important;
+}
+
+/* 从瀑布流中心空位上滑进入 + 蓝框弹出缩放 */
+.pf-sc-slide[data-pos="center"].is-pre-scroll {
+  transform: translate3d(0, 96px, 0) scale(var(--sc-pick-scale, 0.368));
+  opacity: 0.12;
+  z-index: 20;
+  transition: none !important;
+}
+
+.pf-sc-slide[data-pos="center"].is-album-scroll {
+  transform: translate3d(0, 0, 0) scale(var(--sc-pick-scale, 0.368));
+  opacity: 1;
+  z-index: 20;
+  transition: transform 1.40s cubic-bezier(0.2, 0.88, 0.28, 1), opacity 0.56s ease;
+}
+
+.pf-sc-slide[data-pos="center"].is-album-pick {
+  transform: translate3d(0, 0, 0) scale(calc(var(--sc-pick-scale, 0.368) * 1.04));
+  opacity: 1;
+  z-index: 20;
+  transition: transform 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.pf-sc-slide[data-pos="center"] {
+  transform: translate3d(0, 0, 0) scale(1);
+  opacity: 1;
+  z-index: 20;
+  pointer-events: auto;
+}
+
+.pf-sc-slide[data-pos="center"].is-trim {
+  transform: translate3d(0, -24px, 0) scale(var(--sc-trim-scale, 0.76));
+}
+
+.pf-sc-slide[data-pos="center"].is-hidden {
+  transform: translate3d(0, 14px, 0) scale(0.68);
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 紧凑侧露：无 filter 滤镜，纯 GPU 合成 */
+.pf-sc-slide[data-pos="left"] {
+  transform: translate3d(calc(var(--sc-off) * -1), 2px, 0) scale(0.75);
+  opacity: 0.40;
+  z-index: 10;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.pf-sc-slide[data-pos="right"] {
+  transform: translate3d(var(--sc-off), 2px, 0) scale(0.75);
+  opacity: 0.40;
+  z-index: 10;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.pf-sc-slide[data-pos="far-left"] {
+  transform: translate3d(calc(var(--sc-off) * -1.45), 4px, 0) scale(0.62);
+  opacity: 0;
+  z-index: 1;
+}
+
+.pf-sc-slide[data-pos="far-right"] {
+  transform: translate3d(calc(var(--sc-off) * 1.45), 4px, 0) scale(0.62);
+  opacity: 0;
+  z-index: 1;
+}
+
+/* 表盘内部图层 */
+.pf-sc-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+}
+
+.pf-sc-scrim-fade {
+  opacity: 0;
+  transition: opacity 0.46s cubic-bezier(0.22, 1, 0.36, 1) 0.06s;
+}
+
+.pf-sc-scrim-fade.is-show {
+  opacity: 1;
+}
+
+/* ---------------- 景深：背景暗化聚焦 + 抠图浮起 + AI 边缘扫光 ---------------- */
+.pf-sc-depth-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+  z-index: 1;
+  transition: transform 0.58s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.pf-sc-depth-bg.is-cutout {
+  transform: scale(1.03);
+}
+
+.pf-sc-depth-dim {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: rgba(8, 12, 24, 0.38);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-depth-dim.is-cutout {
+  opacity: 1;
+}
+
+.pf-sc-depth-clock {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
+  transition: opacity 0.48s cubic-bezier(0.22, 1, 0.36, 1) 0.06s, transform 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.06s;
+  pointer-events: none;
+}
+
+.pf-sc-depth-clock.is-show {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.pf-sc-depth-fg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+  z-index: 10;
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: opacity 0.32s ease, transform 0.58s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-depth-fg.is-cutout {
+  opacity: 1;
+  transform: translate3d(0, -3px, 0) scale(1.045);
+}
+
+.pf-sc-depth-fg.is-dial {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.pf-sc-depth-rim-base,
+.pf-sc-depth-rim-sweep {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+}
+
+.pf-sc-depth-rim-base {
+  z-index: 11;
+  opacity: 0;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition: opacity 0.44s cubic-bezier(0.22, 1, 0.36, 1), transform 0.58s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-depth-rim-base.is-cutout {
+  opacity: 0.62;
+  transform: translate3d(0, -3px, 0) scale(1.045);
+}
+
+.pf-sc-depth-rim-sweep {
+  z-index: 12;
+  opacity: 0;
+  transform: translate3d(0, -3px, 0) scale(1.045);
+  -webkit-mask-image: linear-gradient(168deg, transparent 0%, rgba(255, 255, 255, 0.95) 18%, #fff 28%, transparent 46%);
+  mask-image: linear-gradient(168deg, transparent 0%, rgba(255, 255, 255, 0.95) 18%, #fff 28%, transparent 46%);
+  -webkit-mask-size: 100% 300%;
+  mask-size: 100% 300%;
+  -webkit-mask-position: 0 100%;
+  mask-position: 0 100%;
+}
+
+.pf-sc-depth-rim-sweep.is-cutout {
+  animation: pf-sc-rim-sweep 1.32s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes pf-sc-rim-sweep {
+  0% {
+    opacity: 0;
+    -webkit-mask-position: 0 100%;
+    mask-position: 0 100%;
+  }
+  18% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+    -webkit-mask-position: 0 0%;
+    mask-position: 0 0%;
+  }
+}
+
+/* ---------------- 时钟上下位移替换 + 斜向液态玻璃遮罩（1:1 对齐原型） ---------------- */
+.pf-sc-clock-stack {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  opacity: 0;
+  transform: translate3d(0, 5px, 0);
+  transition: opacity 0.48s cubic-bezier(0.22, 1, 0.36, 1) 0.08s, transform 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.08s;
+  pointer-events: none;
+}
+
+.pf-sc-clock-stack.is-show {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.pf-sc-time-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.975);
+  transition:
+    opacity 0.46s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity, transform;
+}
+
+.pf-sc-time-layer.is-active {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  z-index: 2;
+}
+
+.pf-sc-time-layer.is-leaving {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.975);
+  transition:
+    opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 1;
+}
+
+.pf-sc-time-layer.is-liquid-in {
+  opacity: 1 !important;
+  transform: translate3d(0, 0, 0) scale(1) !important;
+  transition: none !important;
+  z-index: 4;
+  -webkit-mask-image: linear-gradient(112deg, #000 0%, #000 36%, transparent 62%);
+  mask-image: linear-gradient(112deg, #000 0%, #000 36%, transparent 62%);
+  -webkit-mask-size: 280% 100%;
+  mask-size: 280% 100%;
+  animation: pf-sc-liquid-in 1.02s cubic-bezier(0.32, 0.72, 0, 1) forwards;
+}
+
+.pf-sc-time-layer.is-liquid-out {
+  opacity: 1 !important;
+  transform: translate3d(0, 0, 0) scale(1) !important;
+  transition: none !important;
+  z-index: 3;
+  -webkit-mask-image: linear-gradient(112deg, transparent 0%, transparent 36%, #000 62%);
+  mask-image: linear-gradient(112deg, transparent 0%, transparent 36%, #000 62%);
+  -webkit-mask-size: 280% 100%;
+  mask-size: 280% 100%;
+  animation: pf-sc-liquid-out 1.02s cubic-bezier(0.32, 0.72, 0, 1) forwards;
+}
+
+@keyframes pf-sc-liquid-in {
+  0% {
+    -webkit-mask-position: 100% 0;
+    mask-position: 100% 0;
+  }
+  100% {
+    -webkit-mask-position: 0% 0;
+    mask-position: 0% 0;
+  }
+}
+
+@keyframes pf-sc-liquid-out {
+  0% {
+    -webkit-mask-position: 100% 0;
+    mask-position: 100% 0;
+  }
+  100% {
+    -webkit-mask-position: 0% 0;
+    mask-position: 0% 0;
+  }
+}
+
+/* 只在时钟的不透明像素上掠过一层折射高光，底下的原字保持可读。 */
+.pf-sc-glass-glint {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  z-index: 6;
+  opacity: 0;
+  filter: brightness(1.85) saturate(1.24);
+  -webkit-mask-image: linear-gradient(112deg, transparent 34%, #000 49%, transparent 64%);
+  mask-image: linear-gradient(112deg, transparent 34%, #000 49%, transparent 64%);
+  -webkit-mask-size: 340% 100%;
+  mask-size: 340% 100%;
+  animation: pf-sc-glint .82s cubic-bezier(.22,.62,.28,1);
+}
+
+@keyframes pf-sc-glint {
+  0% { opacity: 0; -webkit-mask-position: 100% 0; mask-position: 100% 0; }
+  24% { opacity: 1; transform: translate3d(-1px,1px,0) scale(1.025,.985); }
+  58% { opacity: .94; transform: translate3d(1px,-1px,0) scale(.99,1.018); }
+  100% { opacity: 0; transform: none; -webkit-mask-position: 0 0; mask-position: 0 0; }
+}
+
+/* 时间区域透明可点热区（绝不加聚焦框） */
+.pf-sc-time-hit {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 54%;
+  z-index: 15;
+  cursor: pointer;
+  background: transparent;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* ---------------- 功能小组件槽位（Stagger 进场 + 隐藏组件 + 无闪烁弹性切变 + 呼吸聚焦环） ---------------- */
+.pf-sc-slot {
+  position: absolute;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 16;
+  -webkit-tap-highlight-color: transparent;
+  opacity: 0;
+  transform: scale(0.74);
+  pointer-events: none;
+  transition:
+    opacity 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.48s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.pf-sc-slot.is-shown {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.pf-sc-slot.is-shown[data-slot="0"] { transition-delay: 0.10s; }
+.pf-sc-slot.is-shown[data-slot="1"] { transition-delay: 0.16s; }
+.pf-sc-slot.is-shown[data-slot="2"] { transition-delay: 0.22s; }
+
+.pf-sc-slot:active {
+  transform: scale(0.92);
+  transition-delay: 0s !important;
+}
+
+.pf-sc-slot-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-slot-img.is-swap-a {
+  animation: pf-sc-widget-pop-a 0.44s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.pf-sc-slot-img.is-swap-b {
+  animation: pf-sc-widget-pop-b 0.44s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.pf-sc-slot.is-hidden .pf-sc-slot-img {
+  opacity: 0;
+  transform: scale(0.62);
+}
+
+@keyframes pf-sc-widget-pop-a {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.82);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -1.5px, 0) scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes pf-sc-widget-pop-b {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.82);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -1.5px, 0) scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.pf-sc-slot-empty {
+  position: absolute;
+  inset: 2px;
+  border-radius: 999px;
+  border: 1.4px dashed rgba(255, 255, 255, 0.76);
+  background: rgba(15, 23, 42, 0.12);
+  opacity: 0;
+  transform: scale(0.88);
+  pointer-events: none;
+  transition: opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1), transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-slot.is-hidden .pf-sc-slot-empty {
+  animation: pf-sc-ghost 1060ms ease-out;
+}
+
+@keyframes pf-sc-ghost {
+  0% { opacity: 0; transform: scale(0.88); }
+  36%, 64% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(.94); }
+}
+
+.pf-sc-slot-ring {
+  position: absolute;
+  inset: -3.5px;
+  border-radius: 999px;
+  border: 1.8px solid rgba(255, 255, 255, 0.94);
+  box-shadow: 0 0 0 1px rgba(67, 97, 238, 0.35), 0 0 12px rgba(255, 255, 255, 0.4);
+  opacity: 0;
+  transform: scale(0.9);
+  pointer-events: none;
+  transition: opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1), transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-slot.is-shown.is-focused:not(.is-hidden) .pf-sc-slot-ring {
+  opacity: 1;
+  transform: scale(1);
+  animation: pf-sc-ring-breath 1.8s ease-in-out infinite;
+}
+
+@keyframes pf-sc-ring-breath {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.96;
+  }
+  50% {
+    transform: scale(1.045);
+    opacity: 0.72;
+  }
+}
+
+/* ---------------- 视频蓝色裁剪条（浅/深色统一 #4b66e8 + 动态白指针） ---------------- */
+.pf-sc-trim {
+  position: absolute;
+  bottom: 6px;
+  left: 50%;
+  width: 214px;
+  padding: 0 11px;
+  transform: translate(-50%, 14px) scale(0.95);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 26;
+  transition: opacity 0.34s ease, transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-trim.is-show {
+  opacity: 1;
+  transform: translate(-50%, 0) scale(1);
+}
+
+.pf-sc-trim-track {
+  position: relative;
+  width: 100%;
+  height: 34px;
+}
+
+.pf-sc-trim-clip {
+  position: absolute;
+  inset: 0;
+  border-radius: 7px;
+  overflow: hidden;
+  background: #141926;
+}
+
+.pf-sc-trim-strip {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.pf-sc-trim-veil-l,
+.pf-sc-trim-veil-r {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(10, 15, 28, 0.54);
+  transition: width 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-trim-veil-l { left: 0; }
+.pf-sc-trim-veil-r { right: 0; }
+
+.pf-sc-trim-rail-top,
+.pf-sc-trim-rail-bot {
+  position: absolute;
+  height: 3px;
+  background: #4b66e8;
+  z-index: 4;
+  transition: left 0.65s cubic-bezier(0.22, 1, 0.36, 1), width 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-trim-rail-top { top: 0; }
+.pf-sc-trim-rail-bot { bottom: 0; }
+
+.pf-sc-trim-ear {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 11px;
+  background: #4b66e8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 5;
+  transition: left 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-sc-trim-ear::after {
+  content: "";
+  width: 2px;
+  height: 12px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.92);
+}
+
+.pf-sc-trim-ear.is-left {
+  border-radius: 6px 0 0 6px;
+}
+
+.pf-sc-trim-ear.is-right {
+  border-radius: 0 6px 6px 0;
+}
+
+.pf-sc-trim-needle {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 3px;
+  border-radius: 1.5px;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.36);
+  transform: translateX(-1.5px);
+  left: 24%;
+  z-index: 6;
+}
+
+.pf-sc-trim.is-show .pf-sc-trim-needle {
+  animation: pf-sc-needle-sweep 1.42s linear infinite;
+}
+
+@keyframes pf-sc-needle-sweep {
+  0% { left: 22%; }
+  100% { left: 76%; }
+}
+
+/* 特性词联动胶囊 */
+.pf-sc-chip {
+  min-height: 28px;
+  padding: 4px 12px;
+  max-width: 100%;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  background: var(--pf-bg-5);
+  color: var(--pf-muted);
+  transition: background-color 0.24s ease, color 0.24s ease, transform 0.16s ease;
+  cursor: pointer;
+}
+
+.pf-sc-chip:active {
+  transform: scale(0.95);
+}
+
+.pf-sc-chip.is-active {
+  background: var(--pf-primary-15);
+  color: var(--pf-primary);
+  font-weight: 600;
+}

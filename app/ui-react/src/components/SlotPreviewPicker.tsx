@@ -176,23 +176,23 @@ export function SlotPreviewPill({
           : `选择表盘组件${count > 0 ? `（${count} 个可切换）` : ""}`
       }
       onClick={onToggle}
-      className={`inline-flex h-7 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-2.5 pf-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pf-primary)] focus-visible:ring-offset-1 ${
+      className={`inline-flex h-9 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-3.5 pf-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pf-primary)] focus-visible:ring-offset-1 ${
         active
           ? "bg-[var(--pf-primary-solid)] font-semibold text-white shadow-sm"
           : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
       }`}
     >
       {active ? (
-        <SquaresFour className="h-3.5 w-3.5 shrink-0" weight="fill" />
+        <SquaresFour className="h-4 w-4 shrink-0" weight="fill" />
       ) : (
-        <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" weight="bold" />
+        <SlidersHorizontal className="h-4 w-4 shrink-0" weight="bold" />
       )}
-      <span className="whitespace-nowrap pf-fs-11 leading-none">
+      <span className="whitespace-nowrap pf-fs-12 leading-none">
         {active ? "完成" : "组件"}
       </span>
       {count > 0 ? (
         <span
-          className={`tabular-nums pf-fs-10 leading-none ${
+          className={`tabular-nums pf-fs-11 leading-none ${
             active ? "text-white/70" : "text-[var(--pf-i-45)]"
           }`}
         >
@@ -429,31 +429,8 @@ export function SlotPreviewPanel({
               const active = slot.slot_index === activeSlot.slot_index
               const picked = selectionIndexFor(slot, selection) > 0
               return (
-                <button
-                  key={slot.slot_index}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onSelectSlot(slot.slot_index)}
-                  className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 pf-press ${
-                    active
-                      ? "bg-[var(--pf-primary-solid)] font-semibold text-white"
-                      : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
-                  }`}
-                >
-                  <span className="max-w-[140px] truncate pf-fs-11 leading-none">
-                    {slot.name}
-                  </span>
-                  {picked ? (
-                    <span
-                      aria-hidden="true"
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        active
-                          ? "bg-white"
-                          : "bg-[var(--pf-primary)]"
-                      }`}
-                    />
-                  ) : null}
-                </button>
+                <SlotChoice key={slot.slot_index} active={active} picked={picked}
+                  label={slot.name} onClick={() => onSelectSlot(slot.slot_index)} />
               )
             })}
           </div>
@@ -494,7 +471,7 @@ export function SlotPreviewPanel({
 
             return (
               <button
-                key={`${activeSlot.slot_index}-${variant.index}-${variantIndex}`}
+                key={`${activeSlot.slot_index}-${variant.index}-${variantIndex}-${empty}`}
                 type="button"
                 aria-pressed={selected}
                 aria-label={`${activeSlot.name}：${variant.name}`}
@@ -518,6 +495,7 @@ export function SlotPreviewPanel({
                   ) : (
                     <img
                       src={resolveUrl(variant.overlay_url!)}
+                      onLoad={event => setVariantBackdrop(event.currentTarget)}
                       alt=""
                       loading="lazy"
                       decoding="async"
@@ -549,4 +527,62 @@ export function SlotPreviewPanel({
       </div>
     </section>
   )
+}
+
+export function SlotChoice({active, picked, label, onClick}: {
+  active: boolean
+  picked?: boolean
+  label: string
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 pf-press ${
+        active
+          ? "bg-[var(--pf-primary-solid)] font-semibold text-white"
+          : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
+      }`}
+    >
+      <span className="max-w-[140px] truncate pf-fs-11 leading-none">
+        {label}
+      </span>
+      {picked ? (
+        <span
+          aria-hidden="true"
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+            active
+              ? "bg-white"
+              : "bg-[var(--pf-primary)]"
+          }`}
+        />
+      ) : null}
+    </button>
+  )
+}
+
+// 只统计可见像素。透明留白不应让白色图标被判成黑色。
+function setVariantBackdrop(img: HTMLImageElement) {
+  const tile = img.parentElement
+  if (!tile) return
+  const canvas = document.createElement("canvas")
+  canvas.width = canvas.height = 96
+  const ctx = canvas.getContext("2d")
+  if (!ctx) return
+  try {
+    ctx.drawImage(img, 0, 0, 96, 96)
+    const pixels = ctx.getImageData(0, 0, 96, 96).data
+    let dark = 0, total = 0
+    for (let i = 0; i < pixels.length; i += 4) {
+      const alpha = pixels[i + 3]
+      if (!alpha) continue
+      total += alpha
+      if (pixels[i] * 0.213 + pixels[i + 1] * 0.715 + pixels[i + 2] * 0.072 < 100) dark += alpha
+    }
+    tile.style.backgroundColor = dark > total * 0.45 ? "#e8ebf0" : "#1b1e24"
+  } catch {
+    tile.style.backgroundColor = "#858b94"
+  }
 }

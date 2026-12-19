@@ -328,7 +328,7 @@ pub async fn video_templates(state: tauri::State<'_, AppState>) -> Result<Value,
 }
 
 /// GET /v1/video/style/:id/frame/:color —— 相框 PNG（编辑页实时预览用）。
-/// 服务端会校验 license 与购买状态；这里只把字节转 base64 回前端。
+/// 相框是试做素材。保留可选凭据，兼容仍要求登录的旧服务端。
 #[tauri::command]
 pub async fn video_frame_asset(
     state: tauri::State<'_, AppState>,
@@ -349,17 +349,18 @@ pub async fn video_frame_asset(
         return Err("相框颜色非法".into());
     }
     let base = paid::service_base(&state)?;
-    let t = token(&state)?;
-    let resp = paid::http()
+    let mut req = paid::http()
         .map_err(|e| e.to_string())?
         .get(format!(
             "{}/v1/video/style/{}/frame/{}",
             base.trim_end_matches('/'),
             sid,
             c
-        ))
-        .bearer_auth(t)
-        .send()
+        ));
+    if let Some(t) = auth_token(&state) {
+        req = req.bearer_auth(t);
+    }
+    let resp = req.send()
         .await
         .map_err(|e| format!("网络请求失败：{e}"))?;
     let status = resp.status();
@@ -848,6 +849,7 @@ pub async fn video_compose_bg(
     };
 
     let cfg = wgen::GenConfig {
+        frame_behind_photo: false,
         version: 1,
         canvas: wgen::GenCanvas {
             w: canvas_w,

@@ -204,12 +204,104 @@ pub fn indexed8_to_rgba(raw: &[u8], width: u32, height: u32) -> Result<Vec<u8>> 
     Ok(rgba)
 }
 
+/// BGR888（format 0x06, flags=0）：每像素 3 字节（B, G, R），无透明通道（Alpha 固定 255）
+pub fn bgr888_to_rgba(raw: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("BGR888 尺寸溢出（{width}x{height}）"))?;
+    let need = pixels
+        .checked_mul(3)
+        .ok_or_else(|| anyhow!("BGR888 字节数溢出（{width}x{height}）"))?;
+    if raw.len() < need {
+        bail!("BGR888 数据不足：需要 {need} 字节，实际 {}", raw.len());
+    }
+    let mut rgba = vec![0u8; pixels * 4];
+    for i in 0..pixels {
+        let s = i * 3;
+        let o = i * 4;
+        rgba[o] = raw[s + 2];
+        rgba[o + 1] = raw[s + 1];
+        rgba[o + 2] = raw[s];
+        rgba[o + 3] = 255;
+    }
+    Ok(rgba)
+}
+
+/// RGB565 + Alpha（format 0x06, flags=4 / RLE）：每像素 3 字节 `[rgb565_lo, rgb565_hi, alpha]`
+pub fn rgb565a_to_rgba(raw: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("RGB565A 尺寸溢出（{width}x{height}）"))?;
+    let need = pixels
+        .checked_mul(3)
+        .ok_or_else(|| anyhow!("RGB565A 字节数溢出（{width}x{height}）"))?;
+    if raw.len() < need {
+        bail!("RGB565A 数据不足：需要 {need} 字节，实际 {}", raw.len());
+    }
+    let mut rgba = vec![0u8; pixels * 4];
+    for i in 0..pixels {
+        let s = i * 3;
+        let o = i * 4;
+        let v = u16::from_le_bytes([raw[s], raw[s + 1]]);
+        let r5 = ((v >> 11) & 0x1F) as u8;
+        let g6 = ((v >> 5) & 0x3F) as u8;
+        let b5 = (v & 0x1F) as u8;
+        rgba[o] = (r5 << 3) | (r5 >> 2);
+        rgba[o + 1] = (g6 << 2) | (g6 >> 4);
+        rgba[o + 2] = (b5 << 3) | (b5 >> 2);
+        rgba[o + 3] = raw[s + 2];
+    }
+    Ok(rgba)
+}
+
 // ---------------------------------------------------------------- 容器解析
 
 /// 是不是 Lua 图层表盘（EasyFace 的 `lua/main.lua` 或 AstroBox 的 `app_lua/main.lua`）。
 /// 这类包能安装、能留档，但当前的样式/图片编辑器渲染不了 Lua 图层。
 pub fn is_lua_bin(d: &[u8]) -> bool {
     d.windows(8).any(|w| w == b"main.lua")
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// 识别「表盘载体原生应用」.bin（如掘地求生 S11：Lua 表盘内部加载原生 ELF 并注册为启动器应用）。
+/// 采用前置容器门控 + 分层特征（专属加载通道/系统服务原语，组合固件特征），避免误判普通 Lua 表盘。
+pub fn is_native_app_bin(d: &[u8]) -> bool {
+    if parse_header(d).is_err() || !is_lua_bin(d) {
+        return false;
+    }
+    const STRONG_SIGNATURES: &[&[u8]] = &[
+        b"/goi-canopus/install",
+        b"/goi-native/status",
+        b"/data/goi-canopus",
+        b"/data/canopus/",
+        b"/dev/goi-canopus",
+        b"/dev/canopus",
+        b"GOI_BIND",
+        b"svc_launcher_register_app",
+        b"svc_quickapp_register_feature",
+        b"svc_hook_install",
+        b"insmod ",
+    ];
+    if STRONG_SIGNATURES.iter().any(|sig| contains_bytes(d, sig)) {
+        return true;
+    }
+    const COMBO_SIGNATURES: &[&[u8]] = &[
+        b"native_loader",
+        b"supervisor.elf",
+        b"debug.upvalueid",
+        b"mpu_bitmap",
+        b"ro.build.version",
+        b"exec 0x",
+        b"canopus",
+    ];
+    let combo_hits = COMBO_SIGNATURES
+        .iter()
+        .filter(|sig| contains_bytes(d, sig))
+        .count();
+    combo_hits >= 2
 }
 
 pub fn parse_header(d: &[u8]) -> Result<BinHeader> {
@@ -246,6 +338,9 @@ fn looks_like_table(d: &[u8], off: usize) -> bool {
     if offset % 8 != 0 || offset >= d.len() {
         return false;
     }
+    if offset != 0 && offset < off + 8 {
+        return false;
+    }
     if count > 0 && (offset as u64) + (count as u64) * 0x10 > d.len() as u64 {
         return false;
     }
@@ -267,9 +362,22 @@ pub fn walk_styles(d: &[u8], h: &BinHeader) -> Result<Vec<(usize, StyleSection)>
         if base + 0x100 > d.len() {
             bail!("样式 {index} 越界（0x{base:x}）");
         }
-        // 探测块表数量：基础 10 张，后续位置仍像表则计入（上限 16 张）
+        // 基础 10 张块表的最小非零数据偏移：一旦探测位置撞进记录区，立刻停止，
+        // 避免极简表盘（10 张块表后紧接块 0 记录区）把记录区前 8 字节全 0 误判成额外块表。
+        let mut min_record_off = usize::MAX;
+        for i in 0..BLOCK_TABLE_COUNT {
+            let off = u32le(d, base + 8 + i * 8 + 4)? as usize;
+            if off != 0 && off < min_record_off {
+                min_record_off = off;
+            }
+        }
+        // 探测块表数量：基础 10 张，后续位置仍像表且未撞进记录区则计入（上限 16 张）
         let mut table_count = BLOCK_TABLE_COUNT;
-        while table_count < 16 && looks_like_table(d, base + 8 + table_count * 8) {
+        while table_count < 16 {
+            let off = base + 8 + table_count * 8;
+            if off >= min_record_off || !looks_like_table(d, off) {
+                break;
+            }
             table_count += 1;
         }
         let name_off = base + 8 + table_count * 8;
@@ -423,6 +531,142 @@ mod bounds_tests {
         assert!(raw_payload(&data, usize::MAX, &head).is_err());
         assert!(raw_payload(&data, 0, &head).is_err());
     }
+
+    #[test]
+    fn decode_bgr888_raw_12byte_header() {
+        // 3x1 BGR888（共 9 字节像素，总长 12 + 9 = 21 >= 0x14）
+        let mut buf = vec![0u8; 12 + 9];
+        buf[0] = 0x06; // BGR888
+        buf[4..6].copy_from_slice(&3u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&1u16.to_le_bytes());
+        buf[8..12].copy_from_slice(&9u32.to_le_bytes());
+        // 像素 0: B=0x18, G=0x14, R=0x10 -> RGBA (0x10, 0x14, 0x18, 0xFF)
+        buf[12..15].copy_from_slice(&[0x18, 0x14, 0x10]);
+        // 像素 1: B=0x9f, G=0xd7, R=0xf0 -> RGBA (0xf0, 0xd7, 0x9f, 0xFF)
+        buf[15..18].copy_from_slice(&[0x9f, 0xd7, 0xf0]);
+        // 像素 2: 纯白
+        buf[18..21].copy_from_slice(&[0xff, 0xff, 0xff]);
+
+        let (head, ok, note) = peek_image(&buf, 0).unwrap();
+        assert!(ok, "peek_image should succeed, got note: {note}");
+        assert!(!head.is_rle);
+
+        let (_, rgba, note) = decode_image(&buf, 0).unwrap();
+        let rgba = rgba.expect(&note);
+        assert_eq!(
+            rgba,
+            vec![
+                0x10, 0x14, 0x18, 0xff, // px 0
+                0xf0, 0xd7, 0x9f, 0xff, // px 1
+                0xff, 0xff, 0xff, 0xff, // px 2
+            ]
+        );
+    }
+
+    #[test]
+    fn walk_styles_does_not_misread_record_area_as_extra_tables() {
+        // 模拟极简 Lua 表盘：HEADER(0xA8) + 10 张块表(0xB0..0x100)，块 0 记录区紧接在 0x100
+        let mut bin = vec![0u8; 0x200];
+        bin[0..4].copy_from_slice(&MAGIC_BIN.to_le_bytes());
+        bin[0x1C] = 1; // style_count = 1
+        // tbl[0] @ 0xB0: count=1, offset=0x100
+        bin[0xB0..0xB4].copy_from_slice(&1u32.to_le_bytes());
+        bin[0xB4..0xB8].copy_from_slice(&0x100u32.to_le_bytes());
+        // 0x100 处块 0 记录：前 8 字节全 0，后 8 字节 data_offset=0x120, data_len=0x10
+        bin[0x108..0x10C].copy_from_slice(&0x120u32.to_le_bytes());
+        bin[0x10C..0x110].copy_from_slice(&0x10u32.to_le_bytes());
+
+        let header = parse_header(&bin).unwrap();
+        let styles = walk_styles(&bin, &header).unwrap();
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].1.blocks.len(), 10);
+    }
+
+    #[test]
+    fn walk_styles_preserves_12_block_tables_layout() {
+        // 模拟正常 12 张块表：块表在 0xB0..0x110，记录区从 0x180 开始，样式名在 0x110
+        let mut bin = vec![0u8; 0x300];
+        bin[0..4].copy_from_slice(&MAGIC_BIN.to_le_bytes());
+        bin[0x1C] = 1;
+        for i in 0..12 {
+            let off = 0xB0 + i * 8;
+            bin[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+            bin[off + 4..off + 8].copy_from_slice(&0x180u32.to_le_bytes());
+        }
+        bin[0x110..0x115].copy_from_slice(b"Style");
+
+        let header = parse_header(&bin).unwrap();
+        let styles = walk_styles(&bin, &header).unwrap();
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].1.blocks.len(), 12);
+        assert_eq!(styles[0].1.name, "Style");
+    }
+
+    #[test]
+    fn decode_rgb565a_rle_roundtrip() {
+        // RGB565+A (format=6, flags=4, RLE v10): 2 像素，分别为纯红半透与纯蓝不透
+        let p0 = ((0x1Fu16 << 11) as u16).to_le_bytes();
+        let p1 = (0x1Fu16).to_le_bytes();
+        let raw = [p0[0], p0[1], 128, p1[0], p1[1], 255];
+        // literal 段 ctrl = 0x80 | 2 = 0x82
+        let mut rle = vec![0x82];
+        rle.extend_from_slice(&raw);
+
+        let mut buf = Vec::with_capacity(0x14 + rle.len());
+        buf.push(6); // format_byte = 6
+        buf.push(4); // flags = 4 (RLE v10)
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&(rle.len() as u32 + 8).to_le_bytes());
+        buf.extend_from_slice(&MAGIC_RLE.to_le_bytes());
+        buf.extend_from_slice(&(((raw.len() as u32) << 4) | 3).to_le_bytes());
+        buf.extend_from_slice(&rle);
+
+        let (head, ok, note) = peek_image(&buf, 0).unwrap();
+        assert!(ok, "peek_image should succeed, got note: {note}");
+        assert!(head.is_rle);
+
+        let (_, rgba, note) = decode_image(&buf, 0).unwrap();
+        let rgba = rgba.expect(&note);
+        assert_eq!(rgba, vec![255, 0, 0, 128, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn detects_native_app_bins_without_false_positives() {
+        let mut plain_lua = vec![0u8; 0x200];
+        plain_lua[0..4].copy_from_slice(&MAGIC_BIN.to_le_bytes());
+        plain_lua[0x120..0x140].copy_from_slice(b"_lua/demo/main.lua\nlocal lvgl=1\n");
+        assert!(!is_native_app_bin(&plain_lua));
+
+        // 含无效魔数：即便有特征串也必须拦截
+        let mut invalid_hdr = plain_lua.clone();
+        invalid_hdr[0] = 0;
+        invalid_hdr[0x160..0x174].copy_from_slice(b"/goi-canopus/install");
+        assert!(!is_native_app_bin(&invalid_hdr));
+
+        // 强特征命中
+        let mut strong_canopus = plain_lua.clone();
+        strong_canopus[0x160..0x174].copy_from_slice(b"/goi-canopus/install");
+        assert!(is_native_app_bin(&strong_canopus));
+
+        let mut strong_band9 = plain_lua.clone();
+        strong_band9[0x160..0x172].copy_from_slice(b"/goi-native/status");
+        assert!(is_native_app_bin(&strong_band9));
+
+        let mut strong_insmod = plain_lua.clone();
+        strong_insmod[0x160..0x167].copy_from_slice(b"insmod ");
+        assert!(is_native_app_bin(&strong_insmod));
+
+        // 二级特征：单个不误判，两个及以上命中
+        let mut single_combo = plain_lua.clone();
+        single_combo[0x160..0x167].copy_from_slice(b"canopus");
+        assert!(!is_native_app_bin(&single_combo));
+
+        let mut double_combo = single_combo;
+        double_combo[0x170..0x17f].copy_from_slice(b"debug.upvalueid");
+        assert!(is_native_app_bin(&double_combo));
+    }
 }
 
 /// 轻量探测：只解析记录头判断"能否解码"，不做实际解压与调色板展开。
@@ -444,6 +688,43 @@ pub fn peek_image(d: &[u8], offset: usize) -> Result<(ImageRecordHead, bool, Str
             ),
         ));
     }
+    if head.format_byte == 0x06 {
+        let expect = (w as usize).saturating_mul(h as usize).saturating_mul(3);
+        if head.is_rle {
+            if head.out_len == expect {
+                return Ok((head, true, String::new()));
+            }
+            return Ok((
+                head,
+                false,
+                format!(
+                    "RGB565A 长度不符：{} / 期望 {}（可能为其他像素格式）",
+                    head.out_len, expect
+                ),
+            ));
+        }
+        if head.flags == 0 {
+            if head.out_len == expect {
+                return Ok((head, true, String::new()));
+            }
+            return Ok((
+                head,
+                false,
+                format!(
+                    "BGR888 长度不符：{} / 期望 {}（可能为其他像素格式）",
+                    head.out_len, expect
+                ),
+            ));
+        }
+        return Ok((
+            head,
+            false,
+            format!(
+                "像素格式 0x06（flags=0x{:02x}）待实现（{}x{}, {} 字节）",
+                head.flags, w, h, head.out_len
+            ),
+        ));
+    }
     Ok((
         head,
         false,
@@ -454,7 +735,7 @@ pub fn peek_image(d: &[u8], offset: usize) -> Result<(ImageRecordHead, bool, Str
     ))
 }
 
-/// 解码一条图片记录为 RGBA。当前支持 indexed8（format 0x10）；
+/// 解码一条图片记录为 RGBA。当前支持 indexed8（format 0x10）与 BGR888（format 0x06）；
 /// 其他像素格式返回 `Ok(None)` 并给出 note（后续按 IL 逐个补齐）。
 pub fn decode_image(d: &[u8], offset: usize) -> Result<(ImageRecordHead, Option<Vec<u8>>, String)> {
     let head = parse_image_head(d, offset)?;
@@ -478,6 +759,50 @@ pub fn decode_image(d: &[u8], offset: usize) -> Result<(ImageRecordHead, Option<
                 "indexed8 长度不符：解出 {} / 期望 {}（可能为其他像素格式）",
                 raw.len(),
                 expect
+            ),
+        ));
+    }
+    if head.format_byte == 0x06 {
+        let expect = (w as usize).saturating_mul(h as usize).saturating_mul(3);
+        if head.is_rle {
+            if raw.len() == expect {
+                let rgba = rgb565a_to_rgba(&raw, w, h)?;
+                return Ok((head, Some(rgba), String::new()));
+            }
+            return Ok((
+                head,
+                None,
+                format!(
+                    "RGB565A 长度不符：解出 {} / 期望 {}（可能为其他像素格式）",
+                    raw.len(),
+                    expect
+                ),
+            ));
+        }
+        if head.flags == 0 {
+            if raw.len() == expect {
+                let rgba = bgr888_to_rgba(&raw, w, h)?;
+                return Ok((head, Some(rgba), String::new()));
+            }
+            return Ok((
+                head,
+                None,
+                format!(
+                    "BGR888 长度不符：解出 {} / 期望 {}（可能为其他像素格式）",
+                    raw.len(),
+                    expect
+                ),
+            ));
+        }
+        return Ok((
+            head,
+            None,
+            format!(
+                "像素格式 0x06（flags=0x{:02x}）待实现（解出 {} 字节, {}x{}）",
+                head.flags,
+                raw.len(),
+                w,
+                h
             ),
         ));
     }
@@ -548,6 +873,12 @@ pub fn extract_preview_png_b64(d: &[u8]) -> Result<String> {
 /// 同 [`extract_preview_png_b64`]，但把预览图的真实宽高一并带回。
 /// 管理页画廊要用它按图片真实比例算预览框，避免不同机型混排时被拉伸/裁切。
 pub fn extract_preview_png_with_size(d: &[u8]) -> Result<(String, u32, u32)> {
+    use base64::Engine;
+    let (png, w, h) = extract_preview_png_bytes(d)?;
+    Ok((base64::engine::general_purpose::STANDARD.encode(png), w, h))
+}
+
+pub(crate) fn extract_preview_png_bytes(d: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     let header = parse_header(d)?;
     let (rgba, w, h) = decode_preview(d, &header)
         .map(|im| (im.rgba, im.width, im.height))
@@ -560,7 +891,7 @@ pub fn extract_preview_png_with_size(d: &[u8]) -> Result<(String, u32, u32)> {
                 .ok_or_else(|| anyhow!("没有可用样式"))?;
             decode_preview_for_style(d, style)
         })?;
-    let png = encode_png_pub(&rgba, w, h)?;
+    let png = encode_png_bytes(&rgba, w, h)?;
     Ok((png, w, h))
 }
 
@@ -570,13 +901,17 @@ pub fn encode_png_pub(rgba: &[u8], width: u32, height: u32) -> Result<String> {
 
 fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<String> {
     use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.encode(encode_png_bytes(rgba, width, height)?))
+}
+
+pub(crate) fn encode_png_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
         .ok_or_else(|| anyhow!("RGBA 尺寸不匹配"))?;
     let mut buf = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(img)
         .write_to(&mut buf, image::ImageFormat::Png)
         .context("PNG 编码失败")?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(buf.get_ref()))
+    Ok(buf.into_inner())
 }
 
 /// 解析 .bin，返回摘要（含每样式图片元数据与预览图 PNG）

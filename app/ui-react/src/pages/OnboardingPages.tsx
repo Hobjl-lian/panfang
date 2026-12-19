@@ -27,7 +27,7 @@ export function OnboardingPages() {
     openLink,
     connectGuideCard,
     handleWebLogin,
-    setMiLogSheetOpen,
+    requestMiKeyImport,
     openDeviceMenu,
     handleSelectDevice,
     startVivoScan,
@@ -70,7 +70,7 @@ export function OnboardingPages() {
               </header>
               <div className="flex-1 flex flex-col justify-center gap-4 py-8">
                 {([
-                  ["xiaomi", "小米 / 红米", "登录小米账号或导入手环 Key", "login"],
+                  ["xiaomi", "小米 / 红米", "登录小米账号同步设备", "login"],
                   ["vivo", "vivo", "搜索附近的手表", "vivo-scan"],
                 ] as const).map(([brand, name, hint, route]) => (
                   <button
@@ -125,33 +125,22 @@ export function OnboardingPages() {
             <div data-rb="y" className="flex-1 flex flex-col overflow-y-auto no-scrollbar pf-gutter pb-10 subpage-top">
 
 
-              <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 mt-3 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-                <div className="flex gap-3.5">
-                  <div className="w-7 h-7 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-13 font-medium flex items-center justify-center shrink-0">
-                    1
-                  </div>
-                  <div className="min-w-0">
-                    <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                      退出「vivo 健康」
-                    </p>
-                    <p className="pf-note mt-1">
-                      从最近任务中划掉该应用
-                    </p>
-                  </div>
+              <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl px-5 py-5 mt-3 shadow-[0_1px_3px_rgba(0,0,0,0.02)] space-y-4 text-center">
+                <div className="space-y-1">
+                  <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
+                    1. 退出「vivo 健康」
+                  </p>
+                  <p className="pf-note text-balance">
+                    从最近任务中划掉该应用
+                  </p>
                 </div>
-                <div className="h-px bg-[var(--pf-bg-6)] my-4 ml-[42px]" />
-                <div className="flex gap-3.5">
-                  <div className="w-7 h-7 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-13 font-medium flex items-center justify-center shrink-0">
-                    2
-                  </div>
-                  <div className="min-w-0">
-                    <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                      打开「连接新手机」
-                    </p>
-                    <p className="pf-note mt-1">
-                      在手表上进入设置 → 系统管理
-                    </p>
-                  </div>
+                <div className="space-y-1">
+                  <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
+                    2. 打开「连接新手机」
+                  </p>
+                  <p className="pf-note text-balance">
+                    在手表上进入设置 → 系统管理
+                  </p>
                 </div>
               </div>
 
@@ -171,7 +160,7 @@ export function OnboardingPages() {
 
               {vivoFound.length > 0 && (
                 <div className="mt-6 flex flex-col gap-2.5">
-                  <p className="pf-fs-17 font-normal text-[var(--pf-muted)]">
+                  <p className="pf-fs-17 font-normal text-[var(--pf-muted)] text-center">
                     发现 {vivoFound.length} 台，点按连接
                   </p>
                   {vivoFound.map(v => (
@@ -184,7 +173,7 @@ export function OnboardingPages() {
                       <div className="min-w-0">
                         <div className="pf-fs-16 font-semibold text-[var(--pf-ink)] [overflow-wrap:anywhere]">{v.name}</div>
                         <div className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5">
-                          {connectingId === v.id ? "连接中" : v.id}
+                          {connectingId === v.id ? "连接中 · 点按取消" : v.id}
                         </div>
                       </div>
                       <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-20)]" />
@@ -215,21 +204,26 @@ export function OnboardingPages() {
                   登录小米账号
                 </h1>
                 <p className="pf-fs-14 font-normal text-[var(--pf-muted)] mt-2">
-                  {isLoggingIn ? loginButtonText : <>登录绑定设备的小米账号，同步设备。<br />也可从小米运动健康导入手环 Key，无需登录。</>}
+                  {isLoggingIn ? loginButtonText : "登录绑定设备的小米账号，同步腕上设备"}
                 </p>
               </div>
 
               {/* 底部区：稳稳沉在拇指热区，主次清晰 */}
               <div className="shrink-0">
-                <PfButtonGroup size="lg">
-                  <PfButton disabled={isLoggingIn} onClick={() => void handleWebLogin()}>
-                    {isLoggingIn && <CircleNotch className="animate-spin" />}
-                    {isLoggingIn ? "登录中" : "登录小米账号"}
-                  </PfButton>
-                  <PfButton variant="secondary" disabled={isLoggingIn} onClick={() => setMiLogSheetOpen(true)}>
+                <PfButton size="lg" fullWidth disabled={isLoggingIn} onClick={() => void handleWebLogin()}>
+                  {isLoggingIn && <CircleNotch className="animate-spin" />}
+                  {isLoggingIn ? "登录中" : "登录小米账号"}
+                </PfButton>
+                <div className="mt-1.5 text-center">
+                  <button
+                    type="button"
+                    disabled={isLoggingIn}
+                    onClick={() => requestMiKeyImport(false)}
+                    className="pf-press inline-flex min-h-10 items-center justify-center px-3 pf-fs-13 font-medium text-[var(--pf-muted)] hover:text-[var(--pf-i-75)] active:opacity-60 disabled:opacity-40 cursor-pointer"
+                  >
                     导入手环 Key
-                  </PfButton>
-                </PfButtonGroup>
+                  </button>
+                </div>
                 {loginError && (
                   <p role="alert" className="pf-fs-14 text-[var(--pf-danger)] text-center mt-3 [overflow-wrap:anywhere]">
                     {loginError}
@@ -241,7 +235,7 @@ export function OnboardingPages() {
                     仅在本机读取设备凭证，不保存密码
                   </p>
                   <p className="pf-meta leading-relaxed">
-                    登录即同意
+                    继续使用须遵守
                     <button
                       type="button"
                       onClick={(e) => { openLink(e, `${LEGAL_BASE}/terms`); }}

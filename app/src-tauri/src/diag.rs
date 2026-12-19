@@ -20,6 +20,11 @@ use serde_json::{json, Value};
 pub(crate) mod trace;
 mod outcomes;
 mod delivery;
+mod ring;
+
+pub(crate) fn init_logger(dir: Option<PathBuf>) {
+    ring::init(dir);
+}
 
 /// 「反馈」页要复制给开发者的最近几条
 const RECENT_MAX: usize = 30;
@@ -213,7 +218,8 @@ fn scrub_secretish(s: &str) -> String {
     }
     flush_run(&mut run, &mut out);
 
-    // 脱敏常见敏感键值查询参数（passToken= / ticket= / serviceToken= / ssecurity= / authkey= / token= / code=）
+    // 脱敏常见敏感键值查询参数（passToken= / ticket= / serviceToken= / ssecurity= / authkey= / token= / code=），
+    // 但保留协议和设备返回的短数字错误码（如 code=2、code=5、code=255）。
     for key in [
         "serviceToken=",
         "passToken=",
@@ -228,17 +234,35 @@ fn scrub_secretish(s: &str) -> String {
         let mut rest = out.as_str();
         while let Some(pos) = rest.find(key) {
             res.push_str(&rest[..pos + key.len()]);
-            res.push_str("[已隐藏]");
             let after = &rest[pos + key.len()..];
             let end = after
-                .find(|c: char| matches!(c, '&' | ' ' | '\n' | '\r' | '"' | '\'' | ',' | ';'))
+                .find(|c: char| {
+                    matches!(c, '&' | ' ' | '\n' | '\r' | '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
                 .unwrap_or(after.len());
+            let value = &after[..end];
+            let preserve_device_code = key == "code="
+                && !rest[..pos].ends_with(['?', '&'])
+                && is_device_error_code(value);
+            if preserve_device_code {
+                res.push_str(value);
+            } else {
+                res.push_str("[已隐藏]");
+            }
             rest = &after[end..];
         }
         res.push_str(rest);
         out = res;
     }
     out
+}
+
+fn is_device_error_code(value: &str) -> bool {
+    if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.is_empty() && digits.len() <= 5 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn report_kind(kind: &str, step: &str, code: &str, message: &str, device_model: Option<&str>) {
@@ -348,6 +372,11 @@ pub fn set_context(key: &str, mut value: Value) {
         }
     }
     if let Ok(mut m) = context_buf().lock() {
+        if key == "connection"
+            && m.get(key).and_then(|entry| entry["sequence"].as_u64()) > value["sequence"].as_u64()
+        {
+            return;
+        }
         m.insert(key.to_string(), value);
     }
 }
@@ -380,6 +409,28 @@ pub(crate) fn update_install_failure_context(attempt: u64, patch: Value) {
     }
 }
 
+/// A superseded worker can finish after a newer attempt has frozen its target.
+fn update_connection_attempt(trace_id: &str, patch: Value) {
+    let Ok(mut context) = context_buf().lock() else { return };
+    if let Some(connection) = context.get_mut("connection").filter(|entry| entry["trace_id"] == trace_id) {
+        merge_context(connection, redact_json(patch));
+    }
+}
+
+/// The IPC deadline can expire while the worker is still draining its native session.
+pub(crate) fn mark_connection_failure(sequence: u64, error: &str) {
+    let Ok(mut context) = context_buf().lock() else { return };
+    if let Some(connection) = context.get_mut("connection").filter(|entry| {
+        entry["sequence"] == sequence && entry["last_error_code"].is_null()
+    }) {
+        merge_context(connection, json!({
+            "outcome": "failed",
+            "last_error_code": crate::bridge::connection_error_code(error),
+            "last_error": trace::safe_text(error, 600),
+        }));
+    }
+}
+
 fn merge_context(entry: &mut Value, patch: Value) {
     match (entry.as_object_mut(), patch) {
         (Some(obj), Value::Object(patch)) => obj.extend(patch),
@@ -400,8 +451,9 @@ pub struct ExportResult {
     pub bytes: u64,
 }
 
+#[cfg(any(target_os = "android", test))]
 const EXPORT_LOG_LINES: usize = 2000;
-#[cfg(not(target_os = "android"))]
+#[cfg(all(test, not(target_os = "android")))]
 const EXPORT_LOG_BYTES: u64 = 512 * 1024;
 const UPLOAD_LOG_BYTES: usize = 350 * 1024;
 const TICKET_COLLECTION_TIMEOUT: Duration = Duration::from_secs(8);
@@ -411,6 +463,7 @@ struct DiagBundle {
     report: Value,
     events: Value,
     log_tail: String,
+    upload_log_tail: String,
 }
 
 fn collect_redacted_bundle(app: &tauri::AppHandle, extra: Option<Value>) -> DiagBundle {
@@ -426,6 +479,31 @@ fn collect_redacted_bundle(app: &tauri::AppHandle, extra: Option<Value>) -> Diag
         (None, None) => Value::Null,
     };
 
+    let (log_tail, upload_log_tail, log_sources) = collect_log_tail(app);
+    let traces = trace::snapshot();
+    let mut connection = ctx.get("connection").cloned().unwrap_or(Value::Null);
+    let matching_trace = traces.iter().find(|record| {
+        record["operation"] == "device_connect"
+            && (connection.is_null() || record["id"] == connection["trace_id"])
+    });
+    if let Some(record) = matching_trace {
+        if connection.is_null() {
+            connection = record["metadata"].clone();
+            connection["trace_id"] = record["id"].clone();
+            connection["last_stage"] = record["steps"].as_array()
+                .and_then(|steps| steps.last()).map(|step| step["phase"].clone()).unwrap_or(json!("begin"));
+            connection["last_error_code"] = record["error_code"].clone();
+            connection["last_error"] = record["error"].clone();
+            connection["elapsed_ms"] = record["duration_ms"].clone();
+            connection["outcome"] = record["outcome"].clone();
+            if let Some(transport) = record["steps"].as_array().and_then(|steps| {
+                steps.iter().rev().find_map(|step| step["details"]["transport"].as_str())
+            }) {
+                connection["transport"] = json!(transport);
+            }
+        }
+        connection["steps"] = record["steps"].clone();
+    }
     let report = json!({
         "meta": {
             "app_version": env!("CARGO_PKG_VERSION"),
@@ -437,9 +515,10 @@ fn collect_redacted_bundle(app: &tauri::AppHandle, extra: Option<Value>) -> Diag
         },
         "phone": phone,
         "watch": ctx.get("watch").cloned().unwrap_or(Value::Null),
-        "connection": ctx.get("connection").cloned().unwrap_or(Value::Null),
+        "connection": connection,
         "install": ctx.get("install").cloned().unwrap_or(Value::Null),
-        "operation_traces": trace::snapshot(),
+        "operation_traces": traces,
+        "log_sources": log_sources,
         // vivo 空间快照：剩余空间 / 本包大小 / 需要多少 / 表盘数量。
         // 买家报「装不上」时，先看这一组数就知道是不是空间问题。
         "vivo": ctx.get("vivo").cloned().unwrap_or(Value::Null),
@@ -455,7 +534,8 @@ fn collect_redacted_bundle(app: &tauri::AppHandle, extra: Option<Value>) -> Diag
     DiagBundle {
         report: redact_json(report),
         events: redact_json(Value::Array(events)),
-        log_tail: redact_text(&collect_log_tail(app)),
+        log_tail,
+        upload_log_tail,
     }
 }
 
@@ -471,6 +551,8 @@ fn is_sensitive_json_key(key: &str) -> bool {
         "password",
         "passwd",
         "apikey",
+        "authkey",
+        "beaconkey",
         "cookie",
         "openid",
     ]
@@ -621,7 +703,7 @@ pub async fn diag_upload_ticket(
             let mut body = json!({
                 "report": bundle.report,
                 "events": bundle.events,
-                "log_tail": limit_log_tail(&bundle.log_tail),
+                "log_tail": bundle.upload_log_tail,
                 "scene": scene,
             });
             if let Some(tag) = user_tag {
@@ -734,8 +816,8 @@ fn ticket_network_error(err: reqwest::Error) -> String {
     }
 }
 
-fn limit_log_tail(log: &str) -> &str {
-    let mut start = log.len().saturating_sub(UPLOAD_LOG_BYTES);
+fn bounded_log_tail(log: &str, max_bytes: usize) -> &str {
+    let mut start = log.len().saturating_sub(max_bytes);
     while !log.is_char_boundary(start) {
         start += 1;
     }
@@ -796,27 +878,95 @@ fn version_code(app: &tauri::AppHandle) -> i64 {
     }
 }
 
-fn collect_log_tail(app: &tauri::AppHandle) -> String {
+fn collect_log_tail(app: &tauri::AppHandle) -> (String, String, Value) {
+    let (rust, rust_status) = ring::snapshot();
+    let statuses = json!({"rust": rust_status});
     #[cfg(target_os = "android")]
-    {
+    let (statuses, bluetooth, logcat) = {
         use apkinstaller::ApkInstallerExt;
-        if let Ok(text) = app.apk_installer().read_logcat(EXPORT_LOG_LINES) {
-            if !text.trim().is_empty() {
-                return text;
+        let mut statuses = statuses;
+        let mut bluetooth = String::new();
+        let mut logcat = String::new();
+        let memory = match bluetooth::stdimp::android_session::pending_log() {
+            Ok(native) if !native.is_empty() => {
+                statuses["btspp_memory"] = json!({"status":"ok","bytes":native.len()});
+                native
+            }
+            Ok(_) => {
+                statuses["btspp_memory"] =
+                    json!({"status":"empty","missing_reason":"no_unflushed_records"});
+                String::new()
+            }
+            Err(_) => {
+                statuses["btspp_memory"] =
+                    json!({"status":"missing","missing_reason":"native_command_failed"});
+                String::new()
+            }
+        };
+        match app.apk_installer().read_logcat(EXPORT_LOG_LINES) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(native) => {
+                    for (source, log) in [("btspp", &mut bluetooth), ("logcat", &mut logcat)] {
+                        statuses[source] = native[source]["status"].clone();
+                        if let Some(stderr) = statuses[source]["stderr"].as_str() {
+                            statuses[source]["stderr"] = json!(trace::safe_text(stderr, 500));
+                        }
+                        if let Some(text) = native[source]["text"].as_str() {
+                            for line in text.lines() {
+                                log.push_str(&trace::safe_text(line, 2048));
+                                log.push('\n');
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    statuses["android"] =
+                        json!({"status":"missing","missing_reason":"invalid_native_reply"})
+                }
+            },
+            Err(_) => {
+                statuses["android"] =
+                    json!({"status":"missing","missing_reason":"native_command_failed"})
             }
         }
-        String::new()
-    }
+        bluetooth.push_str(&redact_text(&memory));
+        (statuses, bluetooth, logcat)
+    };
     #[cfg(not(target_os = "android"))]
-    {
+    let (bluetooth, logcat) = {
         let _ = app;
-        DIR.get()
-            .map(|d| read_tail(&d.join("app.log"), EXPORT_LOG_LINES))
-            .unwrap_or_default()
+        (String::new(), String::new())
+    };
+
+    let mut local = String::new();
+    let mut upload = String::new();
+    let logcat = bounded_log_tail(&logcat, 32 * 1024);
+    let bt_upload = bounded_log_tail(&bluetooth, 96 * 1024);
+    let rust_upload = bounded_log_tail(
+        &rust,
+        UPLOAD_LOG_BYTES - logcat.len() - bt_upload.len() - 128,
+    );
+    for (label, full, tail) in [
+        ("rust", rust.as_str(), rust_upload),
+        ("btspp", bluetooth.as_str(), bt_upload),
+        ("logcat", logcat, logcat),
+    ] {
+        if !full.trim().is_empty() {
+            let heading = format!("\n--- {label} ---\n");
+            local.push_str(&heading);
+            local.push_str(full);
+            upload.push_str(&heading);
+            upload.push_str(tail);
+        }
     }
+    if local.is_empty() {
+        local = "诊断日志源当前无记录，详见 report.json 中的 log_sources。\n".into();
+        upload.clone_from(&local);
+    }
+    (local, upload, statuses)
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(test, not(target_os = "android")))]
 fn read_tail(path: &std::path::Path, max_lines: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -870,6 +1020,9 @@ pub fn redact_text(input: &str) -> String {
     );
     s = scrub_secretish(&s);
     s = redact_macs(&s);
+    s = redact_tokens(&s, |c| c.is_ascii_alphanumeric(), |token| {
+        token.len() == 12 && token.bytes().all(|c| c.is_ascii_hexdigit())
+    });
     s = redact_tokens(
         &s,
         |ch| ch.is_ascii_alphanumeric() || ch == '-',
@@ -1056,6 +1209,19 @@ mod tests {
     }
 
     #[test]
+    fn redaction_preserves_device_error_codes_and_hides_auth_codes() {
+        assert_eq!(
+            redact_text("Mass data prepare was not READY (Failed, code=2) vivo_install:watch_rejected code=5"),
+            "Mass data prepare was not READY (Failed, code=2) vivo_install:watch_rejected code=5"
+        );
+        assert_eq!(
+            redact_text("https://example.com/cb?code=oauth123&next=1 https://example.com/sms?x=1&code=123456"),
+            "https://example.com/cb?code=[已隐藏]&next=1 https://example.com/sms?x=1&code=[已隐藏]"
+        );
+        assert_eq!(redact_text("code=secret_value"), "code=[已隐藏]");
+    }
+
+    #[test]
     fn ticket_code_accepts_only_four_to_ten_ascii_digits() {
         for code in ["D-0000", "D-1234567890"] {
             assert_eq!(ticket_path(code), Ok(format!("/v1/diag/tickets/{code}")));
@@ -1089,11 +1255,11 @@ mod tests {
     #[test]
     fn upload_log_limit_keeps_a_valid_utf8_tail() {
         let log = format!("{}末行", "字".repeat(UPLOAD_LOG_BYTES / 3 + 1));
-        let tail = limit_log_tail(&log);
+        let tail = bounded_log_tail(&log, UPLOAD_LOG_BYTES);
 
         assert!(tail.len() <= UPLOAD_LOG_BYTES);
         assert!(tail.len() > UPLOAD_LOG_BYTES - 3);
         assert!(tail.ends_with("末行"));
-        assert_eq!(limit_log_tail("短日志"), "短日志");
+        assert_eq!(bounded_log_tail("短日志", UPLOAD_LOG_BYTES), "短日志");
     }
 }

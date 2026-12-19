@@ -17,7 +17,6 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use tauri::Emitter;
 
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -485,21 +484,88 @@ pub async fn bind_dev(base: &str, mi_user_id: &str, pub_b64: &str, device_name: 
     })
 }
 
-async fn get_json(base: &str, path: &str, token: Option<&str>) -> Result<Value> {
-    let mut req = http()?.get(format!("{}{}", base.trim_end_matches('/'), path));
+/// 进程内轻量 HTTP ETag 协商缓存（按完整 URL + 令牌指纹隔离，避免切号串台）。
+fn etag_cache() -> &'static Mutex<std::collections::HashMap<(String, String), (String, Value)>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<(String, String), (String, Value)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn clear_authed_etag_cache() {
+    etag_cache().lock().retain(|(_, token_key), _| token_key.is_empty());
+}
+
+pub(crate) async fn get_json_url(
+    url: &str,
+    token: Option<&str>,
+    fallback_err: &str,
+) -> Result<Value> {
+    let token_key = token.map(|t| sha256_hex(t.as_bytes())[..16].to_string()).unwrap_or_default();
+    let cache_key = (url.to_string(), token_key);
+    let cached = etag_cache().lock().get(&cache_key).cloned();
+
+    let mut req = http()?.get(url);
     if let Some(t) = token {
         req = req.bearer_auth(t);
     }
+    if let Some((ref etag, _)) = cached {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+    }
     let r = req.send().await?;
     let status = r.status();
-    let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some((_, val)) = cached {
+            return Ok(val);
+        }
+    }
     if status.as_u16() == 401 {
+        etag_cache().lock().remove(&cache_key);
         bail!("登录已过期，请重新绑定");
     }
+    let new_etag = r
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
     if !status.is_success() {
-        bail!("{}", api_error_text(&v, "请求失败"));
+        bail!("{}", api_error_text(&v, fallback_err));
+    }
+    if let Some(etag) = new_etag {
+        let mut cache = etag_cache().lock();
+        if cache.len() >= 48 && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, (etag, v.clone()));
     }
     Ok(v)
+}
+
+async fn get_json(base: &str, path: &str, token: Option<&str>) -> Result<Value> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    get_json_url(&url, token, "请求失败").await
+}
+
+fn wearable_id(info: &Value, vivo: bool) -> Option<String> {
+    let raw = info["serialNumber"].as_str().or_else(|| info["serial_number"].as_str())?;
+    let sn = raw.trim().to_ascii_uppercase();
+    if !(6..=96).contains(&sn.len()) || !sn.bytes().all(|b| b.is_ascii_graphic())
+        || sn.bytes().all(|b| b == sn.as_bytes()[0])
+        || matches!(sn.as_str(), "UNKNOWN" | "DEFAULT" | "UNDEFINED" | "1234567890") {
+        return None;
+    }
+    let brand = if vivo { "vivo" } else { "xiaomi" };
+    Some(sha256_hex(format!("wristry/{brand}/sn/v1:{sn}").as_bytes()))
+}
+
+#[tauri::command]
+pub async fn paid_wearables(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let (base, token) = with_ctx(&state, |c| Ok((c.base.clone(), c.token().map(str::to_owned))))
+        .map_err(|e| e.to_string())?;
+    let token = token.ok_or_else(|| "请先登录或激活订单".to_string())?;
+    get_json(&base, "/v1/wearables", Some(&token)).await.map_err(|e| e.to_string())
 }
 
 /// GET /v1/me —— 我买到的资源（只含有包体的设备行）
@@ -595,11 +661,13 @@ pub async fn fetch_decrypt(
     file_id: &str,
     firmware_target: Option<&crate::bridge::FirmwareTarget>,
     device_code: Option<&str>,
+    wearable_digest: Option<&str>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>> {
     // 1) 换取直链 + 密钥包裹
     let mut body = json!({
         "file_id": file_id,
+        "wearable_digest": wearable_digest,
         "device_fp": device_fp,
         "device_pubkey": device_pub_b64,
         "device_name": device_name,
@@ -610,11 +678,7 @@ pub async fn fetch_decrypt(
     if let Some(target) = firmware_target {
         body["device_code"] = target.device_code.as_str().into();
         body["device_firmware"] = target.firmware_version.as_str().into();
-        body["device_model"] = if target.model.is_empty() {
-            target.product_device.as_str().into()
-        } else {
-            target.model.as_str().into()
-        };
+        body["device_model"] = target.download_device_model().into();
     }
     crate::diag::trace::stage("download_authorize", Value::Null);
     let r = http()?
@@ -788,7 +852,8 @@ pub(crate) fn emit_progress(app: &tauri::AppHandle, phase: &str, detail: &str, s
         (Some(s), Some(t)) if t > 0 => Some((((s as f64 / t as f64) * 100.0).min(100.0)).round() as u64),
         _ => None,
     };
-    let _ = app.emit(
+    crate::conn::emit_if_available(
+        app,
         "wf-paid-progress",
         json!({ "phase": phase, "detail": detail, "sent": sent, "total": total, "percent": percent }),
     );
@@ -1324,6 +1389,7 @@ pub async fn paid_unbind(state: tauri::State<'_, AppState>) -> Result<(), String
             let _ = unbind_remote(&base, &t).await;
         }
     }
+    clear_authed_etag_cache();
     with_ctx(&state, |c| {
         c.clear_session();
         Ok(())
@@ -1333,7 +1399,7 @@ pub async fn paid_unbind(state: tauri::State<'_, AppState>) -> Result<(), String
 
 /// 从 `/v1/me` 的 `afdian` 段补齐本机登录态里的爱发电身份（老服务端没有这一段就跳过）。
 /// 只在值有变化时重写 session.enc，免得每次拉列表都落一次盘。
-fn sync_identity_from_me(state: &tauri::State<'_, AppState>, v: &Value) {
+fn sync_identity_from_me(state: &tauri::State<'_, AppState>, token: &str, v: &Value) {
     let afdian = &v["afdian"];
     let uid = afdian["user_id"].as_str().unwrap_or("").trim().to_string();
     let name = afdian["name"].as_str().unwrap_or("").trim().to_string();
@@ -1343,6 +1409,9 @@ fn sync_identity_from_me(state: &tauri::State<'_, AppState>, v: &Value) {
         return;
     }
     let _ = with_ctx(state, |c| {
+        if c.token() != Some(token) {
+            return Ok(());
+        }
         let Some(mut s) = c.session.clone() else {
             return Ok(());
         };
@@ -1403,7 +1472,7 @@ pub async fn paid_list(
     let mut v = get_json(&base, &path, Some(&token)).await.map_err(|e| e.to_string())?;
     // 顺手把「我是谁」补进本机登录态：`/v1/me` 现在带 `afdian { user_id, name }`，
     // 这样 0.3.47 之前绑定的老登录态（里面只有尾号 4 位）也能在账号页显示爱发电 ID。
-    sync_identity_from_me(&state, &v);
+    sync_identity_from_me(&state, &token, &v);
     let records = with_ctx(&state, |c| Ok(load_installs(&c.dir))).map_err(|e| e.to_string())?;
     let paid_dir = dir_of(&state);
     let app_data_dir = paid_dir
@@ -1826,6 +1895,7 @@ async fn paid_install_inner(
     }
     if let Some(target) = &firmware_target {
         target.verify(&addr).await?;
+        crate::bridge::check_native_battery_ready(&addr).await?;
     }
     // 新一轮安装开始：清掉上一轮可能残留的中断请求与空间快照
     PAID_STOP_AFTER_CURRENT.store(false, Ordering::SeqCst);
@@ -1910,6 +1980,11 @@ async fn paid_install_inner(
     })
     .map_err(|e| e.to_string())?;
 
+    // 同一批文件仅读取一次。序列号明文不写盘、不进入诊断或网络请求。
+    let vivo = crate::vivo::is_vivo(&addr).await;
+    let wearable_digest = crate::bridge::device_get_data(addr.clone(), "info".into()).await.ok()
+        .and_then(|info| wearable_id(&info, vivo))
+        .ok_or_else(|| "无法读取穿戴设备序列号，请重新连接或联系技术支持（wearable_required）".to_string())?;
     let mut last_id: Option<String> = None;
     // 这一批装上去的表盘 id（记账用：管理页据此标「可更新」）
     let mut dial_ids: Vec<String> = Vec::new();
@@ -2008,6 +2083,7 @@ async fn paid_install_inner(
                 &file_id,
                 firmware_target.as_ref(),
                 device_code.as_deref(),
+                Some(&wearable_digest),
                 |sent, total_bytes| {
                     if sent == 0 || last_emit.elapsed().as_millis() >= 120 || sent == total_bytes {
                         last_emit = std::time::Instant::now();
@@ -2272,6 +2348,18 @@ async fn paid_install_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wearable_serial_normalization() {
+        let a = json!({"serialNumber":" abc12345 "});
+        let b = json!({"serial_number":"ABC12345"});
+        assert_eq!(wearable_id(&a,false),wearable_id(&b,false));
+        assert_eq!(wearable_id(&a,false).unwrap().len(),64);
+        assert_ne!(wearable_id(&a,false),wearable_id(&a,true));
+        for sn in ["", "UNKNOWN", "00000000", "undefined", "1234567890"] {
+            assert!(wearable_id(&json!({"serialNumber":sn}),false).is_none());
+        }
+    }
 
     #[test]
     fn archive_seal_roundtrip() {

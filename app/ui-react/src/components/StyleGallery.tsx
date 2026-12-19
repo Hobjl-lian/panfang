@@ -7,6 +7,7 @@ export interface StyleGalleryItem {
   id: string
   name: string
   thumbUrl?: string
+  backdrop?: string
   screen: [number, number]
 }
 
@@ -34,7 +35,7 @@ function thumbSize(w: number, h: number): ThumbSize {
   }
 }
 
-/** 视频与景深共用的横向样式画廊 */
+/** 视频、景深与相册共用的横向预览图样式画廊 */
 export function StyleGallery({
   items,
   activeId,
@@ -54,7 +55,7 @@ export function StyleGallery({
   }, [items, filterW, filterH])
 
   const strip = useRef<HTMLDivElement>(null)
-  const selected = visible.findIndex(item => item.id === activeId)
+  const selected = visible.findIndex((item) => item.id === activeId)
   useLayoutEffect(() => {
     const row = strip.current
     const tile = row?.querySelector<HTMLElement>('[aria-pressed="true"]')
@@ -91,6 +92,7 @@ export function StyleGallery({
             <button
               key={item.id}
               type="button"
+              aria-label={item.name}
               aria-pressed={active}
               onClick={() => onSelect(item.id)}
               className={`pf-choice w-[64px] shrink-0 flex flex-col items-center gap-1.5 rounded-xl p-1.5 cursor-pointer pf-press ${
@@ -106,6 +108,7 @@ export function StyleGallery({
               >
                 {item.thumbUrl ? (
                   <img
+                    style={item.backdrop ? { background: item.backdrop } : undefined}
                     src={item.thumbUrl}
                     alt=""
                     loading="lazy"

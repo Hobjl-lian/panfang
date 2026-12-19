@@ -196,6 +196,9 @@ struct Rec {
     /// 原始 targetId（高字节 = 引用类型：0x03 图片组 / 0x02 单图）
     target: u32,
     space: i32,
+    /// 数字和值列表绕布局锚点顺时针旋转的角度。
+    angle: f32,
+    value_keys: Option<(usize, usize)>,
     unit_icon: Option<u32>,
     /// 环形进度（type 4）字段
     bg_image: Option<u32>,
@@ -212,16 +215,18 @@ struct Rec {
     end_x: f32,
     end_y: f32,
     value_start: i32,
+    /// 动态范围模式（如温度/心率进度条，+16 字节 >= 0x02 时范围存的是 min/max 数据源 ID 而非数字常量）
+    dynamic_range: bool,
 }
 
 impl Default for Rec {
     fn default() -> Self {
         Rec {
             shape: 0, data_src: 0, digits: 0, flags: 0, parameter: 0, target: 0,
-            space: 0, unit_icon: None, bg_image: None, value_range: 0,
+            space: 0, angle: 0.0, value_keys: None, unit_icon: None, bg_image: None, value_range: 0,
             pivot_x: 0.0, pivot_y: 0.0, angle_start: 0.0, angle_range: 0.0,
             bar_radius: 0.0, bar_width: 0.0, start_x: 0.0, start_y: 0.0,
-            end_x: 0.0, end_y: 0.0, value_start: 0,
+            end_x: 0.0, end_y: 0.0, value_start: 0, dynamic_range: false,
         }
     }
 }
@@ -239,6 +244,13 @@ impl Rec {
     }
     fn is_values(&self) -> bool {
         self.type_id() == 2
+    }
+    /// 中文预览默认采用摄氏度，跳过同位置叠放的华氏度项（防 26℃ 与 88℉ 重叠成 268F）
+    fn is_hidden_preview(&self) -> bool {
+        matches!(
+            (self.shape, self.data_src),
+            (0xd0, 0x31) | (0x68, 0x32) | (0x70, 0x32)
+        )
     }
     /// 引用类型：0x03 = 图片组，0x02 = 单图
     fn target_kind(&self) -> u8 {
@@ -272,12 +284,25 @@ struct Act {
     items: Vec<ActItem>,
     w: u32,
     h: u32,
+    flags: u32,
+    layout: Option<u32>,
 }
 
 impl Act {
-    /// 所有项都在原点（且不止一项）→ 横向 flex 行
+    /// 0x5? 动作使用自动布局，其他动作可以有意将多张图叠在原点。
     fn flex_row(&self) -> bool {
-        self.items.len() > 1 && self.items.iter().all(|i| i.x == 0 && i.y == 0)
+        self.items.len() > 1
+            && self.items.iter().all(|i| i.x == 0 && i.y == 0)
+            && self.flags >> 28 == 5
+            && !self.flex_col()
+    }
+    /// 0x20 尾布局用于紧凑横排，即使动作同时带有 bit 24（如雾中旅行的步数）。
+    fn flex_col(&self) -> bool {
+        self.items.len() > 1
+            && self.items.iter().all(|i| i.x == 0 && i.y == 0)
+            && self.flags >> 28 == 5
+            && self.flags & (1 << 24) != 0
+            && self.layout.is_some_and(|layout| layout & 0xff != 0x20)
     }
 }
 
@@ -412,10 +437,11 @@ fn action_name(field: &[u8], translations: &HashMap<u32, &str>) -> String {
 }
 
 fn parse_slot_actions(record: &[u8]) -> Result<Vec<u32>> {
-    let (count, entries) = record
+    let (header, entries) = record
         .split_first_chunk::<4>()
         .context("表盘槽位缺少动作数量")?;
-    let count = u32::from_le_bytes(*count) as usize;
+    // 前 4 字节为 {u16 count, u16 flags}（如 01 00 60 00 表示 1 个动作 + flags 0x0060）
+    let count = u16::from_le_bytes([header[0], header[1]]) as usize;
     let entries = entries.as_chunks::<4>().0;
     if count > entries.len() {
         bail!("表盘槽位声明 {count} 个动作，记录内仅有 {} 个", entries.len());
@@ -504,7 +530,7 @@ impl Tables {
                         continue;
                     }
                     let o = rec.data_offset as usize;
-                    if rec.data_len < 12 || o.checked_add(14).is_none_or(|e| e > d.len()) {
+                    if rec.data_len < 12 || o.checked_add(rec.data_len as usize).is_none_or(|e| e > d.len()) {
                         continue;
                     }
                     let long = rec.data_len >= 20 && o.checked_add(20).is_some_and(|e| e <= d.len());
@@ -518,8 +544,15 @@ impl Tables {
                         flags,
                         parameter: if long { u16le(d, o + 6) as u32 } else { 0 },
                         target: u32le(d, o + 8),
-                        space: if long && type_id != 4 { d[o + 13] as i8 as i32 } else { 0 },
-                        unit_icon: if long && type_id != 4 && (unit >> 24) & 0x7F == 0x02 {
+                        space: if long && type_id == 1 { d[o + 13] as i8 as i32 } else { 0 },
+                        angle: match type_id {
+                            1 if long => u16le(d, o + 14) as i16 as f32 / 10.0,
+                            2 if rec.data_len >= 16 => u16le(d, o + 14) as i16 as f32,
+                            _ => 0.0,
+                        },
+                        value_keys: (type_id == 2 && rec.data_len >= 20)
+                            .then(|| (o + 16, (rec.data_len as usize - 16) / 4)),
+                        unit_icon: if long && type_id == 1 && (unit >> 24) & 0x7F == 0x02 {
                             Some(unit & 0x00FF_FFFF)
                         } else {
                             None
@@ -527,18 +560,18 @@ impl Tables {
                         ..Default::default()
                     };
                     // 指针（type 3，32 字节，实测偏移）：
-                    // +C 值起点(u32) / +11 值域(u16) / +14,+16 轴心 / +18,+1A 角度×10
+                    // +C 值起点(u32) / +11 值域(u16) / +14,+16 轴心(i16) / +18,+1A 角度×10(i16)
                     if type_id == 3 && rec.data_len >= 28 && o.checked_add(28).is_some_and(|e| e <= d.len()) {
                         r.value_start = u32le(d, o + 12) as i32;
                         r.value_range = u16le(d, o + 17) as i32;
-                        r.pivot_x = u16le(d, o + 20) as f32;
-                        r.pivot_y = u16le(d, o + 22) as f32;
-                        r.angle_start = u16le(d, o + 24) as f32 / 10.0;
-                        r.angle_range = u16le(d, o + 26) as f32 / 10.0;
+                        r.pivot_x = u16le(d, o + 20) as i16 as f32;
+                        r.pivot_y = u16le(d, o + 22) as i16 as f32;
+                        r.angle_start = u16le(d, o + 24) as i16 as f32 / 10.0;
+                        r.angle_range = u16le(d, o + 26) as i16 as f32 / 10.0;
                     }
                     // 线性进度（type 5，40 字节，实测偏移）：
-                    // +8 进度图 / +C 背景图 / +14 值起点(u32) / +19 值域(u16) /
-                    // +1B,+1D 线起点 / +20,+22 线终点 / +26 线宽
+                    // +8 进度图 / +C 背景图 / +10 范围模式 / +14 值起点(u32) / +19 值域(u16) /
+                    // +1C,+1E 线起点(i16) / +20,+22 线终点(i16) / +26 线宽(u16)
                     if type_id == 5 && rec.data_len >= 40 && o.checked_add(40).is_some_and(|e| e <= d.len()) {
                         let bar = u32le(d, o + 8);
                         let bg = u32le(d, o + 12);
@@ -548,33 +581,42 @@ impl Tables {
                         if (bg >> 24) & 0x7F == 0x02 {
                             r.bg_image = Some(bg & 0x00FF_FFFF);
                         }
+                        r.dynamic_range = d[o + 16] >= 0x02;
                         r.value_start = u32le(d, o + 20) as i32;
                         r.value_range = u16le(d, o + 25) as i32;
-                        r.start_x = u16le(d, o + 27) as f32;
-                        r.start_y = u16le(d, o + 29) as f32;
-                        r.end_x = u16le(d, o + 32) as f32;
-                        r.end_y = u16le(d, o + 34) as f32;
+                        r.start_x = u16le(d, o + 28) as i16 as f32;
+                        r.start_y = u16le(d, o + 30) as i16 as f32;
+                        r.end_x = u16le(d, o + 32) as i16 as f32;
+                        r.end_y = u16le(d, o + 34) as i16 as f32;
                         r.bar_width = u16le(d, o + 38) as f32;
                     }
                     // 环形进度（type 4）：引用字段位置随记录变体浮动（+8 或 +9），
-                    // 用「连续两个 0x02xxxxxx 引用」定位；尾部字段位置固定（实测 +26 起）。
-                    if type_id == 4 && rec.data_len >= 40 && o.checked_add(41).is_some_and(|e| e <= d.len()) {
+                    // 整个尾部随 delta = off - 8 同步偏移（len=40 时 off=8 → +28/+30/+32/+34/+36/+38）。
+                    if type_id == 4 && rec.data_len >= 40 && o.checked_add(40).is_some_and(|e| e <= d.len()) {
+                        let mut delta = 0usize;
                         for off in [8usize, 9, 10, 11, 12] {
+                            if o + off + 8 > d.len() {
+                                break;
+                            }
                             let bar = u32le(d, o + off);
                             let bg = u32le(d, o + off + 4);
                             if (bar >> 24) & 0x7F == 0x02 && (bg >> 24) & 0x7F == 0x02 {
                                 r.target = bar;
                                 r.bg_image = Some(bg & 0x00FF_FFFF);
+                                delta = off - 8;
                                 break;
                             }
                         }
-                        r.value_range = u16le(d, o + 26) as i32;
-                        r.pivot_x = u16le(d, o + 29) as f32;
-                        r.pivot_y = u16le(d, o + 31) as f32;
-                        r.angle_start = u16le(d, o + 33) as f32 / 10.0;
-                        r.angle_range = u16le(d, o + 35) as f32 / 10.0;
-                        r.bar_radius = u16le(d, o + 37) as f32;
-                        r.bar_width = u16le(d, o + 39) as f32;
+                        if o.checked_add(40 + delta).is_some_and(|e| e <= d.len()) {
+                            r.dynamic_range = d[o + 16 + delta] >= 0x02;
+                            r.value_range = u16le(d, o + 25 + delta) as i32;
+                            r.pivot_x = u16le(d, o + 28 + delta) as i16 as f32;
+                            r.pivot_y = u16le(d, o + 30 + delta) as i16 as f32;
+                            r.angle_start = u16le(d, o + 32 + delta) as i16 as f32 / 10.0;
+                            r.angle_range = u16le(d, o + 34 + delta) as i16 as f32 / 10.0;
+                            r.bar_radius = u16le(d, o + 36 + delta) as f32;
+                            r.bar_width = u16le(d, o + 38 + delta) as f32;
+                        }
                     }
                     t.recs.insert(idx, r);
                 }
@@ -625,8 +667,8 @@ impl Tables {
                             break;
                         }
                         items.push(ActItem {
-                            x: u16le(d, p) as i32,
-                            y: u16le(d, p + 2) as i32,
+                            x: u16le(d, p) as i16 as i32,
+                            y: u16le(d, p + 2) as i16 as i32,
                             r: u32le(d, p + 4),
                         });
                     }
@@ -668,6 +710,8 @@ impl Tables {
                             items,
                             w,
                             h,
+                            flags,
+                            layout: (tail + 8 <= rec_end).then(|| u32le(d, tail + 4)),
                         },
                     );
                 }
@@ -793,9 +837,20 @@ fn source_by_code(shape: u8, ds: u8) -> String {
         (0x12, 0x11) => "timeMinuteHigh",
         (0x18, 0x11) => "timeSecond",
         (0x08, 0x12) => "dateYear",
+        (0x09, 0x12) => "dateYearLow",
+        (0x0a, 0x12) => "dateYearTens",
+        (0x0b, 0x12) => "dateYearHundreds",
+        (0x0c, 0x12) => "dateYearThousands",
         (0x10, 0x12) => "dateMonth",
+        (0x11, 0x12) => "dateMonthLow",
+        (0x12, 0x12) => "dateMonthHigh",
         (0x18, 0x12) => "dateDay",
+        (0x19, 0x12) => "dateDayLow",
+        (0x1a, 0x12) => "dateDayHigh",
         (0x20, 0x12) => "dateWeek",
+        (0x30, 0x12) => "dateLunarMonth",
+        (0x38, 0x12) => "dateLunarDay",
+        (0x68, 0x12) => "dateLunarYearCycle",
         (0x20, 0x13) => "miscTimeSection",
         (0x08, 0x21) => "healthStepCount",
         (0x10, 0x21) => "healthStepProgress",
@@ -817,6 +872,7 @@ fn source_by_code(shape: u8, ds: u8) -> String {
         (0x08, 0x28) => "healthSleepDuration",
         (0x18, 0x2b) => "source_2b18",
         (0x08, 0x41) => "systemStatusBattery",
+        (0x08, 0x31) => "weatherTemperatureUnit",
         (0x20, 0x31) => "weatherCurrentTemperature",
         (0x28, 0x31) => "weatherCurrentHumidity",
         (0x30, 0x31) => "weatherCurrentWeather",
@@ -836,24 +892,38 @@ fn source_by_code(shape: u8, ds: u8) -> String {
 /// 示例值（预览用；与 AstroBox 预览一致的 09:28 / 16 日 / 周日）
 fn example_value(source: &str) -> i64 {
     match source {
-        "timeHour" | "timeHourLow" | "timeHourHigh" => 9,
-        "timeMinute" | "timeMinuteLow" | "timeMinuteHigh" => 28,
-        "timeSecond" => 45,
+        "timeHour" | "timeHourLow" => 9,
+        "timeHourHigh" => 0,
+        "timeMinute" => 28,
+        "timeMinuteHigh" => 2,
+        "timeMinuteLow" => 8,
+        "timeSecond" => 0,
         "dateDay" => 16,
-        "dateMonth" => 10,
-        "dateYear" => 25,
+        "dateDayHigh" => 1,
+        "dateDayLow" => 6,
+        "dateMonth" => 8,
+        "dateYear" => 2026,
+        "dateYearLow" => 6,
+        "dateYearTens" => 2,
+        "dateYearHundreds" => 0,
+        "dateYearThousands" => 2,
+        "dateMonthLow" => 8,
+        "dateMonthHigh" => 0,
         "dateWeek" => 0, // 帧序号：周日
+        "dateLunarMonth" => 7,
+        "dateLunarDay" => 4,
+        "dateLunarYearCycle" => 42, // 丙午
         "miscTimeSection" => 0, // 时段皮肤：白天
-        "systemStatusBattery" => 76,
-        "healthStepCount" => 8888,
-        "healthStepTarget" => 10000,
+        "systemStatusBattery" => 80,
+        "healthStepCount" => 2560,
+        "healthStepTarget" => 3200,
         "healthHeartRate" => 72,
         "healthHeartRateMin" => 58,
         "healthHeartRateMax" => 126,
-        "healthCalorieValue" => 320,
-        "healthCalorieTarget" => 500,
-        "healthStandCount" => 6,
-        "healthStandTarget" => 12,
+        "healthCalorieValue" => 162,
+        "healthCalorieTarget" => 203,
+        "healthStandCount" => 8,
+        "healthStandTarget" => 10,
         "healthSleepDuration" => 7,
         // 进度类（环形/线性进度条）：用百分比，让预览里的弧线可见
         "healthStepProgress"
@@ -863,13 +933,18 @@ fn example_value(source: &str) -> i64 {
         | "healthHeartRateZone"
         | "healthSleepTargetProgress"
         | "healthPressureIndex" => 65,
-        "weatherCurrentTemperature" | "weatherTodayTemperatureMax" => 26,
-        "weatherTodayTemperatureMin" => 18,
-        "weatherCurrentWeather" => 0,
-        "weatherCurrentHumidity" => 62,
-        "weatherCurrentWindLevel" => 3,
-        "weatherCurrentAirQualityIndex" => 56,
-        "weatherCurrentUVIndex" => 4,
+        "weatherCurrentTemperature" => 25,
+        "weatherTodayTemperatureMax" => 28,
+        "weatherTodayTemperatureMin" => 20,
+        "weatherTemperatureUnit" => 0, // 0=℃, 1=℉
+        "source_3011" => 9,            // 12 时辰的分段键按小时计：09:28 对应巳时
+        "source_2b18" => 58,           // 今日元气值（满分 80）
+        "source_2b20" => 380,          // 七日元气值进度（满分 560）
+        "weatherCurrentWeather" => 1,
+        "weatherCurrentHumidity" => 50,
+        "weatherCurrentWindLevel" => 2,
+        "weatherCurrentAirQualityIndex" => 40,
+        "weatherCurrentUVIndex" => 6,
         _ => 88,
     }
 }
@@ -877,13 +952,14 @@ fn example_value(source: &str) -> i64 {
 /// 数字型数据项 → 待绘制的字符串（字符 → 帧序号：'0'-'9'=0-9, '-'=10, '.'=11）。
 /// 仅在 leadingZero 置位时补零（bit2 of flags）。
 fn number_text(rec: &Rec, source: &str) -> String {
-    let v = example_value(source);
-    let mut s = v.to_string();
-    let want = rec.digits.max(1) as usize;
-    if rec.leading_zero() && s.len() < want {
-        s = format!("{}{}", "0".repeat(want - s.len()), s);
-    }
-    s
+    let v = match (source, rec.digits) {
+        ("dateYear", 2) => example_value(source) % 100,
+        _ => example_value(source),
+    };
+    let precision = (rec.digits >> 4) as usize;
+    let value = if source == "healthSleepDuration" && precision > 0 { 7.2 } else { v as f64 };
+    let width = if rec.leading_zero() { (rec.digits & 0x0F) as usize } else { 0 };
+    format!("{value:0width$.precision$}")
 }
 
 /// 数字型数据项的绘制宽度（含 `space` 分隔与单位图）
@@ -1012,8 +1088,8 @@ pub fn derive_model(d: &[u8], device_model: Option<&str>) -> Result<LayerModelDo
                     continue;
                 }
                 let target = u32le(d, o);
-                let x = u16le(d, o + 4) as i32;
-                let y = u16le(d, o + 6) as i32;
+                let x = u16le(d, o + 4) as i16 as i32;
+                let y = u16le(d, o + 6) as i16 as i32;
                 let kind = match (target >> 24) & 0x7F {
                     0x02 => "image",
                     0x04 => "sprite", // 动画精灵：图片组的一帧
@@ -1257,9 +1333,18 @@ fn blit(canvas: &mut [u8], cw: u32, ch: u32, src: &[u8], sw: u32, sh: u32, x: i3
     }
 }
 
+fn is_item_hidden(t: &Tables, item: &ActItem) -> bool {
+    if ref_kind(item.r) != "data" {
+        return false;
+    }
+    t.recs
+        .get(&(item.r & 0x00FF_FFFF))
+        .is_some_and(Rec::is_hidden_preview)
+}
+
 /// 项尺寸：(宽, 高)。数字 = Σ帧宽 + (N-1)×step；图片 = 图片尺寸；动作 = 声明尺寸（flex 行则累加）
 fn measure_item(t: &Tables, d: &[u8], item: &ActItem, depth: u32) -> (u32, u32) {
-    if depth > 8 {
+    if depth > 8 || is_item_hidden(t, item) {
         return (0, 0);
     }
     match ref_kind(item.r) {
@@ -1300,13 +1385,20 @@ fn measure_item(t: &Tables, d: &[u8], item: &ActItem, depth: u32) -> (u32, u32) 
                 return (0, 0);
             };
             if a.flex_row() {
-                let sum: i32 = a
+                let visible: Vec<&ActItem> = a
                     .items
+                    .iter()
+                    .filter(|i| !is_item_hidden(t, i))
+                    .collect();
+                let sum: i32 = visible
                     .iter()
                     .map(|i| measure_item(t, d, i, depth + 1).0 as i32)
                     .sum();
                 let gap = group_gap(t, d, a, depth + 1);
-                ((sum + gap * (a.items.len() as i32 - 1)).max(0) as u32, a.h)
+                (
+                    (sum + gap * (visible.len() as i32 - 1).max(0)).max(0) as u32,
+                    a.h,
+                )
             } else {
                 (a.w, a.h)
             }
@@ -1315,21 +1407,41 @@ fn measure_item(t: &Tables, d: &[u8], item: &ActItem, depth: u32) -> (u32, u32) 
     }
 }
 
-/// flex 行的间距：`gap = (宽 - Σ项宽) / (项数-1)`（实测 178/186/206 三例精确吻合）
+/// 读取动作的像素间距，兼容未保存布局字的旧记录。
 fn group_gap(t: &Tables, d: &[u8], a: &Act, depth: u32) -> i32 {
     if !a.flex_row() {
         return 0;
     }
-    let sum: i32 = a
+    if let Some(layout) = a.layout.filter(|layout| matches!(layout & 0xff, 0x20 | 0x40)) {
+        // bit 11..19 是距离，bit 20 是符号。例如 0x00114140=-40，
+        // 0x00105140=-10，0x0000a140=+20，分别见原神、鸣潮和未来。
+        let pixels = ((layout >> 11) & 0x1ff) as i32;
+        return if layout & (1 << 20) != 0 { -pixels } else { pixels };
+    }
+    let visible: Vec<&ActItem> = a
         .items
+        .iter()
+        .filter(|i| !is_item_hidden(t, i))
+        .collect();
+    let sum: i32 = visible
         .iter()
         .map(|i| measure_item(t, d, i, depth).0 as i32)
         .sum();
-    let n = a.items.len() as i32;
+    let n = visible.len() as i32;
     if n < 2 {
         return 0;
     }
-    (a.w as i32 - sum) / (n - 1)
+    // 当 flex 容器被用于居中排布「数字+单位」（如 26℃ 放进 46px 框），剩余空间大于单字宽时避免把 ℃ 推到最右边
+    if a.w == 0 {
+        return 0;
+    }
+    // 宽幅冒号和数字素材自带透明留白，可以用负间距收进声明宽度。
+    let raw = (a.w as i32 - sum) / (n - 1);
+    if n == 2 && visible.iter().any(|i| ref_kind(i.r) == "data" && t.recs.get(&(i.r & 0x00FF_FFFF)).is_some_and(Rec::is_values)) {
+        raw.clamp(0, 4)
+    } else {
+        raw
+    }
 }
 
 /// 照片变换（裁剪界面产出）：在「cover 铺满背景层」的基础上再做缩放/平移/旋转
@@ -1368,6 +1480,8 @@ pub struct RenderOpts<'a> {
     pub color_group: Option<u32>,
     /// 仅渲染透明底前景叠层（跳过背景照片与 AOD 纯黑底，保留时间/日期/组件/前景图）
     pub overlay_only: bool,
+    /// Optional frame selections for authored preview states.
+    pub preview_frames: Option<&'a HashMap<String, usize>>,
 }
 
 impl<'a> Default for RenderOpts<'a> {
@@ -1378,6 +1492,7 @@ impl<'a> Default for RenderOpts<'a> {
             slot_choices: None,
             color_group: None,
             overlay_only: false,
+            preview_frames: None,
         }
     }
 }
@@ -1388,6 +1503,7 @@ struct Renderer<'a> {
     canvas: Vec<u8>,
     cw: u32,
     ch: u32,
+    preview_frames: Option<&'a HashMap<String, usize>>,
 }
 
 impl<'a> Renderer<'a> {
@@ -1399,10 +1515,33 @@ impl<'a> Renderer<'a> {
         let Some(a) = self.t.acts.get(&act_idx).cloned() else {
             return;
         };
-        if a.flex_row() {
+        if a.flex_col() {
+            let visible: Vec<&ActItem> = a
+                .items
+                .iter()
+                .filter(|i| !is_item_hidden(self.t, i))
+                .collect();
+            let n = visible.len() as i32;
+            if n > 0 {
+                let span_param = ((a.flags >> 16) & 0xFF) as i32;
+                let step_y = if n > 1 {
+                    (span_param + a.h as i32) / (n - 1)
+                } else {
+                    0
+                };
+                let half = ((n - 1) * step_y) / 2;
+                for (idx, item) in visible.iter().enumerate() {
+                    let iy = y - half + idx as i32 * step_y;
+                    self.draw_item(item, x, iy, depth);
+                }
+            }
+        } else if a.flex_row() {
             let gap = group_gap(self.t, self.d, &a, depth);
             let mut cx = 0i32;
             for item in a.items.iter() {
+                if is_item_hidden(self.t, item) {
+                    continue;
+                }
                 let (iw, ih) = measure_item(self.t, self.d, item, depth);
                 let (iw, ih) = (iw as i32, ih as i32);
                 let iy = y + (a.h as i32 - ih) / 2;
@@ -1411,6 +1550,9 @@ impl<'a> Renderer<'a> {
             }
         } else {
             for item in a.items.iter() {
+                if is_item_hidden(self.t, item) {
+                    continue;
+                }
                 self.draw_item(item, x + item.x, y + item.y, depth);
             }
         }
@@ -1463,8 +1605,96 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    fn transparent_layer(&self, width: u32, height: u32) -> Self {
+        Self {
+            d: self.d,
+            t: self.t,
+            canvas: vec![0; (width * height * 4) as usize],
+            cw: width,
+            ch: height,
+            preview_frames: self.preview_frames,
+        }
+    }
+
+    fn draw_rotated(&mut self, tmp: &Self, x: i32, y: i32, anchor_x: i32, angle: f32) {
+        let (tmp_w, tmp_h) = (tmp.cw, tmp.ch);
+        let anchor_x = anchor_x as f32;
+        let anchor_y = 0.0f32;
+        let rad = angle.to_radians();
+        let (cos_a, sin_a) = (rad.cos(), rad.sin());
+        let (wf, hf) = (tmp_w as f32, tmp_h as f32);
+        let corners = [
+            (-anchor_x, -anchor_y),
+            (wf - anchor_x, -anchor_y),
+            (-anchor_x, hf - anchor_y),
+            (wf - anchor_x, hf - anchor_y),
+        ];
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (fx, fy) in corners {
+            let rx = x as f32 + fx * cos_a - fy * sin_a;
+            let ry = y as f32 + fx * sin_a + fy * cos_a;
+            min_x = min_x.min(rx);
+            max_x = max_x.max(rx);
+            min_y = min_y.min(ry);
+            max_y = max_y.max(ry);
+        }
+        let x0 = (min_x.floor() as i32 - 1).max(0);
+        let y0 = (min_y.floor() as i32 - 1).max(0);
+        let x1 = (max_x.ceil() as i32 + 1).min(self.cw as i32 - 1);
+        let y1 = (max_y.ceil() as i32 + 1).min(self.ch as i32 - 1);
+        let (iw, ih) = (tmp_w as i32, tmp_h as i32);
+        for oy in y0..=y1 {
+            for ox in x0..=x1 {
+                let dx = ox as f32 + 0.5 - x as f32;
+                let dy = oy as f32 + 0.5 - y as f32;
+                let sx = dx * cos_a + dy * sin_a + anchor_x - 0.5;
+                let sy = -dx * sin_a + dy * cos_a + anchor_y - 0.5;
+                if sx < -0.5 || sy < -0.5 || sx > wf - 0.5 || sy > hf - 0.5 {
+                    continue;
+                }
+                let ix0 = sx.floor() as i32;
+                let iy0 = sy.floor() as i32;
+                let fx = sx - ix0 as f32;
+                let fy = sy - iy0 as f32;
+                let sample = |px: i32, py: i32| -> [f32; 4] {
+                    if px < 0 || py < 0 || px >= iw || py >= ih {
+                        return [0.0; 4];
+                    }
+                    let si = ((py as u32 * tmp_w + px as u32) * 4) as usize;
+                    let a = tmp.canvas[si + 3] as f32;
+                    [tmp.canvas[si] as f32 * a, tmp.canvas[si + 1] as f32 * a, tmp.canvas[si + 2] as f32 * a, a]
+                };
+                let c00 = sample(ix0, iy0);
+                let c10 = sample(ix0 + 1, iy0);
+                let c01 = sample(ix0, iy0 + 1);
+                let c11 = sample(ix0 + 1, iy0 + 1);
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let a = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+                if a < 1.0 {
+                    continue;
+                }
+                let inv_a = 1.0 / a;
+                let px_rgba = [
+                    ((c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * inv_a).clamp(0.0, 255.0) as u8,
+                    ((c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * inv_a).clamp(0.0, 255.0) as u8,
+                    ((c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * inv_a).clamp(0.0, 255.0) as u8,
+                    a.clamp(0.0, 255.0) as u8,
+                ];
+                let di = ((oy as u32 * self.cw + ox as u32) * 4) as usize;
+                blend_pixel(&mut self.canvas, di, &px_rgba);
+            }
+        }
+    }
+
     /// 绘制数据项：环形进度 / 数字（按 align + step 逐位）/ 值列表（单帧、左上角锚定）
     fn draw_data(&mut self, rec: &Rec, x: i32, y: i32) {
+        if rec.is_hidden_preview() {
+            return;
+        }
         let source = source_by_code(rec.shape, rec.data_src);
         // 环形进度条（type 4）
         if rec.type_id() == 4 {
@@ -1487,11 +1717,33 @@ impl<'a> Renderer<'a> {
         }
         // 值列表 / 指针 / 文本等：取单帧，左上角锚定
         if rec.is_values() || (rec.type_id() != 1 && rec.target_kind() == 0x03) {
-            let k = (example_value(&source).max(0) as usize).min(n_frames - 1);
-            self.draw_frame(rec.target, k, x, y);
+            let value = example_value(&source);
+            let k = if let Some(k) = self.preview_frames.and_then(|frames| frames.get(&source)) {
+                (*k).min(n_frames - 1)
+            } else if let Some((offset, count)) = rec.value_keys {
+                // Keys are lower bounds; months start at 1, while battery
+                // level artwork may use irregular thresholds.
+                (0..count.min(n_frames))
+                    .rev()
+                    .find(|&i| i64::from(u32le(self.d, offset + i * 4) as i32) <= value)
+                    .unwrap_or(0)
+            } else {
+                let value = match source.as_str() {
+                    "dateMonth" | "dateDay" | "dateLunarMonth" | "dateLunarDay" => value - 1,
+                    _ => value,
+                };
+                value.clamp(0, n_frames as i64 - 1) as usize
+            };
+            if rec.angle.abs() < 0.1 {
+                self.draw_frame(rec.target, k, x, y);
+            } else if let Some((width, height)) = self.t.target_size(self.d, rec.target) {
+                let mut frame = self.transparent_layer(width, height);
+                frame.draw_frame(rec.target, k, 0, 0);
+                self.draw_rotated(&frame, x, y, 0, rec.angle);
+            }
             return;
         }
-        let (aw, _ah) = self.t.target_size(self.d, rec.target).unwrap_or((0, 0));
+        let (aw, ah) = self.t.target_size(self.d, rec.target).unwrap_or((0, 0));
         if aw == 0 {
             return;
         }
@@ -1504,6 +1756,31 @@ impl<'a> Renderer<'a> {
             2 | 3 => -total / 2,
             _ => 0,
         };
+        if rec.angle.abs() > 0.1 {
+            // 带旋转角度的数字项（如未来 s1 左栏 90° 竖排月/日）：先在临时小画布水平绘制，再绕锚点顺时针旋转贴回
+            let mut max_h = ah.max(1);
+            if let Some(u) = rec.unit_icon {
+                if let Some((_, uh)) = self.t.image_size(self.d, u) {
+                    max_h = max_h.max(uh);
+                }
+            }
+            let tmp_w = (total.max(aw as i32) + 4) as u32;
+            let tmp_h = max_h;
+            let mut tmp = self.transparent_layer(tmp_w, tmp_h);
+            let mut cx = 0i32;
+            for ch in text.chars() {
+                let k = char_frame(ch).min(n_frames - 1);
+                tmp.draw_frame(rec.target, k, cx, 0);
+                cx += step;
+            }
+            if let Some(u) = rec.unit_icon {
+                if let Some((rgba, uw, uh)) = self.t.image_rgba(self.d, u) {
+                    blit(&mut tmp.canvas, tmp_w, tmp_h, &rgba, uw, uh, cx, 0);
+                }
+            }
+            self.draw_rotated(&tmp, x, y, -start, rec.angle);
+            return;
+        }
         let mut cx = 0i32;
         for ch in text.chars() {
             let k = char_frame(ch).min(n_frames - 1);
@@ -1521,7 +1798,7 @@ impl<'a> Renderer<'a> {
                     &rgba,
                     uw,
                     uh,
-                    x + start + cx + rec.space,
+                    x + start + cx,
                     y,
                 );
                 let _ = uh;
@@ -1529,12 +1806,12 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// 指针（type 3）：贴图绕 pivot 旋转（对齐 AstroBox drawPointer）
+    /// 指针（type 3）：贴图绕自身 pivot 在画布 (x+pivot_x, y+pivot_y) 处旋转（逆向双线性采样防空洞与偏移）
     fn draw_pointer(&mut self, rec: &Rec, source: &str, x: i32, y: i32) {
         let Some((rgba, w, h)) = self.t.image_rgba(self.d, rec.target_idx()) else {
             return;
         };
-        if rec.target_kind() != 0x02 {
+        if rec.target_kind() != 0x02 || w == 0 || h == 0 {
             return;
         }
         let range = if rec.value_range > 0 {
@@ -1542,30 +1819,85 @@ impl<'a> Renderer<'a> {
         } else {
             return;
         };
-        let v = example_value(source) as f32 - rec.value_start as f32;
-        let ratio = (v / range as f32).clamp(0.0, 1.0);
+        let value = match source {
+            "timeHour" => 10.0 + 9.0 / 60.0,
+            "timeMinute" => 9.0,
+            "timeSecond" => 24.0,
+            _ => example_value(source) as f32,
+        };
+        let v = value - rec.value_start as f32;
+        let ratio = (v / range).clamp(0.0, 1.0);
         let angle = (rec.angle_start + rec.angle_range * ratio).to_radians();
         let (cx, cy) = (x as f32 + rec.pivot_x, y as f32 + rec.pivot_y);
         let (cos_a, sin_a) = (angle.cos(), angle.sin());
+        let (wf, hf) = (w as f32, h as f32);
+        // 用旋转后 4 个角求目标包围盒，仅扫描受影响区域
+        let corners = [
+            (-rec.pivot_x, -rec.pivot_y),
+            (wf - rec.pivot_x, -rec.pivot_y),
+            (-rec.pivot_x, hf - rec.pivot_y),
+            (wf - rec.pivot_x, hf - rec.pivot_y),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (fx, fy) in corners {
+            let rx = cx + fx * cos_a - fy * sin_a;
+            let ry = cy + fx * sin_a + fy * cos_a;
+            min_x = min_x.min(rx);
+            max_x = max_x.max(rx);
+            min_y = min_y.min(ry);
+            max_y = max_y.max(ry);
+        }
+        let x0 = (min_x.floor() as i32 - 1).max(0);
+        let y0 = (min_y.floor() as i32 - 1).max(0);
+        let x1 = (max_x.ceil() as i32 + 1).min(self.cw as i32 - 1);
+        let y1 = (max_y.ceil() as i32 + 1).min(self.ch as i32 - 1);
         let (iw, ih) = (w as i32, h as i32);
-        for py in 0..ih {
-            for px in 0..iw {
-                // 图片像素 → 旋转后落在画布的位置（绕 pivot）
-                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
-                let dx = fx * cos_a - fy * sin_a;
-                let dy = fx * sin_a + fy * cos_a;
-                let (out_x, out_y) = (cx + dx, cy + dy);
-                let (ox, oy) = (out_x as i32, out_y as i32);
-                if ox < 0 || oy < 0 || ox >= self.cw as i32 || oy >= self.ch as i32 {
+        for oy in y0..=y1 {
+            for ox in x0..=x1 {
+                let dx = ox as f32 + 0.5 - cx;
+                let dy = oy as f32 + 0.5 - cy;
+                // 逆旋转回原贴图坐标
+                let sx = dx * cos_a + dy * sin_a + rec.pivot_x - 0.5;
+                let sy = -dx * sin_a + dy * cos_a + rec.pivot_y - 0.5;
+                if sx < -0.5 || sy < -0.5 || sx > wf - 0.5 || sy > hf - 0.5 {
                     continue;
                 }
-                let si = ((py as u32 * w + px as u32) * 4) as usize;
-                let a = rgba[si + 3] as u32;
-                if a == 0 {
+                let ix0 = sx.floor() as i32;
+                let iy0 = sy.floor() as i32;
+                let fx = sx - ix0 as f32;
+                let fy = sy - iy0 as f32;
+                let sample = |px: i32, py: i32| -> [f32; 4] {
+                    if px < 0 || py < 0 || px >= iw || py >= ih {
+                        return [0.0; 4];
+                    }
+                    let si = ((py as u32 * w + px as u32) * 4) as usize;
+                    let a = rgba[si + 3] as f32;
+                    [rgba[si] as f32 * a, rgba[si + 1] as f32 * a, rgba[si + 2] as f32 * a, a]
+                };
+                let c00 = sample(ix0, iy0);
+                let c10 = sample(ix0 + 1, iy0);
+                let c01 = sample(ix0, iy0 + 1);
+                let c11 = sample(ix0 + 1, iy0 + 1);
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let a = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+                if a < 1.0 {
                     continue;
                 }
+                let inv_a = 1.0 / a;
+                let px_rgba = [
+                    ((c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * inv_a).clamp(0.0, 255.0) as u8,
+                    ((c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * inv_a).clamp(0.0, 255.0) as u8,
+                    ((c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * inv_a).clamp(0.0, 255.0) as u8,
+                    a.clamp(0.0, 255.0) as u8,
+                ];
                 let di = ((oy as u32 * self.cw + ox as u32) * 4) as usize;
-                blend_pixel(&mut self.canvas, di, &rgba[si..si + 4]);
+                blend_pixel(&mut self.canvas, di, &px_rgba);
             }
         }
     }
@@ -1582,18 +1914,21 @@ impl<'a> Renderer<'a> {
         let Some((rgba, w, h)) = self.t.image_rgba(self.d, rec.target_idx()) else {
             return;
         };
-        if rec.value_range <= 0 {
+        let ratio = if rec.dynamic_range {
+            0.65
+        } else if rec.value_range > 0 {
+            let v = example_value(source) as f32 - rec.value_start as f32;
+            (v / rec.value_range as f32).clamp(0.0, 1.0)
+        } else {
             return;
-        }
-        let v = example_value(source) as f32 - rec.value_start as f32;
-        let ratio = (v / rec.value_range as f32).clamp(0.0, 1.0);
+        };
         // 线段终点按比例内插（起点固定）
         let (sx, sy) = (rec.start_x, rec.start_y);
         let (ex, ey) = (
             rec.start_x + (rec.end_x - rec.start_x) * ratio,
             rec.start_y + (rec.end_y - rec.start_y) * ratio,
         );
-        let half = rec.bar_width.max(1.0) / 2.0;
+        let half = rec.bar_width.max(1.0) / 2.0 + 1.5;
         let (dx, dy) = (ex - sx, ey - sy);
         let len2 = dx * dx + dy * dy;
         let (iw, ih) = (w as i32, h as i32);
@@ -1627,7 +1962,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// 环形进度条：先画背景环贴图，再画被「进度弧」裁剪的进度贴图
-    /// （对齐 AstroBox：角度以 12 点为 0，角度值 = 度×10 存储）
+    /// （对齐 AstroBox：角度以 12 点为 0，角度值 = 度×10 有符号存储，负值表示逆时针）
     fn draw_arc(&mut self, rec: &Rec, source: &str, x: i32, y: i32) {
         if let Some(bg) = rec.bg_image {
             if let Some((rgba, w, h)) = self.t.image_rgba(self.d, bg) {
@@ -1641,26 +1976,35 @@ impl<'a> Renderer<'a> {
         let Some((rgba, w, h)) = self.t.image_rgba(self.d, rec.target_idx()) else {
             return;
         };
-        let range = if rec.value_range > 0 {
-            rec.value_range as f32
+        let ratio = if rec.dynamic_range {
+            0.68
         } else {
-            100.0
+            let range = if rec.value_range > 0 {
+                rec.value_range as f32
+            } else {
+                100.0
+            };
+            (example_value(source) as f32 / range).clamp(0.0, 1.0)
         };
-        let ratio = (example_value(source) as f32 / range).clamp(0.0, 1.0);
         let (cx, cy) = (rec.pivot_x, rec.pivot_y);
         let (r0, bw) = (rec.bar_radius, rec.bar_width.max(1.0));
         let (a0, span) = (rec.angle_start - 90.0, rec.angle_range * ratio);
+        let radial_tol = bw / 2.0 + 2.0;
         for py in 0..h as i32 {
             for px in 0..w as i32 {
-                let dx = px as f32 - cx;
-                let dy = py as f32 - cy;
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
                 let r = (dx * dx + dy * dy).sqrt();
-                if (r - r0).abs() > bw / 2.0 {
+                if (r - r0).abs() > radial_tol {
                     continue;
                 }
                 let ang = dy.atan2(dx).to_degrees();
-                let rel = (ang - a0).rem_euclid(360.0);
-                if rel > span.max(0.0) {
+                let inside = if span >= 0.0 {
+                    (ang - a0).rem_euclid(360.0) <= span
+                } else {
+                    (a0 - ang).rem_euclid(360.0) <= -span
+                };
+                if !inside {
                     continue;
                 }
                 let si = ((py as u32 * w + px as u32) * 4) as usize;
@@ -1706,20 +2050,17 @@ pub fn render_preview(
             for px in canvas.chunks_mut(4) {
                 px[3] = 255;
             }
-        } else if let Some(bg_idx) = theme.bg_image {
-            let pos = theme
-                .layers
-                .iter()
-                .find(|l| l.kind == "image" && l.r == bg_idx)
-                .map(|l| (l.x, l.y))
-                .unwrap_or((0, 0));
+        } else if let Some(bg_idx) = theme.bg_image.filter(|&idx| {
+            !theme.layers.iter().any(|layer| layer.kind == "image" && layer.r == idx)
+        }) {
+            // Some packages declare the wallpaper only in the style header.
             match opts.photo {
                 Some((px, pw, ph)) => {
-                    draw_photo(&mut canvas, cw, ch, px, pw, ph, pos.0, pos.1, opts.photo_transform)
+                    draw_photo(&mut canvas, cw, ch, px, pw, ph, 0, 0, opts.photo_transform)
                 }
                 None => {
                     if let Some((rgba, iw, ih)) = t.image_rgba(d, bg_idx) {
-                        blit(&mut canvas, cw, ch, &rgba, iw, ih, pos.0, pos.1);
+                        blit(&mut canvas, cw, ch, &rgba, iw, ih, 0, 0);
                     }
                 }
             }
@@ -1732,13 +2073,20 @@ pub fn render_preview(
         canvas,
         cw,
         ch,
+        preview_frames: opts.preview_frames,
     };
 
     for layer in theme.layers.iter() {
         match layer.kind.as_str() {
             "image" => {
                 if theme.bg_image == Some(layer.r) {
-                    continue;
+                    if opts.overlay_only {
+                        continue;
+                    }
+                    if let Some((px, pw, ph)) = opts.photo {
+                        draw_photo(&mut r.canvas, cw, ch, px, pw, ph, layer.x, layer.y, opts.photo_transform);
+                        continue;
+                    }
                 }
                 if let Some((rgba, iw, ih)) = t.image_rgba(d, layer.r) {
                     blit(&mut r.canvas, cw, ch, &rgba, iw, ih, layer.x, layer.y);
@@ -1933,6 +2281,42 @@ pub fn compose_photo_canvas(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_records_use_the_encoded_precision_and_digit_count() {
+        let date = Rec { digits: 4, flags: 0x12, ..Rec::default() };
+        let short_year = Rec { digits: 2, ..date };
+        let sleep = Rec { digits: 0x14, flags: 0x11, ..Rec::default() };
+        let clock = Rec { digits: 2, flags: 0x15, ..Rec::default() };
+        assert_eq!(number_text(&date, "dateYear"), "2026");
+        assert_eq!(number_text(&short_year, "dateYear"), "26");
+        assert_eq!(number_text(&sleep, "healthSleepDuration"), "7.2");
+        assert_eq!(number_text(&clock, "timeHour"), "09");
+    }
+
+    #[test]
+    fn flex_rows_use_the_signed_layout_gap_instead_of_the_spare_width() {
+        let mut data = vec![0; 512];
+        data[..4].copy_from_slice(&watchface_bin::MAGIC_BIN.to_le_bytes());
+        data[0x1c] = 1;
+        let tables = Tables::build(&data).unwrap();
+        let mut action = Act {
+            name: String::new(),
+            preview: None,
+            items: vec![ActItem { r: 0, x: 0, y: 0 }; 2],
+            w: 500,
+            h: 23,
+            flags: 0x5000_0002,
+            layout: Some(0x0011_4140),
+        };
+        assert_eq!(group_gap(&tables, &data, &action, 0), -40);
+        action.layout = Some(0x0000_a140);
+        assert_eq!(group_gap(&tables, &data, &action, 0), 20);
+        action.flags = 0x5133_0002;
+        action.layout = Some(0x0000_0120);
+        assert!(action.flex_row());
+        assert_eq!(group_gap(&tables, &data, &action, 0), 0);
+    }
 
     #[test]
     fn array_with_a_frame_size_word_truncated_at_file_end_is_ignored() {

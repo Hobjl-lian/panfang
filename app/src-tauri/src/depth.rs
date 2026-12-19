@@ -1107,7 +1107,12 @@ async fn template_bytes(
     style_id: &str,
     expect_sha: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let dir = template_dir(state)?;
+    // 模板缓存按登录凭据隔离，退出或切换账号后不能复用上一账号的付费模板。
+    // 原作品的加密成品和素材留档独立保存，不依赖这份缓存。
+    let token = auth_token(state).ok_or("请先绑定爱发电账号")?;
+    let scope = sha256_hex(token.as_bytes());
+    let dir = template_dir(state)?.join(scope);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建模板缓存失败：{e}"))?;
     let path = dir.join(format!("{style_id}.bin"));
     if let Ok(cached) = std::fs::read(&path) {
         if template_valid(&cached) {
@@ -1123,10 +1128,7 @@ async fn template_bytes(
     }
 
     let url = api_url(state, &format!("/api/depth/template/{style_id}/bin"))?;
-    let mut req = download_client()?.get(&url);
-    if let Some(token) = auth_token(state) {
-        req = req.bearer_auth(token);
-    }
+    let req = download_client()?.get(&url).bearer_auth(token);
     let resp = req
         .send()
         .await

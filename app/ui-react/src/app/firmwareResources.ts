@@ -16,8 +16,8 @@ export const resourceDeviceCode = (resource: FirmwareResource) =>
 export const resourceCreator = (resource: FirmwareResource) =>
   resource.creatorName?.trim() || resource.creator_name?.trim() || null;
 
-export const resourcePackage = (resource: FirmwareResource) =>
-  resource.packageName?.trim() || resource.package_name?.trim() || null;
+export const resourcePackage = (resource?: (FirmwareResource & { appPackage?: string | null }) | null) =>
+  resource?.packageName?.trim() || resource?.package_name?.trim() || resource?.appPackage?.trim() || null;
 
 export function parseVersionCode(value: unknown): number | undefined {
   if (typeof value !== "number" && (typeof value !== "string" || !/^\d+$/.test(value.trim()))) {
@@ -34,28 +34,82 @@ export const isFirmwareBound = (resource: FirmwareResource) =>
   resourceKind(resource) === "native_bin" || resourceKind(resource) === "canopus_module" ||
   !!resource.firmware_version;
 
+export const isNativeBin = (resource: FirmwareResource) =>
+  resourceKind(resource) === "native_bin";
+
 export const isPaidMarketFace = (face: MarketFace) =>
   face.kind === "paid" || !!face.paidProductId || (!!face.buyUrl && face.kind !== "free");
 
 export const isMarketQuickApp = (face: MarketFace) =>
   face.restype === "quickapp" || resourceKind(face) === "quickapp";
 
+export const NATIVE_BIN_DEVICE_CODES = new Set([
+  "xmb9",
+  "xmb9p",
+  "xmb10",
+  "xmb10p",
+  "xmb11",
+  "xmrw5",
+  "xmrw5xring",
+  "xmrw6",
+]);
+
+export const isNativeBinSupportedDevice = (code: string | null | undefined): boolean =>
+  !!code && NATIVE_BIN_DEVICE_CODES.has(code);
+
+export function matchesBlockedModel(blockModels: string | null | undefined, deviceCode: string | null | undefined): boolean {
+  if (!blockModels || !deviceCode) return false;
+  const actual = modelCode(deviceCode);
+  const base = actual === "xmrw5xring" ? "xmrw5" : null;
+  return blockModels
+    .split(",")
+    .map(s => s.trim())
+    .filter(Boolean)
+    .some(entry => {
+      const target = modelCode(entry);
+      return target === actual || (base !== null && target === base);
+    });
+}
+
 function modelCode(model: string) {
-  const code = model.trim().toLowerCase().replace(/^miwear\.watch\./, "");
+  const code = model.trim().toLowerCase().replace(/^(?:miwear|mijia|lchz)\.watch\./, "");
   const aliases: Record<string, string> = {
     n66: "xmb9",
-    n66nfc: "xmb9nfc",
+    n66nfc: "xmb9",
+    xmb9nfc: "xmb9",
+    m2345b1: "xmb9",
+    m2346b1: "xmb9",
     n67: "xmb9p",
     n67nfc: "xmb9p",
+    m2401b1: "xmb9p",
+    m2402b1: "xmb9p",
     o66: "xmb10",
-    o66nfc: "xmb10nfc",
+    o66nfc: "xmb10",
+    xmb10nfc: "xmb10",
+    m2456b1: "xmb10",
+    m2457b1: "xmb10",
+    m2458b1: "xmb10",
+    m2459b1: "xmb10",
     p67: "xmb10p",
     p67nfc: "xmb10p",
+    m2551b1: "xmb10p",
+    m2552b1: "xmb10p",
+    m2553b1: "xmb10p",
     q66: "xmb11",
-    q66nfc: "xmb11nfc",
+    q66nfc: "xmb11",
+    xmb11nfc: "xmb11",
+    m2616b1: "xmb11",
+    m2617b1: "xmb11",
+    m2618b1: "xmb11",
+    m2619b1: "xmb11",
     o65: "xmrw5",
-    o65m: "xmrw5",
+    m2427w1: "xmrw5",
+    o65m: "xmrw5xring",
+    m2428w1: "xmrw5xring",
     p65: "xmrw6",
+    m2445w1: "xmrw6",
+    m2523w1: "xmrw6",
+    m2560w1: "xmrw6",
     n62: "xmws3",
     n62s: "xmws3",
     o62: "xmws4",
@@ -68,33 +122,45 @@ function modelCode(model: string) {
   // n62/o62/p62 的 lte 版本等。认不出后缀时 device_screen 仍能按 o66/q66 出屏幕，
   // 但机型码对不上 → 已购资源会误报「暂不支持当前设备」（2026-12-13 o66lj 真机反馈）。
   const base = code.replace(
-    /^(n66(?:nfc)?|n67(?:nfc)?|o66(?:nfc)?|p67(?:nfc)?|q66(?:nfc)?|o65m?|p65|n62s?|o62m?|p62)(?:cn|gl|tc|in|lj|u|ys|lte)$/,
+    /^(n66(?:nfc)?|n67(?:nfc)?|o66(?:nfc)?|p67(?:nfc)?|q66(?:nfc)?|o65m?|p65|n62s?|o62m?|p62)(?:cn|gl|tc|in|lj|u|ys|lte)+$/,
     "$1",
   );
   const compact = code.replace(/\s+/g, "").replace(/[（(]\d+[)）]$/, "");
   const names: Record<string, string> = {
     "xiaomismartband9": "xmb9",
+    "xiaomismartband9nfc": "xmb9",
     "小米手环9": "xmb9",
+    "小米手环9nfc": "xmb9",
     "小米手环9nfc版": "xmb9",
     "xiaomismartband9pro": "xmb9p",
     "小米手环9pro": "xmb9p",
     "xiaomismartband10": "xmb10",
+    "xiaomismartband10nfc": "xmb10",
     "小米手环10": "xmb10",
+    "小米手环10nfc": "xmb10",
     "小米手环10nfc版": "xmb10",
     "xiaomismartband10pro": "xmb10p",
     "小米手环10pro": "xmb10p",
     "xiaomismartband11": "xmb11",
+    "xiaomismartband11nfc": "xmb11",
     "小米手环11": "xmb11",
+    "小米手环11nfc": "xmb11",
     "小米手环11nfc版": "xmb11",
     "redmiwatch5": "xmrw5",
-    "redmiwatch5esim": "xmrw5",
+    "redmiwatch5esim": "xmrw5xring",
     "红米手表5": "xmrw5",
+    "红米手表5esim": "xmrw5xring",
+    "红米手表5esim版": "xmrw5xring",
     "redmiwatch6": "xmrw6",
     "红米手表6": "xmrw6",
     "xiaomiwatchs3": "xmws3",
     "xiaomiwatchs4": "xmws4",
     "xiaomiwatch5": "xmws5",
     "xiaomiwatchs5": "xmws5",
+    "小米watch5": "xmws5",
+    "小米watchs5": "xmws5",
+    "小米手表5": "xmws5",
+    "小米手表s5": "xmws5",
   };
   return aliases[base] ?? names[compact] ?? code;
 }
@@ -126,11 +192,7 @@ export function matchesXiaomiDeviceCode(
   const expected = modelCode(code);
   const matches = (actual: string) =>
     actual === expected ||
-    (allowVariantFallback &&
-      ((actual === "xmrw5xring" && expected === "xmrw5") ||
-        (actual === "xmb9nfc" && expected === "xmb9") ||
-        (actual === "xmb10nfc" && expected === "xmb10") ||
-        (actual === "xmb11nfc" && expected === "xmb11")));
+    (allowVariantFallback && actual === "xmrw5xring" && expected === "xmrw5");
   const canonical = getXiaomiDeviceCode(device, savedModel);
   if (canonical) return matches(canonical);
   return [device?.productDevice, device?.model, savedModel].some(
@@ -174,6 +236,9 @@ export function selectFirmwareVariant<T extends FirmwareResource>(
   if (!connected || vendor !== "xiaomi") return blocked("请连接适配的小米设备");
   if (!device?.firmwareVersion) return blocked("尚未读到设备固件版本");
   if (!codes.size) return blocked("尚未读到设备型号");
+  const currentCode = getXiaomiDeviceCode(device, savedModel);
+  if (!currentCode) return blocked("暂不支持当前设备型号");
+  if (!isNativeBinSupportedDevice(currentCode)) return blocked("当前机型暂未开放原生应用安装");
 
   const hits = modelVariants.filter(v => resourceKind(v) !== "canopus_module" &&
     v.firmware_version === device.firmwareVersion);

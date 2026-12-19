@@ -8,7 +8,7 @@ export type SmartDiagRequest = {
 };
 
 
-export type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "about_developer" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_templates";
+export type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "about_developer" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_templates" | "photo_trial";
 
 /** 逐包更新状态（服务端 packages + App 安装快照逐包比较后补上 needs_update/new） */
 export interface PaidPackageStatus {
@@ -47,6 +47,8 @@ export interface PaidVariant extends FirmwareResource {
 export interface PaidProduct extends FirmwareResource {
   product_id: string;
   name: string;
+  description?: string | null;
+  tags?: string[];
   variants: PaidVariant[];
   coverUrl?: string | null;
   cover_url?: string | null;
@@ -186,6 +188,21 @@ export type TabKey = "home" | "market" | "manage" | "settings";
 
 export type OnboardingSource = "xiaomi" | "vivo";
 
+
+export interface ActionMenuItem {
+  label: string;
+  ariaLabel?: string;
+  danger?: boolean;
+  disabled?: boolean;
+  onSelect: () => void;
+}
+
+export interface ActionMenuState {
+  id: string;
+  label: string;
+  items: ActionMenuItem[];
+  pos: { left: number; top: number };
+}
 
 export interface PersistedUi {
   /** 页面栈（栈底 = 根页面：登录页或一级界面） */

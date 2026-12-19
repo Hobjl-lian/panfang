@@ -63,13 +63,7 @@ pub async fn list(
             url.push_str(&format!("&{key}={}", urlencode(value)));
         }
     }
-    let r = http()?.get(url).send().await?;
-    let status = r.status();
-    let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
-    if !status.is_success() {
-        bail!("{}", paid::api_error_text(&v, "加载失败"));
-    }
-    Ok(v)
+    paid::get_json_url(&url, None, "加载失败").await
 }
 
 /// URL 查询参数编码：按 UTF-8 字节百分号编码（设备名可能是中文，逐字符编码会写坏）。
@@ -84,6 +78,16 @@ fn urlencode(s: &str) -> String {
         }
     }
     out
+}
+
+fn download_authorize_error(error: anyhow::Error) -> anyhow::Error {
+    let reason = match error.downcast_ref::<reqwest::Error>() {
+        Some(error) if error.is_timeout() => "timeout",
+        Some(error) if error.is_connect() => "connect",
+        _ => "unknown",
+    };
+    crate::diag::trace::stage("download_authorize_failed", json!({"reason": reason}));
+    anyhow!("market_download_authorize_{reason}: 获取下载凭证失败: {error}")
 }
 
 /// 换直链 → 下载密文 → 设备私钥解包 → 内存解密 + 校验
@@ -115,24 +119,32 @@ async fn fetch_decrypt(
     if let Some(target) = firmware_target {
         body["device_code"] = target.device_code.as_str().into();
         body["device_firmware"] = target.firmware_version.as_str().into();
+        body["device_model"] = target.download_device_model().into();
     }
     crate::diag::trace::stage("download_authorize", Value::Null);
-    let r = http()?
+    let r = http()
+        .map_err(download_authorize_error)?
         .post(format!("{}/v1/{path}", base.trim_end_matches('/')))
         .header("X-Install-Trace",crate::diag::trace::current_id().unwrap_or_default())
         .timeout(paid::DOWNLOAD_IDLE_LIMIT)
         .json(&body)
         .send()
         .await
-        .map_err(|e| anyhow!("获取下载凭证失败: {}", e.without_url()))?;
+        .map_err(|e| download_authorize_error(e.without_url().into()))?;
     let status = r.status();
     crate::diag::trace::stage("download_authorize_response", json!({"http_status": status.as_u16()}));
     if !status.is_success() {
         let d: Value = r.json().await.unwrap_or_else(|_| json!({}));
         bail!("{}", paid::api_error_text(&d, "获取下载凭证失败"));
     }
-    let d: Value = r.json().await.map_err(|e| anyhow!("读取下载凭证失败: {}", e.without_url()))?;
-    let url = d["url"].as_str().ok_or_else(|| anyhow!("响应缺少下载地址"))?;
+    let d: Value = r
+        .json()
+        .await
+        .map_err(|e| download_authorize_error(e.without_url().into()))?;
+    let url = d["url"]
+        .as_str()
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| download_authorize_error(anyhow!("响应缺少下载地址")))?;
     let sha_plain = d["file"]["sha256_plain"]
         .as_str()
         .unwrap_or_default()
@@ -219,22 +231,49 @@ fn forget_install(dir: &Path, variant_id: &str) {
     }
 }
 
-/// 卸载集市里装的快应用：按包名让手表删除，成功后删掉本机安装记录。
+/// 按表盘 ID 清除集市安装记录（供卸载表盘 / 表盘载体原生应用时同步清理）。
+pub(crate) fn forget_install_by_watchface_id_in(dir: &Path, watchface_id: &str) {
+    let wid = watchface_id.trim();
+    if wid.is_empty() {
+        return;
+    }
+    let mut all = load_installs(dir);
+    let before = all.len();
+    all.retain(|r| r.watchface_id.trim() != wid);
+    if all.len() != before {
+        if let Ok(b) = serde_json::to_vec_pretty(&all) {
+            let _ = std::fs::write(installs_path(dir), b);
+        }
+    }
+}
+
+pub(crate) fn forget_install_by_watchface_id(app: &tauri::AppHandle, watchface_id: &str) {
+    use tauri::Manager;
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    forget_install_by_watchface_id_in(&market_dir(&state), watchface_id);
+}
+
+/// 卸载集市里装的快应用：先按手表实装清单确认，已不存在则直接清理本机记录并告知前端。
 #[tauri::command]
 pub async fn market_uninstall(
     state: tauri::State<'_, AppState>,
     addr: String,
     variant_id: String,
     package_name: String,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let pkg = package_name.trim().to_string();
     if pkg.is_empty() {
         return Err("缺少包名，无法卸载".to_string());
     }
-    // bridge 的卸载会先刷新应用列表缓存，再让手表删除
-    crate::bridge::quickapp_uninstall(addr, pkg).await?;
+    let outcome = crate::bridge::quickapp_uninstall_checked(addr, pkg).await?;
     forget_install(&market_dir(&state), &variant_id);
-    Ok(())
+    let already_absent = outcome == crate::bridge::QuickAppUninstallOutcome::AlreadyAbsent;
+    Ok(json!({
+        "status": if already_absent { "already_absent" } else { "removed" },
+        "alreadyAbsent": already_absent,
+    }))
 }
 
 /// 给服务端列表补上 `installed` / `has_update`：UI 只读这两个字段。
@@ -313,7 +352,8 @@ pub async fn market_list(
             }
         }
     }
-    annotate_installs(&mut v, &market_dir(&state));
+    let dir = market_dir(&state);
+    annotate_installs(&mut v, &dir);
     Ok(v)
 }
 
@@ -370,6 +410,7 @@ async fn market_install_inner(
     }));
     if let Some(target) = &firmware_target {
         target.verify(&addr).await?;
+        crate::bridge::check_native_battery_ready(&addr).await?;
     }
     let base = paid::service_base(&state)?;
     let (secret, fp, pub_b64) = paid::device_identity(&state).map_err(|e| e.to_string())?;
@@ -384,11 +425,7 @@ async fn market_install_inner(
             &fp,
             &pub_b64,
             device_name.as_deref().unwrap_or("盘坊 App"),
-            firmware_target
-                .as_ref()
-                .map(|target| target.model.as_str())
-                .filter(|model| !model.is_empty())
-                .or(device_model.as_deref()),
+            device_model.as_deref(),
             firmware_target.as_ref(),
             device_code.as_deref(),
             &variant_id,
@@ -613,6 +650,30 @@ mod tests {
         annotate_installs(&mut v, &dir);
         assert_eq!(v["faces"][0]["installed"], json!(true));
         assert_eq!(v["faces"][0]["has_update"], json!(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_install_by_watchface_id_clears_matching_entries() {
+        let dir = std::env::temp_dir().join(format!("market-forget-wfid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut a = rec("mv_a", "s1");
+        a.watchface_id = "379103301".to_string();
+        let mut b = rec("mv_b", "s2");
+        b.watchface_id = "466000107".to_string();
+        record_install(&dir, a);
+        record_install(&dir, b);
+
+        forget_install_by_watchface_id_in(&dir, " 379103301 ");
+        let left = load_installs(&dir);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].variant_id, "mv_b");
+
+        forget_install_by_watchface_id_in(&dir, "");
+        assert_eq!(load_installs(&dir).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

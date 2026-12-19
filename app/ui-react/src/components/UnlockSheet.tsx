@@ -1,5 +1,6 @@
-import { ArrowSquareOut, ArrowsClockwise, CircleNotch, LockSimple } from "@phosphor-icons/react"
-import { useState } from "react"
+import { ArrowSquareOut, CircleNotch, LockSimple } from "@phosphor-icons/react"
+import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { AppContext } from "../app/AppContext"
 import { BottomSheet } from "./ModalSheet"
 import { PfButton } from "./Button"
 
@@ -8,6 +9,7 @@ export interface UnlockSheetProps {
   /** 要解锁的对象名，如「AWOS」或视频模板名 */
   title: string
   description?: string
+  preview?: ReactNode
   /** 是否已绑定爱发电（决定按钮布局） */
   paidBound: boolean
   onClose: () => void
@@ -21,13 +23,14 @@ export interface UnlockSheetProps {
 }
 
 /**
- * 景深 / 视频表盘共用「未解锁」确认托盘：
+ * 景深 / 视频 / 相册表盘共用「未解锁」确认托盘：
  * 未绑定 → 绑定爱发电解锁 / 去爱发电购买；已绑定未购买 → 去爱发电购买 / 我已购买刷新状态。
  */
 export function UnlockSheet({
   open,
   title,
-  description = "购买一次即可解锁全部样式",
+  description = "解锁后即可安装到手表",
+  preview,
   paidBound,
   onClose,
   onOpenPaid,
@@ -36,6 +39,15 @@ export function UnlockSheet({
   showToast,
 }: UnlockSheetProps) {
   const [refreshing, setRefreshing] = useState(false)
+
+  const setDismiss = useContext(AppContext)?.setDismissCreatorSheet
+  const dismiss = useRef(onClose)
+  dismiss.current = onClose
+  useLayoutEffect(() => {
+    if (!open || !setDismiss) return
+    setDismiss(() => () => dismiss.current())
+    return () => setDismiss(null)
+  }, [open, setDismiss])
 
   const handleOpenPaid = () => {
     onClose()
@@ -67,60 +79,29 @@ export function UnlockSheet({
 
   return (
     <BottomSheet open={open} onClose={onClose}>
-      <div className="px-5 pt-5 pb-5 safe-bottom">
-        <div className="flex items-start gap-3">
-          <div className="w-11 h-11 shrink-0 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center">
+      <div className="px-5 pt-6 pb-5 safe-bottom text-center">
+        <div className="flex flex-col items-center text-center">
+          {preview ? <div className="mb-4 flex justify-center">{preview}</div> : <div className="w-11 h-11 shrink-0 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center mb-3">
             <LockSimple className="w-5 h-5 stroke-[2]" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <h2 className="pf-fs-18 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug truncate">
-              解锁 {title}
-            </h2>
-            <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1 leading-relaxed">
-              {description}
-              <br />{paidBound ? "购买将前往爱发电，已购请刷新。" : "已购请绑定账号，购买将前往爱发电。"}
-            </p>
-          </div>
+          </div>}
+          <h2 className="pf-fs-18 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug max-w-full [overflow-wrap:anywhere]">
+            解锁 {title}
+          </h2>
+          <p className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1.5 leading-relaxed text-balance">
+            {description}
+          </p>
         </div>
 
         <div className="mt-5 grid gap-2">
-          {paidBound ? (
-            <>
-              <PfButton aria-label="去爱发电购买" size="md" fullWidth onClick={handleBuy}>
-                <ArrowSquareOut className="w-5 h-5" />
-                购买
-              </PfButton>
-              <PfButton aria-label="我已购买，刷新状态"
-                size="md"
-                fullWidth
-                variant="secondary"
-                disabled={refreshing}
-                onClick={() => void handleRefresh()}
-              >
-                {refreshing ? (
-                  <>
-                    <CircleNotch className="w-5 h-5 animate-spin" />
-                    刷新中
-                  </>
-                ) : (
-                  <>
-                    <ArrowsClockwise className="w-5 h-5" />
-                    刷新
-                  </>
-                )}
-              </PfButton>
-            </>
-          ) : (
-            <>
-              <PfButton aria-label="绑定爱发电解锁" size="md" fullWidth onClick={handleOpenPaid}>
-                绑定
-              </PfButton>
-              <PfButton aria-label="去爱发电购买" size="md" fullWidth variant="secondary" onClick={handleBuy}>
-                <ArrowSquareOut className="w-5 h-5" />
-                购买
-              </PfButton>
-            </>
-          )}
+          <PfButton size="lg" fullWidth onClick={handleBuy} disabled={refreshing}>
+            前往爱发电解锁
+            <ArrowSquareOut className="size-4" />
+          </PfButton>
+          <PfButton size="lg" fullWidth variant="secondary" disabled={refreshing}
+            onClick={paidBound ? () => void handleRefresh() : handleOpenPaid}>
+            {refreshing && <CircleNotch className="size-4 animate-spin" />}
+            {refreshing ? "正在同步…" : paidBound ? "已购买，重新同步" : "已购买，绑定账号"}
+          </PfButton>
         </div>
       </div>
     </BottomSheet>

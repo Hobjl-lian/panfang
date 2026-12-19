@@ -601,12 +601,25 @@ index 26f22a434a9105c35681be006321c1d1b4b57644..b2a431bb7a95dcc06bb7732f4151a89b
  
  async fn await_watchface_response<T>(
 diff --git a/src/device/xiaomi.rs b/src/device/xiaomi.rs
-index 1e22714c521eff1325b696aff4b9cdac6d8ca247..7e5a9cfc3a7da976719246b6fee52911b20a1f03 100644
+index 1e22714..acf3010 100644
 --- a/src/device/xiaomi.rs
 +++ b/src/device/xiaomi.rs
-@@ -146,13 +146,32 @@ impl XiaomiDevice {
- 
-         // 不知道为什么傻逼小米针对SPP连接要发这么一个神秘Hello
+@@ -39,6 +39,10 @@ pub enum SendError {
+
+ type SendFuture = Pin<Box<dyn Future<Output = Result<(), SendError>> + Send>>;
+ type SendFn = Arc<dyn Fn(Vec<Vec<u8>>) -> SendFuture + Send + Sync>;
++/// Xiaomi SPP preamble, sent before authentication traffic.
++pub const SPP_HELLO: [u8; 11] = [0xba, 0xdc, 0xfe, 0x00, 0xc0, 0x03, 0x00, 0x00, 0x01, 0x00, 0xef];
++pub const SPP_HELLO_ATTEMPTS: usize = 2;
++
+ const SPP_STREAM_SEND_COALESCE_CAP: usize = 60 * 1024;
+
+ #[derive(Component, serde::Serialize)]
+@@ -144,15 +148,21 @@ impl XiaomiDevice {
+             })
+         };
+
+-        // 不知道为什么傻逼小米针对SPP连接要发这么一个神秘Hello
          if connect_type == ConnectType::SPP {
 -            universal_block_on(|| async {
 -                sender(vec![
@@ -614,38 +627,26 @@ index 1e22714c521eff1325b696aff4b9cdac6d8ca247..7e5a9cfc3a7da976719246b6fee52911
 -                ])
 -                .await
 -                .unwrap();
-+            // ⚠️ 这里以前是 `.await.unwrap()`：SPP 通道刚建好时首个写失败（Kotlin 侧
-+            // send() 返回 false → SEND_ERROR；部分 ROM 在 socket 刚连接时 isConnected
-+            // 还没翻真、或链路被占用方顶掉）会直接 panic —— release 是 panic=abort，
-+            // 表现就是买家反馈的「一连接手环 App 就闪退」，而且崩溃栈里全是无符号地址。
-+            // 一次 hello 写失败不代表整条链路不可用：重试一次，仍失败只记日志，
-+            // 让后面的认证握手给出「已连上蓝牙但认证失败」这种可读的结论。
-+            let hello = vec![0xba, 0xdc, 0xfe, 0x00, 0xc0, 0x03, 0x00, 0x00, 0x01, 0x00, 0xef];
 +            let hello_sender = sender.clone();
-+            let result = universal_block_on(move || {
-+                let sender = hello_sender;
-+                let first = hello.clone();
-+                async move {
-+                    let ret = sender(vec![first]).await;
-+                    if ret.is_ok() {
-+                        return ret;
++            let result = universal_block_on(move || async move {
++                for index in 0..SPP_HELLO_ATTEMPTS {
++                    let result = hello_sender(vec![SPP_HELLO.to_vec()]).await;
++                    if result.is_ok() || index + 1 == SPP_HELLO_ATTEMPTS {
++                        return result;
 +                    }
-+                    // 给系统蓝牙栈一点时间把 socket 状态翻成 connected 再试一次
 +                    crate::asyncrt::sleep(std::time::Duration::from_millis(80)).await;
-+                    sender(vec![hello]).await
 +                }
++                unreachable!("SPP_HELLO_ATTEMPTS is positive")
              });
-+            if let Err(err) = result {
-+                log::warn!(
-+                    "[XiaomiDevice] SPP 初始 hello 发送失败（继续认证，连不上会由认证超时兜底）: {err:?}"
-+                );
++            if let Err(error) = result {
++                log::warn!("PROTO_HELLO_WRITE_FAILED: {error:?}");
 +            }
          }
- 
+
          let base = Device::new(name, addr, DeviceKind::Xiaomi);
-@@ -200,9 +219,31 @@ impl XiaomiDevice {
+@@ -200,9 +210,31 @@ impl XiaomiDevice {
  }
- 
+
  pub async fn fail_all_device_slots(device_id: &str, err: anyhow::Error) {
 +    fail_device_slots(device_id, err, None).await;
 +}
@@ -676,7 +677,7 @@ index 1e22714c521eff1325b696aff4b9cdac6d8ca247..7e5a9cfc3a7da976719246b6fee52911
              if let Some(mut sys) = world.get_mut::<components::info::InfoSystem>(entity) {
                  sys.fail_waiters(&err);
              }
-@@ -215,10 +256,18 @@ pub async fn fail_all_device_slots(device_id: &str, err: anyhow::Error) {
+@@ -215,10 +247,18 @@ pub async fn fail_all_device_slots(device_id: &str, err: anyhow::Error) {
              if let Some(mut sys) = world.get_mut::<components::media::MediaSystem>(entity) {
                  sys.fail_waiters(&err);
              }

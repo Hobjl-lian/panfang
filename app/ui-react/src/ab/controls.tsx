@@ -466,6 +466,7 @@ export function Dialog({
       }}
     >
       <div className="ab-dialog-title">
+        <span aria-hidden="true" className="ab-dialog-spacer" />
         <h2>{title}</h2>
         <button
           className="ab-icon-button ab-button"

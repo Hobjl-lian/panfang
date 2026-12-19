@@ -31,12 +31,13 @@ export function MarketPreviewPicker({
       }}
     >
       <form
+        className="text-center"
         onSubmit={event => {
           event.preventDefault();
           if (selected.size) onInstall(packages.filter(pkg => selected.has(pkg.id)));
         }}
       >
-        <h2 id="market-preview-title" className="pf-fs-17 font-semibold">选择要体验的款式</h2>
+        <h2 id="market-preview-title" className="pf-fs-17 font-semibold text-center">选择要体验的款式</h2>
         <ul className="py-3">
           {packages.map(pkg => (
             <li key={pkg.id}>
@@ -55,13 +56,13 @@ export function MarketPreviewPicker({
                     });
                   }}
                 />
-                <span className="min-w-0 flex-1 break-words pf-fs-14">{pkg.name}</span>
+                <span className="min-w-0 flex-1 break-words pf-fs-14 text-center">{pkg.name}</span>
                 <span className="shrink-0 pf-fs-12 text-[var(--pf-i-55)]">{formatBytes(pkg.size)}</span>
               </label>
             </li>
           ))}
         </ul>
-        <p className="pb-2 pf-fs-12 text-[var(--pf-i-55)]" aria-live="polite">
+        <p className="pb-2 text-center pf-fs-12 text-[var(--pf-i-55)]" aria-live="polite">
           {selected.size ? `已选择 ${selected.size} 个款式` : "至少选择一个款式"}
         </p>
         <div className="grid grid-cols-2 gap-2">

@@ -1,6 +1,6 @@
-import { PfButton, PfButtonGroup } from "./Button"
+import { PfButton, PfButtonGroup, SheetCloseButton } from "./Button"
 import { useEffect, useId, useState } from "react";
-import { CaretLeft, CaretRight, CircleNotch, Watch, X } from "@phosphor-icons/react";
+import { CaretLeft, CaretRight, CircleNotch, Watch } from "@phosphor-icons/react";
 import { invoke, type CloudDevice } from "../tauri";
 import { formatCleanDeviceName, formatDeviceAddr } from "../app/helpers";
 import { BottomSheet } from "./ModalSheet";
@@ -164,9 +164,9 @@ export function MiLogConnectSheet({
 
   return (
     <BottomSheet open={open} onClose={onClose} zIndexClass="z-[135]" maxWidthClass="max-w-md" labelledBy={titleId}>
-      <div className="px-5 pt-5 pb-5 safe-bottom max-h-[82vh] overflow-y-auto no-scrollbar">
-        {/* 顶栏：统一左对齐标题 + 轻量关闭钮；兜底子视图展示返回钮 */}
-        <div className="flex items-center justify-between gap-3 px-0.5 mb-4">
+      <div className="px-5 pt-4 pb-5 safe-bottom max-h-[82vh] overflow-y-auto no-scrollbar text-center">
+        {/* 顶栏：三列对称居中标题 + 右侧轻量关闭钮；兜底子视图展示左侧返回钮 */}
+        <header className="grid grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2 mb-4">
           {inFallbackStep ? (
             <button
               type="button"
@@ -179,13 +179,13 @@ export function MiLogConnectSheet({
                 }
               }}
               aria-label="返回"
-              className="size-11 -ml-1 shrink-0 rounded-full flex items-center justify-center text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-5)] pf-press cursor-pointer"
+              className="grid size-11 place-items-center rounded-full text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-5)] pf-press cursor-pointer"
             >
               <CaretLeft className="w-5 h-5" weight="bold" />
             </button>
-          ) : null}
+          ) : <span aria-hidden="true" className="w-11" />}
 
-          <h2 id={titleId} className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight truncate flex-1">
+          <h2 id={titleId} className="text-center pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight truncate">
             {pendingKeyDev
               ? "选择对应手环"
               : fallbackDevices.length > 0
@@ -193,52 +193,18 @@ export function MiLogConnectSheet({
                 : "导入手环 Key"}
           </h2>
 
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="size-11 shrink-0 rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-55)] flex items-center justify-center pf-press cursor-pointer"
-          >
-            <X className="w-4 h-4" weight="bold" />
-          </button>
-        </div>
+          <SheetCloseButton onClick={onClose} />
+        </header>
 
-        {/* 主视图：两步精炼单行引导（同心圆角）+ 清晰主次胶囊按钮 */}
+        {/* 主视图：简洁两步正文 + 底部操作按钮 */}
         {!inFallbackStep && (
           <>
-            <div className="rounded-2xl bg-[var(--pf-page)] px-4 py-3.5">
-              <div className="flex items-start gap-3">
-                <span className="w-5 h-5 mt-0.5 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-12 font-semibold flex items-center justify-center shrink-0">
-                  1
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p className="pf-fs-15 font-semibold text-[var(--pf-ink)] leading-snug">
-                    导出运动健康日志
-                  </p>
-                  <p className="pf-note mt-1">
-                    在「我的 → 关于」连点顶部图标 5 次
-                  </p>
-                </div>
-              </div>
+            <ol className="space-y-2 rounded-2xl bg-[var(--pf-bg-4)] px-4 py-3 text-left pf-note leading-relaxed">
+              <li>1. 打开手机上的「小米运动健康」App，点击「我的」→「关于」，再点击顶部的小米图标 5 次导出日志。</li>
+              <li>2. 回到盘坊点击下方「识别」，首次授权时请选择「使用此文件夹」。</li>
+            </ol>
 
-              <div className="h-px bg-[var(--pf-bd-5)] my-3 ml-8" />
-
-              <div className="flex items-start gap-3">
-                <span className="w-5 h-5 mt-0.5 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-12 font-semibold flex items-center justify-center shrink-0">
-                  2
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p className="pf-fs-15 font-semibold text-[var(--pf-ink)] leading-snug">
-                    回到盘坊识别手环
-                  </p>
-                  <p className="pf-note mt-1">
-                    首次授权请选择「使用此文件夹」
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <PfButtonGroup className="mt-4">
+            <PfButtonGroup columns={2} className="mt-5">
               <PfButton aria-label="打开小米运动健康" variant={openedFitness ? "secondary" : "primary"} disabled={reading} onClick={() => void handleOpenMiFitness()}>
                 打开
               </PfButton>
@@ -281,7 +247,7 @@ export function MiLogConnectSheet({
                   key={`${dev.authkey}-${dev.mac}`}
                   type="button"
                   onClick={() => setPendingKeyDev(dev)}
-                  className="w-full rounded-2xl bg-[var(--pf-page)] px-4 py-3.5 flex items-center gap-3 text-left pf-press-card cursor-pointer"
+                  className="w-full rounded-2xl bg-[var(--pf-page)] px-4 py-3.5 flex items-center gap-3 text-center pf-press-card cursor-pointer"
                 >
                   <div className="w-10 h-10 shrink-0 rounded-xl bg-[var(--pf-card)] text-[var(--pf-i-60)] flex items-center justify-center">
                     <Watch className="w-5 h-5" />
@@ -322,7 +288,7 @@ export function MiLogConnectSheet({
                     },
                   ])
                 }
-                className="w-full rounded-2xl bg-[var(--pf-page)] px-4 py-3.5 flex items-center gap-3 text-left pf-press-card cursor-pointer"
+                className="w-full rounded-2xl bg-[var(--pf-page)] px-4 py-3.5 flex items-center gap-3 text-center pf-press-card cursor-pointer"
               >
                 <div className="w-10 h-10 shrink-0 rounded-xl bg-[var(--pf-card)] text-[var(--pf-primary)] flex items-center justify-center">
                   <Watch className="w-5 h-5" />

@@ -13,6 +13,8 @@ use tauri::State;
 mod xiaomi_session;
 use xiaomi_session::{AccountCookies, Failure};
 
+pub(crate) static XIAOMI_ACCOUNT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub const LOGIN_UA: &str =
     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
 
@@ -467,7 +469,7 @@ pub async fn xiaomi_web_login_start(
     app: tauri::AppHandle,
     state: State<'_, crate::bridge::AppState>,
 ) -> Result<Option<u32>, String> {
-    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    let _account = XIAOMI_ACCOUNT.lock().await;
     #[cfg(desktop)]
     {
         use tauri::Manager;
@@ -501,7 +503,7 @@ pub async fn xiaomi_2fa_open(
     app: tauri::AppHandle,
     state: State<'_, crate::bridge::AppState>,
 ) -> Result<Option<u32>, String> {
-    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    let _account = XIAOMI_ACCOUNT.lock().await;
     open_2fa_browser(&app, &state).await
 }
 
@@ -677,7 +679,7 @@ fn spawn_2fa_auto_complete(app: tauri::AppHandle, id: u32, is_web_login: bool) {
 
     tauri::async_runtime::spawn(async move {
         let callback = wait_2fa_callback(&app, id).await;
-        let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+        let _account = XIAOMI_ACCOUNT.lock().await;
         let state = app.state::<crate::bridge::AppState>();
         if *state.mi_2fa_browser.lock() != Some(id) {
             return;
@@ -713,7 +715,7 @@ fn spawn_2fa_auto_complete_desktop(app: tauri::AppHandle, id: u32) {
     tauri::async_runtime::spawn(async move {
         for _ in 0..150 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+            let _account = XIAOMI_ACCOUNT.lock().await;
             let state = app.state::<crate::bridge::AppState>();
             if *state.mi_2fa_browser.lock() != Some(id) {
                 return;
@@ -736,7 +738,7 @@ fn spawn_2fa_auto_complete_desktop(app: tauri::AppHandle, id: u32) {
             }
             return;
         }
-        let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+        let _account = XIAOMI_ACCOUNT.lock().await;
         let state = app.state::<crate::bridge::AppState>();
         if *state.mi_2fa_browser.lock() == Some(id) {
             *state.mi_2fa_browser.lock() = None;
@@ -819,7 +821,7 @@ pub async fn xiaomi_complete_2fa(
         let id =
             (*state.mi_2fa_browser.lock()).ok_or_else(|| "请先打开小米登录窗口".to_string())?;
         let callback = wait_2fa_callback(&app, id).await;
-        let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+        let _account = XIAOMI_ACCOUNT.lock().await;
         complete_mobile_2fa(&app, &state, id, callback)
             .await
             .map_err(report_login_error)
@@ -827,7 +829,7 @@ pub async fn xiaomi_complete_2fa(
     #[cfg(desktop)]
     {
         use tauri::Manager;
-        let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+        let _account = XIAOMI_ACCOUNT.lock().await;
         let window = app
             .get_webview_window("2fa")
             .ok_or_else(|| "请先打开小米登录窗口".to_string())?;
@@ -880,7 +882,7 @@ pub async fn xiaomi_complete_2fa_sts(
     state: State<'_, crate::bridge::AppState>,
     sts_url: String,
 ) -> Result<Vec<CloudDevice>, String> {
-    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    let _account = XIAOMI_ACCOUNT.lock().await;
     let Some(twofa) = state.mi_2fa.lock().clone() else {
         return Err("没有进行中的二次验证".to_string());
     };
@@ -984,7 +986,7 @@ pub async fn xiaomi_login(
     username: String,
     password: String,
 ) -> Result<serde_json::Value, String> {
-    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    let _account = XIAOMI_ACCOUNT.lock().await;
     close_2fa_browser(&app, &state).await;
     *state.mi_2fa.lock() = None;
     match login(&state, username, password).await {
@@ -1049,7 +1051,7 @@ pub async fn xiaomi_restore(
     state: State<'_, crate::bridge::AppState>,
     use_saved_session: Option<bool>,
 ) -> Result<Vec<CloudDevice>, String> {
-    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    let _account = XIAOMI_ACCOUNT.lock().await;
     refresh_saved_device_list(&state, use_saved_session.unwrap_or(false))
         .await
         .map_err(str::to_owned)
@@ -1061,12 +1063,11 @@ pub async fn xiaomi_logout(
     state: State<'_, crate::bridge::AppState>,
 ) -> Result<bool, String> {
     use crate::conn::DevBrand;
-    let _connection = crate::conn::XIAOMI_CONNECTION.lock().await;
+    let _account = XIAOMI_ACCOUNT.lock().await;
     let supervisor = crate::conn::get();
     if let Some(sup) = &supervisor {
-        if let Some(addr) = sup.desired_addr(DevBrand::Xiaomi) {
-            sup.disarm(&addr);
-            crate::bridge::teardown_device(&addr).await;
+        if let Some(addr) = sup.xiaomi_session_addr() {
+            crate::bridge::disconnect_device(&addr).await;
         }
     }
     *state.mi_token.lock() = None;

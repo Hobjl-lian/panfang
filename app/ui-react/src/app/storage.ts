@@ -39,7 +39,7 @@ export function storeList(key: string, list: string[]) {
   }
 }
 
-/** 「稍后」记住的版本（同一版本静默 24 小时，强制更新不受限） */
+/** 点叉关闭时记住的版本（同一版本静默 24 小时，强制更新不受限） */
 
 export function readUpdateSnooze(): { version: string; at: number } | null {
   try {

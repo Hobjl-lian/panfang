@@ -1,10 +1,10 @@
 import {
   ArrowClockwise, ArrowSquareOut, Bluetooth, CaretDown, ChatCircleText, Check, CircleNotch, Clock,
-  CopySimple, DownloadSimple, GearSix, Package, WarningCircle, X, XCircle,
+  CopySimple, DownloadSimple, GearSix, Package, WarningCircle, XCircle,
 } from "@phosphor-icons/react"
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { getDiagTicket, sendDiagFeedback, type DiagTicket, type SavedDiagTicket } from "../smartDiag"
-import { PfButton, PfIconButton } from "./Button"
+import { PfButton, PfIconButton, SheetCloseButton } from "./Button"
 import { BottomSheet } from "./ModalSheet"
 
 const PROGRESS_STEPS = ["正在检查设备状态", "正在分析失败原因", "正在生成解决步骤"]
@@ -179,28 +179,30 @@ export default function SmartDiagSheet({
     : ticket && ticket.status !== "auto_answered" ? TICKET_STATUSES[ticket.status] : null
   const isWaitingHuman = transferring || ticket?.status === "waiting_human"
   const isHumanReplied = !transferring && ticket?.status === "human_replied"
-  const hasHumanReply = Boolean(ticket?.human_reply?.trim())
+  const replyText = (ticket?.human_reply || ticket?.ai_reply || ticket?.triage_reply || "").trim()
+  const hasHumanReply = Boolean(replyText)
+  const replyLabel = ticket?.reply_source === "human"
+    ? "技术支持回复"
+    : ticket?.reply_source === "triage"
+      ? "补充排查说明"
+      : ticket?.reply_source === "ai"
+        ? "智能排查回复"
+        : "技术支持回复"
+  const needsMoreEvidence = !transferring && ticket?.triage_state === "needs_evidence"
   const showOffline = offline || (!loading && !ticket && !savedCode)
 
   return (
     <BottomSheet open={open} onClose={onClose} zIndexClass="z-[140]" maxWidthClass="max-w-md" labelledBy={titleId}>
-      <div className="min-h-0 flex flex-col">
-        <header className="grid shrink-0 grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2 px-5 pt-4 pb-3">
+      <div className="min-h-0 flex flex-col text-center">
+        <header className="grid shrink-0 grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2 px-4 pt-4 pb-3">
           <span aria-hidden="true" className="w-11" />
-          <h2 id={titleId} className="text-center pf-fs-17 font-semibold leading-tight text-[var(--pf-ink)]">智能排查</h2>
-          <button
-            type="button"
-            aria-label="关闭智能排查"
-            className="grid size-11 place-items-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-press focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
-            onClick={onClose}
-          >
-            <X aria-hidden="true" className="size-4" weight="bold" />
-          </button>
+          <h2 id={titleId} className="text-center pf-fs-17 font-semibold leading-tight tracking-tight text-[var(--pf-ink)]">智能排查</h2>
+          <SheetCloseButton aria-label="关闭智能排查" onClick={onClose} className="focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]" />
         </header>
-        <div className="min-h-0 overflow-y-auto overscroll-contain px-4 pb-5 pf-fs-14 leading-relaxed text-[var(--pf-ink)] [overflow-wrap:anywhere]">
+        <div className="min-h-0 overflow-y-auto overscroll-contain px-5 pb-5 text-center pf-fs-14 leading-relaxed text-[var(--pf-ink)] [overflow-wrap:anywhere]">
           {xiaomiRecovery && (
-            <div className="mb-3 grid gap-2 rounded-2xl bg-[var(--pf-bg-5)] p-3">
-              <p>{xiaomiRecovery.hint}</p>
+            <div className="mb-3.5 grid gap-3 rounded-2xl bg-[var(--pf-bg-5)] p-4 text-center">
+              <p className="text-balance text-[var(--pf-i-75)]">{xiaomiRecovery.hint}</p>
               <PfButton fullWidth variant="primary-soft" disabled={xiaomiRecovery.busy} onClick={xiaomiRecovery.onReimport}>
                 {xiaomiRecovery.busy ? "同步中" : "同步设备"}
               </PfButton>
@@ -208,29 +210,37 @@ export default function SmartDiagSheet({
           )}
           {loading && !offline && (
             savedCode ? (
-              <p role="status" className="flex flex-col items-center gap-3 px-4 py-7 text-center font-medium text-[var(--pf-i-75)]">
-                <span aria-hidden="true" className="grid size-11 place-items-center rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)]">
+              <p role="status" className="flex flex-col items-center gap-3 px-4 py-8 text-center font-medium text-[var(--pf-i-75)]">
+                <span aria-hidden="true" className="grid size-12 place-items-center rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)]">
                   <CircleNotch className="size-5 motion-safe:animate-spin" weight="bold" />
                 </span>
-                <span>正在查看上次排查结果…</span>
+                <span className="text-balance">正在查看上次排查结果…</span>
               </p>
             ) : (
               <>
                 <p role="status" className="sr-only">{PROGRESS_STEPS[progress]}</p>
-                <ol role="list" className="grid list-none justify-center gap-2.5 rounded-2xl bg-[var(--pf-bg-5)] p-4">
-                  {PROGRESS_STEPS.map((step, index) => (
-                    <li key={step} aria-current={index === progress ? "step" : undefined}
-                      className={`grid min-h-8 grid-cols-[2rem_minmax(0,1fr)] items-center gap-3 leading-snug ${index <= progress ? "font-medium" : "text-[var(--pf-i-60)]"}`}>
-                      <span aria-hidden="true" className={`grid size-8 place-items-center rounded-full pf-fs-13 font-semibold tabular-nums ${index <= progress ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "bg-[var(--pf-card)] text-[var(--pf-i-60)]"}`}>
-                        {index < progress ? <Check className="size-4" weight="bold" />
-                          : index === progress ? <CircleNotch className="size-4 motion-safe:animate-spin" />
-                          : index + 1}
-                      </span>
-                      {step}
-                    </li>
-                  ))}
-                </ol>
-                <p className="mt-3 text-center pf-fs-12 text-[var(--pf-i-60)]">
+                <div className="flex flex-col items-center px-2 py-3 text-center">
+                  <span aria-hidden="true" className="grid size-12 place-items-center rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)]">
+                    <CircleNotch className="size-5 motion-safe:animate-spin" weight="bold" />
+                  </span>
+                  <p className="mt-3 pf-fs-15 font-semibold leading-snug text-[var(--pf-ink)]">
+                    {PROGRESS_STEPS[progress]}
+                  </p>
+                  <ol role="list" className="mt-4 flex w-full list-none flex-col items-center gap-2">
+                    {PROGRESS_STEPS.map((step, index) => (
+                      <li key={step} aria-current={index === progress ? "step" : undefined}
+                        className={`inline-flex items-center justify-center gap-2 pf-fs-13 leading-snug ${index === progress ? "font-medium text-[var(--pf-ink)]" : index < progress ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-60)]"}`}>
+                        <span aria-hidden="true" className={`grid size-5 shrink-0 place-items-center rounded-full pf-fs-11 font-semibold tabular-nums ${index <= progress ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "bg-[var(--pf-card)] text-[var(--pf-i-60)]"}`}>
+                          {index < progress ? <Check className="size-3" weight="bold" />
+                            : index === progress ? <CircleNotch className="size-3 motion-safe:animate-spin" weight="bold" />
+                            : index + 1}
+                        </span>
+                        <span>{step}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+                <p className="mt-3 text-center pf-fs-12 text-[var(--pf-i-60)] text-balance">
                   仅上传已脱敏的运行日志用于排查，不包含照片与账号密码
                 </p>
               </>
@@ -246,15 +256,15 @@ export default function SmartDiagSheet({
           )}
 
           {showOffline && (
-            <div className="grid grid-cols-1 gap-3">
-              <div className="mb-2 flex flex-col items-center gap-2 px-3 pt-1 text-center">
-                <span aria-hidden="true" className={`grid size-11 place-items-center rounded-full ${offline ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]"}`}>
+            <div className="grid grid-cols-1 gap-3 text-center">
+              <div className="mb-1 flex flex-col items-center gap-2 px-3 pt-1 text-center">
+                <span aria-hidden="true" className={`grid size-12 place-items-center rounded-full ${offline ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]"}`}>
                   {offline ? <Package className="size-5" weight="bold" /> : <WarningCircle className="size-5" weight="bold" />}
                 </span>
-                <p role="status" className="pf-fs-16 font-semibold leading-snug">
+                <p role="status" className="pf-fs-17 font-semibold leading-snug text-balance">
                   {offline ? "离线排查" : "智能排查暂不可用"}
                 </p>
-                <p className="text-[var(--pf-i-70)]">可将排查信息发给技术支持</p>
+                <p className="pf-fs-13 text-[var(--pf-i-70)] text-balance">可将排查信息发给技术支持</p>
               </div>
               <PfButton aria-label="复制排查信息" fullWidth ref={copyOfflineButton} onClick={onCopyOffline}>
                 <CopySimple aria-hidden="true" className="size-4 shrink-0" />复制
@@ -265,7 +275,7 @@ export default function SmartDiagSheet({
               </PfButton>
               {offlineText && (
                 <textarea readOnly aria-label="排查信息" value={offlineText} rows={5}
-                  className="w-full resize-none select-text rounded-xl bg-[var(--pf-bg-5)] p-3 pf-fs-12" />
+                  className="w-full resize-none select-text rounded-xl bg-[var(--pf-bg-5)] p-3 text-left pf-fs-12 leading-relaxed" />
               )}
             </div>
           )}
@@ -297,8 +307,8 @@ export default function SmartDiagSheet({
                     </button>
                   </>
                 ) : (
-                  <div className="flex flex-wrap min-w-0 items-center justify-between gap-2 rounded-2xl bg-[var(--pf-bg-5)] px-3.5 py-2.5">
-                    <p role="status" className="inline-flex min-w-0 items-center gap-1.5 pf-fs-13 font-medium leading-snug text-[var(--pf-i-75)]">
+                  <div className="flex flex-col items-center gap-2.5 rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 text-center">
+                    <p role="status" className="inline-flex min-w-0 items-center justify-center gap-1.5 pf-fs-13 font-medium leading-snug text-[var(--pf-i-75)]">
                       <ticketStatus.Icon aria-hidden="true" className="size-4 shrink-0 text-[var(--pf-primary)]" weight="bold" />
                       <span>{ticketStatus.label}</span>
                     </p>
@@ -306,7 +316,7 @@ export default function SmartDiagSheet({
                       type="button"
                       onClick={() => void copyCode(ticket.ticket_code)}
                       aria-label={`复制排查码 ${ticket.ticket_code}`}
-                      className="inline-flex min-h-11 min-w-0 items-center gap-1 rounded-2xl bg-[var(--pf-card)] px-2.5 py-1 pf-fs-14 font-semibold tabular-nums text-[var(--pf-i-75)] pf-press focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+                      className="inline-flex min-h-10 min-w-0 items-center justify-center gap-1.5 rounded-full bg-[var(--pf-card)] px-3.5 py-1 pf-fs-14 font-semibold tabular-nums text-[var(--pf-i-75)] pf-press cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
                     >
                       <span className="break-all select-all">#{ticket.ticket_code}</span>
                       <CopySimple aria-hidden="true" className="size-3.5 shrink-0" />
@@ -315,15 +325,12 @@ export default function SmartDiagSheet({
                 )
               ) : (
                 <>
-                  <h3 className="break-words text-center pf-fs-18 font-semibold leading-snug" aria-live="polite">{ticket.user_title}</h3>
+                  <h3 className="break-words px-2 text-center pf-fs-18 font-semibold leading-snug text-balance" aria-live="polite">{ticket.user_title}</h3>
                   {ticket.user_steps.length > 0 && (
-                    <ol role="list" className="grid list-none gap-2.5 rounded-2xl bg-[var(--pf-bg-5)] p-4">
+                    <ol role="list" className="space-y-2 list-none rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-left">
                       {ticket.user_steps.map((step, index) => (
-                        <li key={index} className="grid grid-cols-[1.5rem_minmax(0,1fr)] items-start gap-2.5">
-                          <span aria-hidden="true" className="grid size-6 place-items-center rounded-full bg-[var(--pf-primary-10)] pf-fs-12 font-semibold tabular-nums text-[var(--pf-primary)]">
-                            {index + 1}
-                          </span>
-                          <span className="self-center wrap-anywhere leading-snug">{step}</span>
+                        <li key={index} className="wrap-anywhere pf-fs-14 leading-relaxed text-[var(--pf-i-75)]">
+                          {ticket.user_steps.length > 1 ? `${index + 1}. ` : ""}{step}
                         </li>
                       ))}
                     </ol>
@@ -343,17 +350,22 @@ export default function SmartDiagSheet({
                 </>
               )}
 
-              {ticket.progress && <p role="status" className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3">{ticket.progress}</p>}
+              {ticket.progress && <p role="status" className={`rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 leading-relaxed ${ticket.progress.length > 22 || ticket.progress.includes("\n") ? "text-left whitespace-pre-line" : "text-center text-balance"}`}>{ticket.progress}</p>}
+              {needsMoreEvidence && (
+                <p role="status" className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-left pf-fs-13 leading-relaxed text-[var(--pf-i-75)]">
+                  当前收集到的连接记录较少，建议先重新尝试一次连接或安装，再点击下方按钮继续排查。
+                </p>
+              )}
               {hasHumanReply && (
                 <section
-                  className={`rounded-2xl p-4 ${isHumanReplied ? "bg-[var(--pf-primary-10)]" : "bg-[var(--pf-bg-5)]"}`}
+                  className={`rounded-2xl p-4 text-left ${isHumanReplied ? "bg-[var(--pf-primary-10)]" : "bg-[var(--pf-bg-5)]"}`}
                   aria-live="polite"
                 >
-                  {!isHumanReplied && <h3 className="flex items-center gap-2 pf-fs-15 font-semibold">
+                  {!isHumanReplied && <h3 className="flex items-center gap-1.5 pf-fs-15 font-semibold">
                     <ChatCircleText aria-hidden="true" className="size-4 shrink-0 text-[var(--pf-primary)]" weight="bold" />
-                    技术支持回复
+                    {replyLabel}
                   </h3>}
-                  <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${isHumanReplied ? "" : "mt-2"}`}>{ticket.human_reply}</p>
+                  <p className={`whitespace-pre-wrap text-left [overflow-wrap:anywhere] leading-relaxed ${isHumanReplied ? "" : "mt-2"}`}>{replyText}</p>
                 </section>
               )}
 
@@ -390,20 +402,20 @@ export default function SmartDiagSheet({
                     {activity === "refresh" ? "刷新中" : "刷新"}
                   </PfButton>
                   {ticket.general_tips.length > 0 && (
-                    <section className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3">
+                    <section className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-center">
                       <button
                         type="button"
                         aria-expanded={tipsOpen}
                         onClick={() => setTipsOpen(v => !v)}
-                        className="flex w-full items-center justify-between gap-2 text-left pf-fs-14 font-medium text-[var(--pf-i-75)]"
+                        className="flex w-full items-center justify-center gap-1.5 py-0.5 text-center pf-fs-14 font-medium text-[var(--pf-i-75)] cursor-pointer"
                       >
                         <span>自助建议</span>
                         <CaretDown aria-hidden="true" className={`size-4 shrink-0 transition-transform ${tipsOpen ? "rotate-180" : ""}`} />
                       </button>
                       {tipsOpen && (
-                        <ul role="list" className="mt-2 list-none divide-y divide-[var(--pf-bd-10)] border-t border-[var(--pf-bd-10)] pt-1 text-[var(--pf-i-75)]">
+                        <ul role="list" className="mt-2.5 space-y-2 list-none pt-1 text-left pf-fs-13 text-[var(--pf-i-75)]">
                           {ticket.general_tips.slice(0, 3).map((tip, index) => (
-                            <li key={index} className="break-words py-2 last:pb-0">{tip}</li>
+                            <li key={index} className="break-words leading-relaxed">{index + 1}. {tip}</li>
                           ))}
                         </ul>
                       )}
@@ -413,7 +425,7 @@ export default function SmartDiagSheet({
               )}
 
               {!ticketStatus && (
-                <div className="grid gap-2.5 border-t border-[var(--pf-bd-10)] pt-3">
+                <div className="grid gap-2.5 pt-2">
                   <PfButton fullWidth disabled={activity !== null} onClick={() => void feedback(ticket.ticket_code, true)}>
                     {activity === "solve" ? "提交中" : "已解决"}
                   </PfButton>

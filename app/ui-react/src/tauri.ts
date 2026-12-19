@@ -33,8 +33,8 @@ export const hasTauri: boolean = typeof g?.core?.invoke === "function";
 const nativeInvoke = hasTauri ? g!.core!.invoke! : null;
 export const invoke: InvokeFn | null = nativeInvoke
   ? (command, args) => nativeInvoke(command, args).catch((error: unknown) => {
-    if (!command.startsWith("diag_")) {
-      const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Command rejected";
+    const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Command rejected";
+    if (!command.startsWith("diag_") && !(command === "device_connect" && message === "CONNECT_CANCELLED")) {
       void nativeInvoke("diag_ui_error", {
         kind: "bridge_rejection",
         command,
@@ -60,7 +60,21 @@ export function setSystemBarsLight(light: boolean): void {
 /** 安装期间锁死返回键：true = 系统返回与侧滑手势全部吞掉（App 退不出去），
  *  装完或出错传 false 放开。浏览器预览 / 桌面端为 no-op；失败只进 console。 */
 export function setInstallBackLock(locked: boolean): void {
-  invoke?.("install_back_lock", { locked })?.catch((err: unknown) => {
+  installBackLocked = locked;
+  syncBackLock();
+}
+
+let installBackLocked = false;
+let mandatoryUpdateBackLocked = false;
+
+export function setMandatoryUpdateBackLock(locked: boolean): void {
+  mandatoryUpdateBackLocked = locked;
+  syncBackLock();
+}
+
+function syncBackLock(): void {
+  // 安装结束时只能解除自己的锁，不能同时放行强制更新弹窗的返回手势。
+  invoke?.("install_back_lock", { locked: installBackLocked || mandatoryUpdateBackLocked })?.catch((err: unknown) => {
     console.warn("install_back_lock failed:", err);
   });
 }
@@ -162,6 +176,10 @@ export interface LocalPayloadProbe {
   appName?: string | null;
   appPackage?: string | null;
   appVersion?: string | null;
+  /** 表盘载体原生应用（Lua 加载原生程序注册启动器条目） */
+  isNativeApp?: boolean;
+  /** `.bin` 头部表盘名 */
+  watchfaceName?: string | null;
 }
 
 /**
@@ -209,6 +227,8 @@ export interface ArchiveEntry {
   size: number;
   /** Lua 图层表盘：有留档，但当前编辑器渲染不了 */
   lua?: boolean;
+  /** 原生应用标记：不留档、不可编辑，仅用于管理页标识与快捷救场 */
+  native?: boolean;
 }
 export interface ArchiveData extends ArchiveEntry {
   dataB64?: string;
@@ -400,6 +420,7 @@ export interface GenPhoto {
   controls: GenControls;
 }
 export interface GenConfig {
+  frameBehindPhoto?: boolean;
   version: number;
   canvas: { w: number; h: number; radius?: number };
   photos: GenPhoto[];
@@ -642,7 +663,7 @@ export interface AppUpdateCheck {
   notes?: string;
   size?: number;
   sha256?: string;
-  /** 夸克为主入口时才返回，官方 APK 仍走原下载命令。 */
+  /** 服务端提供的夸克更新链接。 */
   quark_share_url?: string;
   /** 灰度版：启动检查不弹窗，只有用户手动「检查更新」才提示 */
   silent?: boolean;
@@ -652,31 +673,6 @@ export interface AppUpdateCheck {
 export async function appUpdateCheck(): Promise<AppUpdateCheck> {
   if (!invoke) throw new Error("检查更新仅支持安卓版");
   return (await invoke("app_update_check")) as AppUpdateCheck;
-}
-
-/** 下载新版 APK（进度走 `wf-app-update-progress` 事件），返回可交给安装器的本地路径。 */
-export async function appUpdateDownload(): Promise<{
-  path: string;
-  version_name?: string;
-  size?: number;
-}> {
-  if (!invoke) throw new Error("更新仅支持安卓版");
-  return (await invoke("app_update_download")) as {
-    path: string;
-    version_name?: string;
-    size?: number;
-  };
-}
-
-/** 调起系统安装器。未授权「安装未知来源应用」时后端会打开设置页并回 `needs_permission`。 */
-export async function appUpdateInstall(
-  path: string,
-): Promise<{ needs_permission?: boolean; launched?: boolean }> {
-  if (!invoke) throw new Error("更新仅支持安卓版");
-  return (await invoke("app_update_install", { path })) as {
-    needs_permission?: boolean;
-    launched?: boolean;
-  };
 }
 
 // ---------------------------------------------------------------- 集市（免费表盘）
@@ -716,6 +712,8 @@ export interface MarketGalleryItem {
 }
 
 export interface MarketFace extends FirmwareResource {
+  supportsDepth?: boolean;
+  videoTemplateId?: string;
   /** 资源 id（一个表盘；列表里一个资源只出现一次） */
   id: string;
   /** 当前设备对应的设备行 id（下载/封面/更新都按它） */
@@ -731,13 +729,15 @@ export interface MarketFace extends FirmwareResource {
   coverUrl: string;
   /** 快应用界面预览图画廊（服务端已按当前设备画布尺寸精确筛选） */
   gallery?: MarketGalleryItem[];
+  /** 付费表盘动态展柜清单 URL（仅已有展柜素材的付费表盘返回；免费表盘为空） */
+  showcaseUrl?: string | null;
   /** 包内表盘 id（管理页把「设备上的表盘」对上更新用） */
   watchfaceId?: string;
   /** 内容指纹（sha256），与本地安装记录比较判断可更新 */
   sha?: string;
-  /** 资源类型：watchface（缺省）/ quickapp（集市新增分类） */
-  restype?: "watchface" | "quickapp";
-  /** 快应用作者（表盘为空） */
+  /** 资源类型：watchface（缺省）/ quickapp / native_bin（集市分类） */
+  restype?: "watchface" | "quickapp" | "native_bin";
+  /** 资源作者，缺省时可从创作者名称或来源署名获取 */
   author?: string | null;
   /** 快应用包名 / 版本（当前设备那一份的） */
   appPackage?: string | null;
@@ -776,6 +776,8 @@ export interface MarketFace extends FirmwareResource {
   createdAt?: number;
   /** 下载量：用于推流的热度加权 */
   downloads?: number;
+  orderScore?: number;
+  downloadScore?: number;
   /** 人工排序：负数 = 置顶（推流里给最高权重） */
   sortOrder?: number;
 }

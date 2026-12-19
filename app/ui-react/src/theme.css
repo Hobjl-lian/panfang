@@ -103,6 +103,8 @@
   --pf-amber-solid: #d4973b;
   --pf-amber-10: rgba(212, 151, 59, 0.1);
   --pf-amber-15: rgba(212, 151, 59, 0.15);
+  --pf-gold-soft: rgba(212, 151, 59, 0.16);
+  --pf-gold-ink: #8a5400;
   --pf-warn-weak: #fff7e8;
   --pf-warn-ink: #8a5a12;
 
@@ -139,6 +141,11 @@
   --pf-seg-on: #ffffff;
   --pf-control-bg: #ffffff;
   --pf-control-bd: rgba(0, 0, 0, 0.05);
+
+  /* 视频表盘裁剪轨道：系统相册一体化选框（浅色深藏青蓝，深色亮品牌蓝） */
+  --pf-trim-frame: #4b66e8;
+  --pf-trim-grip: rgba(255, 255, 255, 0.92);
+  --pf-trim-veil: rgba(14, 20, 36, 0.48);
 }
 
 [data-theme="dark"] {
@@ -226,6 +233,8 @@
   --pf-amber-solid: #c9963f;
   --pf-amber-10: rgba(232, 180, 92, 0.16);
   --pf-amber-15: rgba(232, 180, 92, 0.2);
+  --pf-gold-soft: rgba(232, 180, 92, 0.18);
+  --pf-gold-ink: #f0c473;
   --pf-warn-weak: #2a2316;
   --pf-warn-ink: #e8c07a;
 
@@ -260,6 +269,10 @@
   --pf-seg-on: #2f353e;
   --pf-control-bg: #22262d;
   --pf-control-bd: rgba(255, 255, 255, 0.1);
+
+  --pf-trim-frame: #4b66e8;
+  --pf-trim-grip: rgba(255, 255, 255, 0.92);
+  --pf-trim-veil: rgba(8, 12, 22, 0.62);
 }
 
 html {

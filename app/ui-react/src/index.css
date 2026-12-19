@@ -481,15 +481,6 @@ body {
     opacity 220ms cubic-bezier(0, 0, 0.2, 1),
     transform 220ms cubic-bezier(0, 0, 0.2, 1);
 }
-/* 随管理页折叠标题一起淡入，隔开下方滚过的设备名和表盘图片。 */
-.pf-title-small[data-tab="manage"]::before {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  inset: calc(-12px - var(--pf-status-bar-h, 38px)) 0 -25px;
-  background: linear-gradient(to bottom, var(--pf-page) calc(100% - 22px), var(--pf-page-veil-0));
-}
-
 .pf-title-small[data-show="1"] {
   opacity: 1;
   transform: scale(1);

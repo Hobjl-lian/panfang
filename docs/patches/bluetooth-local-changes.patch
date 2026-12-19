@@ -1,8 +1,8 @@
 diff --git a/src/btinterface.rs b/src/btinterface.rs
-index 602756d..372da74 100644
+index 602756d..763c809 100644
 --- a/src/btinterface.rs
 +++ b/src/btinterface.rs
-@@ -85,13 +85,24 @@ impl_error!(
+@@ -85,39 +85,64 @@ impl_error!(
  pub enum ConnectError {
      DeviceNotFound,
      TargetRejected,
@@ -12,7 +12,7 @@ index 602756d..372da74 100644
 +    /// 「未发现设备」——超时和「手环没进连接新手机模式」看起来一模一样，排障时完全分不清。
 +    Failed(String),
  }
- 
+
 -impl_error!(
 -    ConnectError,
 -    DeviceNotFound => "device not found",
@@ -29,14 +29,411 @@ index 602756d..372da74 100644
 +}
 +
 +impl std::error::Error for ConnectError {}
- 
+
  #[derive(Debug)]
  pub enum SendError {
+     Disconnected,
+     BleCharaNotFound,
+     TooLong,
++    Native(String),
+ }
+
+-impl_error!(
+-    SendError,
+-    Disconnected => "SendError: disconnected",
+-    BleCharaNotFound => "ble characteristic not found",
+-    TooLong => "data too long",
+-);
++impl Display for SendError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Disconnected => f.write_str("SendError: disconnected"),
++            Self::BleCharaNotFound => f.write_str("ble characteristic not found"),
++            Self::TooLong => f.write_str("data too long"),
++            Self::Native(message) => f.write_str(message),
++        }
++    }
++}
++
++impl std::error::Error for SendError {}
+
+ #[derive(Debug)]
+ pub enum SubscribeError {
+     Disconnected,
+     BleCharaNotFound,
++    Native(String),
+ }
+
+-impl_error!(
+-    SubscribeError,
+-    Disconnected => "SubscribeError: disconnected",
+-    BleCharaNotFound => "ble characteristic not found",
+-);
++impl Display for SubscribeError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Disconnected => f.write_str("SubscribeError: disconnected"),
++            Self::BleCharaNotFound => f.write_str("ble characteristic not found"),
++            Self::Native(message) => f.write_str(message),
++        }
++    }
++}
++
++impl std::error::Error for SubscribeError {}
+
+ #[derive(Debug)]
+ pub enum DisconnectError {
+@@ -148,6 +173,13 @@ pub struct BluetoothDevice {
+     pub connect_type: Option<ConnectType>,
+ }
+
++/// Process-wide sequence shared by supervised and address-only native links.
++pub fn next_session_id() -> u64 {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
++    NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
++}
++
+ pub trait BluetoothInterface: Send + Sync + Debug {
+     fn start_scan(
+         &self,
 diff --git a/src/stdimp.rs b/src/stdimp.rs
-index 1a30bbb..c59b92e 100644
+index 1a30bbb..65e2e06 100644
 --- a/src/stdimp.rs
 +++ b/src/stdimp.rs
-@@ -550,7 +550,13 @@ impl StdImp {
+@@ -42,10 +42,315 @@ static BLE_ADAPTER: tokio::sync::OnceCell<Adapter> = tokio::sync::OnceCell::cons
+
+ pub fn init(app: AppHandle<Wry>) -> tauri::Result<()> {
+     app.plugin(btclassic_spp::init())?;
++    #[cfg(target_os = "android")]
++    app.plugin(
++        tauri::plugin::Builder::<Wry, ()>::new("btclassic-spp-session")
++            .setup(|_, api| {
++                let handle = api.register_android_plugin(
++                    "com.astralsight.astrobox.plugin.btclassic_spp",
++                    "BtClassicSPPSessionPlugin",
++                )?;
++                let _ = android_session::HANDLE.set(handle);
++                Ok(())
++            })
++            .build(),
++    )?;
+     let _ = APP_HANDLE.set(app);
+     Ok(())
+ }
+
++/// Session commands are used by the app supervisor. The legacy plugin keeps
++/// its scan API and the address-only transport used by existing callers.
++#[cfg(target_os = "android")]
++pub mod android_session {
++    use super::{
++        ConnectError, ConnectType, HashMap, Mutex, OnceLock, SendError, SubscribeError, Wry,
++    };
++    use serde::{Deserialize, Serialize};
++    use std::sync::Arc;
++    use tauri::{ipc::Channel, plugin::PluginHandle};
++
++    pub(super) static HANDLE: OnceLock<PluginHandle<Wry>> = OnceLock::new();
++    static ACTIVE: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
++    static INTENTS: OnceLock<Mutex<HashMap<String, Intent>>> = OnceLock::new();
++
++    #[derive(Clone)]
++    struct Intent {
++        id: String,
++        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
++    }
++
++    // Address-only callers inside vivo get the supervisor's cancellation check
++    // before they reserve any native handle, even when a blocking job starts late.
++    pub struct IntentGuard {
++        addr: String,
++        id: String,
++    }
++
++    impl Drop for IntentGuard {
++        fn drop(&mut self) {
++            let mut intents = INTENTS.get_or_init(Mutex::default).lock().unwrap();
++            if intents
++                .get(&self.addr)
++                .is_some_and(|intent| intent.id == self.id)
++            {
++                intents.remove(&self.addr);
++            }
++        }
++    }
++
++    pub fn set_intent(
++        addr: &str,
++        id: &str,
++        cancelled: impl Fn() -> bool + Send + Sync + 'static,
++    ) -> IntentGuard {
++        let addr = key(addr);
++        INTENTS.get_or_init(Mutex::default).lock().unwrap().insert(
++            addr.clone(),
++            Intent {
++                id: id.into(),
++                cancelled: Arc::new(cancelled),
++            },
++        );
++        IntentGuard {
++            addr,
++            id: id.into(),
++        }
++    }
++
++    fn key(addr: &str) -> String {
++        addr.trim().to_ascii_uppercase().replace('-', ":")
++    }
++
++    pub fn interrupt(addr: &str) -> Result<(), String> {
++        for_addr(addr).map_or(Ok(()), |session| session.close())
++    }
++
++    pub fn pending_log() -> Result<String, String> {
++        #[derive(Deserialize)]
++        struct Reply {
++            text: String,
++        }
++        HANDLE
++            .get()
++            .ok_or("native_plugin_unavailable")?
++            .run_mobile_plugin::<Reply>("pendingLog", ())
++            .map(|reply| reply.text)
++            .map_err(|error| error.to_string())
++    }
++
++    #[derive(Clone)]
++    pub struct Session {
++        addr: String,
++        attempt_id: String,
++        session_id: u64,
++        ble: bool,
++        xiaomi: bool,
++        max_send_len: Arc<std::sync::atomic::AtomicUsize>,
++    }
++
++    #[derive(Serialize)]
++    #[serde(rename_all = "camelCase")]
++    struct Args<'a> {
++        addr: &'a str,
++        attempt_id: &'a str,
++        session_id: u64,
++        ble: bool,
++        xiaomi: bool,
++        budget_ms: u64,
++        remove_bond: bool,
++        fallback_channels: Vec<u8>,
++        packets: Vec<Vec<u8>>,
++        channel: Option<Channel<Packet>>,
++    }
++
++    #[derive(Deserialize)]
++    struct Packet {
++        ret: Option<Vec<u8>>,
++        err: Option<String>,
++    }
++
++    #[derive(Deserialize)]
++    #[serde(rename_all = "camelCase")]
++    pub struct ConnectReply {
++        pub ok: bool,
++        pub error: Option<String>,
++        pub details: String,
++        pub candidates: Vec<String>,
++        pub remove_bond_result: String,
++        pub retry_bond: bool,
++        pub max_send_len: Option<usize>,
++    }
++
++    impl Session {
++        pub fn reserve(
++            addr: &str,
++            attempt_id: &str,
++            session_id: u64,
++            transport: ConnectType,
++            xiaomi: bool,
++        ) -> Result<Self, String> {
++            // Preserve malformed input for Android's strict address validation.
++            let addr = key(addr);
++            let session = Self {
++                addr: addr.clone(),
++                attempt_id: attempt_id.into(),
++                session_id,
++                ble: transport == ConnectType::BLE,
++                xiaomi,
++                max_send_len: Arc::default(),
++            };
++            let mut active = ACTIVE.get_or_init(Mutex::default).lock().unwrap();
++            if active.contains_key(&addr) {
++                return Err("PREEMPTED: 上一轮原生会话仍在释放".into());
++            }
++            active.insert(addr, session.clone());
++            Ok(session)
++        }
++
++        fn args(&self) -> Args<'_> {
++            Args {
++                addr: &self.addr,
++                attempt_id: &self.attempt_id,
++                session_id: self.session_id,
++                ble: self.ble,
++                xiaomi: self.xiaomi,
++                budget_ms: 0,
++                remove_bond: false,
++                fallback_channels: Vec::new(),
++                packets: Vec::new(),
++                channel: None,
++            }
++        }
++
++        pub fn connect(
++            &self,
++            budget_ms: u64,
++            remove_bond: bool,
++            channels: Vec<u8>,
++        ) -> Result<ConnectReply, ConnectError> {
++            let mut args = self.args();
++            args.budget_ms = budget_ms;
++            args.remove_bond = remove_bond;
++            args.fallback_channels = channels;
++            let reply: ConnectReply = HANDLE
++                .get()
++                .ok_or(ConnectError::DeviceNotFound)?
++                .run_mobile_plugin("connectSession", args)
++                .map_err(|error| ConnectError::Failed(error.to_string()))?;
++            if let Some(size) = reply.max_send_len {
++                self.max_send_len.store(size, super::Ordering::Release);
++            }
++            Ok(reply)
++        }
++
++        pub(super) fn max_send_len(&self) -> Option<usize> {
++            let size = self.max_send_len.load(super::Ordering::Acquire);
++            (size > 0).then_some(size)
++        }
++
++        pub fn close(&self) -> Result<(), String> {
++            let handle = HANDLE.get().ok_or("Android 蓝牙插件未初始化")?;
++            handle
++                .run_mobile_plugin::<()>("closeSession", self.args())
++                .map_err(|error| error.to_string())?;
++            let mut active = ACTIVE.get_or_init(Mutex::default).lock().unwrap();
++            if active
++                .get(&self.addr)
++                .is_some_and(|current| current.session_id == self.session_id)
++            {
++                active.remove(&self.addr);
++            }
++            Ok(())
++        }
++
++        pub fn subscribe(
++            &self,
++            budget_ms: u64,
++            callback: Arc<dyn Fn(Result<Vec<u8>, String>) + Send + Sync>,
++        ) -> Result<(), SubscribeError> {
++            let mut args = self.args();
++            args.budget_ms = budget_ms;
++            args.channel = Some(Channel::new(move |raw| {
++                let packet: Packet = raw.deserialize()?;
++                if let Some(error) = packet.err {
++                    callback(Err(error));
++                } else if let Some(data) = packet.ret {
++                    callback(Ok(data));
++                }
++                Ok(())
++            }));
++            HANDLE
++                .get()
++                .ok_or(SubscribeError::Disconnected)?
++                .run_mobile_plugin("subscribeSession", args)
++                .map_err(|error| SubscribeError::Native(error.to_string()))
++        }
++
++        pub fn send(&self, packets: Vec<Vec<u8>>) -> Result<(), SendError> {
++            let mut args = self.args();
++            args.packets = packets;
++            HANDLE
++                .get()
++                .ok_or(SendError::Disconnected)?
++                .run_mobile_plugin("sendSession", args)
++                .map_err(|error| SendError::Native(error.to_string()))
++        }
++    }
++
++    pub(super) fn for_addr(addr: &str) -> Option<Session> {
++        ACTIVE.get()?.lock().unwrap().get(&key(addr)).cloned()
++    }
++    pub(super) fn connect_addressed(
++        addr: &str,
++        kind: ConnectType,
++        channels: Vec<u8>,
++        remove_bond: bool,
++    ) -> Result<(), ConnectError> {
++        let id = crate::btinterface::next_session_id();
++        let intent = INTENTS
++            .get_or_init(Mutex::default)
++            .lock()
++            .unwrap()
++            .get(&key(addr))
++            .cloned();
++        let attempt_id = intent
++            .as_ref()
++            .map(|intent| intent.id.clone())
++            .unwrap_or_else(|| format!("device-{id}"));
++        let session =
++            Session::reserve(addr, &attempt_id, id, kind, false).map_err(ConnectError::Failed)?;
++        let result = if intent.as_ref().is_some_and(|intent| (intent.cancelled)()) {
++            Err(ConnectError::Failed("PREEMPTED: 连接已取消".into()))
++        } else {
++            let budget_ms = match kind {
++                ConnectType::BLE => 19_000,
++                ConnectType::SPP => 15_500,
++            };
++            session
++                .connect(budget_ms, remove_bond, channels)
++                .and_then(|reply| {
++                    log::info!(
++                        "[bluetooth] native session {id} {kind:?} ok={} {}",
++                        reply.ok,
++                        reply.details
++                    );
++                    if reply.ok {
++                        Ok(())
++                    } else {
++                        Err(ConnectError::Failed(
++                            reply.error.unwrap_or_else(|| "蓝牙连接失败".into()),
++                        ))
++                    }
++                })
++        };
++        if result.is_err() {
++            session.close().map_err(ConnectError::Failed)?;
++        }
++        result
++    }
++}
++
+ pub fn normalize_addr_for_dedup(raw: &str) -> String {
+     fn is_hex(c: char) -> bool {
+         matches!(c, '0'..='9' | 'a'..='f' | 'A'..='F')
+@@ -88,7 +393,6 @@ pub struct StdImp {
+     // The transport for subsequent address-scoped operations is recorded when
+     // connect is called. Fallback channels are supplied to connect directly.
+     addressed_connect_types: Mutex<HashMap<String, ConnectType>>,
+-    #[cfg(not(target_os = "android"))]
+     addressed_on_connected: Mutex<HashMap<String, Arc<dyn Fn() + Send + Sync + 'static>>>,
+     #[cfg(not(target_os = "android"))]
+     addressed_ble_sessions: Mutex<HashMap<String, Arc<AddressedBleSession>>>,
+@@ -171,7 +475,6 @@ impl StdImp {
+         Self {
+             scan_connect_type: connect_type,
+             addressed_connect_types: Mutex::new(HashMap::new()),
+-            #[cfg(not(target_os = "android"))]
+             addressed_on_connected: Mutex::new(HashMap::new()),
+             #[cfg(not(target_os = "android"))]
+             addressed_ble_sessions: Mutex::new(HashMap::new()),
+@@ -550,7 +853,13 @@ impl StdImp {
              while let Ok(Some(item)) = tokio::time::timeout_at(deadline, scan.next()).await {
                  let raw_id = item.device.id().to_string();
                  let vivo_mac = Self::parse_vivo_advertisement(&item.adv_data).map(|info| info.mac);
@@ -50,9 +447,9 @@ index 1a30bbb..c59b92e 100644
                      || vivo_mac.as_ref().is_some_and(|mac| mac.eq_ignore_ascii_case(&addr))
                  {
                      let device = item.device.clone();
-@@ -567,20 +573,34 @@ impl StdImp {
+@@ -567,20 +876,34 @@ impl StdImp {
          }
- 
+
          let device = device_opt.ok_or(ConnectError::DeviceNotFound)?;
 -        let setup = tokio::time::timeout(Duration::from_secs(20), async {
 +        // 本地补丁：20s 不够覆盖「手环端确认 + Windows 配对弹窗 + 服务发现」的交互耗时，
@@ -93,18 +490,109 @@ index 1a30bbb..c59b92e 100644
              Self::build_addressed_ble_session(device.clone(), services).await
          }).await;
          let session = match setup {
-@@ -1352,7 +1372,9 @@ impl BluetoothInterface for StdImp {
+@@ -637,6 +960,7 @@ impl StdImp {
+             .map_err(|err| match err {
+                 SubscribeError::BleCharaNotFound => SendError::BleCharaNotFound,
+                 SubscribeError::Disconnected => SendError::Disconnected,
++                SubscribeError::Native(error) => SendError::Native(error),
+             })?;
+         for item in data {
+             chara
+@@ -1346,37 +1670,31 @@ impl BluetoothInterface for StdImp {
+             fallback_channels
+         };
+
++        #[cfg(target_os = "android")]
++        {
++            android_session::connect_addressed(
++                &addr, connect_type, fallback_channels, unpair_before_connect.unwrap_or(true),
++            )?;
++            let callback = self.addressed_on_connected.lock().unwrap().remove(&Self::addressed_key(&addr));
++            if let Some(callback) = callback {
++                callback();
++            }
++            return Ok(());
++        }
++
++        #[cfg(not(target_os = "android"))]
+         match connect_type {
+             ConnectType::SPP => {
+                 let app = Self::app().ok_or(ConnectError::DeviceNotFound)?;
                  let remove_bond = unpair_before_connect.unwrap_or(true);
                  app.btclassic_spp()
                      .connect(&addr, remove_bond, &fallback_channels)
 -                    .map_err(|_| ConnectError::DeviceNotFound)
-+                    // 本地补丁（盘坊）：把插件给的具体原因带上去（超时/权限/无通道），
-+                    // 不再一律折叠成「未发现设备」——见 btinterface.rs 的 ConnectError::Failed。
 +                    .map_err(|e| ConnectError::Failed(e.to_string()))
                      .and_then(|result| {
-                         if result.ret {
-                             Ok(())
-@@ -1445,10 +1467,12 @@ impl BluetoothInterface for StdImp {
+-                        if result.ret {
+-                            Ok(())
+-                        } else {
+-                            Err(ConnectError::TargetRejected)
+-                        }
++                        if result.ret { Ok(()) } else { Err(ConnectError::TargetRejected) }
+                     })
+             }
+-            #[cfg(not(target_os = "android"))]
+             ConnectType::BLE => tauri::async_runtime::block_on(self.connect_addressed_ble(addr)),
+-            #[cfg(target_os = "android")]
+-            ConnectType::BLE => {
+-                let app = Self::app().ok_or(ConnectError::DeviceNotFound)?;
+-                app.btclassic_spp()
+-                    .connect_ble(&addr)
+-                    .map_err(|_| ConnectError::DeviceNotFound)
+-                    .and_then(|result| {
+-                        if result.ret {
+-                            Ok(())
+-                        } else {
+-                            Err(ConnectError::TargetRejected)
+-                        }
+-                    })
+-            }
+         }
+     }
+
+@@ -1391,6 +1709,15 @@ impl BluetoothInterface for StdImp {
+             .lock()
+             .unwrap()
+             .insert(key.clone(), connect_type);
++        #[cfg(target_os = "android")]
++        {
++            if android_session::for_addr(addr).and_then(|session| session.max_send_len()).is_some() {
++                cb();
++            } else {
++                self.addressed_on_connected.lock().unwrap().insert(key, cb);
++            }
++        }
++        #[cfg(not(target_os = "android"))]
+         match connect_type {
+             ConnectType::SPP => {
+                 if let Some(app) = Self::app() {
+@@ -1407,19 +1734,15 @@ impl BluetoothInterface for StdImp {
+                     .unwrap()
+                     .insert(key, cb);
+             }
+-            #[cfg(target_os = "android")]
+-            ConnectType::BLE => {
+-                if let Some(app) = Self::app() {
+-                    let cb2 = cb.clone();
+-                    let _ = app.btclassic_spp().on_connected(addr, move || {
+-                        (cb2)();
+-                    });
+-                }
+-            }
++
+         }
+     }
+
+     fn max_send_len(&self, addr: &str, characteristic: Option<Uuid>) -> Option<usize> {
++        #[cfg(target_os = "android")]
++        if let Some(session) = android_session::for_addr(addr) {
++            return session.max_send_len();
++        }
+         match self.addressed_connect_type(addr)? {
+             ConnectType::SPP => Self::app()?
+                 .btclassic_spp()
+@@ -1445,10 +1768,16 @@ impl BluetoothInterface for StdImp {
          data: Vec<u8>,
          characteristic: Option<Uuid>,
      ) -> Result<(), SendError> {
@@ -112,6 +600,10 @@ index 1a30bbb..c59b92e 100644
 -            .addressed_connect_type(addr)
 -            .ok_or(SendError::Disconnected)?
 -        {
++        #[cfg(target_os = "android")]
++        if let Some(session) = android_session::for_addr(addr) {
++            return session.send(vec![data]);
++        }
 +        let resolved = self.addressed_connect_type(addr);
 +        log::info!(
 +            "[stdimp.send] addr={addr} resolved={resolved:?} len={}",
@@ -121,7 +613,7 @@ index 1a30bbb..c59b92e 100644
              ConnectType::SPP => Self::app()
                  .ok_or(SendError::Disconnected)?
                  .btclassic_spp()
-@@ -1461,11 +1485,17 @@ impl BluetoothInterface for StdImp {
+@@ -1461,11 +1790,17 @@ impl BluetoothInterface for StdImp {
                  characteristic,
              )),
              #[cfg(target_os = "android")]
@@ -139,8 +631,58 @@ index 1a30bbb..c59b92e 100644
 +                    // 表现为 "Transport send failed: Disconnected"，认证握手无法启动）。
 +                    .send_ble(addr, &data);
 +                log::info!("[stdimp.send] send_ble result={result:?}");
-+                result.map_err(|_| SendError::Disconnected)
++                result.map_err(|error| SendError::Native(error.to_string()))
 +            }
          }
      }
- 
+
+@@ -1495,6 +1830,13 @@ impl BluetoothInterface for StdImp {
+         characteristic: Option<Uuid>,
+     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SendError>> + Send + '_>>
+     {
++        #[cfg(target_os = "android")]
++        if let Some(session) = android_session::for_addr(addr) {
++            return Box::pin(async move {
++                tokio::task::spawn_blocking(move || session.send(data)).await
++                    .map_err(|error| SendError::Native(error.to_string()))?
++            });
++        }
+         #[cfg(not(target_os = "android"))]
+         if self.addressed_connect_type(addr) == Some(ConnectType::BLE) {
+             return Box::pin(self.addressed_ble_send_many(addr.to_string(), data, characteristic));
+@@ -1514,6 +1856,10 @@ impl BluetoothInterface for StdImp {
+         cb: Arc<dyn Fn(Result<Vec<u8>, String>) + Send + Sync>,
+         characteristic: Option<Uuid>,
+     ) -> Result<(), SubscribeError> {
++        #[cfg(target_os = "android")]
++        if let Some(session) = android_session::for_addr(addr) {
++            return session.subscribe(4000, cb);
++        }
+         match self
+             .addressed_connect_type(addr)
+             .ok_or(SubscribeError::Disconnected)?
+@@ -1537,12 +1883,23 @@ impl BluetoothInterface for StdImp {
+                     .map_err(|_| SubscribeError::Disconnected)?;
+                 app.btclassic_spp()
+                     .start_ble_subscription(addr)
+-                    .map_err(|_| SubscribeError::Disconnected)
++                    .map_err(|error| SubscribeError::Native(error.to_string()))
+             }
+         }
+     }
+
+     fn disconnect(&self, addr: &str) -> Result<(), DisconnectError> {
++        #[cfg(target_os = "android")]
++        if let Some(session) = android_session::for_addr(addr) {
++            session.close().map_err(|error| {
++                log::warn!("[bluetooth] native session cleanup failed: {error}");
++                DisconnectError::DeviceNotFound
++            })?;
++            let key = Self::addressed_key(addr);
++            self.addressed_connect_types.lock().unwrap().remove(&key);
++            self.addressed_on_connected.lock().unwrap().remove(&key);
++            return Ok(());
++        }
+         let connect_type = self.addressed_connect_type(addr);
+         let result = match connect_type {
+             Some(ConnectType::SPP) => Self::app()

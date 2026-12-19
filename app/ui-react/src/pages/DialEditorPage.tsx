@@ -5,7 +5,7 @@ import DialPreviewFrame, { previewCornerRadius } from "../DialPreviewFrame";
 import { invoke, b64ToDataUrl, frameSizeFor } from "../tauri";
 import { CaretRight, Check, CircleNotch, X, Flame, Heart, Footprints, Plus, VideoCamera, Stack, SlidersHorizontal } from "@phosphor-icons/react";
 import { SubPageTopBar } from "../components/AppSubComponents";
-import { SlotCanvasOverlay, type PreviewSlot } from "../components/SlotPreviewPicker";
+import { SlotChoice, SlotCanvasOverlay, type PreviewSlot } from "../components/SlotPreviewPicker";
 import { useAppCtx } from "../app/AppContext";
 
 type ParamTab = "style" | "color" | "components";
@@ -496,21 +496,8 @@ export function DialEditorPage() {
                       const slotIdx = card.slot ?? idx;
                       const active = slotIdx === (activeContainer.slot ?? activeContainerIdx);
                       return (
-                        <button
-                          key={`slot-pill-${slotIdx}`}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => setActiveSlotIndex(slotIdx)}
-                          className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 pf-press ${
-                            active
-                              ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-1 ring-[var(--pf-primary)] font-semibold"
-                              : "bg-[var(--pf-bg-4)] text-[var(--pf-i-65)] font-medium"
-                          }`}
-                        >
-                          <span className="max-w-[140px] truncate pf-fs-11 leading-none">
-                            {card.label}
-                          </span>
-                        </button>
+                        <SlotChoice key={slotIdx} active={active} label={card.label}
+                          onClick={() => setActiveSlotIndex(slotIdx)} />
                       );
                     })}
                   </div>
@@ -570,7 +557,7 @@ export function DialEditorPage() {
                 }}
               />
               <div className="flex-1 flex items-start justify-center px-6 subpage-top">
-                <div className="w-full max-w-[420px] bg-[var(--pf-card)] pf-card-border rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.02)] p-5">
+                <div className="w-full max-w-[420px] bg-[var(--pf-card)] pf-card-border rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.02)] p-5 text-center">
                   {!isDeviceConnected || !connected.current.addr ? (
                     <>
                       <div className="pf-fs-16 font-semibold text-[var(--pf-ink)]">设备未连接</div>

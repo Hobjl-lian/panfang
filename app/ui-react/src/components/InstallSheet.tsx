@@ -1,5 +1,5 @@
 import { SheetLayer, SheetPresence } from "./ModalSheet"
-import { Check, MagnifyingGlass, WarningCircle, Watch } from "@phosphor-icons/react"
+import { CaretDown, Check, MagnifyingGlass, WarningCircle, Watch } from "@phosphor-icons/react"
 import { PfButton, PfButtonGroup, PfTextButton } from "./Button"
 
 export type InstallSheetPhase = "idle" | "installing" | "done" | "error"
@@ -27,6 +27,10 @@ export interface InstallSheetProps {
   onStallCancel?: () => void
   nextActionLabel?: string | null
   onNextAction?: () => void
+  guideCard?: {
+    steps: { title: string; desc: string }[]
+    confirmLabel?: string
+  } | null
   recovery?: InstallRecoveryAction
   onSmartDiag?: () => void
   onClose: () => void
@@ -58,6 +62,7 @@ function InstallPanel({
   onStallCancel,
   nextActionLabel,
   onNextAction,
+  guideCard,
   recovery,
   onSmartDiag,
   onClose,
@@ -146,7 +151,7 @@ function InstallPanel({
               </p>
             )}
             {stoppable || canStallCancel ? (
-              <PfButtonGroup size="sm" className="mt-4">
+              <PfButtonGroup columns={stoppable && canStallCancel ? 2 : 1} className="mt-4">
                 {stoppable && (
                   <PfButton variant="secondary" disabled={stopRequested} onClick={onRequestStop}>
                     {stopRequested ? "停止中" : "停止"}
@@ -166,25 +171,26 @@ function InstallPanel({
         {phase === "error" ? (
           <>
             {error || errorHint ? (
-              <div className="mt-4 rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-left">
+              <div className="mt-4 rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5">
                 {error ? (
                   error.length > 64 || error.includes("\n") ? (
-                    <details className="pf-fs-14 [overflow-wrap:anywhere]">
-                      <summary className="cursor-pointer leading-relaxed py-2.5">
-                        {summary ? summary + " · " : ""}错误详情
+                    <details className="group pf-fs-14 [overflow-wrap:anywhere]">
+                      <summary className="inline-flex w-full list-none items-center justify-center gap-1.5 cursor-pointer py-1 font-medium leading-relaxed text-[var(--pf-ink)] [&::-webkit-details-marker]:hidden">
+                        <span className="text-balance">{summary ? `${summary} · 错误详情` : "查看错误详情"}</span>
+                        <CaretDown aria-hidden="true" className="size-4 shrink-0 text-[var(--pf-muted)] transition-transform group-open:rotate-180" weight="bold" />
                       </summary>
-                      <p tabIndex={0} className="mt-1 max-h-[24vh] overflow-y-auto overscroll-contain select-text whitespace-pre-wrap">{summary ? error?.slice(summary.length + 1) : error}</p>
+                      <p tabIndex={0} className="mt-2 max-h-[24vh] overflow-y-auto overscroll-contain select-text whitespace-pre-wrap pt-1 text-left pf-fs-13 leading-relaxed text-[var(--pf-i-75)]">{summary ? error?.slice(summary.length + 1) : error}</p>
                     </details>
-                  ) : <p role="alert" className="pf-fs-14 [overflow-wrap:anywhere]">{error}</p>
+                  ) : <p role="alert" className={`pf-fs-14 leading-relaxed [overflow-wrap:anywhere] ${error.length > 22 ? "text-left" : "text-center text-balance"}`}>{error}</p>
                 ) : null}
                 {errorHint ? (
-                  <p className="pf-note mt-2 break-words">
+                  <p className={`pf-note mt-2 break-words leading-relaxed ${errorHint.length > 22 || errorHint.includes("\n") ? "text-left whitespace-pre-line" : "text-center text-balance"}`}>
                     {errorHint}
                   </p>
                 ) : null}
               </div>
             ) : null}
-            <PfButtonGroup className="mt-5">
+            <PfButtonGroup columns={onSmartDiag && recovery ? 2 : 1} className="mt-5">
               {onSmartDiag && !recoveryFirst && (
                 <PfButton aria-label="智能排查" onClick={onSmartDiag}><MagnifyingGlass aria-hidden="true" />排查</PfButton>
               )}
@@ -201,10 +207,33 @@ function InstallPanel({
           </>
         ) : null}
 
-        {phase === "done" && nextActionLabel ? (
+        {phase === "done" && guideCard ? (
+          <div className="mt-4">
+            <div className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 text-left space-y-3">
+              {guideCard.steps.map((step, i) => (
+                <div key={step.title} className="flex items-start gap-2.5">
+                  <span className="mt-0.5 size-5 shrink-0 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-11 font-semibold flex items-center justify-center">
+                    {i + 1}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="pf-fs-13 font-semibold text-[var(--pf-ink)] leading-snug">
+                      {step.title}
+                    </p>
+                    <p className="mt-0.5 pf-fs-12 text-[var(--pf-muted)] leading-relaxed">
+                      {step.desc}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <PfButton fullWidth size="md" className="mt-5" onClick={onClose}>
+              {guideCard.confirmLabel ?? "知道了"}
+            </PfButton>
+          </div>
+        ) : phase === "done" && nextActionLabel ? (
           <div className="mt-5">
             <p className="pf-note text-center mb-2">现在可以{nextActionLabel}</p>
-            <PfButtonGroup>
+            <PfButtonGroup columns={2}>
               <PfButton aria-label={nextActionLabel} onClick={onNextAction}>制作</PfButton>
               <PfButton onClick={onClose} variant="secondary">关闭</PfButton>
             </PfButtonGroup>

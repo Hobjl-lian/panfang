@@ -284,6 +284,7 @@ h3 { font-size: 15px; font-weight: 640; }
   border: 1px solid var(--ab-border);
   background: var(--ab-card);
   color: var(--ab-text);
+  text-align: center;
   width: min(calc(100% - 28px), 440px);
   max-height: 85vh;
   max-height: 85dvh;
@@ -292,8 +293,10 @@ h3 { font-size: 15px; font-weight: 640; }
 }
 .ab-dialog[open] { display: grid; gap: 12px; }
 .ab-dialog::backdrop { background: #08090dcc; }
-.ab-dialog-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.ab-complete { display: flex; align-items: center; gap: 9px; }
+.ab-dialog-title { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: center; gap: 10px; }
+.ab-dialog-title h2 { text-align: center; }
+.ab-dialog-spacer { width: 44px; }
+.ab-complete { display: flex; align-items: center; justify-content: center; gap: 9px; }
 .ab-complete svg { color: #9bdbc3; flex: none; }
 .ab-dialog-full {
   max-width: 760px;

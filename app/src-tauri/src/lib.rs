@@ -11,6 +11,7 @@ pub mod generator_cmd;
 pub mod market;
 pub mod mi_log;
 pub mod paid;
+pub mod quickapp_wallpaper;
 pub mod video;
 pub mod watchface_bin;
 pub mod watchface_edit;
@@ -68,43 +69,7 @@ pub fn run() {
                 crash::attach(dir);
             }
 
-            // 日志：安卓 → logcat（adb 实时可读）；桌面 → 应用数据目录文件
-            #[cfg(all(target_os = "android", debug_assertions))]
-            android_logger::init_once(
-                android_logger::Config::default()
-                    .with_max_level(log::LevelFilter::Debug)
-                    .with_tag("WFInstaller"),
-            );
-            #[cfg(all(target_os = "android", not(debug_assertions)))]
-            android_logger::init_once(
-                android_logger::Config::default()
-                    .with_max_level(log::LevelFilter::Info)
-                    .with_tag("WFInstaller"),
-            );
-            #[cfg(not(target_os = "android"))]
-            {
-                let log_path = app
-                    .path()
-                    .app_data_dir()
-                    .map(|dir| dir.join("app.log"))
-                    .ok();
-                let file = log_path.and_then(|path| {
-                    std::fs::create_dir_all(path.parent()?).ok()?;
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                        .ok()
-                });
-                let mut builder = env_logger::Builder::from_env(
-                    env_logger::Env::default().default_filter_or("debug"),
-                );
-                builder.format_timestamp_millis();
-                if let Some(file) = file {
-                    builder.target(env_logger::Target::Pipe(Box::new(file)));
-                }
-                let _ = builder.try_init();
-            }
+            diag::init_logger(app_data_dir.clone());
             log::info!("[setup] logger ready");
 
             // corelib ECS 运行时（进程内一次性初始化）
@@ -161,12 +126,15 @@ pub fn run() {
             });
             // 连接总管：掉线检测 + 自动重连 + 前台服务保活（心跳循环在它内部起）
             conn::init(app.handle().clone(), core_handle);
+            // 快应用 Interconnect 消息常驻转发桥
+            bridge::spawn_interconnect_bridge(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             bridge::start_scan,
             bridge::stop_scan,
             bridge::device_connect,
+            bridge::device_cancel_connect,
             bridge::device_ensure_bt_permissions,
             bridge::mi_fitness_status,
             bridge::open_package_settings,
@@ -186,6 +154,7 @@ pub fn run() {
             paid::paid_bind_oauth_start,
             paid::paid_bind_oauth_poll,
             paid::paid_claim_order,
+            paid::paid_wearables,
             paid::paid_unbind,
             paid::paid_list,
             paid::paid_installs_get,
@@ -204,6 +173,12 @@ pub fn run() {
             bridge::watchface_uninstall,
             bridge::quickapp_get_list,
             bridge::quickapp_uninstall,
+            bridge::quickapp_send_message,
+            bridge::quickapp_launch,
+            quickapp_wallpaper::quickapp_wallpaper_send,
+            quickapp_wallpaper::quickapp_wallpaper_reset,
+            quickapp_wallpaper::quickapp_wallpaper_status,
+            quickapp_wallpaper::quickapp_wallpaper_cancel,
             cloud::xiaomi_login,
             cloud::xiaomi_web_login_start,
             cloud::xiaomi_2fa_url,

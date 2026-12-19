@@ -98,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
         file_id,
         None,
         None,
+        None,
         |sent, total| {
             if sent >= total || sent % (512 * 1024) < 8192 {
                 print!("\r    下载 {sent}/{total} 字节");

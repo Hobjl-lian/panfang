@@ -331,6 +331,7 @@ pub async fn watchface_render_preview(
             slot_choices: slot_choices.as_ref(),
             color_group,
             overlay_only: overlay_only.unwrap_or(false),
+            ..Default::default()
         };
         let (rgba, w, h) =
             crate::watchface_render::render_preview(&data, &model, theme_index, &opts)?;

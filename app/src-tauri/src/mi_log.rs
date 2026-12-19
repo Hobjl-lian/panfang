@@ -1289,22 +1289,39 @@ fn wearable_family_key(name: &str, model: &str) -> Option<String> {
         return None;
     }
 
+    let hardware_code = crate::bridge::xiaomi_hardware_device_code(model, "")
+        .or_else(|| crate::bridge::xiaomi_hardware_device_code(name, ""));
+    let hardware_family = match hardware_code {
+        Some("xmb9") => Some("mi-band-9"),
+        Some("xmb9p") => Some("mi-band-9-pro"),
+        Some("xmb10") => Some("mi-band-10"),
+        Some("xmb10p") => Some("mi-band-10-pro"),
+        Some("xmb11") => Some("mi-band-11"),
+        Some("xmrw5") => Some("redmi-watch-5"),
+        Some("xmrw5xring") => Some("redmi-watch-5-esim"),
+        Some("xmrw6") => Some("redmi-watch-6"),
+        Some("xmws3") => Some("xiaomi-watch-s3"),
+        Some("xmws4") => Some("xiaomi-watch-s4"),
+        Some("xmws5") => Some("xiaomi-watch-s5"),
+        _ => None,
+    };
+    if let Some(family) = hardware_family {
+        return Some(family.to_owned());
+    }
+
     // 按更具体（Pro / eSIM / 青春版 / 活力版）优先的顺序判断
     let is_pro = compact.contains("pro");
     let is_esim = compact.contains("esim");
     let is_lite = compact.contains("lite") || compact.contains("青春");
     let is_active = compact.contains("active") || compact.contains("活力");
 
-    if compact.contains("m2457") || compact.contains(".o62") || compact.ends_with("o62") {
+    if compact.contains("m2457") {
         return Some("mi-band-10".to_string());
     }
-    if compact.contains(".p67") || compact.ends_with("p67") {
-        return Some("mi-band-10-pro".to_string());
-    }
-    if compact.contains("m2402") || compact.contains(".n67") || compact.ends_with("n67") {
+    if compact.contains("m2402") {
         return Some("mi-band-9-pro".to_string());
     }
-    if compact.contains("m2345") || compact.contains(".n62") || compact.ends_with("n62") {
+    if compact.contains("m2345") {
         return Some("mi-band-9".to_string());
     }
     if compact.contains("m2333") || compact.contains(".m67") || compact.ends_with("m67") {
@@ -1320,8 +1337,8 @@ fn wearable_family_key(name: &str, model: &str) -> Option<String> {
             "redmi-watch-6".to_string()
         });
     }
-    if compact.contains("m2428") || compact.contains("xmrw5") || compact.contains("o65m") {
-        return Some(if is_esim || compact.contains("o65m") {
+    if compact.contains("m2428") || compact.contains("xmrw5") {
+        return Some(if is_esim || compact.contains("xmrw5xring") {
             "redmi-watch-5-esim".to_string()
         } else if is_lite {
             "redmi-watch-5-lite".to_string()
@@ -1361,8 +1378,8 @@ fn wearable_family_key(name: &str, model: &str) -> Option<String> {
             format!("redmi-band-{num}")
         });
     }
-    if let Some(num) = extract_series_number(&compact, &["小米手表s", "xiaomiwatchs", "miwatchs"]) {
-        return Some(format!("mi-watch-s{num}"));
+    if let Some(num) = extract_series_number(&compact, &["小米手表s", "小米watchs", "xiaomiwatchs", "miwatchs"]) {
+        return Some(format!("xiaomi-watch-s{num}"));
     }
     None
 }
@@ -1613,6 +1630,28 @@ fn iter_json_objects(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn matches_watch_and_band_hardware_to_the_correct_bluetooth_family() {
+        for (model, paired_name, expected) in [
+            ("miwear.watch.n66nfc", "小米手环 9 NFC 版", "mi-band-9"),
+            ("miwear.watch.o66lj", "Xiaomi Smart Band 10", "mi-band-10"),
+            ("miwear.watch.p67tc", "Xiaomi Smart Band 10 Pro", "mi-band-10-pro"),
+            ("miwear.watch.q66ys", "小米手环 11 原神版", "mi-band-11"),
+            ("miwear.watch.n62s", "Xiaomi Watch S3", "xiaomi-watch-s3"),
+            ("mijia.watch.o62", "Xiaomi Watch S4", "xiaomi-watch-s4"),
+            ("miwear.watch.p62lte", "小米 Watch S5", "xiaomi-watch-s5"),
+            ("miwear.watch.o65cn", "REDMI Watch 5", "redmi-watch-5"),
+            ("miwear.watch.o65mcn", "REDMI Watch 5 eSIM", "redmi-watch-5-esim"),
+        ] {
+            assert_eq!(wearable_family_key("", model).as_deref(), Some(expected), "{model}");
+            assert_eq!(wearable_family_key(paired_name, "").as_deref(), Some(expected), "{paired_name}");
+        }
+        assert_eq!(wearable_family_key("小米手环 10", "mijia.watch.o62").as_deref(), Some("xiaomi-watch-s4"));
+        assert_eq!(wearable_family_key("q66ys", "").as_deref(), Some("mi-band-11"));
+        assert_eq!(wearable_family_key("", "miwear.watch.o61"), None);
+        assert_eq!(wearable_family_key("", "miwear.watch.q63"), None);
+    }
 
     #[test]
     fn parses_json_encrypt_key_and_mac() {

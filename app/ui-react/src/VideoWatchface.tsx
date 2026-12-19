@@ -11,21 +11,20 @@ import { PreviewGrid, usePreviewHeight } from "./components/PageElements"
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useWatchfaceDeviceScreen } from "./app/useWatchfaceDeviceScreen";
+import { useCreatorMarketFaces } from "./app/useCreatorMarketFaces";
+import AwosCover from "./components/AwosCover";
+import CollectionCover from "./components/CollectionCover";
 import {
   ArrowClockwise,
-  ArrowCounterClockwise,
   ArrowsOutSimple,
   CheckCircle,
   DeviceMobile,
   Drop,
   FilmStrip,
-  Image as ImageIcon,
-  LockSimple,
-  Palette,
+
   Pause,
   Play,
   Plus,
-  Scissors,
   SunDim,
   VideoCamera,
   WarningCircle,
@@ -37,9 +36,16 @@ import {
   BusyOverlay,
   ConfirmDialog,
   CreatorHomePage,
-  TemplateAccess,
+  CreatorShowcaseCarousel,
+  TrialBadge,
+  TrialCanvasPicker,
   FlipToggleRow,
   MediaPicker,
+  EditorCard,
+  EditorResetButton,
+  FrameTemplateCard,
+  LayerSourceCard,
+  drawEmptyLayerGrid,
   PfButton,
   PfPillButton,
   SlotCanvasOverlay,
@@ -71,7 +77,7 @@ import {
   setKeepScreenOn,
   type ScreenInfo,
 } from "./tauri";
-import { GenCustomColorPanel, GenSlider } from "./Slider";
+import { GenSlider } from "./Slider";
 import DialPreviewFrame, { previewCornerRadius, previewImageScale } from "./DialPreviewFrame";
 import { drawClampedBlur } from "./canvasBlur";
 import { resetScroll, resetScrollGroup, useScrollMemory } from "./useScrollMemory";
@@ -120,6 +126,7 @@ function composeVideoThumbnail(
   layers: HTMLImageElement[],
   bg: CanvasImageSource | null,
   fill: string,
+  frameBehind?: HTMLImageElement | null,
 ): string | undefined {
   const canvas = document.createElement("canvas");
   const scale = Math.min(1, 320 / Math.max(width, height));
@@ -131,6 +138,7 @@ function composeVideoThumbnail(
   ctx.fillStyle = fill || "#000";
   ctx.fillRect(0, 0, width, height);
   if (bg) ctx.drawImage(bg, 0, 0, width, height);
+  if (frameBehind) ctx.drawImage(frameBehind, 0, 0, width, height);
   ctx.drawImage(sprite, box?.x ?? 0, box?.y ?? 0);
   for (const layer of layers) ctx.drawImage(layer, 0, 0, width, height);
   return canvas.toDataURL("image/png").split(",", 2)[1];
@@ -291,6 +299,7 @@ type Props = {
   initialProjectId?: string;
   /** 从表盘编辑页或安装完成浮层直达时，直接进入模板列表并展开对应模板 */
   initialTemplateId?: string;
+  initialCanvas?: [number, number];
   /** App 的返回守卫：页内不是首页时接管系统返回，逐级退 */
   backGuardRef?: { current: (() => boolean) | null };
   /** 页内进/退一级时同步 App 的 navDepth（页内也占历史条目，必须和 App 记的深度一致） */
@@ -513,7 +522,12 @@ function readyVideoJob(p: Project): string | undefined {
   return p.has_bin && p.job_status === "done" ? p.job_id : undefined;
 }
 
+function isVideoDraft(p: Project) {
+  return !p.job_id && !p.has_bin && !p.pending_submit && p.has_video
+}
+
 function videoWorkStatus(p: Project, download: BinDownloadState | undefined, showCompletion: boolean) {
+  if (isVideoDraft(p)) return { title: "本地作品", tone: "text-[var(--pf-muted)]" };
   if (jobIsActive(p.job_status)) {
     return { title: statusLabel(p.job_status), tone: "text-[var(--pf-primary)]" };
   }
@@ -874,6 +888,8 @@ async function captureByPlaying(
   });
 }
 
+let cachedVideoTemplates: Template[] = [];
+
 export default function VideoWatchface({
   onBack,
   deviceAddr,
@@ -882,6 +898,7 @@ export default function VideoWatchface({
   deviceConnected,
   initialProjectId,
   initialTemplateId,
+  initialCanvas,
   backGuardRef,
   onInternalDepthChange,
   onInstallTask,
@@ -917,9 +934,10 @@ export default function VideoWatchface({
   const [pollRevision, setPollRevision] = useState(0);
   const [recoveryFor, setRecoveryFor] = useState<string>();
   const [jobNotices, setJobNotices] = useState<Record<string, string>>({});
-  const [templates, setTemplates] = useState<Template[]>([]);
+  const [templates, setTemplates] = useState<Template[]>(() => cachedVideoTemplates);
+  const marketFaces = useCreatorMarketFaces(screen === "home", `${deviceConnected}:${deviceAddr}:${deviceModel}`);
   const [templatesError, setTemplatesError] = useState("");
-  const [loadingTemplates, setLoadingTemplates] = useState(false);
+  const [loadingTemplates, setLoadingTemplates] = useState(() => Boolean(invoke) && cachedVideoTemplates.length === 0);
   const { screen: deviceScreen, message: unsupportedDeviceMessage, ensureCurrentScreen } =
     useWatchfaceDeviceScreen(deviceAddr, deviceModel, deviceName, deviceConnected);
 
@@ -1036,7 +1054,9 @@ export default function VideoWatchface({
   const [exitAsk, setExitAsk] = useState(false);
   /** 模板卡片展开状态：样式超过 6 个时默认折叠，按模板 id 记 */
   const [expandedTemplates, setExpandedTemplates] = useState<Record<string, boolean>>({});
-  /** 未解锁点击「去解锁」/锁定样式时弹确认托盘的模板 */
+  const [trialSize, setTrialSize] = useState<[number, number] | undefined>(initialCanvas);
+
+  const templateSeq = useRef(0);
   const [unlockTarget, setUnlockTarget] = useState<Template | null>(null);
 
   // —— 页内各屏的滚动位置记忆 ——
@@ -1293,6 +1313,10 @@ export default function VideoWatchface({
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
     if (!slotConfig) return;
+    if (!bgReady) {
+      drawEmptyLayerGrid(ctx, cw, ch);
+      return;
+    }
     if (bgMode === "solid" && /^#[0-9a-fA-F]{6}$/.test(bgFill)) {
       ctx.fillStyle = bgFill;
       ctx.fillRect(0, 0, cw, ch);
@@ -1324,11 +1348,14 @@ export default function VideoWatchface({
       }
       bctx.restore();
     });
-  }, [cw, ch, slotConfig, bgMode, bgFill, bgScale, bgRot, bgDx, bgDy, bgBlur, bgDarken, bgFlipX, bgFlipY]);
+  }, [cw, ch, slotConfig, bgReady, bgMode, bgFill, bgScale, bgRot, bgDx, bgDy, bgBlur, bgDarken, bgFlipX, bgFlipY]);
 
   useEffect(() => {
     if (screen !== "edit") return;
+    const img = bgImgRef.current;
+    img?.addEventListener("load", drawBgPreview);
     drawBgPreview();
+    return () => img?.removeEventListener("load", drawBgPreview);
   }, [screen, drawBgPreview, bgPhotoUrl]);
   const clipLen = Math.max(0, trimEnd - trimStart);
   const fps = clipLen > 0 ? count / clipLen : 0;
@@ -1634,20 +1661,23 @@ export default function VideoWatchface({
 
   const loadTemplates = useCallback(async (): Promise<Template[] | null> => {
     if (!invoke) return null;
+    const seq = ++templateSeq.current;
     setLoadingTemplates(true);
     setTemplatesError("");
     try {
       const v = (await invoke("video_templates")) as { items?: Template[] };
       const list = Array.isArray(v?.items) ? v.items : [];
+      if (seq !== templateSeq.current) return null;
+      cachedVideoTemplates = list;
       setTemplates(list);
       return list;
     } catch (e) {
-      setTemplatesError(friendlyErr(e));
+      if (seq === templateSeq.current) setTemplatesError(friendlyErr(e));
       return null;
     } finally {
-      setLoadingTemplates(false);
+      if (seq === templateSeq.current) setLoadingTemplates(false);
     }
-  }, []);
+  }, [paidBound]);
 
   /** 外跳系统浏览器（购买链接）；无原生桥时回退新窗口 */
   const openExternal = (url: string) => {
@@ -1688,6 +1718,13 @@ export default function VideoWatchface({
 
   useEffect(() => {
     void loadTemplates();
+  }, [loadTemplates]);
+
+  useEffect(() => {
+    if (screen !== "project" || templates.some(t => t.id === unlockTarget?.id && t.unlocked)) setUnlockTarget(null);
+  }, [screen, templates, unlockTarget]);
+
+  useEffect(() => {
     return () => {
       if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     };
@@ -1696,7 +1733,7 @@ export default function VideoWatchface({
 
   // 从爱发电买完回到 App：解锁状态当场刷新，别让用户对着「未解锁」自己找刷新。
   useEffect(() => {
-    if (screen !== "templates") return;
+    if (screen !== "templates" && screen !== "edit" && screen !== "project") return;
     const onVisible = () => {
       if (document.visibilityState === "visible") void loadTemplates();
     };
@@ -1958,6 +1995,7 @@ export default function VideoWatchface({
    */
   const switchEditStyle = (tpl: Template, st: Style) => {
     if (st.id === style?.id) return;
+    if (hasSource) setDraftDirty(true);
     // 换样式后旧槽位高亮不再有效，先收起组件模式
     setSlotEditOpen(false);
     if (frameUrlRef.current) {
@@ -1977,6 +2015,26 @@ export default function VideoWatchface({
       };
     }
     setTemplate(tpl);
+    if (st.slot_config && st.id !== style?.id) {
+      setBgBlur(st.slot_config.bg_defaults?.blur ?? 8);
+      setBgDarken(st.slot_config.bg_defaults?.darken ?? 0.3);
+      const prevSolids = (style?.slot_config?.solid_colors || []).map((c) => c.toUpperCase());
+      const nextSolids = (st.slot_config.solid_colors || []).map((c) => c.toUpperCase());
+      const curFill = bgFill.toUpperCase();
+      if (bgMode === "" && nextSolids.length > 0) {
+        setBgMode("solid");
+        setBgFill(nextSolids[0]);
+      } else if (bgMode === "solid" && (!curFill || prevSolids.includes(curFill))) {
+        if (nextSolids.length > 0) {
+          setBgFill(nextSolids[0]);
+        } else if (bgPhotoUrl) {
+          setBgMode("photo");
+        } else {
+          setBgMode("");
+          setBgFill("");
+        }
+      }
+    }
     setStyle(st);
     const colors = st.frame_colors || [];
     setFrameColors(colors);
@@ -2004,18 +2062,16 @@ export default function VideoWatchface({
   }, [slotEditOpen, editableSlots, activeSlotIndex]);
 
   const startNew = (tpl: Template, st: Style) => {
-    if (!tpl.unlocked) {
-      setUnlockTarget(tpl);
-      return;
-    }
+
     setTemplate(tpl);
     setStyle(st);
     setSlotSelectionByStyle({});
     setFrameColors(st.frame_colors || []);
     setFrameColor(st.frame_colors?.length ? String(st.frame_colors[0].i) : "");
-    // 双槽位：不预设默认照片或纯色，必须由用户主动选
-    setBgMode("");
-    setBgFill("");
+    // 样式自带默认纯色（如零 UI 样式 1 深灰、样式 2 白色）时预填纯色，避免底图漆黑；用户随时可切照片
+    const defaultSolid = st.slot_config?.solid_colors?.[0]?.toUpperCase() || "";
+    setBgMode(defaultSolid ? "solid" : "");
+    setBgFill(defaultSolid);
     setBgPhotoUrl("");
     bgImgRef.current = null;
     bgLiveDragRef.current = null;
@@ -2081,11 +2137,6 @@ export default function VideoWatchface({
 
   // 表盘编辑页或安装完成浮层直达模板：进入模板列表后自动拉取并展开对应模板
   const openedTemplateRef = useRef("");
-  useEffect(() => {
-    if (initialProjectId || !initialTemplateId) return;
-    void loadTemplates();
-  }, [initialProjectId, initialTemplateId, loadTemplates]);
-
   useEffect(() => {
     if (initialProjectId || !initialTemplateId) return;
     if (openedTemplateRef.current === initialTemplateId) return;
@@ -2168,7 +2219,6 @@ export default function VideoWatchface({
             const mime = bp.data_b64.startsWith("iVBOR") ? "image/png" : "image/jpeg";
             const durl = `data:${mime};base64,${bp.data_b64}`;
             const im = new Image();
-            im.onload = () => drawBgPreview();
             im.src = durl;
             bgImgRef.current = im;
             setBgPhotoUrl(durl);
@@ -2178,7 +2228,7 @@ export default function VideoWatchface({
         }
       }
       setStyle(st);
-        setTemplate(null);
+      setTemplate(null);
       setProject(p);
       setProjectId(p.id);
       setVideoName(p.video_name || "");
@@ -2623,7 +2673,6 @@ export default function VideoWatchface({
     }
     await invoke("video_bg_photo_put", { projectId: id, photoB64: b64 });
     const prevIm = new Image();
-    prevIm.onload = () => drawBgPreview();
     prevIm.src = durl;
     bgImgRef.current = prevIm;
     setBgMode("photo");
@@ -3338,15 +3387,44 @@ export default function VideoWatchface({
         ? invoke("video_frame_asset", { styleId: style.id, color: frameColor })
           .then((asset) => previewImage("data:image/png;base64," + (asset as { b64: string }).b64))
         : Promise.resolve(null);
-      const [frameImage, overlays] = await Promise.all([frame, Promise.all(slotOverlayUrls.map(previewImage))]);
-      if (frameImage) overlays.unshift(frameImage);
+      const [frameImage, layers] = await Promise.all([
+        frame.catch(() => null), Promise.all(slotOverlayUrls.map(url => previewImage(url).catch(() => null))),
+      ]);
+      const overlays = layers.filter((img): img is HTMLImageElement => !!img);
+      const frameBehindWindow =
+        !!slotConfig &&
+        !slotConfig.window.rot &&
+        (activeTemplate?.id === "vtI6IRCEKMKQBZ" ||
+          /零\s*UI/i.test(activeTemplate?.name || project?.template_name || ""));
+      if (frameImage && !frameBehindWindow) overlays.unshift(frameImage);
       if (slotConfig) drawBgPreview();
-      return composeVideoThumbnail(cw, ch, sprite, slotConfig?.sprite_box, overlays,
-        slotConfig ? bgCanvasRef.current : null, bgFill);
+      return composeVideoThumbnail(
+        cw,
+        ch,
+        sprite,
+        slotConfig?.sprite_box,
+        overlays,
+        slotConfig ? bgCanvasRef.current : null,
+        bgFill,
+        frameBehindWindow ? frameImage : null,
+      );
     } catch (err) {
       console.warn("[video] 合成作品预览失败", err);
     }
   };
+
+  const backgroundParams = () => bgMode === "solid"
+  ? { fill: bgFill }
+  : {
+      scale: bgScale,
+      rotation: bgRot,
+      darken: bgDarken,
+      blur: bgBlur,
+      flipX: bgFlipX,
+      flipY: bgFlipY,
+      dx: bgDx,
+      dy: bgDy,
+    };
 
   const generate = async () => {
     const inv = invoke;
@@ -3378,6 +3456,20 @@ export default function VideoWatchface({
     }
     if (slotConfig && !bgReady) {
       showToast("请先在「底部背景」选择照片或纯色", "error");
+      return;
+    }
+    // 试做止于本地草稿，未确认授权时不创建提交轮次，也不抽帧、上传。
+    let target = activeTemplate;
+    if (!target) {
+      const list = await loadTemplates();
+      target = list?.find(t => t.styles.some(s => s.id === style.id)) ?? null;
+      if (!target) {
+        showToast(list ? "当前样式暂不可用，请更换模板" : "暂时无法核对模板权限，请稍后重试", "error");
+        return;
+      }
+    }
+    if (!target.unlocked) {
+      await saveDraft(true);
       return;
     }
     setBusy(slotConfig ? "正在合成底层背景…" : "正在抽帧…");
@@ -3436,19 +3528,7 @@ export default function VideoWatchface({
       let editorPreviewB64: string | undefined;
       if (!submission.ready) {
         if (slotConfig) {
-          const bgParams =
-            bgMode === "solid"
-              ? { fill: bgFill }
-              : {
-                  scale: bgScale,
-                  rotation: bgRot,
-                  darken: bgDarken,
-                  blur: bgBlur,
-                  flipX: bgFlipX,
-                  flipY: bgFlipY,
-                  dx: bgDx,
-                  dy: bgDy,
-                };
+          const bgParams = backgroundParams();
           await inv("video_compose_bg", {
             projectId,
             requestId,
@@ -3575,7 +3655,7 @@ export default function VideoWatchface({
    *  部分安卓 WebView 在滚动容器/手势区里会把合成 click 吞掉，pointerup 仍然会到。 */
   const triggerGenerate = () => {
     const now = Date.now();
-    if (busy || now - genLockRef.current < 900) return;
+    if (busy || loadingTemplates || now - genLockRef.current < 900) return;
     genLockRef.current = now;
     void generate();
   };
@@ -3787,7 +3867,7 @@ export default function VideoWatchface({
   };
 
   /** 保存当前草稿的参数和预览。 */
-  const saveDraft = async (): Promise<boolean> => {
+  const saveDraft = async (showResult = false): Promise<boolean> => {
     const inv = invoke;
     if (!inv || !projectId) {
       showToast("还没有可保存的素材", "error");
@@ -3795,6 +3875,13 @@ export default function VideoWatchface({
     }
     setBusy("正在保存作品…");
     try {
+      // 试做没有云任务的背景留档。保存同一份合成底图供作品详情播放。
+      if (slotConfig && bgReady && !project?.job_id && !project?.has_bin) {
+        await inv("video_compose_bg", {
+          projectId, requestId: null, canvasW: cw, canvasH: ch,
+          photoB64: null, paramsJson: JSON.stringify(backgroundParams()),
+        })
+      }
       const preview = await composeProjectPreview();
       const changed = !!(draftDirty && (project?.job_id || project?.has_bin)) || !!project?.draft_changed;
       await inv("video_project_update_meta", {
@@ -3844,8 +3931,16 @@ export default function VideoWatchface({
       });
       draftCreatedRef.current = false;
       setDraftDirty(false);
-      showToast("已保存到我的作品");
-      void loadProjects();
+      if (showResult) {
+        const saved = (await loadProjects())?.find(item => item.id === projectId);
+        if (!saved) throw new Error("作品已保存，请从我的作品重新打开");
+        setProject(saved);
+        if (screensRef.current[screensRef.current.length - 2] === "project") backFromScreen();
+        else replaceScreen("project");
+      } else {
+        showToast("已保存到我的作品");
+        void loadProjects();
+      }
       return true;
     } catch (e) {
       showToast(friendlyErr(e), "error");
@@ -4237,7 +4332,28 @@ export default function VideoWatchface({
   }, [screen, detailPlaying, detailVideoReady, detailLiveReady, detailVideoUrl]);
 
 
+  const templateSizes = (screen === "home" || screen === "templates")
+    ? templates.flatMap(t => t.styles.map(s => [s.canvas_w, s.canvas_h] as [number, number]))
+    : [];
+  const preferredStyle = templates.find(t => t.id === initialTemplateId)?.styles[0];
+  const availableSize = (size?: [number, number] | null) =>
+    size && templateSizes.find(s => s[0] === size[0] && s[1] === size[1]);
+  const selectedSize = deviceConnected ? deviceScreen : availableSize(trialSize) ||
+    (preferredStyle && [preferredStyle.canvas_w, preferredStyle.canvas_h]) ||
+    availableSize(deviceScreen) || availableSize([336, 480]) || templateSizes[0];
+
   if (screen === "home") {
+    const showcaseItems = templates.flatMap(tpl => {
+      const st = tpl.styles.find(s => s.canvas_w === selectedSize?.[0] && s.canvas_h === selectedSize?.[1])
+        ?? (deviceConnected ? undefined : tpl.styles[0]);
+      if (!st) return [];
+      const matchingFaces = marketFaces.filter(f => f.videoTemplateId === tpl.id && f.showcaseUrl);
+      const face = matchingFaces.find(f => f.screen[0] === st.canvas_w && f.screen[1] === st.canvas_h)
+        ?? matchingFaces[0];
+      const url = navigator.onLine ? face?.showcaseUrl : undefined;
+      const screen: [number, number] = (url && face?.screen) || [st.canvas_w, st.canvas_h];
+      return [{ id: tpl.id, name: tpl.name, screen, tpl, st, face, url }];
+    });
     const jobTime = (p: Project) => p.job_created_at ?? p.created_at ?? p.updated_at ?? 0;
     const latestJob = projects.reduce<Project | undefined>((latest, p) => (
       p.job_id && (!latest || jobTime(p) > jobTime(latest)) ? p : latest
@@ -4247,11 +4363,28 @@ export default function VideoWatchface({
       downloadStates[latestJob.job_id ?? ""],
       seenVideoJobs[latestJob.id] !== `done:${latestJob.job_id}`,
     );
+    const showShowcase = showcaseItems.length > 0 || (loadingTemplates && !templatesError);
     return (
       <CreatorHomePage
         key={`${screen}-${screenSeq}`}
         title="视频表盘"
         heroTitle="用视频或动图制作表盘"
+        showcase={showShowcase && (
+          <CreatorShowcaseCarousel
+            items={showcaseItems}
+            loading={loadingTemplates}
+            fallbackScreen={selectedSize ?? deviceScreen ?? [336, 480]}
+            onSelect={({ tpl, st }) => startNew(tpl, st)}
+            renderCover={({ tpl, st, face, url }, active) => {
+              const fallback = st.preview_url ? new URL(st.preview_url, API_BASE).href : face?.coverUrl;
+              const Cover = tpl.id === "awos" || face?.paidProductId === "p_jgrf0i51hcyt" ? AwosCover : CollectionCover;
+              return url
+                ? <Cover key={url} url={url} fallback={fallback || ""} forceActive={active} loop />
+                : fallback && <img src={fallback} alt="" className="size-full object-cover" />;
+            }}
+          />
+        )}
+        trial={templates.length > 0 && templates.every(t => !t.unlocked)}
         heroIcon={<VideoCamera className="w-6 h-6" />}
         worksIcon={<FilmStrip className="w-6 h-6" />}
         worksCountLabel={allVisibleProjects.length > 0 ? `${allVisibleProjects.length} 个` : projectsError ? "读取失败" : "暂无作品"}
@@ -4543,26 +4676,30 @@ export default function VideoWatchface({
   // ---------------------------------------------------------------- 模板列表
 
   if (screen === "templates") {
-    // 已连接时按尺寸筛选，离线可浏览全部模板。
-    const shownTemplates = deviceScreen
-      ? templates
-          .map((t) => ({
-            ...t,
-            styles: t.styles.filter(
-              (s) => s.canvas_w === deviceScreen[0] && s.canvas_h === deviceScreen[1]
-            ),
-          }))
-          .filter((t) => t.styles.length > 0)
-      : templates;
-    // 全部模板都没解锁：顶部只留一条状态 + 一个购买动作，卡片照常展示（能看见就是卖点）
-    const allLocked = shownTemplates.length > 0 && shownTemplates.every((t) => !t.unlocked);
-    const buyUrl = shownTemplates.find((t) => !t.unlocked)?.buy_url || "https://afdian.com/a/Hobjl";
+    const sizes = templateSizes;
+    const selected = selectedSize;
+    const shownTemplates = templates.map(t => ({
+      ...t, styles: t.styles.filter(s => s.canvas_w === selected?.[0] && s.canvas_h === selected?.[1]),
+    })).filter(t => t.styles.length).sort((a, b) => Number(b.id === initialTemplateId) - Number(a.id === initialTemplateId));
+    const hasTrial = shownTemplates.some(t => !t.unlocked);
     return (
       <div
         key={`${screen}-${screenSeq}`}
         className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
       >
-        <TopBar title="选择模板" onBack={backFromScreen} />
+        <TopBar
+          title="选择模板"
+          onBack={backFromScreen}
+          right={hasTrial && !loadingTemplates && !templatesError && (
+            <PfPillButton
+              variant="secondary"
+              aria-label={paidBound ? "同步已购" : "已购绑定"}
+              onClick={paidBound ? () => void loadTemplates() : onOpenPaid}
+            >
+              {paidBound ? "同步已购" : "已购绑定"}
+            </PfPillButton>
+          )}
+        />
         <div className="flex-1 min-h-0 overflow-hidden relative">
           <div
             ref={templatesScroll.ref}
@@ -4571,6 +4708,7 @@ export default function VideoWatchface({
             data-rb-always="1"
             className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
           >
+        {!deviceConnected && selected && <TrialCanvasPicker sizes={sizes} value={[selected[0], selected[1]]} onChange={setTrialSize} />}
         {deviceConnected && !deviceScreen ? (
           <Empty text={unsupportedDeviceMessage} />
         ) : loadingTemplates ? (
@@ -4599,9 +4737,6 @@ export default function VideoWatchface({
           />
         ) : (
           <div className="flex flex-col gap-4">
-            {allLocked && (
-              <TemplateAccess onBind={paidBound ? undefined : onOpenPaid} onRefresh={() => void loadTemplates()} />
-            )}
             {shownTemplates.map((tpl) => {
               const expanded = !!expandedTemplates[tpl.id];
               const visibleStyles = expanded ? tpl.styles : tpl.styles.slice(0, 6);
@@ -4620,7 +4755,7 @@ export default function VideoWatchface({
                         {tpl.styles.length} 种样式
                       </p>
                     </div>
-                    {tpl.unlocked && <CheckCircle className="size-5 shrink-0 text-[var(--pf-ok)]" />}
+                    {tpl.unlocked ? <CheckCircle className="size-5 shrink-0 text-[var(--pf-ok)]" /> : <TrialBadge />}
                   </div>
                   <PreviewGrid columns={3} maxWidth={84}>
                     {cellWidth => visibleStyles.map((st) => {
@@ -4630,13 +4765,7 @@ export default function VideoWatchface({
                         <button
                           key={st.id}
                           type="button"
-                          onClick={() => {
-                            if (tpl.unlocked) {
-                              startNew(tpl, st);
-                            } else {
-                              setUnlockTarget(tpl);
-                            }
-                          }}
+                          onClick={() => startNew(tpl, st)}
                           className="w-full min-w-0 flex flex-col items-center gap-1.5 pf-press cursor-pointer"
                         >
                           <span className="flex flex-1 w-full items-end justify-center">
@@ -4665,11 +4794,6 @@ export default function VideoWatchface({
                                   </div>
                                 )}
                               </DialPreviewFrame>
-                              {!tpl.unlocked && (
-                                <span className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-[var(--pf-card)] pf-card-border shadow-[0_1px_3px_rgba(0,0,0,0.12)] text-[var(--pf-i-45)] flex items-center justify-center z-10">
-                                  <LockSimple className="w-3 h-3" />
-                                </span>
-                              )}
                             </span>
                           </span>
                           <span className="w-full text-center pf-fs-12 font-semibold text-[var(--pf-ink)] truncate">
@@ -4701,25 +4825,6 @@ export default function VideoWatchface({
           </div>
         </div>
 
-        <UnlockSheet
-          open={!!unlockTarget}
-          title={unlockTarget?.name || ""}
-          paidBound={paidBound}
-          onClose={() => setUnlockTarget(null)}
-          onOpenPaid={onOpenPaid}
-          onBuy={() => {
-            const url = unlockTarget?.buy_url || buyUrl
-            setUnlockTarget(null)
-            openExternal(url)
-          }}
-          onRefresh={async () => {
-            const list = await loadTemplates()
-            if (!list) return false
-            const hit = list.find((t) => t.id === unlockTarget?.id)
-            return !!hit?.unlocked
-          }}
-          showToast={showToast}
-        />
       </div>
     );
   }
@@ -4728,7 +4833,7 @@ export default function VideoWatchface({
 
   if (screen === "edit") {
     const galleryCanvas: [number, number] | null =
-      deviceScreen ?? (style ? [style.canvas_w, style.canvas_h] : null);
+      style ? [style.canvas_w, style.canvas_h] : deviceScreen;
     const showStyles = (activeTemplate?.styles ?? []).filter(st => !galleryCanvas ||
       (st.canvas_w === galleryCanvas[0] && st.canvas_h === galleryCanvas[1])).length > 1;
     const canDragBg = bgMode === "photo" && !!bgPhotoUrl;
@@ -4742,10 +4847,10 @@ export default function VideoWatchface({
         <TopBar
           title={project ? "继续制作" : "制作视频表盘"}
           onBack={requestLeaveEdit}
-          right={
+          right={hasSource &&
             <PfPillButton
               variant="primary"
-              disabled={!hasSource || !projectId || !!busy}
+              disabled={!projectId || !!busy}
               onClick={() => void saveDraft()}
             >
               保存
@@ -4756,7 +4861,7 @@ export default function VideoWatchface({
         {/* 顶部固定：设备预览（往下滚不会把画布带走）；顶部留出顶栏高度，避免被模糊层盖住 */}
         <div
           data-no-rb="1"
-          className={`shrink-0 px-4 pb-2 relative z-10 touch-none ${!hasSource && !slotEditOpen ? (showStyles ? "flex flex-col justify-center h-[68%]" : "flex flex-col justify-center h-full pb-12") : ""}`}
+          className={`shrink-0 px-4 pb-2 relative z-10 touch-none ${!hasSource && !slotEditOpen ? (showStyles ? "flex flex-col justify-center flex-1 min-h-0" : "flex flex-col justify-center h-full pb-12") : ""}`}
           style={{ paddingTop: TOPBAR_H }}
         >
           <DialPreviewFrame
@@ -4765,18 +4870,7 @@ export default function VideoWatchface({
             width={previewFrame.w}
             height={previewFrame.h}
             className="mx-auto"
-            innerClassName={slotConfig && !bgReady ? "" : "bg-black"}
-            innerStyle={
-              slotConfig && !bgReady
-                ? {
-                    backgroundColor: "#e5e7eb",
-                    backgroundImage:
-                      "linear-gradient(45deg, #d1d5db 25%, transparent 25%), linear-gradient(-45deg, #d1d5db 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #d1d5db 75%), linear-gradient(-45deg, transparent 75%, #d1d5db 75%)",
-                    backgroundSize: "16px 16px",
-                    backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0",
-                  }
-                : undefined
-            }
+            innerClassName="bg-black"
             style={{ touchAction: "none" }}
             onPointerDown={onCropDown}
             onPointerMove={onCropMove}
@@ -4791,7 +4885,16 @@ export default function VideoWatchface({
                 className="absolute inset-0 w-full h-full pointer-events-none select-none"
               />
             )}
-            {slotConfig ? (
+            {hasSource && framePreviewUrl && !!slotConfig && !slotConfig.window.rot &&
+              (activeTemplate?.id === "vtI6IRCEKMKQBZ" || /零\s*UI/i.test(activeTemplate?.name || project?.template_name || "")) && (
+              <img
+                src={framePreviewUrl}
+                alt=""
+                draggable={false}
+                className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+              />
+            )}
+            {hasSource && slotConfig ? (
               <div
                 className="absolute overflow-hidden"
                 style={{
@@ -4887,13 +4990,14 @@ export default function VideoWatchface({
               <button aria-label="选择视频"
                 type="button"
                 onClick={() => fileRef.current?.click()}
-                className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-white/70 cursor-pointer"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-white/90 cursor-pointer bg-[#30343e]"
               >
                 <VideoCamera className="w-8 h-8" />
                 <span className="pf-fs-14 font-medium">选视频</span>
               </button>
             )}
-            {(hasSource || slotConfig) && framePreviewUrl && (
+            {hasSource && framePreviewUrl && !(!!slotConfig && !slotConfig.window.rot &&
+              (activeTemplate?.id === "vtI6IRCEKMKQBZ" || /零\s*UI/i.test(activeTemplate?.name || project?.template_name || ""))) && (
               <img
                 src={framePreviewUrl}
                 alt=""
@@ -4901,8 +5005,7 @@ export default function VideoWatchface({
                 className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
               />
             )}
-            {(hasSource || slotConfig || slotEditOpen) &&
-              (useSlotLayers
+            {hasSource && (useSlotLayers
                 ? slotOverlayUrls.map((url) => (
                     <img
                       key={url}
@@ -4941,30 +5044,24 @@ export default function VideoWatchface({
           {!hasSource && !slotEditOpen && (
             <p className="pf-note mt-3 text-center">{slotConfig ? "先选视频，再设置底图" : "可从视频或动图中截取最多 5 秒"}</p>
           )}
-          {hasSource && slotConfig ? (
-            <div className="mt-1.5 flex items-center justify-center">
+          {hasSource && <div className="mt-1.5 flex items-center justify-center gap-2">
+            {slotConfig && (
               <div role="group" aria-label="预览编辑模式" className="inline-flex rounded-full bg-[var(--pf-bg-5)] p-0.5">
                 {([
                   { id: "video", label: "视频" },
                   { id: "bg", label: "底图" },
-                  { id: "slots", label: "组件" },
                 ] as const).map(({ id, label }) => {
-                  if (id === "slots" && editableSlots.length === 0) return null;
                   const active = id === activePreviewMode;
                   return (
                     <button
                       key={id}
                       type="button"
-                      aria-label={id === "slots" ? label : `拖动${label}`}
+                      aria-label={`拖动${label}`}
                       disabled={id === "bg" && !canDragBg}
                       aria-pressed={active}
                       onClick={() => {
-                        if (id === "slots") {
-                          setSlotEditOpen((open) => !open);
-                        } else {
-                          setSlotEditOpen(false);
-                          setDragTarget(id);
-                        }
+                        setSlotEditOpen(false);
+                        setDragTarget(id);
                       }}
                       className={`h-8 cursor-pointer whitespace-nowrap rounded-full px-3 pf-fs-12 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)] disabled:cursor-default disabled:text-[var(--pf-i-25)] ${
                         active
@@ -4977,17 +5074,16 @@ export default function VideoWatchface({
                   );
                 })}
               </div>
-            </div>
-          ) : hasSource && editableSlots.length > 0 ? (
-            <div className="mt-1.5 flex items-center justify-center">
+            )}
+            {editableSlots.length > 0 && (
               <SlotPreviewPill
                 active={slotEditOpen}
                 customized={slotCustomized}
                 count={editableSlots.length}
                 onToggle={() => setSlotEditOpen((v) => !v)}
               />
-            </div>
-          ) : null}
+            )}
+          </div>}
         </div>
 
         <input
@@ -5005,7 +5101,26 @@ export default function VideoWatchface({
           onChange={onPickBgFile}
         />
 
-        <div className="flex-1 min-h-0 overflow-hidden relative">
+        {!hasSource && !slotEditOpen && (
+          <div className="shrink-0 px-4 pb-6 safe-bottom-panel">
+            <StyleGallery
+              items={(activeTemplate?.styles ?? []).map((st) => ({
+                id: st.id,
+                name: st.name,
+                thumbUrl: st.preview_url ? `${API_BASE}${st.preview_url}` : undefined,
+                screen: [st.canvas_w || cw, st.canvas_h || ch] as [number, number],
+              }))}
+              activeId={style?.id || ""}
+              onSelect={(id) => {
+                const next = activeTemplate?.styles.find((s) => s.id === id);
+                if (next && activeTemplate) switchEditStyle(activeTemplate, next);
+              }}
+              filterScreen={galleryCanvas}
+              fallbackIcon={<FilmStrip className="w-4 h-4" />}
+            />
+          </div>
+        )}
+        <div className={hasSource ? "flex-1 min-h-0 overflow-hidden relative" : "hidden"}>
           <div
             data-rb="y"
             data-rb-always="1"
@@ -5030,333 +5145,189 @@ export default function VideoWatchface({
                 slotEditOpen && editableSlots.length > 0 ? "hidden" : ""
               }`}
             >
-              <StyleGallery
-                items={(activeTemplate?.styles ?? []).map((st) => ({
-                  id: st.id,
-                  name: st.name,
-                  thumbUrl: st.preview_url ? `${API_BASE}${st.preview_url}` : undefined,
-                  screen: [st.canvas_w || cw, st.canvas_h || ch] as [number, number],
-                }))}
-                activeId={style?.id || ""}
-                onSelect={(id) => {
-                  const next = activeTemplate?.styles.find((s) => s.id === id);
-                  if (next && activeTemplate) switchEditStyle(activeTemplate, next);
-                }}
-                filterScreen={galleryCanvas}
-                fallbackIcon={<FilmStrip className="w-4 h-4" />}
-              />
-
-              {hasSource && <>
-              <MediaPicker
-                hasMedia={hasSource}
-                emptyLabel="选视频"
-                replaceLabel="更换视频"
-                previewUrl={videoCover || undefined}
-                previewNode={
-                  videoCover ? undefined : (
-                    <div className="w-full h-full flex items-center justify-center text-[var(--pf-i-30)]">
-                      <VideoCamera className="w-5 h-5" />
-                    </div>
-                  )
-                }
-                onPick={() => fileRef.current?.click()}
-              />
-
-              {slotConfig && (
-                <section
-                  ref={bgCardRef}
-                  className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3"
-                >
-                  <div className="flex items-center justify-between">
-                    <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] flex items-center gap-2">
-                      <ImageIcon className="w-4 h-4 text-[var(--pf-primary)]" />
-                      底部背景
-                    </h3>
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full pf-fs-11 font-medium ${
-                        bgReady
-                          ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
-                          : "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]"
-                      }`}
-                    >
-                      {bgReady ? (bgMode === "solid" ? "纯色已选" : "照片已选") : "必选"}
-                    </span>
-                  </div>
-
-                  <div className="flex rounded-full bg-[var(--pf-bg-5)] p-1">
-                    <button aria-label="选照片"
-                      type="button"
-                      onClick={() => {
-                        setBgMode("photo");
-                        if (bgPhotoUrl) setDragTarget("bg");
-                      }}
-                      className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
-                        bgMode === "photo"
-                          ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold"
-                          : "text-[var(--pf-muted)] font-medium"
-                      }`}
-                    >
-                      照片
-                    </button>
-                    <button aria-label="纯色背景"
-                      type="button"
-                      onClick={() => {
-                        setBgMode("solid");
-                        setDragTarget("video");
-                      }}
-                      className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
-                        bgMode === "solid"
-                          ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold"
-                          : "text-[var(--pf-muted)] font-medium"
-                      }`}
-                    >
-                      纯色
-                    </button>
-                  </div>
-
-                  {bgMode === "photo" && (
-                    <div className="flex flex-col gap-2">
-                      <MediaPicker
-                        hasMedia={!!bgPhotoUrl}
-                        emptyLabel="选图"
-                        replaceLabel="更换照片"
-                        previewUrl={bgPhotoUrl || undefined}
-                        onPick={() => bgFileRef.current?.click()}
-                      />
-                      {videoReady && (
-                        <button aria-label="用视频首帧"
-                          type="button"
-                          onClick={() => void extractVideoFirstFrameAsBg()}
-                          className="w-full h-9 rounded-xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-press-card pf-fs-12 font-medium cursor-pointer flex items-center justify-center gap-1.5"
-                        >
-                          <FilmStrip className="w-4 h-4" />
-                          取首帧
-                        </button>
-                      )}
-                      {bgPhotoUrl && (
-                        <>
-                          <GenSlider
-                            icon={<ArrowsOutSimple className="w-4 h-4" />}
-                            label="缩放"
-                            value={bgScale}
-                            ctl={{ default: 1, min: 0.2, max: 3, step: 0.01, adjustable: true }}
-                            text={`${bgScale.toFixed(2)}x`}
-                            onChange={setBgScale}
-                          />
-                          <GenSlider
-                            icon={<ArrowClockwise className="w-4 h-4" />}
-                            label="旋转"
-                            value={bgRot}
-                            ctl={{ default: 0, min: -180, max: 180, step: 1, adjustable: true }}
-                            text={`${bgRot > 0 ? "+" : ""}${Math.round(bgRot)}°`}
-                            onChange={setBgRot}
-                          />
-                          <GenSlider
-                            icon={<SunDim className="w-4 h-4" />}
-                            label="压暗"
-                            value={bgDarken}
-                            ctl={{
-                              default: slotConfig.bg_defaults?.darken ?? 0.3,
-                              min: 0,
-                              max: 1,
-                              step: 0.01,
-                              adjustable: true,
-                            }}
-                            text={`${Math.round(bgDarken * 100)}%`}
-                            onChange={setBgDarken}
-                          />
-                          <GenSlider
-                            icon={<Drop className="w-4 h-4" />}
-                            label="模糊"
-                            value={bgBlur}
-                            ctl={{
-                              default: slotConfig.bg_defaults?.blur ?? 8,
-                              min: 0,
-                              max: 40,
-                              step: 1,
-                              adjustable: true,
-                            }}
-                            text={`${Math.round(bgBlur)}`}
-                            onChange={setBgBlur}
-                          />
-                          <FlipToggleRow
-                            flipX={bgFlipX}
-                            flipY={bgFlipY}
-                            onToggleX={() => setBgFlipX((v) => !v)}
-                            onToggleY={() => setBgFlipY((v) => !v)}
-                            className="pt-1"
-                          />
-                          <button aria-label="恢复默认"
-                            type="button"
-                            onClick={() => {
-                              setBgScale(1);
-                              setBgRot(0);
-                              setBgDx(0);
-                              setBgDy(0);
-                              setBgBlur(slotConfig.bg_defaults?.blur ?? 8);
-                              setBgDarken(slotConfig.bg_defaults?.darken ?? 0.3);
-                              setBgFlipX(false);
-                              setBgFlipY(false);
-                            }}
-                            className="w-full h-10 rounded-xl bg-[var(--pf-bg-5)] hover:bg-[var(--pf-bg-10)] pf-press-card pf-fs-13 font-medium text-[var(--pf-muted)] cursor-pointer flex items-center justify-center gap-1.5"
-                          >
-                            <ArrowCounterClockwise className="w-4 h-4" />
-                            重置
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {bgMode === "solid" && (
-                    <div className="flex flex-col gap-3">
-                      {slotConfig.solid_colors && slotConfig.solid_colors.length > 0 && (
-                        <div className="grid grid-cols-6 gap-x-3 gap-y-3 justify-items-center px-1 py-1">
-                          {slotConfig.solid_colors.map((hex) => {
-                            const active = bgFill.toLowerCase() === hex.toLowerCase();
-                            return (
-                              <button
-                                key={hex}
-                                type="button"
-                                title={hex}
-                                onClick={() => setBgFill(hex.toUpperCase())}
-                                className={`w-9 h-9 rounded-full transition-all cursor-pointer ${
-                                  active
-                                    ? "ring-2 ring-[var(--pf-primary)] ring-offset-2 ring-offset-[var(--pf-card)]"
-                                    : "ring-1 ring-[var(--pf-bd-10)]"
-                                }`}
-                                style={{ background: hex }}
-                              />
-                            );
-                          })}
-                        </div>
-                      )}
-                      <div className="rounded-2xl bg-[var(--pf-bg-3)] p-3">
-                        <GenCustomColorPanel
-                          value={bgFill}
-                          onChange={(hex) => setBgFill(hex)}
-                          placeholder="自定义颜色"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </section>
+              {hasSource && (
+                <StyleGallery
+                  items={(activeTemplate?.styles ?? []).map((st) => ({
+                    id: st.id,
+                    name: st.name,
+                    thumbUrl: st.preview_url ? `${API_BASE}${st.preview_url}` : undefined,
+                    screen: [st.canvas_w || cw, st.canvas_h || ch] as [number, number],
+                  }))}
+                  activeId={style?.id || ""}
+                  onSelect={(id) => {
+                    const next = activeTemplate?.styles.find((s) => s.id === id);
+                    if (next && activeTemplate) switchEditStyle(activeTemplate, next);
+                  }}
+                  filterScreen={galleryCanvas}
+                  fallbackIcon={<FilmStrip className="w-4 h-4" />}
+                />
               )}
 
-              <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3 overflow-hidden">
-                <div className="flex items-center justify-between">
-                  <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] flex items-center gap-2">
-                    <Scissors className="w-4 h-4 text-[var(--pf-primary)]" />
-                    截取片段
-                  </h3>
-                  <span className="pf-fs-12 font-medium text-[var(--pf-muted)]">
-                    {duration > 0
-                      ? tlZoom > 1.01
-                        ? `${tlZoom.toFixed(1)}x，已选 ${fmtTime(clipLen)}`
-                        : `已选 ${fmtTime(clipLen)}`
-                      : "—"}
-                  </span>
-                </div>
+              {hasSource && <>
+              <FrameTemplateCard colors={frameColors} value={frameColor} onPick={key => { setFrameColor(key); setDraftDirty(true); }} />
+              <EditorCard title="视频画面" status={isGif ? "动图" : "视频"}>
+                <MediaPicker
+                  hasMedia={hasSource}
+                  emptyLabel="选视频"
+                  replaceLabel="更换视频"
+                  previewUrl={videoCover || undefined}
+                  previewNode={
+                    videoCover ? undefined : (
+                      <div className="w-full h-full flex items-center justify-center text-[var(--pf-i-30)]">
+                        <VideoCamera className="w-5 h-5" />
+                      </div>
+                    )
+                  }
+                  onPick={() => fileRef.current?.click()}
+                />
+                <GenSlider
+                  icon={<ArrowsOutSimple className="w-4 h-4" />}
+                  label="缩放"
+                  value={zoom}
+                  ctl={{ default: 1, min: 1, max: 3, step: 0.01, adjustable: true }}
+                  text={`${zoom.toFixed(2)}x`}
+                  onChange={(v) => setZoom(v)}
+                  disabled={!videoDim}
+                />
+                <FlipToggleRow
+                  flipX={videoFlipX}
+                  flipY={videoFlipY}
+                  onToggleX={() => {
+                    setVideoFlipX((v) => !v);
+                    setDraftDirty(true);
+                  }}
+                  onToggleY={() => {
+                    setVideoFlipY((v) => !v);
+                    setDraftDirty(true);
+                  }}
+                  disabled={!videoDim}
+                />
+              </EditorCard>
 
+              <EditorCard title="截取片段" className="overflow-hidden"
+                status={duration > 0
+                  ? (tlZoom > 1.01 ? `${tlZoom.toFixed(1)}x，` : "") + `已选 ${fmtTime(clipLen)}`
+                  : "—"}
+              >
                 {showTrimHint && videoReady && (
                   <p className="pf-note">拖动两端截取片段，双指缩放时间轴</p>
                 )}
-                {/* 轨道：缩略图 + 选区；单指拖选区/平移，双指缩放 */}
-                <div
-                  ref={trimTrackRef}
-                  data-no-rb="1"
-                  className="relative h-14 rounded-xl bg-[var(--pf-bg-6)]"
-                  style={{ touchAction: "none" }}
-                  onPointerDown={onTrackDown}
-                  onPointerUpCapture={() => { if (videoReady) dismissTrimHint(); }}
-                  onPointerMove={onTrackMove}
-                  onPointerUp={onTrackUp}
-                  onPointerCancel={onTrackUp}
-                >
-                  <div className="absolute inset-0 rounded-xl overflow-hidden">
-                    {/* 序列帧：16 格铺满当前视野，放大后按新视野重新取帧 */}
-                    <div className="absolute inset-0 flex h-full">
-                      {Array.from({ length: THUMB_TILES }).map((_, i) => {
-                        const src = tiles[i]?.src;
-                        return src ? (
-                          <img
-                            key={i}
-                            src={src}
-                            alt=""
-                            className="h-full flex-1 object-cover"
-                            style={{
-                              transform:
-                                videoFlipX || videoFlipY
-                                  ? `scale(${videoFlipX ? -1 : 1}, ${videoFlipY ? -1 : 1})`
-                                  : undefined,
-                            }}
-                          />
-                        ) : (
-                          <div key={i} className="h-full flex-1 bg-[var(--pf-bg-5)]" />
-                        );
-                      })}
+                {/* 轨道：系统相册式一体化裁剪框；外层留 14px 给两侧耳柄，内层保持 0%~100% 精准坐标 */}
+                <div className="px-3.5 py-1">
+                  <div
+                    ref={trimTrackRef}
+                    data-no-rb="1"
+                    className="relative h-14 rounded-[10px] bg-[var(--pf-bg-6)]"
+                    style={{ touchAction: "none" }}
+                    onPointerDown={onTrackDown}
+                    onPointerUpCapture={() => { if (videoReady) dismissTrimHint(); }}
+                    onPointerMove={onTrackMove}
+                    onPointerUp={onTrackUp}
+                    onPointerCancel={onTrackUp}
+                  >
+                    <div className="absolute inset-0 rounded-[10px] overflow-hidden">
+                      {/* 序列帧：16 格铺满当前视野，选区内保持原色透亮，只压暗选区外 */}
+                      <div className="absolute inset-0 flex h-full">
+                        {Array.from({ length: THUMB_TILES }).map((_, i) => {
+                          const src = tiles[i]?.src;
+                          return src ? (
+                            <img
+                              key={i}
+                              src={src}
+                              alt=""
+                              className="h-full flex-1 object-cover"
+                              style={{
+                                transform:
+                                  videoFlipX || videoFlipY
+                                    ? `scale(${videoFlipX ? -1 : 1}, ${videoFlipY ? -1 : 1})`
+                                    : undefined,
+                              }}
+                            />
+                          ) : (
+                            <div key={i} className="h-full flex-1 bg-[var(--pf-bg-5)]" />
+                          );
+                        })}
+                      </div>
+
+                      {/* 选区外压暗，选区内保持原片清晰度 */}
+                      <div
+                        className="absolute inset-y-0 left-0 bg-[var(--pf-trim-veil)] pointer-events-none"
+                        style={{ width: `${Math.max(0, Math.min(100, startPct))}%` }}
+                      />
+                      <div
+                        className="absolute inset-y-0 right-0 bg-[var(--pf-trim-veil)] pointer-events-none"
+                        style={{
+                          width: `${Math.max(0, 100 - Math.max(0, Math.min(100, endPct)))}%`,
+                        }}
+                      />
                     </div>
 
-                    {/* 选区外压暗（全部裁在轨道里，蓝色不会跑到外面） */}
-                    <div
-                      className="absolute inset-y-0 left-0 bg-[var(--pf-mask-soft)]"
-                      style={{ width: `${Math.max(0, Math.min(100, startPct))}%` }}
-                    />
-                    <div
-                      className="absolute inset-y-0 right-0 bg-[var(--pf-mask-soft)]"
-                      style={{
-                        width: `${Math.max(0, 100 - Math.max(0, Math.min(100, endPct)))}%`,
-                      }}
-                    />
-                    <div
-                      className="absolute inset-y-0 bg-[var(--pf-primary-20)]"
-                      style={{
-                        left: `${startPct}%`,
-                        width: `${Math.max(0, endPct - startPct)}%`,
-                      }}
-                    />
-                    <div
-                      className="absolute inset-y-0 w-0.5 bg-[var(--pf-primary-solid)]"
-                      style={{ left: `${startPct}%` }}
-                    />
-                    <div
-                      className="absolute inset-y-0 w-0.5 bg-[var(--pf-primary-solid)]"
-                      style={{ left: `${endPct}%` }}
-                    />
-                    <div
-                      className="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_0_1px_rgba(0,0,0,0.2)]"
-                      style={{ left: `${playPct}%` }}
-                    />
-                  </div>
+                    {/* 一体化上下横梁（与两侧耳柄无缝接齐，裁在当前视野内不溢出） */}
+                    {duration > 0 && (() => {
+                      const railL = Math.max(0, Math.min(100, startPct));
+                      const railR = Math.max(railL, Math.min(100, endPct));
+                      if (railR <= railL) return null;
+                      return (
+                        <>
+                          <div
+                            className="pointer-events-none absolute top-0 h-[2.5px] bg-[var(--pf-trim-frame)]"
+                            style={{ left: `${railL}%`, width: `${railR - railL}%` }}
+                          />
+                          <div
+                            className="pointer-events-none absolute bottom-0 h-[2.5px] bg-[var(--pf-trim-frame)]"
+                            style={{ left: `${railL}%`, width: `${railR - railL}%` }}
+                          />
+                        </>
+                      );
+                    })()}
 
-                  {/* 两端把手（在裁切层外面，靠边也不会被切掉） */}
-                  {(["start", "end"] as const).map((which) => {
-                    const pct = which === "start" ? startPct : endPct;
-                    const inView = pct >= -0.5 && pct <= 100.5;
-                    if (duration <= 0 || !inView) return null;
-                    return (
+                    {/* 播放指针：略微探出上下横梁，干净利落 */}
+                    {duration > 0 && playPct >= -0.5 && playPct <= 100.5 && (
                       <div
-                        key={which}
-                        role="slider"
-                        aria-valuemin={0}
-                        aria-valuemax={duration}
-                        aria-valuenow={which === "start" ? trimStart : trimEnd}
-                        onPointerDown={onTrimDown(which)}
-                        onPointerMove={onTrimMove}
-                        onPointerUp={onTrimUp}
-                        onPointerCancel={onTrimUp}
-                        className="absolute inset-y-0 w-6 -translate-x-1/2 flex items-center justify-center cursor-grab active:cursor-grabbing"
-                        style={{
-                          left: `${pct}%`,
-                          touchAction: "none",
-                        }}
-                      >
-                        <div className="w-3.5 h-10 rounded-md bg-white shadow-[0_1px_4px_rgba(0,0,0,0.22)] flex items-center justify-center">
-                          <div className="w-0.5 h-4 rounded-full bg-[var(--pf-primary-solid)]" />
+                        className="pointer-events-none absolute -top-[3px] -bottom-[3px] w-[2.5px] -translate-x-1/2 rounded-full bg-white shadow-[0_1px_4px_rgba(0,0,0,0.38)] z-10"
+                        style={{ left: `${Math.max(0, Math.min(100, playPct))}%` }}
+                      />
+                    )}
+
+                    {/* 两端一体化耳柄（外圆内平，紧贴选区外沿不遮画面，保留 32px 宽触控热区） */}
+                    {(["start", "end"] as const).map((which) => {
+                      const pct = which === "start" ? startPct : endPct;
+                      const inView = pct >= -0.5 && pct <= 100.5;
+                      if (duration <= 0 || !inView) return null;
+                      const isStart = which === "start";
+                      return (
+                        <div
+                          key={which}
+                          role="slider"
+                          aria-label={isStart ? "裁剪起点" : "裁剪终点"}
+                          aria-valuemin={0}
+                          aria-valuemax={duration}
+                          aria-valuenow={isStart ? trimStart : trimEnd}
+                          onPointerDown={onTrimDown(which)}
+                          onPointerMove={onTrimMove}
+                          onPointerUp={onTrimUp}
+                          onPointerCancel={onTrimUp}
+                          className={`absolute inset-y-0 w-8 flex items-center cursor-grab active:cursor-grabbing z-20 ${
+                            isStart
+                              ? "justify-end -translate-x-[calc(100%-6px)] pr-1.5"
+                              : "justify-start -translate-x-1.5 pl-1.5"
+                          }`}
+                          style={{
+                            left: `${pct}%`,
+                            touchAction: "none",
+                          }}
+                        >
+                          <div
+                            className={`w-[13px] h-full bg-[var(--pf-trim-frame)] flex items-center justify-center ${
+                              isStart ? "rounded-l-[10px]" : "rounded-r-[10px]"
+                            }`}
+                          >
+                            <div className="w-[2px] h-4 rounded-full bg-[var(--pf-trim-grip)]" />
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {/* 播放控制：播放/暂停 + 选区内的进度条（点按跳转、拖动找画面） */}
@@ -5394,65 +5365,109 @@ export default function VideoWatchface({
                     {fmtTime(Math.min(clipLen, Math.max(0, playhead - trimStart)))} / {fmtTime(clipLen)}
                   </span>
                 </div>
-              </section>
+              </EditorCard>
 
-              <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
-                <GenSlider
-                  icon={<ArrowsOutSimple className="w-4 h-4" />}
-                  label="缩放"
-                  value={zoom}
-                  ctl={{ default: 1, min: 1, max: 3, step: 0.01, adjustable: true }}
-                  text={`${zoom.toFixed(2)}x`}
-                  onChange={(v) => setZoom(v)}
-                  disabled={!videoDim}
-                />
-                <FlipToggleRow
-                  flipX={videoFlipX}
-                  flipY={videoFlipY}
-                  onToggleX={() => {
-                    setVideoFlipX((v) => !v);
-                    setDraftDirty(true);
+              {slotConfig && (
+                <LayerSourceCard
+                  cardRef={bgCardRef}
+                  title="底部背景"
+                  status={bgReady ? (bgMode === "solid" ? "纯色" : "照片") : "未选"}
+                  statusTone={bgReady ? undefined : "warn"}
+                  media={{
+                    hasMedia: !!bgPhotoUrl,
+                    emptyLabel: "选图",
+                    replaceLabel: "更换照片",
+                    previewUrl: bgPhotoUrl || undefined,
+                    onPick: () => bgFileRef.current?.click(),
+                    quickAction: {
+                      label: "取首帧",
+                      ariaLabel: "用视频首帧",
+                      icon: <FilmStrip className="size-5" />,
+                      disabled: !videoReady,
+                      onClick: () => void extractVideoFirstFrameAsBg(),
+                    },
                   }}
-                  onToggleY={() => {
-                    setVideoFlipY((v) => !v);
-                    setDraftDirty(true);
+                  solid={{
+                    source: bgMode === "solid" ? "solid" : "photo",
+                    onSourceChange: source => {
+                      setBgMode(source);
+                      setDragTarget(source === "photo" && bgPhotoUrl ? "bg" : "video");
+                    },
+                    fillColor: bgFill,
+                    presets: slotConfig.solid_colors,
+                    onChange: hex => setBgFill(hex.toUpperCase()),
                   }}
-                  disabled={!videoDim}
+                  photoControls={
+                    <>
+                      <GenSlider
+                        icon={<ArrowsOutSimple className="w-4 h-4" />}
+                        label="缩放"
+                        value={bgScale}
+                        ctl={{ default: 1, min: 0.2, max: 3, step: 0.01, adjustable: true }}
+                        text={`${bgScale.toFixed(2)}x`}
+                        onChange={setBgScale}
+                      />
+                      <GenSlider
+                        icon={<ArrowClockwise className="w-4 h-4" />}
+                        label="旋转"
+                        value={bgRot}
+                        ctl={{ default: 0, min: -180, max: 180, step: 1, adjustable: true }}
+                        text={`${bgRot > 0 ? "+" : ""}${Math.round(bgRot)}°`}
+                        onChange={setBgRot}
+                      />
+                      <GenSlider
+                        icon={<SunDim className="w-4 h-4" />}
+                        label="压暗"
+                        value={bgDarken}
+                        ctl={{
+                          default: slotConfig.bg_defaults?.darken ?? 0.3,
+                          min: 0,
+                          max: 1,
+                          step: 0.01,
+                          adjustable: true,
+                        }}
+                        text={`${Math.round(bgDarken * 100)}%`}
+                        onChange={setBgDarken}
+                      />
+                      <GenSlider
+                        icon={<Drop className="w-4 h-4" />}
+                        label="模糊"
+                        value={bgBlur}
+                        ctl={{
+                          default: slotConfig.bg_defaults?.blur ?? 8,
+                          min: 0,
+                          max: 40,
+                          step: 1,
+                          adjustable: true,
+                        }}
+                        text={`${Math.round(bgBlur)}`}
+                        onChange={setBgBlur}
+                      />
+                      <FlipToggleRow
+                        flipX={bgFlipX}
+                        flipY={bgFlipY}
+                        onToggleX={() => setBgFlipX((v) => !v)}
+                        onToggleY={() => setBgFlipY((v) => !v)}
+                        className="pt-1"
+                      />
+                      <EditorResetButton
+                        onClick={() => {
+                          setBgScale(1);
+                          setBgRot(0);
+                          setBgDx(0);
+                          setBgDy(0);
+                          setBgBlur(slotConfig.bg_defaults?.blur ?? 8);
+                          setBgDarken(slotConfig.bg_defaults?.darken ?? 0.3);
+                          setBgFlipX(false);
+                          setBgFlipY(false);
+                        }}
+                      />
+                    </>
+                  }
                 />
-              </section>
-
-              {frameColors.length > 1 && (
-                <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
-                  <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] flex items-center gap-2">
-                    <Palette className="w-4 h-4 text-[var(--pf-primary)]" />
-                    相框颜色
-                  </h3>
-                  <div className="grid grid-cols-6 gap-x-3 gap-y-3.5 justify-items-center px-1 py-1">
-                    {frameColors.map((c) => {
-                      const active = String(c.i) === frameColor;
-                      return (
-                        <button
-                          key={c.i}
-                          type="button"
-                          aria-label={c.name}
-                          title={c.name}
-                          onClick={() => setFrameColor(String(c.i))}
-                          className={`w-9 h-9 rounded-full transition-all cursor-pointer ${
-                            active
-                              ? "ring-2 ring-[var(--pf-primary)] ring-offset-2 ring-offset-[var(--pf-card)]"
-                              : "ring-1 ring-[var(--pf-bd-10)]"
-                          }`}
-                          style={{ background: c.swatch }}
-                        />
-                      );
-                    })}
-                  </div>
-                </section>
               )}
 
-          <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">流畅度</h3>
+          <EditorCard title="流畅度" headerRight={
               <button
                 type="button"
                 onClick={() => {
@@ -5468,7 +5483,7 @@ export default function VideoWatchface({
               >
                 高级
               </button>
-            </div>
+          }>
             <div className="grid grid-cols-4 gap-2">
               {QUALITY_LEVELS.map((level) => (
                 <button
@@ -5560,10 +5575,9 @@ export default function VideoWatchface({
               </p>
             )}
 
-          </section>
+          </EditorCard>
 
-          <section className="bg-[var(--pf-card)] pf-card-border rounded-2xl p-4 flex flex-col gap-3">
-            <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">播放方式</h3>
+          <EditorCard title="播放方式">
             <div className="flex rounded-full bg-[var(--pf-bg-5)] p-1">
               <button aria-label="循环播放"
                 type="button"
@@ -5584,7 +5598,7 @@ export default function VideoWatchface({
                 单次
               </button>
               </div>
-            </section>
+          </EditorCard>
               </>}
             </div>
           </div>
@@ -5613,7 +5627,7 @@ export default function VideoWatchface({
                 请先在上方「底部背景」选择照片或纯色
               </p>
             )}
-            <PfButton aria-label="生成视频表盘"
+            <PfButton aria-label="生成作品"
               size="lg"
               fullWidth
               disabled={
@@ -5622,13 +5636,13 @@ export default function VideoWatchface({
                 fpsBad ||
                 durationBad ||
                 (!!slotConfig && !bgReady) ||
-                !!busy
+                !!busy || loadingTemplates
               }
               onClick={triggerGenerate}
               onPointerDown={onGenDown}
               onPointerUp={onGenUp}
             >
-              生成
+              生成作品
             </PfButton>
           </div>
         </BottomBar>}
@@ -5757,6 +5771,7 @@ export default function VideoWatchface({
   const p = projects.find((item) => item.id === project?.id) ?? project;
   const total = (p?.video_size || 0) + (p?.frames_size || 0) + (p?.bin_size || 0);
   const jobActive = jobIsActive(p?.job_status);
+  const detailTemplate = templates.find(t => t.styles.some(st => st.id === p?.style_id));
   const detailMeta = p?.style_id ? styleMetaById[p.style_id] : undefined;
   const detailSlot = p ? p.slot_config || detailMeta?.slot_config || null : null;
   const detailOverlaySrc = p?.style_id ? overlayByStyle[p.style_id] || "" : "";
@@ -5969,6 +5984,15 @@ export default function VideoWatchface({
                     className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
                   />
                 )}
+                {detailFrameUrl && !detailSlot.window.rot &&
+                  (detailTemplate?.id === "vtI6IRCEKMKQBZ" || /零\s*UI/i.test(p.template_name || detailTemplate?.name || "")) && (
+                  <img
+                    src={detailFrameUrl}
+                    alt=""
+                    draggable={false}
+                    className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+                  />
+                )}
                 <div
                   className="absolute overflow-hidden"
                   style={{
@@ -6009,7 +6033,8 @@ export default function VideoWatchface({
               detailVideoNode
             )}
 
-            {detailFrameUrl && (
+            {detailFrameUrl && !(!!detailSlot && !detailSlot.window.rot &&
+              (detailTemplate?.id === "vtI6IRCEKMKQBZ" || /零\s*UI/i.test(p.template_name || detailTemplate?.name || ""))) && (
               <img
                 src={detailFrameUrl}
                 alt=""
@@ -6101,11 +6126,16 @@ export default function VideoWatchface({
           )}
         </>
       }
-      primaryLabel="安装"
+      primaryLabel={isVideoDraft(p) ? detailTemplate?.unlocked ? "去生成" : "解锁并安装" : "安装"}
       primaryIcon={<DeviceMobile className="w-5 h-5" />}
-      primaryDisabled={!p.has_bin}
-      onPrimaryClick={() => void installBin(p.id)}
-      secondaryLabel="编辑"
+      primaryDisabled={isVideoDraft(p) ? loadingTemplates : !p.has_bin}
+      onPrimaryClick={async () => {
+        if (!isVideoDraft(p)) return void installBin(p.id)
+        const target = detailTemplate ?? (await loadTemplates())?.find(t => t.styles.some(st => st.id === p.style_id))
+        if (!target) return showToast("暂时无法核对模板权限，请稍后重试", "error")
+        if (!target.unlocked) setUnlockTarget(target)
+        else void editExisting(p)
+      }}
       onSecondaryClick={() => void editExisting(p)}
       storageTotalText={fmtSize(total)}
       storageRows={[
@@ -6147,6 +6177,31 @@ export default function VideoWatchface({
       busy={busy || null}
       extraOverlay={
         <>
+        <UnlockSheet
+          open={!!unlockTarget}
+          preview={previewSrc(p) && (
+            <DialPreviewFrame screen={detailScreen} width={Math.round(124 * detailScreen[0] / detailScreen[1])} height={124}>
+              <img src={previewSrc(p)} alt="作品预览" className="size-full object-cover" />
+            </DialPreviewFrame>
+          )}
+          title={unlockTarget?.name || ""}
+          paidBound={paidBound}
+          onClose={() => setUnlockTarget(null)}
+          onOpenPaid={onOpenPaid}
+          onBuy={() => {
+            const url = unlockTarget?.buy_url || "https://afdian.com/a/Hobjl"
+            setUnlockTarget(null)
+            openExternal(url)
+          }}
+          onRefresh={async () => {
+            const list = await loadTemplates()
+            if (!list) throw new Error("刷新失败")
+            const hit = list.find((t) => t.id === unlockTarget?.id)
+            return !!hit?.unlocked
+          }}
+          showToast={showToast}
+        />
+
           <ConfirmDialog
             open={confirmDelete}
             title="删除作品"

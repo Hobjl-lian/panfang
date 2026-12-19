@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { CircleNotch, ClipboardText, X } from "@phosphor-icons/react";
+import { CircleNotch, ClipboardText } from "@phosphor-icons/react";
 import { invoke } from "../tauri";
-import { PfButton } from "./Button";
+import { PfButton, SheetCloseButton } from "./Button";
 import { BottomSheet } from "./ModalSheet";
 
 export interface OrderClaimResult {
@@ -128,29 +128,25 @@ export function OrderClaimSheet({
           <h2 id={titleId} className="text-center pf-fs-17 font-semibold text-[var(--pf-ink)]">
             使用订单号激活
           </h2>
-          <button
-            type="button"
-            aria-label="关闭"
-            disabled={busy}
-            onClick={handleClose}
-            className="grid size-11 place-items-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] pf-press disabled:opacity-40 cursor-pointer"
-          >
-            <X className="size-4" weight="bold" />
-          </button>
+          <SheetCloseButton disabled={busy} onClick={handleClose} />
         </div>
 
-        <form onSubmit={e => void handleSubmit(e)} className="space-y-3">
-          <div className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 pf-note [overflow-wrap:anywhere]">
+        <form onSubmit={e => void handleSubmit(e)} className="space-y-3.5">
+          <div className="rounded-2xl bg-[var(--pf-bg-4)] px-3.5 py-3 text-left pf-note leading-relaxed [overflow-wrap:anywhere]">
             {account ? (
               <>
-                资源将激活至当前爱发电账号「{account}」。请确认账号无误，激活后无法自行转移。
-                <button type="button" className="block min-h-11 text-[var(--pf-primary)] font-medium cursor-pointer"
+                <p>请确认「{account}」是购买时使用的爱发电账号，激活后无法自行转移。</p>
+                <button type="button" className="mt-1 inline-flex min-h-9 items-center text-[var(--pf-primary)] font-medium cursor-pointer pf-press"
                   disabled={busy} onClick={onSwitch}>切换爱发电账号</button>
               </>
-            ) : "当前未绑定爱发电账号。激活后建议绑定账号，方便换机同步。未绑定时卸载应用，需联系技术支持恢复资源。"}
+            ) : (
+              <p>在爱发电「我的 → 订单」复制订单号粘贴到下方。仅建议激活同一账号的订单，换机后绑定原账号即可恢复。</p>
+            )}
           </div>
-          <label htmlFor={fieldId} className="block pf-note">在爱发电「我的 → 订单」复制订单号</label>
-          <div className="flex items-center gap-2 rounded-2xl bg-[var(--pf-bg-5)] border border-[var(--pf-bd-5)] pl-3.5 pr-1.5 py-1.5">
+          {account && (
+            <label htmlFor={fieldId} className="block px-1 text-left pf-meta">在爱发电「我的 → 订单」复制订单号</label>
+          )}
+          <div className="flex items-center gap-2 rounded-2xl bg-[var(--pf-bg-5)] pl-3.5 pr-1.5 py-1.5">
             <input
               id={fieldId}
               aria-label="爱发电订单号"
@@ -179,7 +175,7 @@ export function OrderClaimSheet({
           </div>
 
           {error && (
-            <p id={errorId} role="alert" className="pf-fs-13 font-medium text-[var(--pf-danger)] px-1 leading-snug [overflow-wrap:anywhere]">
+            <p id={errorId} role="alert" className="px-1 text-center pf-fs-13 font-medium text-[var(--pf-danger)] leading-snug text-balance [overflow-wrap:anywhere]">
               {error}
             </p>
           )}

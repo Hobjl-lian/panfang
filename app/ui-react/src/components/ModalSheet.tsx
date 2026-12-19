@@ -168,6 +168,15 @@ export function BottomSheet({
   )
 }
 
+function isLongOrMultiLine(text: string) {
+  return text.length > 22 || /[\r\n]/.test(text) ||
+    /[。；！？;!?]\s*[\p{L}\p{N}]|[，,].*[，,]/u.test(text)
+}
+
+function descriptionAlignment(text: string) {
+  return isLongOrMultiLine(text) ? "text-left whitespace-pre-line" : "text-center text-balance"
+}
+
 /** 编辑器退出时统一使用相同的标题区和操作顺序。未完成的内容不能保存时只允许继续或放弃。 */
 export function UnsavedChangesSheet({ open, title = "保存更改？", description, onCancel, onDiscard, onSave }: {
   open: boolean
@@ -184,7 +193,7 @@ export function UnsavedChangesSheet({ open, title = "保存更改？", descripti
           <X className="size-5" />
         </PfIconButton>
         <h3 className="px-8 pf-fs-17 font-semibold text-[var(--pf-ink)]">{title}</h3>
-        <p className="pf-note mt-2 text-balance leading-relaxed">{description}</p>
+        <p className={`pf-note mt-2 leading-relaxed ${descriptionAlignment(description)}`}>{description}</p>
         <PfButtonGroup columns={2} className="mt-5">
           <PfButton variant="danger-soft" onClick={onDiscard}>放弃</PfButton>
           <PfButton onClick={onSave ?? onCancel}>{onSave ? "保存" : "继续"}</PfButton>
@@ -225,7 +234,7 @@ export function ConfirmDialog({
           {title}
         </h3>
         {itemName && <p className="mt-2 pf-scroll-name no-scrollbar pf-fs-15 font-medium text-[var(--pf-ink)]">{itemName}</p>}
-        {description && <p className="pf-note mt-2 text-balance">{description}</p>}
+        {description && <p className={`pf-note mt-2 leading-relaxed ${descriptionAlignment(description)}`}>{description}</p>}
         <PfButtonGroup columns={2} className="mt-5">
           <PfButton variant="secondary" onClick={onCancel}>
             {cancelLabel}
@@ -281,7 +290,7 @@ export function ActionSheet({
         <h3 className="pf-fs-18 font-semibold text-[var(--pf-ink)] text-center mb-1.5">
           {title}
         </h3>
-        {description && <p className="pf-note text-center">{description}</p>}
+        {description && <p className={`pf-note leading-relaxed ${descriptionAlignment(description)}`}>{description}</p>}
         {actions.map((action) => (
           <PfButton
             key={action.key}
