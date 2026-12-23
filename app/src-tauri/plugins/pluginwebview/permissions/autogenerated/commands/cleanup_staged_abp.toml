@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-cleanup-staged-abp"
+description = "Enables the cleanup_staged_abp command without any pre-configured scope."
+commands.allow = ["cleanup_staged_abp"]
+
+[[permission]]
+identifier = "deny-cleanup-staged-abp"
+description = "Denies the cleanup_staged_abp command without any pre-configured scope."
+commands.deny = ["cleanup_staged_abp"]

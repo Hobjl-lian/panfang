@@ -2,7 +2,15 @@ import { isMarketQuickAppInstalled } from "../app/marketUtils";
 import React from "react";
 import afdianIcon from "../assets/afdian-icon.svg";
 import DialPreviewFrame, { AppIconFrame, previewImageScale } from "../DialPreviewFrame";
-import { isMarketQuickApp, isPaidMarketFace, isFirmwareBound } from "../app/firmwareResources";
+import {
+  describeCanopusFirmwareStatus,
+  isCanopusModule,
+  isFirmwareBound,
+  isMarketQuickApp,
+  isPaidMarketFace,
+  resourcePackage,
+} from "../app/firmwareResources";
+import { normalizeResourcePluginExt } from "../plugin";
 import { isValidWatchfaceId, formatBytes } from "../tauri";
 import { PfButton, PfSwitch } from "../components";
 import { QuickAppGallery } from "../components/QuickAppGallery";
@@ -12,13 +20,11 @@ import {
   useMarketShowcase,
 } from "../components/MarketShowcase";
 import { PF_LARGE_ACTION_CLASS } from "../components/Button";
-import { Watch, ArrowsClockwise, Info, FileText, Stack, VideoCamera, Images, CaretRight } from "@phosphor-icons/react";
+import { Watch, ArrowsClockwise, Info, FileText, Stack, VideoCamera, Images, CaretRight, Cpu, Plug, Package } from "@phosphor-icons/react";
 import { deviceCodeLabel } from "../app/constants";
 import { isAlbumFace, marketAuthorName, marketInstallState, visibleMarketTags } from "../app/marketUtils";
 import { BoundedScroll } from "../components/PageElements";
 import { useAppCtx } from "../app/AppContext";
-import { resourcePackage } from "../app/firmwareResources";
-import { findQuickAppCompanion } from "../app/quickAppCompanions";
 
 function DetailCover({ src, fallback, scale }: { src?: string; fallback?: string; scale: number }) {
   const [useFallback, setUseFallback] = React.useState(false);
@@ -78,7 +84,6 @@ export function MarketDetailPage() {
     handleSetCurrentDial,
     deviceVendor,
     runPaidInstall,
-    openQuickAppWallpaper,
     nextFreeRandomId,
     confirmLocalInstall,
     showToast,
@@ -133,8 +138,27 @@ export function MarketDetailPage() {
             const isPaid = isPaidMarketFace(face);
             const buyUrl = (face.buyUrl || "").trim();
             const tags = visibleMarketTags(face).filter(tag => isAppVisual || tag.trim() !== "付费");
-            const { ownedPaid, ownedVariant, marketFirmware, firmwareReason, compatible, blockedHere } =
-              marketInstallState(face, ctx);
+            const {
+              ownedPaid,
+              ownedVariant,
+              isPurePluginPaid,
+              marketFirmware,
+              firmwareReason,
+              compatible,
+              blockedHere,
+              isCanopus,
+            } = marketInstallState(face, ctx);
+            const normalizedExt = normalizeResourcePluginExt(face.ext ?? ownedPaid?.ext);
+            const canopusStatus = isCanopus || isCanopusModule(face)
+              ? describeCanopusFirmwareStatus(
+                  face,
+                  ownedPaid ? ownedPaid.variants : [face],
+                  ctx.xiaomiDeviceInfo,
+                  isDeviceConnected,
+                  deviceVendor(),
+                  selectedDevice.model,
+                )
+              : null;
             const creatorActions = [];
             if (!isAppVisual && !blockedHere && !firmwareReason && (compatible || !isDeviceConnected)) {
               if (deviceVendor() !== "vivo") {
@@ -157,7 +181,7 @@ export function MarketDetailPage() {
               });
             }
             const creatorTitle = !isPaid || ownedPaid ? "快捷制作" : "免费试做";
-            const canInstall = !!ownedPaid && !!ownedVariant;
+            const canInstall = !!ownedPaid && (!!ownedVariant || isPurePluginPaid);
             const canPreview = isPaid && !ownedPaid && !isRpkApp && !isNativeApp && !marketFirmware && !blockedHere && compatible &&
               deviceVendor() === "xiaomi" && !!face.previewPackages?.length;
             const pkg = isRpkApp
@@ -286,6 +310,70 @@ export function MarketDetailPage() {
                     );
                   })()}
 
+                  {canopusStatus?.isCanopus && (
+                    <section className="mt-4 rounded-3xl bg-[var(--pf-card)] pf-card-border p-3.5 flex items-start gap-3">
+                      <span
+                        className={`grid size-9 shrink-0 place-items-center rounded-xl ${
+                          canopusStatus.status === "matched"
+                            ? "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]"
+                            : canopusStatus.status === "disconnected"
+                              ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
+                              : "bg-[var(--pf-danger-10)] text-[var(--pf-danger)]"
+                        }`}
+                      >
+                        <Cpu weight="fill" className="size-5" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="pf-fs-14 font-semibold text-[var(--pf-ink)]">
+                            Canopus 原生模块
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full pf-fs-11 font-semibold ${
+                              canopusStatus.status === "matched"
+                                ? "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]"
+                                : canopusStatus.status === "disconnected"
+                                  ? "bg-[var(--pf-bg-6)] text-[var(--pf-muted)]"
+                                  : "bg-[var(--pf-danger-10)] text-[var(--pf-danger)]"
+                            }`}
+                          >
+                            {canopusStatus.badgeLabel}
+                          </span>
+                        </div>
+                        {canopusStatus.detail && (
+                          <p className="mt-1 pf-fs-12 text-[var(--pf-muted)] leading-relaxed">
+                            {canopusStatus.detail}
+                          </p>
+                        )}
+                      </div>
+                    </section>
+                  )}
+
+                  {(normalizedExt.pluginInstall || normalizedExt.bundledResources.length > 0) && (
+                    <section className="mt-3 rounded-3xl bg-[var(--pf-card)] pf-card-border p-3.5 flex flex-col gap-2">
+                      {normalizedExt.pluginInstall && (
+                        <div className="flex items-center gap-2 pf-fs-12 text-[var(--pf-i-80)]">
+                          <Plug weight="fill" className="size-4 text-[var(--pf-primary)] shrink-0" />
+                          <span>
+                            {normalizedExt.pluginInstall.deliveryMode === "companion"
+                              ? `两段式交付：底座安装后由插件「${normalizedExt.pluginInstall.pluginName}」下发数据`
+                              : normalizedExt.pluginInstall.deliveryMode === "plugin_authorized"
+                                ? `由插件「${normalizedExt.pluginInstall.pluginName}」接管授权并安装`
+                                : `由插件「${normalizedExt.pluginInstall.pluginName}」动态生成并安装`}
+                          </span>
+                        </div>
+                      )}
+                      {normalizedExt.bundledResources.length > 0 && (
+                        <div className="flex items-center gap-2 pf-fs-12 text-[var(--pf-muted)]">
+                          <Package weight="fill" className="size-4 text-[var(--pf-amber)] shrink-0" />
+                          <span>
+                            含 {normalizedExt.bundledResources.length} 项捆绑依赖（点击安装时按序编排）
+                          </span>
+                        </div>
+                      )}
+                    </section>
+                  )}
+
                   {isAppVisual && (
                     <QuickAppGallery items={face.gallery} appName={face.name} />
                   )}
@@ -322,6 +410,13 @@ export function MarketDetailPage() {
                         ))}
                       </div>
                     </section>
+                  )}
+
+                  {(ownedPaid?.ext?.requiredPlugin ?? face.ext?.requiredPlugin) && (
+                    <div className="mt-5 rounded-2xl bg-[var(--pf-bg-4)] p-4">
+                      <h3 className="pf-fs-15 font-semibold break-words">配套插件「{(ownedPaid?.ext?.requiredPlugin ?? face.ext?.requiredPlugin)?.pluginName}」</h3>
+                      <p className="pf-note mt-1">安装作品时会将配套插件装到盘坊，完成后可打开插件继续操作。</p>
+                    </div>
                   )}
 
                   {descriptionText && (
@@ -400,12 +495,11 @@ export function MarketDetailPage() {
                     </div>
                   ) : (() => {
                     const uninstalling = isRpkApp && (uninstallingId === face.id || (!!pkg && uninstallingQuickAppPkg === pkg));
-                    const companion = isRpkApp ? findQuickAppCompanion(pkg) : null;
                     const canEditDial = !isRpkApp && !isNativeApp && !!installedDial && isDialEditableOnDevice(installedDial);
                     const triggerInstall = () => {
-                      if (isPaid && ownedPaid && ownedVariant) {
-                        // 走「安装已购资源」同一条流程：多包弹勾选、更新只装变化的包
-                        runPaidInstall(ownedPaid, ownedVariant);
+                      if (isPaid && ownedPaid && (ownedVariant || isPurePluginPaid)) {
+                        // 走「安装已购资源」同一条流程：多包弹勾选、更新只装变化的包；纯插件零机型作品传 null 进入插件接管
+                        runPaidInstall(ownedPaid, ownedVariant ?? null);
                         return;
                       }
                       startMarketInstall(face);
@@ -422,17 +516,6 @@ export function MarketDetailPage() {
                     }
                     if (showUpdate) {
                       return <PfButton fullWidth size="lg" onClick={triggerInstall}>更新</PfButton>;
-                    }
-                    if (isRpkApp && companion && pkg) {
-                      return (
-                        <PfButton
-                          fullWidth
-                          size="lg"
-                          onClick={() => openQuickAppWallpaper({ packageName: pkg, name: face.name })}
-                        >
-                          {companion.actionLabel}
-                        </PfButton>
-                      );
                     }
                     if (canEditDial && installedDial) {
                       return (

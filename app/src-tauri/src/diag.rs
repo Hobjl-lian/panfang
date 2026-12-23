@@ -417,6 +417,26 @@ fn update_connection_attempt(trace_id: &str, patch: Value) {
     }
 }
 
+pub(crate) fn record_native_cleanup(
+    transport: &str,
+    session_id: Option<u64>,
+    operation: &str,
+    operation_elapsed: std::time::Duration,
+    cleanup_elapsed: std::time::Duration,
+    error_code: Option<&str>,
+) {
+    let details = json!({
+        "transport": transport, "session_id": session_id, "operation": operation,
+        "operation_elapsed_ms": operation_elapsed.as_millis() as u64,
+        "cleanup_elapsed_ms": cleanup_elapsed.as_millis() as u64,
+        "error_code": error_code, "confirmed": error_code.is_none(),
+    });
+    if let Some(id) = trace::current_id() {
+        update_connection_attempt(&id, json!({"native_cleanup": &details}));
+    }
+    trace::stage("native_cleanup", details);
+}
+
 /// The IPC deadline can expire while the worker is still draining its native session.
 pub(crate) fn mark_connection_failure(sequence: u64, error: &str) {
     let Ok(mut context) = context_buf().lock() else { return };
@@ -645,7 +665,10 @@ fn has_recent_failure(events: &[Value], traces: &[Value], panic: Option<&str>, n
     traces.iter().any(|t| {
         let end = t["started_at_ms"].as_i64().unwrap_or(0)
             .saturating_add(t["duration_ms"].as_i64().unwrap_or(0));
-        t["outcome"] == "failed" && recent(end / 1000) && !recovered(t)
+        let cancelled = t["steps"].as_array().and_then(|steps| steps.last())
+            .is_some_and(|step| step["phase"] == "install_cancelled"
+                && step["details"]["error_code"] == "CANCELLED_BY_USER");
+        t["outcome"] == "failed" && !cancelled && recent(end / 1000) && !recovered(t)
     }) || events.iter().any(|e| {
         matches!(e["kind"].as_str(), Some("fail" | "error" | "fatal" | "failed"))
             && e["ts"].as_i64().is_some_and(recent)
@@ -670,6 +693,11 @@ fn manual_check_ignores_stale_errors_and_recovered_operations() {
     assert!(!has_recent_failure(&events, &[], Some("ts=1.000 panic"), 6000));
     assert!(has_recent_failure(&[], &[], Some("ts=5999.123 panic"), 6000));
     assert!(!has_recent_failure(&[json!({"kind":"info","ts":6000})], &[], None, 6000));
+    let cancelled = json!({
+        "operation": "install_paid", "outcome": "failed", "started_at_ms": 3_000_000,
+        "steps": [{"phase": "install_cancelled", "details": {"error_code": "CANCELLED_BY_USER"}}],
+    });
+    assert!(!has_recent_failure(&[], &[cancelled], None, 3100));
 }
 
 /// 一键智能排查：上传与本地导出相同的脱敏现场，只限制上传日志的长度。

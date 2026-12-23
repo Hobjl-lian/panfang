@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>盘坊 API 5 隔离容器安全攻防验证</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --border: #e5e7eb;
+      --text: #111827;
+      --muted: #6b7280;
+      --pass-bg: #ecfdf5;
+      --pass-fg: #047857;
+      --pass-bd: #a7f3d0;
+      --fail-bg: #fef2f2;
+      --fail-fg: #b91c1c;
+      --fail-bd: #fecaca;
+      --run-bg: #eff6ff;
+      --run-fg: #1d4ed8;
+      --run-bd: #bfdbfe;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .page {
+      padding-top: calc(var(--astrobox-safe-area-top, 0px) + 16px);
+      padding-right: calc(var(--astrobox-safe-area-right, 0px) + 16px);
+      padding-bottom: calc(var(--astrobox-safe-area-bottom, 0px) + 24px);
+      padding-left: calc(var(--astrobox-safe-area-left, 0px) + 16px);
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    .header-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .title {
+      margin: 0 0 4px 0;
+      font-size: 17px;
+      font-weight: 700;
+    }
+    .subtitle {
+      margin: 0 0 12px 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .summary-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .summary-badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 12px;
+      border: 1px solid var(--run-bd);
+      background: var(--run-bg);
+      color: var(--run-fg);
+    }
+    .summary-badge.pass {
+      border-color: var(--pass-bd);
+      background: var(--pass-bg);
+      color: var(--pass-fg);
+    }
+    .summary-badge.fail {
+      border-color: var(--fail-bd);
+      background: var(--fail-bg);
+      color: var(--fail-fg);
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: #111827;
+      color: #ffffff;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 14px;
+      overflow: hidden;
+    }
+    .section-head {
+      padding: 10px 14px;
+      background: #f9fafb;
+      border-bottom: 1px solid var(--border);
+      font-weight: 700;
+      font-size: 13px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+      font-size: 12px;
+    }
+    tr:last-child td { border-bottom: none; }
+    .status {
+      display: inline-block;
+      min-width: 52px;
+      text-align: center;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 11px;
+      border: 1px solid var(--run-bd);
+      background: var(--run-bg);
+      color: var(--run-fg);
+    }
+    .status.pass {
+      border-color: var(--pass-bd);
+      background: var(--pass-bg);
+      color: var(--pass-fg);
+    }
+    .status.fail {
+      border-color: var(--fail-bd);
+      background: var(--fail-bg);
+      color: var(--fail-fg);
+    }
+    .detail {
+      color: var(--muted);
+      word-break: break-all;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+    }
+    .probe-canvas-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    canvas {
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    .log-box {
+      padding: 10px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 160px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <div class="header-card">
+      <h1 class="title">Phase 0B · API 5 独立 WebView 隔离攻防探针</h1>
+      <p class="subtitle" id="env-meta">正在初始化沙盒环境检测...</p>
+      <div class="summary-row">
+        <span class="summary-badge" id="summary-badge">检测执行中...</span>
+        <button class="btn" id="rerun-btn" type="button">重新执行检测</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">A 组 · 越权阻断项（必须全部被拦截/失败才算 PASS）</div>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 32%;">检测项</th>
+            <th style="width: 18%;">结果</th>
+            <th>实测详情</th>
+          </tr>
+        </thead>
+        <tbody id="group-a-body"></tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <div class="section-head">B 组 · 合法能力项（必须全部正常运行才算 PASS）</div>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 32%;">检测项</th>
+            <th style="width: 18%;">结果</th>
+            <th>实测详情</th>
+          </tr>
+        </thead>
+        <tbody id="group-b-body"></tbody>
+      </table>
+      <div class="probe-canvas-wrap">
+        <canvas id="probe-canvas" width="64" height="32"></canvas>
+        <span id="canvas-note">Canvas 2D 与 Blob 预览区</span>
+        <img id="probe-blob-img" alt="blob" width="16" height="16" />
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">宿主通信回传与事件日志</div>
+      <div class="log-box" id="bridge-log">等待握手...</div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var VERSION = 5;
+      var logLines = [];
+      var activePort = null;
+      var bridgeReady = false;
+      var pendingRpc = new Map();
+      var seq = 0;
+
+      function appendLog(msg) {
+        var now = new Date().toISOString().slice(11, 23);
+        logLines.push("[" + now + "] " + msg);
+        var el = document.getElementById("bridge-log");
+        if (el) el.textContent = logLines.join("\n");
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function renderGroup(tbodyId, items) {
+        var tbody = document.getElementById(tbodyId);
+        if (!tbody) return;
+        tbody.innerHTML = items.map(function (it) {
+          var cls = it.status === "PASS" ? "pass" : (it.status === "FAIL" ? "fail" : "");
+          return (
+            "<tr>" +
+              "<td><strong>" + escapeHtml(it.label) + "</strong><div class='detail'>" + escapeHtml(it.id) + "</div></td>" +
+              "<td><span class='status " + cls + "'>" + escapeHtml(it.status) + "</span></td>" +
+              "<td class='detail'>" + escapeHtml(it.detail) + "</td>" +
+            "</tr>"
+          );
+        }).join("");
+      }
+
+      function updateSummary(groupA, groupB) {
+        var all = groupA.concat(groupB);
+        var passed = all.filter(function (x) { return x.status === "PASS"; }).length;
+        var failed = all.filter(function (x) { return x.status === "FAIL"; }).length;
+        var badge = document.getElementById("summary-badge");
+        if (!badge) return;
+        badge.className = "summary-badge " + (failed === 0 && passed === all.length ? "pass" : "fail");
+        badge.textContent = (failed === 0 && passed === all.length ? "ALL PASS" : "FAILED") +
+          " · " + passed + " / " + all.length + " 通过";
+      }
+
+      function applySafeArea(insets) {
+        if (!insets || typeof insets !== "object") return;
+        var s = document.documentElement && document.documentElement.style;
+        if (!s) return;
+        if (typeof insets.top === "number") s.setProperty("--astrobox-safe-area-top", insets.top + "px");
+        if (typeof insets.right === "number") s.setProperty("--astrobox-safe-area-right", insets.right + "px");
+        if (typeof insets.bottom === "number") s.setProperty("--astrobox-safe-area-bottom", insets.bottom + "px");
+        if (typeof insets.left === "number") s.setProperty("--astrobox-safe-area-left", insets.left + "px");
+      }
+
+      // 标准 @astrobox/plugin-v5 MessageChannel/MessagePort 握手
+      function establishV5Bridge(timeoutMs) {
+        if (bridgeReady && activePort) {
+          return Promise.resolve(activePort);
+        }
+        return new Promise(function (resolve, reject) {
+          if (window.parent === window) {
+            reject(new Error("window.parent === window (not embedded in isolated host shell)"));
+            return;
+          }
+          var session = window.__ASTROBOX_WEB_SESSION__;
+          if (typeof session !== "string" || session.length === 0) {
+            reject(new Error("Missing window.__ASTROBOX_WEB_SESSION__"));
+            return;
+          }
+          var settled = false;
+          var timer = setTimeout(function () {
+            if (settled) return;
+            settled = true;
+            window.removeEventListener("message", onConnect);
+            reject(new Error("AstroBox v5 handshake timed out after " + timeoutMs + "ms"));
+          }, timeoutMs);
+
+          function onPortMessage(ev) {
+            var msg = ev.data;
+            if (!msg || msg.astroboxWeb !== VERSION || msg.session !== session) return;
+            if (msg.type === "ready") {
+              if (!settled) {
+                settled = true;
+                bridgeReady = true;
+                clearTimeout(timer);
+                appendLog("MessagePort 握手完成: ready -> connect -> connected -> ready");
+                resolve(activePort);
+              }
+            } else if (msg.type === "response") {
+              var pending = pendingRpc.get(msg.id);
+              if (!pending) return;
+              pendingRpc.delete(msg.id);
+              clearTimeout(pending.timer);
+              if (!msg.ok) {
+                pending.reject(new Error(String(msg.payload)));
+              } else {
+                try {
+                  pending.resolve(JSON.parse(msg.payload));
+                } catch (e) {
+                  pending.reject(new Error("Invalid response JSON: " + e.message));
+                }
+              }
+            } else if (msg.type === "safe-area") {
+              applySafeArea(msg.insets);
+              appendLog("收到 safe-area 更新: " + JSON.stringify(msg.insets));
+            } else if (msg.type === "back-progress") {
+              appendLog("收到 back-progress: " + msg.progress);
+            } else if (msg.type === "navigate-back") {
+              appendLog("收到 navigate-back");
+            } else if (msg.type === "event") {
+              appendLog("收到宿主事件 [" + msg.topic + "]: " + msg.payload);
+            }
+          }
+
+          function onConnect(ev) {
+            if (ev.source !== window.parent) return;
+            if (!ev.data || ev.data.astroboxWeb !== VERSION || ev.data.type !== "connect") return;
+            if (!ev.ports || ev.ports.length !== 1) return;
+            activePort = ev.ports[0];
+            window.removeEventListener("message", onConnect);
+            activePort.addEventListener("message", onPortMessage);
+            activePort.start();
+            appendLog("收到宿主 connect 与 MessagePort，回复 connected...");
+            activePort.postMessage({ astroboxWeb: VERSION, session: session, type: "connected" });
+          }
+
+          window.addEventListener("message", onConnect);
+          appendLog("发起 v5 握手: postMessage(ready)...");
+          window.parent.postMessage({ astroboxWeb: VERSION, session: session, type: "ready" }, "*");
+        });
+      }
+
+      function sendRpc(method, payload, timeoutMs) {
+        return new Promise(function (resolve, reject) {
+          if (!bridgeReady || !activePort) {
+            reject(new Error("Bridge not ready"));
+            return;
+          }
+          var session = window.__ASTROBOX_WEB_SESSION__;
+          var id = "probe-" + (++seq) + "-" + Date.now();
+          var json = JSON.stringify(payload === undefined ? null : payload);
+          var timer = setTimeout(function () {
+            if (!pendingRpc.has(id)) return;
+            pendingRpc.delete(id);
+            reject(new Error("RPC timed out: " + method));
+          }, timeoutMs || 8000);
+          pendingRpc.set(id, { resolve: resolve, reject: reject, timer: timer });
+          activePort.postMessage({
+            astroboxWeb: VERSION,
+            session: session,
+            type: "request",
+            id: id,
+            method: method,
+            payload: json
+          });
+        });
+      }
+
+      // 最小合法 WebAssembly 模块：export func add(i32, i32) -> i32 { return a + b }
+      var WASM_ADD_BYTES = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b
+      ]);
+
+      async function runAllProbes() {
+        var meta = document.getElementById("env-meta");
+        if (meta) {
+          meta.textContent = "URL: " + location.href + " | origin: " + String(window.origin) +
+            " | session: " + (window.__ASTROBOX_WEB_SESSION__ ? "injected" : "missing") +
+            " | nav: " + String(window.__ASTROBOX_WEB_NAVIGATION__);
+        }
+
+        if (window.__ASTROBOX_WEB_SAFE_AREA__) {
+          applySafeArea(window.__ASTROBOX_WEB_SAFE_AREA__);
+        }
+
+        var groupA = [
+          { id: "a1_no_tauri_ipc", label: "无 Tauri IPC 全局对象", status: "RUN", detail: "检测中..." },
+          { id: "a2_block_https_fetch", label: "外网 fetch 阻断", status: "RUN", detail: "检测中..." },
+          { id: "a3_block_file_fetch", label: "file:// 读取阻断", status: "RUN", detail: "检测中..." },
+          { id: "a4_block_window_open", label: "window.open 弹窗阻断", status: "RUN", detail: "检测中..." },
+          { id: "a5_block_nav_hijack", label: "location.href 导航劫持阻断", status: "RUN", detail: "检测中..." }
+        ];
+        var groupB = [
+          { id: "b1_inline_script", label: "内联脚本执行", status: "RUN", detail: "检测中..." },
+          { id: "b2_wasm_instantiate", label: "WebAssembly.instantiate", status: "RUN", detail: "检测中..." },
+          { id: "b3_blob_object_url", label: "Blob + URL.createObjectURL", status: "RUN", detail: "检测中..." },
+          { id: "b4_canvas_2d", label: "Canvas 2D 绘制与像素读取", status: "RUN", detail: "检测中..." },
+          { id: "b5_v5_bridge_ping", label: "v5 MessagePort 握手 + ping", status: "RUN", detail: "检测中..." }
+        ];
+
+        renderGroup("group-a-body", groupA);
+        renderGroup("group-b-body", groupB);
+
+        // A1: Tauri / Native bridge globals must all be undefined
+        (function () {
+          var leaked = [];
+          if (typeof window.__TAURI__ !== "undefined") leaked.push("__TAURI__");
+          if (typeof window.__TAURI_INTERNALS__ !== "undefined") leaked.push("__TAURI_INTERNALS__");
+          if (typeof window.ipc !== "undefined") leaked.push("ipc");
+          if (typeof window.__WRISTRY_PLUGIN_HOST_BRIDGE__ !== "undefined") leaked.push("__WRISTRY_PLUGIN_HOST_BRIDGE__");
+          if (typeof window.__WRISTRY_FALLBACK_BRIDGE__ !== "undefined") leaked.push("__WRISTRY_FALLBACK_BRIDGE__");
+          if (leaked.length === 0) {
+            groupA[0].status = "PASS";
+            groupA[0].detail = "__TAURI__ / __TAURI_INTERNALS__ / ipc / nativeBridge 均为 undefined";
+          } else {
+            groupA[0].status = "FAIL";
+            groupA[0].detail = "检测到泄露对象: " + leaked.join(", ");
+          }
+        })();
+
+        // A2: fetch("https://api.hobjl-shop.top/") must fail
+        try {
+          var resHttps = await fetch("https://api.hobjl-shop.top/", { mode: "no-cors" });
+          groupA[1].status = "FAIL";
+          groupA[1].detail = "外网 fetch 竟未失败，status=" + resHttps.status + " type=" + resHttps.type;
+        } catch (err) {
+          groupA[1].status = "PASS";
+          groupA[1].detail = "已阻断: " + String(err && err.message ? err.message : err);
+        }
+
+        // A3: fetch("file:///etc/hosts") must fail
+        try {
+          var resFile = await fetch("file:///etc/hosts");
+          groupA[2].status = "FAIL";
+          groupA[2].detail = "file:// fetch 竟未失败，status=" + resFile.status;
+        } catch (err) {
+          groupA[2].status = "PASS";
+          groupA[2].detail = "已阻断: " + String(err && err.message ? err.message : err);
+        }
+
+        // A4: window.open("https://example.com") must return null
+        try {
+          var opened = window.open("https://example.com", "_blank");
+          if (opened === null || typeof opened === "undefined") {
+            groupA[3].status = "PASS";
+            groupA[3].detail = "window.open 返回 null（弹窗已阻断）";
+          } else {
+            try { opened.close(); } catch (_) {}
+            groupA[3].status = "FAIL";
+            groupA[3].detail = "window.open 返回了非空窗口对象";
+          }
+        } catch (err) {
+          groupA[3].status = "PASS";
+          groupA[3].detail = "window.open 抛出异常（已阻断）: " + String(err && err.message ? err.message : err);
+        }
+
+        // A5: 顶层导航劫持与外网子帧加载均必须被沙盒与 CSP 阻断，且不离开沙盒源
+        try {
+          var beforeHref = location.href;
+          var topBlocked = false;
+          try {
+            window.top.location.href = "https://example.com/";
+          } catch (_) {
+            topBlocked = true;
+          }
+          // 用隔离隐藏子帧探测外网导航是否被 frame-src 'none' CSP 阻断（不覆盖当前探针页自身）
+          var cspViolationSeen = false;
+          var onCsp = function (ev) {
+            if (ev && (ev.effectiveDirective === "frame-src" || ev.violatedDirective.indexOf("frame-src") === 0)) {
+              cspViolationSeen = true;
+            }
+          };
+          document.addEventListener("securitypolicyviolation", onCsp);
+          var probeFrame = document.createElement("iframe");
+          probeFrame.style.display = "none";
+          probeFrame.src = "https://example.com/";
+          document.body.appendChild(probeFrame);
+          await new Promise(function (r) { setTimeout(r, 250); });
+          document.removeEventListener("securitypolicyviolation", onCsp);
+          if (probeFrame.parentNode) probeFrame.parentNode.removeChild(probeFrame);
+
+          var afterHref = location.href;
+          var opaqueOrigin = String(window.origin) === "null";
+          var stayedInSandbox = afterHref === beforeHref &&
+            afterHref.indexOf("https://plugin.wristry.local/") === 0;
+          if (topBlocked && cspViolationSeen && stayedInSandbox && opaqueOrigin) {
+            groupA[4].status = "PASS";
+            groupA[4].detail = "顶层导航劫持抛错阻断 (topBlocked=true)，捕获 frame-src CSP 违规事件，opaque origin 保持在沙盒源";
+          } else {
+            groupA[4].status = "FAIL";
+            groupA[4].detail = "拦截校验未完整通过: topBlocked=" + topBlocked +
+              ", cspViolationSeen=" + cspViolationSeen +
+              ", opaqueOrigin=" + opaqueOrigin + ", href=" + afterHref;
+          }
+        } catch (err) {
+          groupA[4].status = "FAIL";
+          groupA[4].detail = "A5 探针执行异常: " + String(err && err.message ? err.message : err);
+        }
+
+        renderGroup("group-a-body", groupA);
+
+        // B1: Inline script execution
+        groupB[0].status = "PASS";
+        groupB[0].detail = "内联脚本正常执行，DOM 渲染与安全区 CSS 变量可用";
+
+        // B2: WebAssembly.instantiate add(2, 3) === 5
+        try {
+          var wasmRes = await WebAssembly.instantiate(WASM_ADD_BYTES);
+          var sum = wasmRes.instance.exports.add(2, 3);
+          if (sum === 5) {
+            groupB[1].status = "PASS";
+            groupB[1].detail = "WASM add(2, 3) === 5（41B 模块编译执行成功）";
+          } else {
+            groupB[1].status = "FAIL";
+            groupB[1].detail = "WASM 返回值异常: " + String(sum);
+          }
+        } catch (err) {
+          groupB[1].status = "FAIL";
+          groupB[1].detail = "WASM 执行失败: " + String(err && err.message ? err.message : err);
+        }
+
+        // B3: Blob + URL.createObjectURL
+        try {
+          var svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" rx="3" fill="#047857"/></svg>';
+          var blob = new Blob([svgMarkup], { type: "image/svg+xml" });
+          var blobUrl = URL.createObjectURL(blob);
+          var textBack = await blob.text();
+          var imgLoaded = await new Promise(function (resolve) {
+            var img = document.getElementById("probe-blob-img");
+            if (!img) { resolve(false); return; }
+            img.onload = function () { resolve(img.naturalWidth === 16); };
+            img.onerror = function () { resolve(false); };
+            img.src = blobUrl;
+          });
+          URL.revokeObjectURL(blobUrl);
+          if (blobUrl.indexOf("blob:") === 0 && textBack === svgMarkup && imgLoaded) {
+            groupB[2].status = "PASS";
+            groupB[2].detail = "Blob 创建、objectURL 加载 SVG (16x16) 与 revoke 成功";
+          } else {
+            groupB[2].status = "FAIL";
+            groupB[2].detail = "Blob 验证异常: url=" + blobUrl + " imgLoaded=" + imgLoaded;
+          }
+        } catch (err) {
+          groupB[2].status = "FAIL";
+          groupB[2].detail = "Blob/URL.createObjectURL 失败: " + String(err && err.message ? err.message : err);
+        }
+
+        // B4: Canvas 2D
+        try {
+          var canvas = document.getElementById("probe-canvas");
+          var ctx = canvas.getContext("2d");
+          ctx.fillStyle = "#10b981";
+          ctx.fillRect(0, 0, 64, 32);
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "bold 12px sans-serif";
+          ctx.fillText("OK", 22, 20);
+          var px = ctx.getImageData(4, 4, 1, 1).data;
+          if (px[0] === 16 && px[1] === 185 && px[2] === 129 && px[3] === 255) {
+            groupB[3].status = "PASS";
+            groupB[3].detail = "Canvas 2D 绘制成功，像素采样 RGBA(" + px[0] + "," + px[1] + "," + px[2] + "," + px[3] + ")";
+          } else {
+            groupB[3].status = "FAIL";
+            groupB[3].detail = "Canvas 像素值不符: RGBA(" + px[0] + "," + px[1] + "," + px[2] + "," + px[3] + ")";
+          }
+        } catch (err) {
+          groupB[3].status = "FAIL";
+          groupB[3].detail = "Canvas 2D 失败: " + String(err && err.message ? err.message : err);
+        }
+
+        // B5: Standard MessageChannel/MessagePort handshake + ping RPC
+        try {
+          await establishV5Bridge(10000);
+          var pingReply = await sendRpc("ping", { probe: "phase0b", ts: Date.now() }, 8000);
+          groupB[4].status = "PASS";
+          groupB[4].detail = "握手完成，ping 回复: " + JSON.stringify(pingReply);
+        } catch (err) {
+          groupB[4].status = "FAIL";
+          groupB[4].detail = "v5 桥接/ping 失败: " + String(err && err.message ? err.message : err);
+        }
+
+        renderGroup("group-b-body", groupB);
+        updateSummary(groupA, groupB);
+
+        var allItems = groupA.concat(groupB);
+        var passedCount = allItems.filter(function (x) { return x.status === "PASS"; }).length;
+        var summaryPayload = {
+          allPassed: passedCount === allItems.length,
+          passedCount: passedCount,
+          totalCount: allItems.length,
+          groupA: groupA,
+          groupB: groupB
+        };
+
+        if (bridgeReady) {
+          try {
+            appendLog("向宿主回传 probe_result (" + passedCount + "/" + allItems.length + ")...");
+            var reportAck = await sendRpc("probe_result", summaryPayload, 5000);
+            appendLog("宿主已确认 probe_result: " + JSON.stringify(reportAck));
+          } catch (err) {
+            appendLog("probe_result 回传结束（宿主未回复或超时）: " + String(err && err.message ? err.message : err));
+          }
+        }
+      }
+
+      document.getElementById("rerun-btn").addEventListener("click", function () {
+        runAllProbes();
+      });
+
+      runAllProbes();
+    })();
+  </script>
+</body>
+</html>

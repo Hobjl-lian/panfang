@@ -53,8 +53,9 @@ export const PfIconButton = forwardRef<HTMLButtonElement, ButtonProps & { "aria-
   },
 )
 
-export function PfTextButton({ type = "button", className = "", ...props }: ButtonProps) {
-  return <button type={type} className={`pf-press inline-flex min-h-11 items-center justify-center gap-1.5 px-2 pf-fs-14 font-medium text-[var(--pf-primary)] active:opacity-60 disabled:opacity-50 cursor-pointer ${className}`} {...props} />
+export function PfTextButton({ type = "button", tone = "primary", className = "", ...props }: ButtonProps & { tone?: "primary" | "danger" }) {
+  const toneClass = tone === "danger" ? "text-[var(--pf-danger)]" : "text-[var(--pf-primary)]"
+  return <button type={type} className={`pf-press inline-flex min-h-11 items-center justify-center gap-1.5 px-2 pf-fs-14 font-medium ${toneClass} active:opacity-60 disabled:opacity-50 cursor-pointer ${className}`} {...props} />
 }
 
 /** 轨道保持 52×30，按钮本身提供 44px 的触控高度。 */

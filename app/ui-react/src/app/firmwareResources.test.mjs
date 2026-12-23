@@ -137,3 +137,84 @@ test("selectFirmwareVariant matches unified band firmware and strict Watch 5 eSI
   assert.equal(baseOnly.variant, null)
   assert.match(baseOnly.reason ?? "", /暂不支持当前设备型号/)
 })
+
+test("P1-7: Canopus variant-level exactFirmwares is not overridden by product-level union exactFirmwares", () => {
+  const deviceV1 = {
+    model: "miwear.watch.p67cn",
+    productDevice: "小米手环 10 Pro",
+    firmwareVersion: "1.0.0",
+    serialNumber: "",
+  }
+  const deviceV2 = { ...deviceV1, firmwareVersion: "2.0.0" }
+  const deviceV3 = { ...deviceV1, firmwareVersion: "3.0.0" }
+
+  const product = {
+    resource_kind: "canopus_module",
+    ext: { exactFirmwares: ["1.0.0", "2.0.0"] },
+  }
+  const variants = [
+    {
+      id: "canopus-v1",
+      resource_kind: "canopus_module",
+      device_code: "xmb10p",
+      ext: { exactFirmwares: ["1.0.0"] },
+    },
+    {
+      id: "canopus-v2",
+      resource_kind: "canopus_module",
+      device_code: "xmb10p",
+      ext: { exactFirmwares: ["2.0.0"] },
+    },
+  ]
+
+  // 连接 1.0.0 设备时精确只命中 1.0.0 包，不与 2.0.0 包冲突阻断
+  const hitV1 = selectFirmwareVariant(product, variants, deviceV1, true, "xiaomi")
+  assert.equal(hitV1.variant?.id, "canopus-v1")
+  assert.equal(hitV1.reason, null)
+
+  // 连接 2.0.0 设备时精确只命中 2.0.0 包
+  const hitV2 = selectFirmwareVariant(product, variants, deviceV2, true, "xiaomi")
+  assert.equal(hitV2.variant?.id, "canopus-v2")
+  assert.equal(hitV2.reason, null)
+
+  // 连接 3.0.0 设备时明确不匹配
+  const missV3 = selectFirmwareVariant(product, variants, deviceV3, true, "xiaomi")
+  assert.equal(missV3.variant, null)
+  assert.match(missV3.reason ?? "", /3\.0\.0/)
+
+  // 当仅单个变体且未单独声明固件约束时，才参考商品级 exactFirmwares
+  const singleUnconstrained = [
+    {
+      id: "canopus-single",
+      resource_kind: "canopus_module",
+      device_code: "xmb10p",
+    },
+  ]
+  const fallbackHit = selectFirmwareVariant(
+    { resource_kind: "canopus_module", ext: { exactFirmwares: ["1.0.0"] } },
+    singleUnconstrained,
+    deviceV1,
+    true,
+    "xiaomi",
+  )
+  assert.equal(fallbackHit.variant?.id, "canopus-single")
+  assert.equal(fallbackHit.reason, null)
+
+  // 免费集市行：变体自身绑定 firmware_version="2.3.10"，即便行上挂了商品级并集 exactFirmwares=["2.3.9","2.3.10"]，
+  // 连接 2.3.9 时也绝不得放宽命中
+  const freeRow = {
+    id: "canopus-free-row",
+    resource_kind: "canopus_module",
+    device_code: "xmb10p",
+    firmware_version: "2.3.10",
+    ext: { exactFirmwares: ["2.3.9", "2.3.10"] },
+  }
+  const dev239 = { ...deviceV1, firmwareVersion: "2.3.9" }
+  const dev2310 = { ...deviceV1, firmwareVersion: "2.3.10" }
+  const miss239 = selectFirmwareVariant(freeRow, [freeRow], dev239, true, "xiaomi")
+  assert.equal(miss239.variant, null)
+  assert.match(miss239.reason ?? "", /2\.3\.9/)
+  const hit2310 = selectFirmwareVariant(freeRow, [freeRow], dev2310, true, "xiaomi")
+  assert.equal(hit2310.variant?.id, "canopus-free-row")
+  assert.equal(hit2310.reason, null)
+})

@@ -1,0 +1,534 @@
+{
+  "schema_version": 1,
+  "unknown_permission": {
+    "classification": "unknown_permission",
+    "runtime": "deny",
+    "review": "manual"
+  },
+  "permissions": [
+    {
+      "raw_name": "device",
+      "aliases": [],
+      "wit_name": "device",
+      "operation": "device",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "设备信息",
+      "description_zh": "查看已保存的设备和连接状态",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "ui",
+      "aliases": [],
+      "wit_name": "ui",
+      "operation": "ui",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "插件界面",
+      "description_zh": "在盘坊中显示插件界面",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "timer",
+      "aliases": [],
+      "wit_name": "timer",
+      "operation": "timer",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "定时器",
+      "description_zh": "创建插件定时器",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "clipboard.read",
+      "aliases": [
+        "clipboard"
+      ],
+      "wit_name": "clipboard.read",
+      "operation": "clipboard.read",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "读取剪贴板",
+      "description_zh": "读取系统剪贴板内容",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "clipboard.write",
+      "aliases": [
+        "clipboard"
+      ],
+      "wit_name": "clipboard.write",
+      "operation": "clipboard.write",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "写入剪贴板",
+      "description_zh": "修改系统剪贴板内容",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "watchface",
+      "aliases": [],
+      "wit_name": "watchface",
+      "operation": "watchface",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "表盘信息",
+      "description_zh": "读取或管理设备上的表盘",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "thirdpartyapp",
+      "aliases": [
+        "get_thirdparty_app_list"
+      ],
+      "wit_name": "thirdpartyapp",
+      "operation": "thirdpartyapp",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "快应用信息",
+      "description_zh": "查询设备上的第三方快应用",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "interconnect",
+      "aliases": [],
+      "wit_name": "interconnect",
+      "operation": "interconnect",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "快应用通信",
+      "description_zh": "与设备上的快应用通信",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "register_interconnect_recv",
+      "aliases": [],
+      "wit_name": "register.register-interconnect-recv",
+      "operation": "register_interconnect_recv",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "监听快应用消息",
+      "description_zh": "注册快应用消息监听",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "register_card",
+      "aliases": [],
+      "wit_name": "register.register-card",
+      "operation": "register_card",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "注册卡片",
+      "description_zh": "注册宿主中的插件卡片",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "register_deeplink_action",
+      "aliases": [],
+      "wit_name": "register.register-deeplink-action",
+      "operation": "register_deeplink_action",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "通过链接打开插件",
+      "description_zh": "从网页或其他应用返回插件，继续操作",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "register_provider",
+      "aliases": [],
+      "wit_name": "register.register-provider",
+      "operation": "register_provider",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "注册资源提供器",
+      "description_zh": "注册供宿主调用的资源提供器",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "os.device-id",
+      "aliases": [],
+      "wit_name": "os.device-id",
+      "operation": "os.device-id",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "设备标识",
+      "description_zh": "读取宿主提供的设备标识",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "account.profile",
+      "aliases": [],
+      "wit_name": "account.profile",
+      "operation": "account.profile",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "账号资料",
+      "description_zh": "读取宿主当前账号的公开资料",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "notification",
+      "aliases": [],
+      "wit_name": "notification",
+      "operation": "notification",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "应用通知",
+      "description_zh": "发送或管理应用通知",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "dialog",
+      "aliases": [],
+      "wit_name": "dialog",
+      "operation": "dialog",
+      "risk": "normal",
+      "approval": "rememberable",
+      "name_zh": "应用对话框",
+      "description_zh": "展示插件对话框",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "network",
+      "aliases": [],
+      "wit_name": "network",
+      "operation": "network",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "网络访问",
+      "description_zh": "请求访问网络",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "queue",
+      "aliases": [],
+      "wit_name": "queue",
+      "operation": "queue",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "安装表盘和快应用",
+      "description_zh": "将表盘或快应用加入手表的安装队列",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "request",
+      "aliases": [
+        "transport"
+      ],
+      "wit_name": "transport.request",
+      "operation": "request",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "发送设备请求",
+      "description_zh": "向指定设备发送传输请求",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "register_transport_recv",
+      "aliases": [
+        "transport"
+      ],
+      "wit_name": "register.register-transport-recv",
+      "operation": "register_transport_recv",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "监听设备传输",
+      "description_zh": "注册指定设备的传输消息监听",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "canopusconnect.send",
+      "aliases": [],
+      "wit_name": "canopusconnect.send",
+      "operation": "canopusconnect.send",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "发送 Canopus 消息",
+      "description_zh": "向指定手表模块发送消息",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "canopusconnect.listen",
+      "aliases": [],
+      "wit_name": "canopusconnect.listen",
+      "operation": "canopusconnect.listen",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "监听 Canopus 消息",
+      "description_zh": "订阅指定手表模块的消息",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "http-server",
+      "aliases": [],
+      "wit_name": "http-server",
+      "operation": "http-server",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "HTTP 服务",
+      "description_zh": "创建受限的 HTTP 监听服务",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "socket.tcp",
+      "aliases": [],
+      "wit_name": "socket.tcp",
+      "operation": "socket.tcp",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "TCP 连接",
+      "description_zh": "建立受限的 TCP 连接",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "socket.udp",
+      "aliases": [],
+      "wit_name": "socket.udp",
+      "operation": "socket.udp",
+      "risk": "sensitive",
+      "approval": "scoped_session_or_once",
+      "name_zh": "UDP 通信",
+      "description_zh": "收发受限的 UDP 数据报",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "browser",
+      "aliases": [],
+      "wit_name": "browser",
+      "operation": "browser",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "控制浏览器",
+      "description_zh": "打开网页，允许插件控制该浏览器窗口",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "mass",
+      "aliases": [],
+      "wit_name": "mass",
+      "operation": "mass",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "设备批量传输",
+      "description_zh": "向设备写入批量数据",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "mass.firmware",
+      "aliases": [],
+      "wit_name": "mass.firmware",
+      "operation": "mass.firmware",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "固件传输",
+      "description_zh": "向设备写入固件数据",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "queue.firmware",
+      "aliases": [],
+      "wit_name": "queue",
+      "operation": "queue.firmware",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "固件安装队列",
+      "description_zh": "向队列提交固件写入",
+      "api_levels": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "declared_as": "queue"
+    },
+    {
+      "raw_name": "queue.canopus",
+      "aliases": [],
+      "wit_name": "queue",
+      "operation": "queue.canopus",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "Canopus 安装队列",
+      "description_zh": "向队列提交 Canopus 模块写入",
+      "api_levels": [
+        4,
+        5
+      ],
+      "declared_as": "queue"
+    },
+    {
+      "raw_name": "http-server.lan",
+      "aliases": [],
+      "wit_name": "http-server.lan",
+      "operation": "http-server.lan",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "局域网 HTTP 服务",
+      "description_zh": "向局域网开放 HTTP 服务",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "socket.lan",
+      "aliases": [],
+      "wit_name": "socket.lan",
+      "operation": "socket.lan",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "局域网套接字",
+      "description_zh": "允许套接字访问本地网络",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "socket.tcp.listen",
+      "aliases": [],
+      "wit_name": "socket.tcp.listen",
+      "operation": "socket.tcp.listen",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "TCP 监听",
+      "description_zh": "创建可接收 TCP 连接的监听器",
+      "api_levels": [
+        4,
+        5
+      ]
+    },
+    {
+      "raw_name": "install_extensions",
+      "aliases": [],
+      "wit_name": "resource-install",
+      "operation": "install_extensions",
+      "risk": "high_risk",
+      "approval": "always_confirm",
+      "name_zh": "接管文件安装",
+      "description_zh": "注册并接管指定后缀文件",
+      "api_levels": [
+        4,
+        5
+      ]
+    }
+  ]
+}

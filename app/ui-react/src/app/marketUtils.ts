@@ -1,4 +1,10 @@
 import { isPaidMarketFace, resourceCreator, resourceKind, resourcePackage } from "./firmwareResources";
+import {
+  evaluatePurePluginCompatibility,
+  isPlaceholderPluginVariantId,
+  isPurePluginDeliveryProduct,
+  normalizeResourcePluginExt,
+} from "../plugin";
 import type { AppCtx } from "../App";
 import type { MarketFace } from "../tauri";
 import { MARKET_ROTATE_MS } from "./constants";
@@ -130,34 +136,63 @@ export function isMarketQuickAppInstalled(
 export function marketInstallState(face: MarketFace, ctx: Pick<AppCtx,
   "paidProducts" | "paidFirmwareMatch" | "marketFirmwareMatch" | "isDeviceConnected" |
   "matchPaidVariant" | "variantMatchesVendor" | "deviceVendor" | "marketMatchesDevice" |
-  "marketNinePro" | "marketBlockedForDevice"
+  "marketNinePro" | "marketBlockedForDevice" | "xiaomiDeviceInfo" | "selectedDevice"
 >) {
   const ownedPaid = findOwnedPaidForMarketFace(face, ctx.paidProducts);
-  const paidFirmware = ownedPaid ? ctx.paidFirmwareMatch(ownedPaid) : null;
-  const marketFirmware = ctx.marketFirmwareMatch(face);
+  const isPurePluginPaid = isPurePluginDeliveryProduct(ownedPaid);
+  const isPurePluginMarket =
+    isPlaceholderPluginVariantId(face.variantId) &&
+    Boolean(normalizeResourcePluginExt(face.ext ?? ownedPaid?.ext).pluginInstall);
+  const isPurePlugin = isPurePluginPaid || isPurePluginMarket;
+  const paidFirmware = ownedPaid && !isPurePluginPaid ? ctx.paidFirmwareMatch(ownedPaid) : null;
+  const marketFirmware = !isPurePluginMarket ? ctx.marketFirmwareMatch(face) : null;
   const isCanopus =
     resourceKind(face) === "canopus_module" ||
     (!!ownedPaid && ownedPaid.variants.length > 0 && ownedPaid.variants.every(v => resourceKind(v) === "canopus_module"));
-  // 未连接设备时读不到机型与固件，不能提前把原生应用判成「不支持」并置灰；
+  const pureCompat = isPurePlugin
+    ? evaluatePurePluginCompatibility(face.ext ?? ownedPaid?.ext, {
+        isDeviceConnected: ctx.isDeviceConnected,
+        vendor: ctx.deviceVendor(),
+        xiaomiDeviceInfo: ctx.xiaomiDeviceInfo,
+        xiaomiSavedModel: ctx.selectedDevice?.model,
+      })
+    : null;
+  // 未连接设备时读不到机型与固件，不能提前把原生应用或 Canopus 模块判成「不支持」并置灰；
   // 让按钮保持可点，点安装后再拉起设备连接抽屉，连上后再按真实固件决定是否置灰。
-  const rawFirmwareReason = paidFirmware ? paidFirmware.reason
-    : ownedPaid && marketFirmware
-      ? marketFirmware.reason ?? "暂无当前固件的已购安装包"
-      : marketFirmware?.reason;
-  const firmwareReason = !ctx.isDeviceConnected && !isCanopus ? null : rawFirmwareReason;
+  const rawFirmwareReason = isPurePlugin
+    ? pureCompat?.reason ?? null
+    : paidFirmware
+      ? paidFirmware.reason
+      : ownedPaid && marketFirmware
+        ? marketFirmware.reason ?? "暂无当前固件的已购安装包"
+        : marketFirmware?.reason;
+  const firmwareReason = !ctx.isDeviceConnected ? null : rawFirmwareReason;
   const ownedVariant = paidFirmware
-    ? (paidFirmware.variant ?? (!ctx.isDeviceConnected && !isCanopus && ownedPaid ? (ownedPaid.variants[0] ?? null) : null))
-    : ownedPaid && (ctx.isDeviceConnected
-      ? ctx.matchPaidVariant(ownedPaid).variant
-      : ownedPaid.variants.find(v =>
-          v.screen?.[0] === face.screen[0] && v.screen?.[1] === face.screen[1] &&
-          ctx.variantMatchesVendor(v, ctx.deviceVendor())
-        ));
-  const compatible = (paidFirmware || marketFirmware)
-    ? (!ctx.isDeviceConnected && !isCanopus ? true : !firmwareReason)
-    : ctx.marketMatchesDevice(face);
+    ? (paidFirmware.variant ?? (!ctx.isDeviceConnected && ownedPaid ? (ownedPaid.variants[0] ?? null) : null))
+    : (ownedPaid && !isPurePluginPaid
+      ? (ctx.isDeviceConnected
+          ? ctx.matchPaidVariant(ownedPaid).variant
+          : ownedPaid.variants.find(v =>
+              v.screen?.[0] === face.screen[0] && v.screen?.[1] === face.screen[1] &&
+              ctx.variantMatchesVendor(v, ctx.deviceVendor())
+            ) ?? null)
+      : null);
+  const compatible = isPurePlugin
+    ? (!ctx.isDeviceConnected ? true : Boolean(pureCompat?.compatible))
+    : (paidFirmware || marketFirmware)
+      ? (!ctx.isDeviceConnected ? true : !firmwareReason)
+      : ctx.marketMatchesDevice(face);
   const blockedHere = (!!face.block9Pro && ctx.marketNinePro) || ctx.marketBlockedForDevice(face);
-  return { ownedPaid, ownedVariant, marketFirmware, firmwareReason, compatible, blockedHere };
+  return {
+    ownedPaid,
+    ownedVariant,
+    isPurePluginPaid,
+    marketFirmware,
+    firmwareReason,
+    compatible,
+    blockedHere,
+    isCanopus,
+  };
 }
 
 export function marketDeviceSeed(): number {

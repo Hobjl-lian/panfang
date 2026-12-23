@@ -16,6 +16,20 @@ use crate::paid::{self, http, sha256_hex, unwrap_and_decrypt};
 /// 单包上限：正常表盘最大 20MB 左右，留足余量但别让异常响应吃光内存
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
+pub(crate) async fn download_canopus(
+    state: &AppState,
+    variant: &str,
+    target: &crate::bridge::FirmwareTarget,
+) -> Result<Vec<u8>, String> {
+    let base = paid::service_base(state)?;
+    let (secret, fp, public) = paid::device_identity(state).map_err(|e| e.to_string())?;
+    let (bytes, _) = fetch_decrypt(
+        &base, &secret, &fp, &public, "盘坊 App", Some(&target.model),
+        Some(target), Some(&target.device_code), variant, None, |_, _| {},
+    ).await.map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 /// GET /v1/market/list —— 免费内容，不需要登录态；`w/h` 给当前设备画布。
 /// `app` 是本机版本：服务端据此决定要不要把付费条目放进来（老版本只会显示「安装」）。
 /// `model` 是设备型号（小米云端给的值，形如 `miwear.watch.n67cn`）：9 Pro 与 10 Pro
@@ -32,6 +46,7 @@ pub async fn list(
     restype: Option<&str>,
     device_code: Option<&str>,
     device_firmware: Option<&str>,
+    page: Option<(usize, Option<&str>)>,
 ) -> Result<Value> {
     let mut url = format!("{}/v1/market/list", base.trim_end_matches('/'));
     let mut sep = '?';
@@ -63,6 +78,16 @@ pub async fn list(
             url.push_str(&format!("&{key}={}", urlencode(value)));
         }
     }
+    if let Some((offset, snapshot)) = page {
+        let mut paged=url.replace("/v1/market/list?", "/v1/market/page?");
+        paged.push_str(&format!("&offset={offset}"));
+        if let Some(id)=snapshot {paged.push_str(&format!("&snapshot={}",urlencode(id)));}
+        match paid::get_json_url(&paged,None,"加载失败").await {
+            Ok(v)=>return Ok(v),
+            Err(e) if offset>0=>return Err(e),
+            Err(_)=>{} // Older servers only have the original list route.
+        }
+    }
     paid::get_json_url(&url, None, "加载失败").await
 }
 
@@ -80,13 +105,13 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-fn download_authorize_error(error: anyhow::Error) -> anyhow::Error {
+fn download_authorize_error(route: &str, error: anyhow::Error) -> anyhow::Error {
     let reason = match error.downcast_ref::<reqwest::Error>() {
         Some(error) if error.is_timeout() => "timeout",
         Some(error) if error.is_connect() => "connect",
         _ => "unknown",
     };
-    crate::diag::trace::stage("download_authorize_failed", json!({"reason": reason}));
+    crate::diag::trace::stage("download_authorize_failed", json!({"route": route, "reason": reason}));
     anyhow!("market_download_authorize_{reason}: 获取下载凭证失败: {error}")
 }
 
@@ -104,7 +129,8 @@ async fn fetch_decrypt(
     preview_id: Option<&str>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(Vec<u8>, String)> {
-    let path = if preview_id.is_some() { "market/preview/download" } else { "market/download" };
+    crate::integrity::resource_check().map_err(anyhow::Error::msg)?;
+    let route = if preview_id.is_some() { "/v1/market/preview/download" } else { "/v1/market/download" };
     let mut body = json!({
         "variant_id": variant_id,
         "package_id": preview_id,
@@ -121,30 +147,19 @@ async fn fetch_decrypt(
         body["device_firmware"] = target.firmware_version.as_str().into();
         body["device_model"] = target.download_device_model().into();
     }
-    crate::diag::trace::stage("download_authorize", Value::Null);
+    crate::diag::trace::stage("download_authorize", json!({"route": route}));
     let r = http()
-        .map_err(download_authorize_error)?
-        .post(format!("{}/v1/{path}", base.trim_end_matches('/')))
+        .map_err(|error| download_authorize_error(route, error))?
+        .post(format!("{}{route}", base.trim_end_matches('/')))
+        .header("X-Panfang-App-Version", crate::paid::PLUGIN_RESOURCE_CLIENT_VERSION)
         .header("X-Install-Trace",crate::diag::trace::current_id().unwrap_or_default())
         .timeout(paid::DOWNLOAD_IDLE_LIMIT)
         .json(&body)
         .send()
         .await
-        .map_err(|e| download_authorize_error(e.without_url().into()))?;
-    let status = r.status();
-    crate::diag::trace::stage("download_authorize_response", json!({"http_status": status.as_u16()}));
-    if !status.is_success() {
-        let d: Value = r.json().await.unwrap_or_else(|_| json!({}));
-        bail!("{}", paid::api_error_text(&d, "获取下载凭证失败"));
-    }
-    let d: Value = r
-        .json()
-        .await
-        .map_err(|e| download_authorize_error(e.without_url().into()))?;
-    let url = d["url"]
-        .as_str()
-        .filter(|url| !url.trim().is_empty())
-        .ok_or_else(|| download_authorize_error(anyhow!("响应缺少下载地址")))?;
+        .map_err(|error| download_authorize_error(route, error.without_url().into()))?;
+    let d = paid::read_download_authorization(r, route).await?;
+    let url = paid::authorized_download_url(&d, route)?;
     let sha_plain = d["file"]["sha256_plain"]
         .as_str()
         .unwrap_or_default()
@@ -296,6 +311,17 @@ fn annotate_installs(v: &mut Value, dir: &Path) {
 }
 
 #[tauri::command]
+pub async fn growth_pulse(app: tauri::AppHandle, state: tauri::State<'_, AppState>, mut payload: Value) -> Result<(),String> {
+    let base = paid::service_base(&state)?;
+    let fields = payload.as_object_mut().ok_or("invalid pulse")?;
+    fields.insert("version".into(), json!(app.package_info().version.to_string()));
+    paid::http().map_err(|_| "client")?.post(format!("{}/v1/growth",base.trim_end_matches('/')))
+        .timeout(std::time::Duration::from_secs(6)).json(&payload).send().await
+        .and_then(|r| r.error_for_status()).map_err(|_| "stats unavailable")?;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn market_list(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -311,9 +337,14 @@ pub async fn market_list(
     restype: Option<String>,
     device_code: Option<String>,
     device_firmware: Option<String>,
+    market_offset: Option<usize>,
+    market_snapshot: Option<String>,
 ) -> Result<Value, String> {
     let base = paid::service_base(&state)?;
     let version = app.package_info().version.to_string();
+    // The two legacy canvas aliases require a complete deduplicated merge.
+    let dual = vendor.as_deref() != Some("vivo") && matches!(device_code.as_deref(),Some("xmws3" | "xmws4"))
+        && matches!((w,h),(Some(464),Some(464))|(Some(466),Some(466)));
     let mut v = list(
         &base,
         w,
@@ -326,6 +357,7 @@ pub async fn market_list(
         restype.as_deref(),
         device_code.as_deref(),
         device_firmware.as_deref(),
+        market_offset.filter(|_| !dual).map(|n|(n,market_snapshot.as_deref())),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -339,7 +371,7 @@ pub async fn market_list(
             if let Ok(other) = list(
                 &base, Some(size), Some(size), &version, model.as_deref(), device.as_deref(),
                 member.as_deref(), vendor.as_deref(), restype.as_deref(),
-                device_code.as_deref(), device_firmware.as_deref(),
+                device_code.as_deref(), device_firmware.as_deref(), None,
             ).await {
                 if let (Some(faces), Some(alternate_faces)) = (v["faces"].as_array_mut(), other["faces"].as_array()) {
                     for face in alternate_faces {

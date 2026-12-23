@@ -198,6 +198,7 @@ export const VIDEO_NOTICE_ACK_KEY = "panfang.videoNoticeAck.v1";
 export const TAB_TITLES: Record<TabKey, string | null> = {
   home: null,
   market: "集市",
+  plugins: "插件",
   manage: "设备管理",
   settings: "设置",
 };
@@ -232,6 +233,7 @@ export const SECONDARY_PAGES: Record<string, { title: string; back: string }> = 
   paid_bind: { title: "绑定爱发电", back: "main/home" },
   paid_dials: { title: "我的资源", back: "main/home" },
   photo_templates: { title: "相册表盘", back: "main/home" },
+  device_detail: { title: "设备详情", back: "main/manage" },
   market_detail: { title: "资源详情", back: "main/market" },
   install_confirm: { title: "确认安装", back: "main/home" },
   about_app: { title: "关于应用", back: "main/settings" },
@@ -284,6 +286,9 @@ export const ROUTES = {
   "settings/account": { step: "settings_account", tab: "settings", persist: true },
   "settings/device": { step: "settings_device", tab: "settings", persist: true },
   "settings/appearance": { step: "settings_appearance", tab: "settings", persist: true },
+  "plugin/installed": { step: "plugin_manage", tab: "plugins", persist: false },
+  "plugin/detail": { step: "plugin_detail", tab: "plugins", persist: false },
+  "plugin/run": { step: "plugin_run", tab: "plugins", persist: false },
   "connect-help": { step: "connect_help", tab: "home", persist: true },
   guide: { step: "onboarding_guide", tab: "home", persist: true },
   // 安装本身不再占路由（底部浮层呈现）；确认页仍是页面，重启后回到进来之前那一页
@@ -299,6 +304,8 @@ export const ROUTES = {
   "market/item": { step: "market_detail", tab: "market", persist: false },
   "main/home": { step: "main", tab: "home", persist: true },
   "main/market": { step: "main", tab: "market", persist: true },
+  "main/plugins": { step: "main", tab: "plugins", persist: true },
+  "device/detail": { step: "device_detail", tab: "manage", persist: false },
   "main/manage": { step: "main", tab: "manage", persist: true },
   "main/settings": { step: "main", tab: "settings", persist: true }
 } as const satisfies Record<string, { step: FlowStep; tab: TabKey; persist: boolean }>;

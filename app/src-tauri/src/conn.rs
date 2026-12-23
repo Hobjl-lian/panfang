@@ -37,6 +37,9 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 const FAILS_BEFORE_LOST: u32 = 2;
 /// 重连退避（秒）：先快后慢；跑完即放弃（约 2.4 分钟）
 const BACKOFF_SECS: &[u64] = &[1, 3, 6, 12, 20, 30, 30, 30];
+/// 安装至少等完首轮退避和一次建链，另留两秒给调度和状态发布，不等完整的八轮。
+const INSTALL_RECONNECT_LIMIT: Duration = bridge::CONNECT_BUDGET
+    .saturating_add(Duration::from_secs(BACKOFF_SECS[0] + 2));
 /// 重连前若还有长任务在收尾（安装/应用），最多等这么久
 const BUSY_WAIT_LIMIT: Duration = Duration::from_secs(30);
 /// 短命连接熔断：连接成功后在这么短时间内又掉线，算一次「空闲反复断开」
@@ -45,6 +48,20 @@ const FLAP_WINDOW: Duration = Duration::from_secs(120);
 /// 连续几次短命连接后停止自动重连。买家被小米运动健康/另一台手机占着时，
 /// 我们越自动重连越是在抢链路，不如停下并提示用户去关闭占用。
 const FLAP_LIMIT: u32 = 3;
+
+fn count_short_disconnect(
+    started: &mut Option<Instant>,
+    busy: bool,
+    count: &AtomicU32,
+) -> Option<(Duration, u32)> {
+    let alive = started.take()?.elapsed();
+    if busy || alive >= FLAP_WINDOW {
+        count.store(0, Ordering::SeqCst);
+        return None;
+    }
+    let flaps = count.fetch_add(1, Ordering::SeqCst) + 1;
+    (flaps >= FLAP_LIMIT).then_some((alive, flaps))
+}
 
 static SUPERVISOR: OnceLock<Arc<Supervisor>> = OnceLock::new();
 
@@ -108,11 +125,21 @@ pub(crate) fn selection_lock() -> Arc<tokio::sync::Mutex<()>> {
 
 /// Native calls and their cleanup serialize only against the same address.
 pub(crate) fn connection_lock(addr: &str) -> Arc<tokio::sync::Mutex<()>> {
-    type DeviceLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
-    static LOCKS: OnceLock<DeviceLocks> = OnceLock::new();
-    let mut locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock();
+    static LOCKS: DeviceLocks = OnceLock::new();
+    lock_for_address(&LOCKS, addr)
+}
+
+pub(crate) fn native_cleanup_lock(addr: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: DeviceLocks = OnceLock::new();
+    lock_for_address(&LOCKS, addr)
+}
+
+type DeviceLocks = OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>;
+
+fn lock_for_address(locks: &DeviceLocks, addr: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = locks.get_or_init(|| Mutex::new(HashMap::new())).lock();
     locks.retain(|_, lock| lock.strong_count() > 0);
-    let key = addr.trim().to_ascii_uppercase();
+    let key = crate::plugin::normalize_device_addr(addr);
     if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
         return lock;
     }
@@ -150,6 +177,7 @@ pub struct LinkState {
     pub retrying: bool,
     pub gave_up: bool,
     pub busy: bool,
+    pub connection_generation: u64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -203,6 +231,7 @@ pub struct Supervisor {
     manual: Mutex<ManualSelection>,
     /// 期望连接的代际：换设备、主动断开或手动接管重连时，让旧重连作废。
     generation: watch::Sender<u64>,
+    physical_generation: std::sync::atomic::AtomicU64,
     connected: AtomicBool,
     retrying: AtomicBool,
     gave_up: AtomicBool,
@@ -210,7 +239,7 @@ pub struct Supervisor {
     lost_notified: AtomicBool,
     /// 长任务（安装 / 应用编辑）计数：>0 时不做心跳，也不启动重连
     busy: AtomicUsize,
-    /// 本次连接成功的时刻（判「短命连接」用；掉线时取走）
+    /// 本次连接成功的时刻（确认掉线后才取走，软探测成功继续沿用）
     connected_at: Mutex<Option<Instant>>,
     /// 连续「连接成功后在 120 秒内又断」的次数（空闲掉线才计；传输中/长连接清零）
     flap_count: AtomicU32,
@@ -290,6 +319,7 @@ pub(crate) struct ConnectionAttempt {
     user_cancelled: Arc<AtomicBool>,
     expired: Arc<watch::Sender<bool>>,
     link: Arc<Mutex<Option<String>>>,
+    transport: Arc<Mutex<(Option<bluetooth::btinterface::ConnectType>, bool)>>,
 }
 
 impl ConnectionAttempt {
@@ -300,6 +330,7 @@ impl ConnectionAttempt {
             user_cancelled: Arc::new(AtomicBool::new(false)),
             expired: Arc::new(watch::Sender::new(false)),
             link: Arc::new(Mutex::new(None)),
+            transport: Arc::new(Mutex::new((None, false))),
         }
     }
 
@@ -324,11 +355,16 @@ impl ConnectionAttempt {
             user_cancelled: self.user_cancelled.clone(),
             expired: Arc::new(watch::Sender::new(false)),
             link: Arc::new(Mutex::new(None)),
+            transport: Arc::new(Mutex::new((None, false))),
         }
     }
 
     fn same_link(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.link, &other.link)
+    }
+
+    fn accepts_probe(&self, probed: &Self) -> bool {
+        self.same_link(probed) && !self.is_cancelled() && self.link_loss().is_none()
     }
 
     pub(crate) fn reset_link(&self) {
@@ -340,6 +376,26 @@ impl ConnectionAttempt {
         if link.is_none() {
             *link = Some(reason.into());
         }
+    }
+
+    pub(crate) fn record_transport(&self, transport: bluetooth::btinterface::ConnectType) {
+        let mut state = self.transport.lock();
+        state.0 = Some(transport);
+        state.1 |= transport == bluetooth::btinterface::ConnectType::BLE;
+    }
+
+    pub(crate) fn with_transport_details(&self, mut error: String) -> String {
+        use bluetooth::btinterface::ConnectType;
+        let (transport, ble_attempted) = *self.transport.lock();
+        match transport {
+            Some(ConnectType::BLE) => error.push_str(" [transport=ble]"),
+            Some(ConnectType::SPP) => error.push_str(" [transport=spp]"),
+            None => {}
+        }
+        if ble_attempted {
+            error.push_str(" [ble_attempted=true]");
+        }
+        error
     }
 
     pub(crate) fn link_loss(&self) -> Option<String> {
@@ -405,43 +461,6 @@ impl Supervisor {
         }
     }
 
-    /// 改保活通知的副标题（「<设备名>（<状态>）」）：通知必须跟着真实链路走。
-    ///
-    /// 以前通知只在 start 时写死「已连接」，之后再也不改 —— 手环断了、正在重连、
-    /// 甚至已经放弃自动重连，通知栏还挂着「已连接」，买家据此以为链路好好的，
-    /// 装表盘失败时也想不到是连接没了（2026-11-05 买家反馈）。
-    fn set_keepalive_text(&self, generation: &ConnectionAttempt, state: &str) {
-        let text = {
-            let desired = self.desired.lock();
-            if generation.is_cancelled() {
-                return;
-            }
-            desired.as_ref().map(|device| format!("{}（{}）", device.name, state))
-        };
-        let Some(text) = text else { return };
-        #[cfg(target_os = "android")]
-        {
-            use connkeep::ConnKeepExt;
-            let app = self.app.clone();
-            // ⚠️ 必须换一条线程去调：Tauri 的插件命令会投回主线程执行，而 note_lost
-            // 常常就在主线程（BLE 回调）里跑 —— 直接调就是自己等自己，整个连接总管卡死。
-            let generation = generation.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                if generation.is_cancelled() || !activity_available() {
-                    return;
-                }
-                match app.conn_keep().set_status(&text) {
-                    Ok(()) => log::info!("[conn] 保活通知 → {text}"),
-                    Err(e) => log::warn!("[conn] 更新保活通知失败（不影响连接）: {e}"),
-                }
-            });
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = text;
-        }
-    }
-
     pub(crate) fn begin_manual(
         &self, addr: &str, request_id: Option<String>, brand: DevBrand,
     ) -> Result<ConnectionAttempt, String> {
@@ -465,7 +484,8 @@ impl Supervisor {
         manual.user_cancelled = Some(attempt.user_cancelled.clone());
         drop(manual);
         drop(desired);
-        if previous.is_some() {
+        if let Some(previous) = previous {
+            crate::plugin::link_changed(&self.app, &previous, self.physical_generation.load(Ordering::SeqCst), false);
             self.sync_keepalive();
         }
         Ok(attempt)
@@ -493,6 +513,7 @@ impl Supervisor {
             session: attempt.clone(),
         });
         self.connected.store(true, Ordering::SeqCst);
+        let physical = self.physical_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.retrying.store(false, Ordering::SeqCst);
         *self.connected_at.lock() = Some(Instant::now());
         self.flap_count.store(0, Ordering::SeqCst);
@@ -500,6 +521,7 @@ impl Supervisor {
         self.lost_notified.store(false, Ordering::SeqCst);
         self.probe_failures.store(0, Ordering::SeqCst);
         self.notif_refresh.store(0, Ordering::SeqCst);
+        crate::plugin::link_changed(&self.app, addr, physical, true);
         drop(desired);
         self.sync_keepalive();
         true
@@ -545,21 +567,35 @@ impl Supervisor {
         drop(manual);
         drop(desired);
         if desired_matches {
+            crate::plugin::link_changed(&self.app, addr, self.physical_generation.load(Ordering::SeqCst), false);
             self.sync_keepalive();
         }
         true
     }
 
+    // 蓝牙回调可能在主线程。后台串行处理通知，轮到执行时再读取最新状态，
+    // 释放连接锁后才调用需要主线程响应的安卓插件。
     fn sync_keepalive(&self) {
         #[cfg(target_os = "android")]
         tauri::async_runtime::spawn_blocking(|| {
             static KEEPALIVE: Mutex<()> = Mutex::new(());
             let _keepalive = KEEPALIVE.lock();
             if let Some(sup) = get() {
-                let desired = sup.desired.lock().clone();
+                let (desired, connected, gave_up) = {
+                    let desired = sup.desired.lock();
+                    (desired.clone(), sup.connected.load(Ordering::SeqCst), sup.gave_up.load(Ordering::SeqCst))
+                };
                 match desired {
-                    Some(device) if sup.connected.load(Ordering::SeqCst) => {
+                    Some(device) if connected => {
                         sup.start_keepalive(&device.name, &device.addr);
+                    }
+                    Some(device) if activity_available() => {
+                        use connkeep::ConnKeepExt;
+                        let state = if gave_up { "已断开" } else { "已断开，正在重连…" };
+                        let text = format!("{}（{}）", device.name, state);
+                        if let Err(err) = sup.app.conn_keep().set_status(&text) {
+                            log::warn!("[conn] 更新保活通知失败（不影响连接）: {err}");
+                        }
                     }
                     None => sup.stop_keepalive(),
                     _ => {}
@@ -601,63 +637,31 @@ impl Supervisor {
 
     fn note_lost_matching(self: &Arc<Self>, addr: &str, reason: &str, hard: bool, attempt: Option<&ConnectionAttempt>) {
         let desired = self.desired.lock();
-        if !desired.as_ref().is_some_and(|device| {
+        let Some(device) = desired.as_ref().filter(|device| {
             device.addr.eq_ignore_ascii_case(addr)
                 && attempt.is_none_or(|attempt| !attempt.is_cancelled() && device.session.same_link(attempt))
-        })
-            || self.gave_up.load(Ordering::SeqCst)
+        }) else {
+            return;
+        };
+        // 复核期间不重复启动重连，但必须记住硬断线，不能让迟到的成功探测覆盖它。
+        if hard {
+            device.session.record_link_loss(reason);
+        }
+        if self.gave_up.load(Ordering::SeqCst)
             || (!self.connected.load(Ordering::SeqCst) && self.retrying.load(Ordering::SeqCst))
         {
             return;
         }
         let generation = ConnectionAttempt::current(&self.generation);
         let was_connected = self.connected.swap(false, Ordering::SeqCst);
+        if was_connected {
+            crate::plugin::link_changed(&self.app, addr, self.physical_generation.load(Ordering::SeqCst), false);
+        }
         self.probe_failures.store(0, Ordering::SeqCst);
 
-        // 短命连接熔断：只在「本来连着、且不是传输中」的空闲掉线上计数。
-        // 买家被小米运动健康/另一台手机占着时，链路会连上 1 秒就被顶掉；
-        // 以前每次重连成功都把退避重置，于是无限循环「连上→断→1 秒后重连」。
-        let alive = self.connected_at.lock().take();
-        let busy = self.busy.load(Ordering::SeqCst) > 0;
-        let short_idle = was_connected
-            && !busy
-            && alive.is_some_and(|t| t.elapsed() < FLAP_WINDOW);
-        let flaps = if short_idle {
-            self.flap_count.fetch_add(1, Ordering::SeqCst) + 1
-        } else {
-            // 长连接（>=120s）或传输中掉线 = 不是空闲抢占，清零重来
-            self.flap_count.store(0, Ordering::SeqCst);
-            0
-        };
-        if flaps >= FLAP_LIMIT {
-            let alive_secs = alive.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            let msg = format!(
-                "{reason}（连接仅维持 {alive_secs} 秒，连续 {flaps} 次；多为小米运动健康/另一台手机占用）"
-            );
-            self.retrying.store(false, Ordering::SeqCst);
-            self.gave_up.store(true, Ordering::SeqCst);
-            self.lost_notified.store(true, Ordering::SeqCst);
-            log::warn!("[conn] 短命连接熔断：{addr} {msg}");
-            self.emit(
-                "wf-link-lost",
-                LinkLostPayload {
-                    addr: addr.to_string(),
-                    reason: msg.clone(),
-                    will_retry: false,
-                    attempt: 0,
-                    flap: true,
-                },
-            );
-            self.emit(
-                "wf-link-give-up",
-                LinkGiveUpPayload {
-                    addr: addr.to_string(),
-                    reason: msg,
-                    flap: true,
-                },
-            );
+        if hard && self.confirm_disconnect(addr, reason) {
             drop(desired);
-            self.set_keepalive_text(&generation, "已断开");
+            self.sync_keepalive();
             return;
         }
         if !self.lost_notified.swap(true, Ordering::SeqCst) {
@@ -675,8 +679,47 @@ impl Supervisor {
         }
         // 通知如实翻成「断开中」：用户锁屏/切走时只能看到通知栏，那里不能再骗人
         drop(desired);
-        self.set_keepalive_text(&generation, "已断开，正在重连…");
+        self.sync_keepalive();
         self.start_retry(hard, Some(&generation));
+    }
+
+    /// 持有 desired 锁时调用。一次物理连接只计一次掉线，复核成功不计。
+    fn confirm_disconnect(&self, addr: &str, reason: &str) -> bool {
+        let Some((alive, flaps)) = count_short_disconnect(
+            &mut self.connected_at.lock(),
+            self.busy.load(Ordering::SeqCst) > 0,
+            &self.flap_count,
+        ) else {
+            return false;
+        };
+        let msg = format!(
+            "{reason}（连接仅维持 {} 秒，连续 {flaps} 次；多为小米运动健康/另一台手机占用）",
+            alive.as_secs()
+        );
+        self.retrying.store(false, Ordering::SeqCst);
+        self.gave_up.store(true, Ordering::SeqCst);
+        log::warn!("[conn] 短命连接熔断：{addr} {msg}");
+        if !self.lost_notified.swap(true, Ordering::SeqCst) {
+            self.emit(
+                "wf-link-lost",
+                LinkLostPayload {
+                    addr: addr.to_string(),
+                    reason: msg.clone(),
+                    will_retry: false,
+                    attempt: 0,
+                    flap: true,
+                },
+            );
+        }
+        self.emit(
+            "wf-link-give-up",
+            LinkGiveUpPayload {
+                addr: addr.to_string(),
+                reason: msg,
+                flap: true,
+            },
+        );
+        true
     }
 
     /// 重新武装一轮重连（回前台 / 用户点重连时调）：已连着就是空操作。
@@ -721,8 +764,41 @@ impl Supervisor {
         let desired = self.desired.lock();
         desired
             .as_ref()
-            .filter(|d| d.addr == addr)
+            .filter(|d| d.addr.eq_ignore_ascii_case(addr))
             .map(|_| *self.generation.borrow())
+    }
+
+    pub(crate) fn plugin_link(&self, addr: &str) -> Result<pluginsystem::device_transfer::DeviceLink, String> {
+        let desired = self.desired.lock();
+        let Some(device) = desired.as_ref().filter(|device| {
+            crate::plugin::normalize_device_addr(&device.addr) == crate::plugin::normalize_device_addr(addr)
+        }) else {
+            return Err("设备未连接".into());
+        };
+        crate::plugin::ensure_xiaomi(device.brand)?;
+        if !self.connected.load(Ordering::SeqCst) || self.retrying.load(Ordering::SeqCst) {
+            return Err("设备未连接".into());
+        }
+        Ok(pluginsystem::device_transfer::DeviceLink {
+            addr: device.addr.clone(),
+            connection_generation: self.physical_generation.load(Ordering::SeqCst),
+        })
+    }
+
+    // Hold selection stable only while an already-validated request is queued.
+    pub(crate) fn with_install_selection<T>(
+        &self,
+        addr: &str,
+        generation: u64,
+        submit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let desired = self.desired.lock();
+        if *self.generation.borrow() != generation
+            || !desired.as_ref().is_some_and(|device| device.addr.eq_ignore_ascii_case(addr))
+        {
+            return None;
+        }
+        Some(submit())
     }
 
     pub(crate) fn install_link_ready(&self, addr: &str, generation: u64) -> bool {
@@ -735,16 +811,44 @@ impl Supervisor {
         *self.connected_at.lock()
     }
 
-    pub(crate) async fn wait_for_install_reconnect(&self, addr: &str, generation: u64) -> bool {
+    pub(crate) fn request_install_reconnect(
+        self: &Arc<Self>,
+        addr: &str,
+        generation: u64,
+        previous: Option<Instant>,
+        reason: &str,
+    ) {
+        let session = {
+            let desired = self.desired.lock();
+            if *self.generation.borrow() != generation || *self.connected_at.lock() != previous {
+                return;
+            }
+            desired.as_ref()
+                .filter(|device| device.addr.eq_ignore_ascii_case(addr))
+                .map(|device| device.session.clone())
+        };
+        if let Some(session) = session {
+            self.note_lost_from_attempt(addr, reason, &session);
+        }
+    }
+
+    pub(crate) async fn wait_for_install_reconnect(
+        &self,
+        addr: &str,
+        generation: u64,
+        previous: Option<Instant>,
+    ) -> bool {
         // Bound the install's wait independently of the supervisor's full backoff.
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(INSTALL_RECONNECT_LIMIT, async {
             loop {
                 if self.install_generation(addr) != Some(generation)
                     || self.gave_up.load(Ordering::SeqCst)
                 {
                     return false;
                 }
-                if self.install_link_ready(addr, generation) {
+                if self.install_link_ready(addr, generation)
+                    && self.install_link_started_at().is_some_and(|started| Some(started) != previous)
+                {
                     return true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -762,30 +866,42 @@ impl Supervisor {
         }
 
         // 软化掉线先复核一次：真的还活着就直接恢复，别把好链路拆了重连
-        if !hard && page_available(&self.app) {
-            let snapshot = self.desired.lock().clone();
-            if let Some(d) = snapshot {
-                let verified = matches!(
+        if !hard {
+            let Some(d) = self.desired.lock().clone() else { return };
+            let verified = !reconnect.is_cancelled()
+                && !d.session.is_cancelled()
+                && d.session.link_loss().is_none()
+                && page_available(&self.app)
+                && matches!(
                     tokio::time::timeout(VERIFY_TIMEOUT, bridge::probe_device_status(&d.addr)).await,
                     Ok(Ok(_))
                 );
-                if verified {
-                    let _connection = connection_lock(&d.addr).lock_owned().await;
-                    {
-                        let _desired = self.desired.lock();
-                        if reconnect.is_cancelled() {
-                            return;
-                        }
-                        self.connected.store(true, Ordering::SeqCst);
-                        self.probe_failures.store(0, Ordering::SeqCst);
-                        self.lost_notified.store(false, Ordering::SeqCst);
-                        self.retrying.store(false, Ordering::SeqCst);
-                    }
-                    log::info!("[conn] 复核探测成功，链路仍在 → 不重连");
-                    self.set_keepalive_text(&reconnect, "已连接");
-                    self.emit("wf-link-restored", LinkRestoredPayload { addr: d.addr, name: d.name });
-                    return;
-                }
+            let _connection = if verified {
+                Some(connection_lock(&d.addr).lock_owned().await)
+            } else {
+                None
+            };
+            let desired = self.desired.lock();
+            let Some(current) = desired.as_ref() else { return };
+            if reconnect.is_cancelled() || !current.session.same_link(&d.session) {
+                return;
+            }
+            if verified && current.session.accepts_probe(&d.session) {
+                self.connected.store(true, Ordering::SeqCst);
+                self.probe_failures.store(0, Ordering::SeqCst);
+                self.lost_notified.store(false, Ordering::SeqCst);
+                self.retrying.store(false, Ordering::SeqCst);
+                log::info!("[conn] 复核探测成功，链路仍在 → 不重连");
+                crate::plugin::link_changed(&self.app, &d.addr, self.physical_generation.load(Ordering::SeqCst), true);
+                self.emit("wf-link-restored", LinkRestoredPayload { addr: d.addr, name: d.name });
+                drop(desired);
+                self.sync_keepalive();
+                return;
+            }
+            if self.confirm_disconnect(&d.addr, "连接复核失败") {
+                drop(desired);
+                self.sync_keepalive();
+                return;
             }
         }
 
@@ -977,12 +1093,17 @@ impl Supervisor {
                         let mut desired = self.desired.lock();
                         if let Some(device) = desired.as_mut().filter(|_| !reconnect.is_cancelled() && link.link_loss().is_none()) {
                             device.session = link.clone();
+                            self.physical_generation.fetch_add(1, Ordering::SeqCst);
                             self.connected.store(true, Ordering::SeqCst);
                             *self.connected_at.lock() = Some(Instant::now());
                             self.retrying.store(false, Ordering::SeqCst);
                             self.gave_up.store(false, Ordering::SeqCst);
                             self.lost_notified.store(false, Ordering::SeqCst);
                             self.probe_failures.store(0, Ordering::SeqCst);
+                            crate::plugin::link_changed(&self.app, &d.addr, self.physical_generation.load(Ordering::SeqCst), true);
+                            self.emit("wf-link-restored", LinkRestoredPayload {
+                                addr: d.addr.clone(), name: d.name.clone(),
+                            });
                             true
                         } else {
                             false
@@ -1002,16 +1123,6 @@ impl Supervisor {
                     }
                     log::info!("[conn] 自动重连成功（第 {attempt} 次）{}", d.addr);
                     self.sync_keepalive();
-                    if reconnect.is_cancelled() {
-                        return;
-                    }
-                    self.emit(
-                        "wf-link-restored",
-                        LinkRestoredPayload {
-                            addr: d.addr,
-                            name: d.name,
-                        },
-                    );
                     return;
                 }
                 Err(e) => {
@@ -1024,28 +1135,24 @@ impl Supervisor {
             }
         }
 
-        let addr = {
+        {
             let desired = self.desired.lock();
             if reconnect.is_cancelled() {
                 return;
             }
             self.gave_up.store(true, Ordering::SeqCst);
             self.retrying.store(false, Ordering::SeqCst);
-            desired.as_ref().map(|d| d.addr.clone()).unwrap_or_default()
-        };
-        self.set_keepalive_text(&reconnect, "已断开");
-        if reconnect.is_cancelled() {
-            return;
+            log::warn!("[conn] 自动重连放弃：{last_err}");
+            self.emit(
+                "wf-link-give-up",
+                LinkGiveUpPayload {
+                    addr: desired.as_ref().map(|d| d.addr.clone()).unwrap_or_default(),
+                    reason: last_err,
+                    flap: false,
+                },
+            );
         }
-        log::warn!("[conn] 自动重连放弃：{last_err}");
-        self.emit(
-            "wf-link-give-up",
-            LinkGiveUpPayload {
-                addr,
-                reason: last_err,
-                flap: false,
-            },
-        );
+        self.sync_keepalive();
     }
 
     /// 心跳一轮：正连着、不忙，就查一次设备状态
@@ -1072,9 +1179,17 @@ impl Supervisor {
             _ = generation.cancelled() => return,
             result = tokio::time::timeout(PROBE_TIMEOUT, bridge::probe_device_status(&d.addr)) => result,
         };
+        // 同一设备自动重连不会切换代际，旧链路的迟到心跳不能改变新链路的状态。
+        let desired = self.desired.lock();
+        if !self.connected.load(Ordering::SeqCst) || self.busy.load(Ordering::SeqCst) > 0
+            || !desired.as_ref().is_some_and(|device| device.session.accepts_probe(&d.session))
+        {
+            return;
+        }
         match result {
             Ok(Ok(battery)) => {
                 self.probe_failures.store(0, Ordering::SeqCst);
+                // 和掉线事件在同一个锁内发布，避免迟到的心跳将界面改回已连接。
                 self.emit(
                     "wf-device-status",
                     DeviceStatusPayload {
@@ -1085,16 +1200,18 @@ impl Supervisor {
             }
             Ok(Err(e)) => {
                 let n = self.probe_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                drop(desired);
                 log::warn!("[conn] 心跳 #{n} 失败: {e}");
                 if n >= FAILS_BEFORE_LOST {
-                    self.note_lost(&d.addr, "心跳连续失败", false);
+                    self.note_lost_matching(&d.addr, "心跳连续失败", false, Some(&d.session));
                 }
             }
             Err(_) => {
                 let n = self.probe_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                drop(desired);
                 log::warn!("[conn] 心跳 #{n} 超时");
                 if n >= FAILS_BEFORE_LOST {
-                    self.note_lost(&d.addr, "心跳连续超时", false);
+                    self.note_lost_matching(&d.addr, "心跳连续超时", false, Some(&d.session));
                 }
             }
         }
@@ -1115,6 +1232,7 @@ impl Supervisor {
             retrying: self.retrying.load(Ordering::SeqCst),
             gave_up: self.gave_up.load(Ordering::SeqCst),
             busy: self.busy.load(Ordering::SeqCst) > 0,
+            connection_generation: self.physical_generation.load(Ordering::SeqCst),
         }
     }
 }
@@ -1140,6 +1258,7 @@ pub fn init(app: AppHandle, core: Handle) {
         desired: Mutex::new(None),
         manual: Mutex::new(ManualSelection::default()),
         generation: watch::Sender::new(0),
+        physical_generation: std::sync::atomic::AtomicU64::new(0),
         connected: AtomicBool::new(false),
         retrying: AtomicBool::new(false),
         gave_up: AtomicBool::new(false),
@@ -1166,6 +1285,50 @@ pub fn init(app: AppHandle, core: Handle) {
 #[cfg(test)]
 mod manual_reconnect_tests {
     use super::*;
+
+    #[test]
+    fn install_wait_covers_first_backoff_and_full_connection_attempt() {
+        let first_round = Duration::from_secs(BACKOFF_SECS[0]) + bridge::CONNECT_BUDGET;
+        assert!(INSTALL_RECONNECT_LIMIT > first_round);
+        assert!(INSTALL_RECONNECT_LIMIT < first_round + bridge::CONNECT_BUDGET);
+    }
+
+    #[test]
+    fn late_probe_cannot_restore_a_lost_replaced_or_cancelled_session() {
+        let generation = watch::Sender::new(7);
+        let session = ConnectionAttempt::current(&generation);
+        let probe = session.clone();
+        assert!(session.accepts_probe(&probe));
+        session.record_link_loss("closed");
+        assert!(!session.accepts_probe(&probe));
+
+        let new_link = session.fresh_link();
+        assert!(!new_link.accepts_probe(&probe));
+        assert!(new_link.accepts_probe(&new_link));
+        new_link.expire();
+        assert!(!new_link.accepts_probe(&new_link));
+        let switched = session.fresh_link();
+        generation.send_modify(|id| *id += 1);
+        assert!(!switched.accepts_probe(&switched));
+    }
+
+    #[test]
+    fn flap_limit_counts_each_confirmed_idle_link_only_once() {
+        let count = AtomicU32::new(0);
+        for n in 1..=FLAP_LIMIT {
+            let mut started = Some(Instant::now());
+            let limit = count_short_disconnect(&mut started, false, &count);
+            assert_eq!(limit.is_some(), n == FLAP_LIMIT);
+            assert!(count_short_disconnect(&mut started, false, &count).is_none());
+            assert_eq!(count.load(Ordering::SeqCst), n);
+        }
+        assert!(count_short_disconnect(&mut Some(Instant::now()), true, &count).is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        count.store(FLAP_LIMIT - 1, Ordering::SeqCst);
+        let mut stable = Some(Instant::now() - FLAP_WINDOW);
+        assert!(count_short_disconnect(&mut stable, false, &count).is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
 
     #[tokio::test]
     async fn newer_device_can_run_while_previous_address_is_still_unwinding() {

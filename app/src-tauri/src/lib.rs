@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod app_update;
 mod authkey;
 pub mod binface_cmd;
@@ -8,10 +10,11 @@ pub mod crash;
 pub mod depth;
 pub mod diag;
 pub mod generator_cmd;
+mod integrity;
 pub mod market;
 pub mod mi_log;
 pub mod paid;
-pub mod quickapp_wallpaper;
+pub mod plugin;
 pub mod video;
 pub mod watchface_bin;
 pub mod watchface_edit;
@@ -54,16 +57,20 @@ pub fn run() {
     // 在创建运行时前注册 hook，setup 一拿到应用私有目录就启用落盘。
     crash::install();
     tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(inappbrowser::init())
         .plugin(apkinstaller::init())
         .plugin(livephoto::init())
         .plugin(matting::init())
         .plugin(connkeep::init())
+        .plugin(pluginwebview::init())
         .setup(|app| {
-            use tauri::Manager;
+            use tauri::{Listener, Manager};
 
+            integrity::register(app.handle());
             let app_data_dir = app.path().app_data_dir().ok();
             if let Some(dir) = &app_data_dir {
                 crash::attach(dir);
@@ -71,6 +78,12 @@ pub fn run() {
 
             diag::init_logger(app_data_dir.clone());
             log::info!("[setup] logger ready");
+
+            if let Some(dir) = &app_data_dir {
+                if let Err(err) = pluginsystem::v5::set_runtime_assets_dir(dir.join("runtime-assets")) {
+                    log::warn!("[setup] failed to configure plugin runtime assets dir: {err:#}");
+                }
+            }
 
             // corelib ECS 运行时（进程内一次性初始化）
             static CORE_INIT: std::sync::Once = std::sync::Once::new();
@@ -128,6 +141,35 @@ pub fn run() {
             conn::init(app.handle().clone(), core_handle);
             // 快应用 Interconnect 消息常驻转发桥
             bridge::spawn_interconnect_bridge(app.handle().clone());
+            // 插件子系统预备：仅加载 Rust 侧停用/权限/Kill Switch 持久化状态（损坏则 fail-closed），
+            // 严禁在前端 FrontBridge 就绪握手前自动启动任何插件。
+            if let Err(err) = plugin::setup_plugin_subsystem(app.handle()) {
+                log::warn!("[setup] plugin subsystem entered fail-closed state: {err}");
+            }
+            #[cfg(target_os = "android")]
+            plugin::init_external_file_intents(app.handle());
+            // 原生 API 5 隔离容器销毁时同步释放 Rust 侧 web session（不依赖前端转发）
+            app.listen(pluginwebview::EVENT_LIFECYCLE, |event| {
+                if let Ok(lifecycle) =
+                    serde_json::from_str::<pluginwebview::LifecycleEvent>(event.payload())
+                {
+                    if lifecycle.event == "closed" {
+                        plugin::close_plugin_web_entry(
+                            &lifecycle.plugin_id,
+                            lifecycle.generation,
+                            &lifecycle.session_id,
+                        );
+                    }
+                    #[cfg(target_os = "android")]
+                    if lifecycle.event == "opened" {
+                        plugin::confirm_plugin_web_entry_opened(
+                            &lifecycle.plugin_id,
+                            lifecycle.generation,
+                            &lifecycle.session_id,
+                        );
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -139,6 +181,7 @@ pub fn run() {
             bridge::mi_fitness_status,
             bridge::open_package_settings,
             bridge::device_disconnect,
+            bridge::miwear_disconnect,
             bridge::device_get_data,
             bridge::device_link_state,
             bridge::device_relink,
@@ -161,6 +204,8 @@ pub fn run() {
             paid::paid_latest_file,
             paid::paid_install,
             paid::paid_install_stop_after_current,
+            paid::cancel_paid_install,
+            market::growth_pulse,
             market::market_list,
             market::market_install,
             market::market_preview_install,
@@ -173,12 +218,6 @@ pub fn run() {
             bridge::watchface_uninstall,
             bridge::quickapp_get_list,
             bridge::quickapp_uninstall,
-            bridge::quickapp_send_message,
-            bridge::quickapp_launch,
-            quickapp_wallpaper::quickapp_wallpaper_send,
-            quickapp_wallpaper::quickapp_wallpaper_reset,
-            quickapp_wallpaper::quickapp_wallpaper_status,
-            quickapp_wallpaper::quickapp_wallpaper_cancel,
             cloud::xiaomi_login,
             cloud::xiaomi_web_login_start,
             cloud::xiaomi_2fa_url,
@@ -234,8 +273,6 @@ pub fn run() {
             generator_cmd::watchface_generator_cached,
             generator_cmd::watchface_generator_clear,
             app_update::app_update_check,
-            app_update::app_update_download,
-            app_update::app_update_install,
             video::video_templates,
             video::video_frame_asset,
             video::video_project_create,
@@ -267,6 +304,34 @@ pub fn run() {
             depth::depth_project_load,
             depth::depth_project_install,
             depth::depth_project_delete,
+            plugin::plugin_frontend_ready,
+            plugin::plugin_cancel_all_pending,
+            plugin::plugin_list_installed,
+            plugin::plugin_install_from_file,
+            plugin::plugin_set_enabled,
+            plugin::plugin_uninstall,
+            plugin::plugin_get_permissions,
+            plugin::plugin_set_permission,
+            plugin::plugin_revoke_all_permissions,
+            plugin::plugin_open_web_entry,
+            plugin::plugin_web_request,
+            plugin::plugin_runtime_status,
+            plugin::plugin_runtime_download_cpython,
+            plugin::plugin_runtime_cancel_cpython,
+            plugin::plugin_trigger_ui_render,
+            plugin::plugin_dispatch_ui_event,
+            plugin::plugin_list_cards,
+            plugin::plugin_stop_execution,
+            plugin::plugin_cancel_queue_task,
+            plugin::plugin_apply_kill_switch,
+            plugin::plugin_install_from_url,
+            plugin::plugin_install_from_market,
+            plugin::plugin_dispatch_resource_install,
+            plugin::plugin_enqueue_canopus_install,
+            plugin::plugin_stage_external_file,
+            plugin::plugin_cleanup_staged_file,
+            plugin::plugin_dispatch_deeplink,
+            plugin::plugin_market_request,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -383,5 +448,76 @@ pub(crate) fn dev_only(what: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{what}在当前版本不可用"))
+    }
+}
+
+#[cfg(test)]
+mod cpython_asset_tests {
+    use pluginsystem::v5::{
+        CPYTHON_ASSET_FILENAME, CPYTHON_ASSET_SIZE, CpythonAssetStatus,
+        check_cpython_asset_status, is_cpython_asset_ready, set_runtime_assets_dir,
+        verify_cpython_asset_file,
+    };
+    use std::path::PathBuf;
+
+    fn upstream_runtime_assets_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../repos/AstroBox-NG/src-tauri/modules/pluginsystem/runtime-assets")
+    }
+
+    #[test]
+    fn verify_cpython_asset_distinguishes_missing_corrupted_read_error_and_ready() {
+        let base = std::env::temp_dir().join(format!(
+            "panfang-cpython-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. 缺失
+        let missing = base.join("missing.zip");
+        assert_eq!(verify_cpython_asset_file(&missing), CpythonAssetStatus::Missing);
+
+        // 2. 目录非普通文件
+        let as_dir = base.join("as-dir");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(matches!(
+            verify_cpython_asset_file(&as_dir),
+            CpythonAssetStatus::ReadError(_)
+        ));
+
+        // 3. 大小不符
+        let wrong_size = base.join("wrong-size.zip");
+        std::fs::write(&wrong_size, b"short").unwrap();
+        assert!(matches!(
+            verify_cpython_asset_file(&wrong_size),
+            CpythonAssetStatus::Corrupted(_)
+        ));
+
+        // 4. 同尺寸全零损坏文件：必须被 SHA-256 拒绝，不能误报就绪
+        let same_size_bad = base.join("same-size-bad.zip");
+        {
+            let file = std::fs::File::create(&same_size_bad).unwrap();
+            file.set_len(CPYTHON_ASSET_SIZE).unwrap();
+        }
+        assert!(matches!(
+            verify_cpython_asset_file(&same_size_bad),
+            CpythonAssetStatus::Corrupted(ref msg) if msg.contains("SHA-256")
+        ));
+
+        // 5. 真实上游压缩包校验通过
+        let real_dir = upstream_runtime_assets_dir();
+        let real_file = real_dir.join(CPYTHON_ASSET_FILENAME);
+        assert_eq!(verify_cpython_asset_file(&real_file), CpythonAssetStatus::Ready);
+
+        // 6. OnceLock 重复配置：同路径幂等，不同路径显式报错
+        set_runtime_assets_dir(real_dir.clone()).unwrap();
+        set_runtime_assets_dir(real_dir.clone()).unwrap();
+        assert_eq!(check_cpython_asset_status(), CpythonAssetStatus::Ready);
+        assert!(is_cpython_asset_ready());
+        let err = set_runtime_assets_dir(base.clone()).unwrap_err();
+        assert!(err.to_string().contains("already configured"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

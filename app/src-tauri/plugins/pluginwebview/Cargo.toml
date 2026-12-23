@@ -1,0 +1,17 @@
+[package]
+name = "pluginwebview"
+version = "0.1.0"
+description = "盘坊 API 5 插件独立隔离 WebView 容器（Android 无 Tauri IPC 沙盒 + MessagePort 桥接）"
+edition = "2021"
+rust-version = "1.77.2"
+exclude = ["/android"]
+links = "pluginwebview"
+
+[dependencies]
+tauri = { version = "2.11.3", features = ["rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[build-dependencies]
+tauri-plugin = { version = "2.6.3", features = ["build"] }

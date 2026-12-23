@@ -452,8 +452,8 @@ pub async fn finish_with_token(
     token: MiAccountToken,
 ) -> anyhow::Result<Vec<CloudDevice>> {
     let devices = fetch_device_list(token.clone()).await?;
-    *state.mi_token.lock() = Some(token.clone());
-    save_token_file(state, &token);
+    save_token_file(state, &token)?;
+    *state.mi_token.lock() = Some(token);
     Ok(devices)
 }
 
@@ -945,19 +945,16 @@ fn token_file_path(state: &State<'_, crate::bridge::AppState>) -> Option<PathBuf
     Some(dir.join("mi_token.json"))
 }
 
-fn save_token_file(state: &State<'_, crate::bridge::AppState>, token: &MiAccountToken) {
-    let Some(dir) = state.app_data_dir.as_ref() else {
-        return;
-    };
-    let Some(path) = token_file_path(state) else {
-        return;
-    };
-    let Ok(plain) = serde_json::to_vec(token) else {
-        return;
-    };
-    let paid_dir = crate::paid::paid_dir(dir);
-    let data = crate::paid::seal_archive(&paid_dir, &plain).unwrap_or(plain);
-    let _ = crate::paid::atomic_write(&path, &data);
+fn save_token_file(
+    state: &State<'_, crate::bridge::AppState>,
+    token: &MiAccountToken,
+) -> anyhow::Result<()> {
+    let dir = state.app_data_dir.as_ref().context("应用数据目录未初始化")?;
+    let path = token_file_path(state).context("小米凭证路径不可用")?;
+    let plain = serde_json::to_vec(token)?;
+    let data = crate::paid::seal_archive(&crate::paid::paid_dir(dir), &plain)
+        .context("加密小米凭证失败")?;
+    crate::paid::atomic_write(&path, &data).context("保存小米凭证失败")
 }
 
 fn load_token_file(state: &State<'_, crate::bridge::AppState>) -> Option<MiAccountToken> {

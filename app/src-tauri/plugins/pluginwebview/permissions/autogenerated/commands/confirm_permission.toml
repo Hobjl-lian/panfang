@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-confirm-permission"
+description = "Enables the confirm_permission command without any pre-configured scope."
+commands.allow = ["confirm_permission"]
+
+[[permission]]
+identifier = "deny-confirm-permission"
+description = "Denies the confirm_permission command without any pre-configured scope."
+commands.deny = ["confirm_permission"]

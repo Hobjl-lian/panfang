@@ -1,6 +1,7 @@
 import { invoke } from "./tauri"
 
 export type DiagScene = "connect" | "install" | "crash" | "other"
+export const DIAG_FEEDBACK_NOTE_MAX_LENGTH = 500
 
 export interface DiagTicket {
   ticket_code: string
@@ -102,8 +103,11 @@ async function requestSavedTicket(
   return { ...ticket, access_token: ticket.access_token || token }
 }
 
-export function sendDiagFeedback(code: string, helpful: boolean, accessToken?: string | null) {
-  return requestSavedTicket("diag_ticket_feedback", code, accessToken, { helpful })
+export function sendDiagFeedback(code: string, helpful: boolean, accessToken?: string | null, note?: string) {
+  const trimmedNote = helpful ? "" : note?.trim()
+  return requestSavedTicket("diag_ticket_feedback", code, accessToken, trimmedNote
+    ? { helpful, note: trimmedNote }
+    : { helpful })
 }
 
 export function getDiagTicket(code: string, accessToken?: string | null) {

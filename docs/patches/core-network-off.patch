@@ -1,0 +1,92 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 77307c0..9172527 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -49,7 +49,7 @@ zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+ tar = { version = "0.4.44", default-features = false }
+ 
+ [features]
+-default = ["xiaomi-network-stack"]
++default = []
+ xiaomi-network-stack = [
+     "dep:ipstack",
+     "dep:udp-stream",
+diff --git a/src/device/xiaomi/components/network/native/meter.rs b/src/device/xiaomi/components/network/native/meter.rs
+index 13f2706..21b71c4 100644
+--- a/src/device/xiaomi/components/network/native/meter.rs
++++ b/src/device/xiaomi/components/network/native/meter.rs
+@@ -32,7 +32,7 @@ impl BandwidthMeter {
+ 
+     fn push_event(&self, queue: &Arc<Mutex<VecDeque<(Instant, u64)>>>, length: usize) {
+         let now = Instant::now();
+-        let mut guard = queue.lock().unwrap();
++        let mut guard = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+         guard.push_back((now, length as u64));
+         self.evict_old(&mut guard, now);
+     }
+@@ -47,7 +47,7 @@ impl BandwidthMeter {
+ 
+     fn speed_inner(&self, queue: &Arc<Mutex<VecDeque<(Instant, u64)>>>) -> f64 {
+         let now = Instant::now();
+-        let mut guard = queue.lock().unwrap();
++        let mut guard = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+         self.evict_old(&mut guard, now);
+         let total: u64 = guard.iter().map(|(_, bytes)| *bytes).sum();
+         if total == 0 {
+diff --git a/src/device/xiaomi/components/network/native/mod.rs b/src/device/xiaomi/components/network/native/mod.rs
+index 2d055b3..e265e91 100644
+--- a/src/device/xiaomi/components/network/native/mod.rs
++++ b/src/device/xiaomi/components/network/native/mod.rs
+@@ -125,7 +125,9 @@ impl NetworkSystem {
+     }
+ 
+     pub fn get_speed(&self) -> NetWorkSpeed {
+-        let meter = self.meter.lock().as_ref().unwrap().clone();
++        let Some(meter) = self.meter.lock().clone() else {
++            return NetWorkSpeed { write: 0.0, read: 0.0 };
++        };
+         NetWorkSpeed {
+             write: meter.write_speed(),
+             read: meter.read_speed(),
+diff --git a/src/rpc/device.rs b/src/rpc/device.rs
+index 6aa122c..174d626 100644
+--- a/src/rpc/device.rs
++++ b/src/rpc/device.rs
+@@ -252,6 +252,7 @@ pub struct NetworkSpeed {
+ 
+ pub async fn network_speed(args: Addr, _: Option<Progress>) -> anyhow::Result<NetworkSpeed> {
+     use crate::device::vivo::components::erpc::ErpcSystem;
++    #[cfg(all(not(target_arch = "wasm32"), feature = "xiaomi-network-stack"))]
+     use crate::device::xiaomi::components::network::NetworkSystem;
+ 
+     let addr = args.addr;
+@@ -263,14 +264,21 @@ pub async fn network_speed(args: Addr, _: Option<Progress>) -> anyhow::Result<Ne
+                 .unwrap_or(DeviceKind::Xiaomi);
+             match kind {
+                 DeviceKind::Xiaomi => {
+-                    let system = world
+-                        .get_mut::<NetworkSystem>(entity)
+-                        .ok_or_else(|| anyhow!("Network system not found"))?;
+-                    let speed = system.get_speed();
+-                    Ok(NetworkSpeed {
+-                        write: speed.write,
+-                        read: speed.read,
+-                    })
++                    #[cfg(all(not(target_arch = "wasm32"), feature = "xiaomi-network-stack"))]
++                    {
++                        let system = world
++                            .get_mut::<NetworkSystem>(entity)
++                            .ok_or_else(|| anyhow!("Network system not found"))?;
++                        let speed = system.get_speed();
++                        Ok(NetworkSpeed {
++                            write: speed.write,
++                            read: speed.read,
++                        })
++                    }
++                    #[cfg(not(all(not(target_arch = "wasm32"), feature = "xiaomi-network-stack")))]
++                    {
++                        Err(anyhow!("Network system not enabled"))
++                    }
+                 }
+                 DeviceKind::Vivo => {
+                     let system = world

@@ -1,0 +1,13 @@
+[default]
+description = "Default permissions for the pluginwebview plugin"
+permissions = [
+    "allow-open",
+    "allow-close",
+    "allow-post-response",
+    "allow-post-event",
+    "allow-confirm-permission",
+    "allow-update-safe-area",
+    "allow-get-security-probe-html",
+    "allow-stage-abp-uri",
+    "allow-cleanup-staged-abp",
+]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-get-security-probe-html"
+description = "Enables the get_security_probe_html command without any pre-configured scope."
+commands.allow = ["get_security_probe_html"]
+
+[[permission]]
+identifier = "deny-get-security-probe-html"
+description = "Denies the get_security_probe_html command without any pre-configured scope."
+commands.deny = ["get_security_probe_html"]

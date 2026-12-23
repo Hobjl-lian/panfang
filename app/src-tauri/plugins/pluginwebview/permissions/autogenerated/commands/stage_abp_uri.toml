@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-stage-abp-uri"
+description = "Enables the stage_abp_uri command without any pre-configured scope."
+commands.allow = ["stage_abp_uri"]
+
+[[permission]]
+identifier = "deny-stage-abp-uri"
+description = "Denies the stage_abp_uri command without any pre-configured scope."
+commands.deny = ["stage_abp_uri"]

@@ -1,0 +1,492 @@
+diff --git a/src/device/vivo.rs b/src/device/vivo.rs
+index 9e83f26..5dd4360 100644
+--- a/src/device/vivo.rs
++++ b/src/device/vivo.rs
+@@ -6,7 +6,7 @@ use std::fmt;
+ 
+ use crate::{
+     device::{Device, DeviceKind},
+-    ecs::Component,
++    ecs::{Component, access::with_device_component_mut},
+ };
+ 
+ pub mod components;
+@@ -141,7 +141,21 @@ pub struct VivoDevice {
+     pub sar: ParkingMutex<VscpSar>,
+ }
+ 
+-pub fn cleanup_cached_state(_device_id: &str) {}
++/// 掉线清理：把还在等回包的安装/卸载/文件传输立刻置错（镜像小米的 fail_all_device_slots）。
++pub fn cleanup_cached_state(device_id: &str) {
++    use crate::device::vivo::components::{
++        file_v2_transfer::FileV2TransferSystem, thirdparty_app::ThirdpartyAppSystem,
++        watchface::WatchfaceSystem,
++    };
++    let owner = device_id.to_string();
++    let _ = with_device_component_mut::<WatchfaceSystem, _, _>(owner.clone(), |sys| {
++        sys.fail_pending_requests()
++    });
++    let _ = with_device_component_mut::<ThirdpartyAppSystem, _, _>(owner.clone(), |sys| {
++        sys.fail_pending_requests()
++    });
++    let _ = with_device_component_mut::<FileV2TransferSystem, _, _>(owner, |sys| sys.cancel());
++}
+ 
+ impl VivoDevice {
+     pub fn new<F, Fut>(
+diff --git a/src/device/vivo/components/auth.rs b/src/device/vivo/components/auth.rs
+index cbacf1c..9d03a57 100644
+--- a/src/device/vivo/components/auth.rs
++++ b/src/device/vivo/components/auth.rs
+@@ -123,6 +123,39 @@ pub struct AuthComponent {
+     pub watch_product_id: Option<i32>,
+ }
+ 
++/// 握手快照：给 app/UI 展示「绑定到哪台手机、是否认证完成」用。
++/// 只读语义；ECS 目前只暴露 mut 访问器，闭包内不改任何字段。
++#[derive(Debug, Clone, serde::Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct VivoAuthSnapshot {
++    pub is_authed: bool,
++    pub watch_state: Option<i32>,
++    pub has_open_id: bool,
++    pub openid_matches_local: Option<bool>,
++    pub pack_size: Option<usize>,
++    pub max_data_length: Option<usize>,
++}
++
++/// 读取当前握手快照（不新开连接、不发消息）。设备不存在时返回 None。
++pub async fn auth_snapshot(owner_id: String) -> Option<VivoAuthSnapshot> {
++    with_device_component_mut::<AuthComponent, _, _>(owner_id, |comp| {
++        let local = comp.open_id.trim().to_string();
++        let matches = comp.watch_open_id.as_deref().map(|watch| {
++            let watch = normalize_watch_open_id(watch.to_string());
++            !local.is_empty() && !watch.is_empty() && watch == local
++        });
++        VivoAuthSnapshot {
++            is_authed: comp.is_authed,
++            watch_state: comp.watch_state,
++            has_open_id: !local.is_empty(),
++            openid_matches_local: matches,
++            pack_size: comp.pack_size,
++            max_data_length: comp.max_data_length,
++        }
++    })
++    .ok()
++}
++
+ impl AuthComponent {
+     pub fn new(open_id: String) -> Self {
+         Self {
+diff --git a/src/device/vivo/components/erpc.rs b/src/device/vivo/components/erpc.rs
+index 6392318..4203b98 100644
+--- a/src/device/vivo/components/erpc.rs
++++ b/src/device/vivo/components/erpc.rs
+@@ -909,7 +909,7 @@ mod socket_rpc {
+ 
+         fn push_event(&self, queue: &Arc<Mutex<VecDeque<(Instant, u64)>>>, length: usize) {
+             let now = Instant::now();
+-            let mut guard = queue.lock().expect("Vivo ERPC bandwidth meter poisoned");
++            let mut guard = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+             guard.push_back((now, length as u64));
+             self.evict_old(&mut guard, now);
+         }
+@@ -924,7 +924,7 @@ mod socket_rpc {
+ 
+         fn speed_inner(&self, queue: &Arc<Mutex<VecDeque<(Instant, u64)>>>) -> f64 {
+             let now = Instant::now();
+-            let mut guard = queue.lock().expect("Vivo ERPC bandwidth meter poisoned");
++            let mut guard = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+             self.evict_old(&mut guard, now);
+             let total: u64 = guard.iter().map(|(_, bytes)| *bytes).sum();
+             if total == 0 {
+diff --git a/src/device/vivo/components/file_v2_transfer.rs b/src/device/vivo/components/file_v2_transfer.rs
+index 87142f2..a6d6221 100644
+--- a/src/device/vivo/components/file_v2_transfer.rs
++++ b/src/device/vivo/components/file_v2_transfer.rs
+@@ -10,10 +10,11 @@ use std::{
+         Arc,
+         atomic::{AtomicBool, Ordering},
+     },
++    time::Duration,
+ };
+ 
+ use parking_lot::Mutex;
+-use tokio::{runtime::Handle, sync::oneshot, task};
++use tokio::{runtime::Handle, sync::oneshot, task, time::timeout};
+ 
+ use crate::{
+     anyhow_site, bail_site,
+@@ -45,6 +46,17 @@ const FALLBACK_CHUNK_SIZE: usize = 990;
+ /// 一次最大发送量上限（BT 通常 1MB/s 以下，10MB 下载 ≈ 30s 卡 ACK 是正常的）。
+ const MAX_FILE_SIZE: usize = 64 * 1024 * 1024;
+ 
++/// 手机侧 ACK 等待上限：手表失联时不能让安装永远挂着（Dart 版 OrbitV 也有同款看门狗）。
++const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(20);
++const SEND_ACK_TIMEOUT: Duration = Duration::from_secs(30);
++const END_ACK_TIMEOUT: Duration = Duration::from_secs(20);
++
++fn cancel_inflight(addr: &str) {
++    let _ = with_device_component_mut::<FileV2TransferSystem, _, _>(addr.to_string(), |sys| {
++        sys.cancel()
++    });
++}
++
+ /// 一次 transfer 的入参。
+ #[derive(Debug, Clone)]
+ pub struct FileV2SendParams {
+@@ -444,15 +456,23 @@ pub async fn send_file_reader(
+     .payload()
+     .map_err(|err| anyhow_site!("vivo file_v2: encode SetUpRequestV2 failed: {err:?}"))?;
+ 
+-    send_one(
++    if let Err(err) = send_one(
+         &device_addr,
+         VscpMessage::new(bid, CID_SETUP, setup_payload),
+     )
+-    .await?;
+-    let setup_resp = match setup_rx.await {
+-        Ok(Ok(p)) => p,
+-        Ok(Err(err)) => return Err(anyhow_site!("vivo file_v2: setup ack error: {err:#}")),
+-        Err(_) => bail_site!("vivo file_v2: setup ack receiver dropped"),
++    .await
++    {
++        cancel_inflight(&device_addr);
++        return Err(err);
++    }
++    let setup_resp = match timeout(SETUP_ACK_TIMEOUT, setup_rx).await {
++        Ok(Ok(Ok(p))) => p,
++        Ok(Ok(Err(err))) => return Err(anyhow_site!("vivo file_v2: setup ack error: {err:#}")),
++        Ok(Err(_)) => bail_site!("vivo file_v2: setup ack receiver dropped"),
++        Err(_) => {
++            cancel_inflight(&device_addr);
++            bail_site!("vivo_install:ack_timeout stage=setup");
++        }
+     };
+     setup_resp
+         .ensure_success("vivo file_v2 SetUpResponseV2")
+@@ -521,11 +541,16 @@ pub async fn send_file_reader(
+         .payload()
+         .map_err(|err| anyhow_site!("vivo file_v2: encode SendRequestV2 failed: {err:?}"))?;
+ 
+-        send_one(&device_addr, VscpMessage::new(bid, CID_SEND, send_payload)).await?;
++        if let Err(err) =
++            send_one(&device_addr, VscpMessage::new(bid, CID_SEND, send_payload)).await
++        {
++            cancel_inflight(&device_addr);
++            return Err(err);
++        }
+ 
+         if let Some(rx) = send_rx {
+-            match rx.await {
+-                Ok(Ok(progress)) => {
++            match timeout(SEND_ACK_TIMEOUT, rx).await {
++                Ok(Ok(Ok(progress))) => {
+                     progress
+                         .ensure_success("vivo file_v2 SendResponseV2")
+                         .map_err(|err| anyhow_site!("vivo file_v2: send rejected: {err:#}"))?;
+@@ -553,8 +578,14 @@ pub async fn send_file_reader(
+                         });
+                     }
+                 }
+-                Ok(Err(err)) => return Err(anyhow_site!("vivo file_v2: send ack error: {err:#}")),
+-                Err(_) => bail_site!("vivo file_v2: send ack receiver dropped"),
++                Ok(Ok(Err(err))) => {
++                    return Err(anyhow_site!("vivo file_v2: send ack error: {err:#}"));
++                }
++                Ok(Err(_)) => bail_site!("vivo file_v2: send ack receiver dropped"),
++                Err(_) => {
++                    cancel_inflight(&device_addr);
++                    bail_site!("vivo_install:ack_timeout stage=send");
++                }
+             }
+         } else {
+             offset += chunk_len as u64;
+@@ -585,11 +616,18 @@ pub async fn send_file_reader(
+     .payload()
+     .map_err(|err| anyhow_site!("vivo file_v2: encode EndRequestV2 failed: {err:?}"))?;
+ 
+-    send_one(&device_addr, VscpMessage::new(bid, CID_END, end_payload)).await?;
+-    let end_resp = match end_rx.await {
+-        Ok(Ok(p)) => p,
+-        Ok(Err(err)) => return Err(anyhow_site!("vivo file_v2: end ack error: {err:#}")),
+-        Err(_) => bail_site!("vivo file_v2: end ack receiver dropped"),
++    if let Err(err) = send_one(&device_addr, VscpMessage::new(bid, CID_END, end_payload)).await {
++        cancel_inflight(&device_addr);
++        return Err(err);
++    }
++    let end_resp = match timeout(END_ACK_TIMEOUT, end_rx).await {
++        Ok(Ok(Ok(p))) => p,
++        Ok(Ok(Err(err))) => return Err(anyhow_site!("vivo file_v2: end ack error: {err:#}")),
++        Ok(Err(_)) => bail_site!("vivo file_v2: end ack receiver dropped"),
++        Err(_) => {
++            cancel_inflight(&device_addr);
++            bail_site!("vivo_install:ack_timeout stage=end");
++        }
+     };
+     if end_resp.code != 0 {
+         bail_site!(
+diff --git a/src/device/vivo/components/thirdparty_app.rs b/src/device/vivo/components/thirdparty_app.rs
+index 9f61ca7..d01fd52 100644
+--- a/src/device/vivo/components/thirdparty_app.rs
++++ b/src/device/vivo/components/thirdparty_app.rs
+@@ -38,6 +38,13 @@ impl ThirdpartyAppSystem {
+         }
+     }
+ 
++    /// 掉线清理：快应用安装/卸载的等待槽立即置错。
++    pub fn fail_pending_requests(&mut self) {
++        let msg = || anyhow_site!("vivo quick-app request canceled: device disconnected");
++        self.install_wait.fail(msg());
++        self.uninstall_wait.fail(msg());
++    }
++
+     /// 发 BID 40 / CID 1 `BleAppInstallReq`，让手表开始执行安装任务
+     /// `file_id` 必须与 file_v2 SetUpRequestV2.fileId 相同（CRC32 hex）。
+     pub fn send_v1_install(
+diff --git a/src/device/vivo/components/watchface.rs b/src/device/vivo/components/watchface.rs
+index 8b0b33b..9417935 100644
+--- a/src/device/vivo/components/watchface.rs
++++ b/src/device/vivo/components/watchface.rs
+@@ -50,6 +50,14 @@ impl WatchfaceSystem {
+         }
+     }
+ 
++    /// 掉线清理：把正在等回包的安装/切换/卸载立刻置错，避免调用方干等 30 秒。
++    pub fn fail_pending_requests(&mut self) {
++        let msg = || anyhow_site!("vivo watchface request canceled: device disconnected");
++        self.install_wait.fail(msg());
++        self.set_current_wait.fail(msg());
++        self.uninstall_wait.fail(msg());
++    }
++
+     /// 发 BID 1 / CID 1 `DialInstallBleRequest`。需要在 file_v2 把表盘 zip 推完后调用。
+     pub fn send_install_request(
+         &mut self,
+@@ -84,7 +92,7 @@ impl WatchfaceSystem {
+             .read_i32()
+             .map_err(|err| anyhow_site!("failed to decode dial install code: {err}"))?;
+         if code != 0 {
+-            bail_site!("vivo dial install rejected by watch: code={code}");
++            bail_site!("vivo_install:watch_rejected code={code} (dial install rejected by watch)");
+         }
+         let dial_id = reader.read_i64().unwrap_or(0);
+         let order = reader.read_i32().unwrap_or(0);
+diff --git a/src/device/vivo/system.rs b/src/device/vivo/system.rs
+index 924dc49..680307b 100644
+--- a/src/device/vivo/system.rs
++++ b/src/device/vivo/system.rs
+@@ -44,7 +44,7 @@ where
+ {
+     let mut map = vivo_ext_on_message_registry()
+         .write()
+-        .expect("poisoned VivoSystemExt registry");
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
+     map.insert(
+         TypeId::of::<T>(),
+         make_vivo_ext_on_message_dispatcher::<T>(),
+@@ -58,7 +58,7 @@ pub fn dispatch_vivo_system_ext_on_message(
+ ) -> bool {
+     let map = vivo_ext_on_message_registry()
+         .read()
+-        .expect("poisoned VivoSystemExt registry");
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
+     if map.is_empty() {
+         return false;
+     }
+diff --git a/src/device/vivo/transport/vscp.rs b/src/device/vivo/transport/vscp.rs
+index 9679789..fb4f268 100644
+--- a/src/device/vivo/transport/vscp.rs
++++ b/src/device/vivo/transport/vscp.rs
+@@ -102,15 +102,27 @@ impl VscpV2Pdu {
+     }
+ 
+     pub fn bid(&self) -> Option<u8> {
+-        (self.is_frame0() && self.payload_len() >= 1).then_some(self.bytes[7])
++        if self.is_frame0() {
++            self.chunk().first().copied()
++        } else {
++            None
++        }
+     }
+ 
+     pub fn encrypted(&self) -> Option<bool> {
+-        (self.is_frame0() && self.payload_len() >= 2).then_some((self.bytes[8] & 1) == 1)
++        if self.is_frame0() {
++            self.chunk().get(1).map(|control| control & 1 == 1)
++        } else {
++            None
++        }
+     }
+ 
+     pub fn cid(&self) -> Option<u8> {
+-        (self.is_frame0() && self.payload_len() >= 3).then_some(self.bytes[9])
++        if self.is_frame0() {
++            self.chunk().get(2).copied()
++        } else {
++            None
++        }
+     }
+ 
+     pub fn declared_crc(&self) -> u16 {
+@@ -333,6 +345,27 @@ fn reassemble_frames(frames: Vec<VscpV2Pdu>) -> VivoProtocolResult<VscpMessage>
+     })
+ }
+ 
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn truncated_frame_zero_returns_an_error_without_reading_crc_as_payload() {
++        assert!(VscpV2Pdu::parse(&[]).is_err());
++        for payload in [&[][..], &[7], &[7, 1]] {
++            let mut frame = vec![VSCP_V2_VERSION << 4, payload.len() as u8, 0, 0, 0, 1, 0];
++            frame.extend_from_slice(payload);
++            frame.extend_from_slice(&vscp_crc16(&frame).to_le_bytes());
++
++            let pdu = VscpV2Pdu::parse(&frame).unwrap();
++            assert_eq!(pdu.bid(), payload.first().copied());
++            assert_eq!(pdu.encrypted(), payload.get(1).map(|_| true));
++            assert_eq!(pdu.cid(), None);
++            assert!(VscpReassembler::default().push(pdu).is_err());
++        }
++    }
++}
++
+ #[derive(Debug)]
+ pub struct VscpSar {
+     config: VscpSarConfig,
+diff --git a/src/device/watchface.rs b/src/device/watchface.rs
+index 1dffde7..2453192 100644
+--- a/src/device/watchface.rs
++++ b/src/device/watchface.rs
+@@ -26,8 +26,22 @@ use serde::{Deserialize, Serialize};
+ use std::sync::Arc;
+ use tokio::sync::oneshot;
+ 
++pub use crate::device::vivo::components::watchface::DialInstallResult;
++
+ const WATCHFACE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+ 
++/// vivo 安装阶段（app 层映射成 UI 文案）。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum VivoInstallStage {
++    PushStarted,
++    PushFinished,
++    TriggerSent,
++    WaitStarted,
++    Done,
++}
++
++pub type VivoStageCb = Arc<dyn Fn(VivoInstallStage) + Send + Sync>;
++
+ pub async fn set_current(addr: String, watchface_id: String) -> anyhow::Result<()> {
+     match device_kind(&addr).await? {
+         DeviceKind::Xiaomi => {
+@@ -79,21 +93,50 @@ pub async fn install_local_zip_vivo(
+     dial_id_override: Option<i64>,
+     progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+ ) -> anyhow::Result<()> {
+-    install_vivo_dial_reader(
++    install_local_zip_vivo_with_events(addr, zip_data, dial_id_override, progress_cb, None)
++        .await
++        .map(|_| ())
++}
++
++pub async fn install_vivo_dial_reader(
++    addr: String,
++    zip_data: impl std::io::Read + std::io::Seek + Send,
++    dial_id_override: Option<i64>,
++    progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
++) -> anyhow::Result<()> {
++    install_vivo_dial_reader_with_events(addr, zip_data, dial_id_override, progress_cb, None)
++        .await
++        .map(|_| ())
++}
++
++/// 带阶段回调的版本：app 用它把 push/trigger/wait/done 映射成 UI 文案，并拿到手表回的安装结果。
++pub async fn install_local_zip_vivo_with_events(
++    addr: String,
++    zip_data: Vec<u8>,
++    dial_id_override: Option<i64>,
++    progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
++    stage_cb: Option<VivoStageCb>,
++) -> anyhow::Result<DialInstallResult> {
++    if zip_data.is_empty() {
++        bail_site!("vivo watchface install: zip_data is empty");
++    }
++    install_vivo_dial_reader_with_events(
+         addr,
+         std::io::Cursor::new(zip_data),
+         dial_id_override,
+         progress_cb,
++        stage_cb,
+     )
+     .await
+ }
+ 
+-pub async fn install_vivo_dial_reader(
++pub async fn install_vivo_dial_reader_with_events(
+     addr: String,
+     mut zip_data: impl std::io::Read + std::io::Seek + Send,
+     dial_id_override: Option<i64>,
+     progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+-) -> anyhow::Result<()> {
++    stage_cb: Option<VivoStageCb>,
++) -> anyhow::Result<DialInstallResult> {
+     let kind = device_kind(&addr).await?;
+     if kind != DeviceKind::Vivo {
+         bail_site!("install_local_zip_vivo can only be used with vivo devices");
+@@ -133,6 +176,12 @@ pub async fn install_vivo_dial_reader(
+         mapped
+     });
+ 
++    let stage = |s: VivoInstallStage| {
++        if let Some(cb) = stage_cb.as_ref() {
++            cb(s);
++        }
++    };
++
+     // jadx: WatchPathUtils.getWatchPathByType(2 /* TYPE_DIAL */) → "/sdcard/watch/"
+     let params = FileV2SendParams {
+         file_id: file_id.clone(),
+@@ -142,7 +191,9 @@ pub async fn install_vivo_dial_reader(
+         extra: None,
+         setup_timeout_ms: 10_000,
+     };
++    stage(VivoInstallStage::PushStarted);
+     send_file_reader(addr.clone(), params, zip_data, bridge).await?;
++    stage(VivoInstallStage::PushFinished);
+ 
+     // 关键：jadx `DialBleModule#lambda$installDialToWatch$0` 在 dialInfo.resId == null 时
+     // 传 `""`，而不是 file_v2 的 CRC32 fileId。本地安装走这条路。
+@@ -151,14 +202,24 @@ pub async fn install_vivo_dial_reader(
+         sys.send_install_request(dial_id, install_file_id_field, false, false, String::new())
+     })
+     .await?;
++    stage(VivoInstallStage::TriggerSent);
++    stage(VivoInstallStage::WaitStarted);
+     let install_result =
+-        await_watchface_response(rx, "Vivo dial install response not received").await?;
++        match await_watchface_response(rx, "Vivo dial install response not received").await {
++            Ok(result) => result,
++            Err(err) if err.to_string().contains("timed out") => {
++                bail_site!("vivo_install:result_timeout");
++            }
++            Err(err) => return Err(err),
++        };
+     log::info!(
+-        "[VivoDevice.Watchface] dial install result dial_id={} order={}",
++        "[VivoDevice.Watchface] dial install result dial_id={} order={} support_config={}",
+         install_result.dial_id,
+-        install_result.order
++        install_result.order,
++        install_result.support_config
+     );
+-    Ok(())
++    stage(VivoInstallStage::Done);
++    Ok(install_result)
+ }
+ 
+ async fn await_watchface_response<T>(

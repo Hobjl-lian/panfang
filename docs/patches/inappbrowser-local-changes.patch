@@ -23,6 +23,95 @@ index 78863af..118e87f 100644
      implementation("androidx.core:core-ktx:1.17.0")
      implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
  }
+diff --git a/android/src/main/java/moe/astralsight/astrobox/plugin/inappbrowser/ControlledBrowser.kt b/android/src/main/java/moe/astralsight/astrobox/plugin/inappbrowser/ControlledBrowser.kt
+index 12c0544..45c15e0 100644
+--- a/android/src/main/java/moe/astralsight/astrobox/plugin/inappbrowser/ControlledBrowser.kt
++++ b/android/src/main/java/moe/astralsight/astrobox/plugin/inappbrowser/ControlledBrowser.kt
+@@ -3,6 +3,7 @@ package moe.astralsight.astrobox.plugin.inappbrowser
+ import android.app.Activity
+ import android.app.Dialog
+ import android.graphics.Color
++import android.net.Uri
+ import android.os.Bundle
+ import android.view.ViewGroup
+ import android.webkit.CookieManager
+@@ -68,9 +69,33 @@ class ControlledBrowserSession(
+         cookieManager.setAcceptCookie(true)
+         cookieManager.setAcceptThirdPartyCookies(web, true)
+         if (ephemeral) {
+-            // Android 的 CookieManager 是进程级共享的，没有 iOS 那种 nonPersistent
+-            // 数据区。这里只能尽力而为：关闭时不落盘，避免污染后续会话。
+             web.settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
++            web.clearCache(true)
++            web.clearHistory()
++        }
++
++        fun matchesInterceptPrefix(targetUrl: String): Boolean {
++            val targetUri = runCatching { Uri.parse(targetUrl) }.getOrNull() ?: return false
++            val targetScheme = targetUri.scheme?.lowercase() ?: return false
++            val targetHost = targetUri.host?.lowercase() ?: ""
++            val targetPath = targetUri.path.orEmpty()
++            return interceptPrefixes.any { prefix ->
++                if (prefix.isEmpty()) return@any false
++                val prefixUri = runCatching { Uri.parse(prefix) }.getOrNull() ?: return@any false
++                val pScheme = prefixUri.scheme?.lowercase() ?: return@any false
++                if (targetScheme != pScheme) return@any false
++                // HTTP/HTTPS 必须校验精确主机和路径前缀，防止 evil.com 后缀伪造
++                if (pScheme == "http" || pScheme == "https") {
++                    val pHost = prefixUri.host?.lowercase().orEmpty()
++                    val pPath = prefixUri.path.orEmpty()
++                    val hostMatches = pHost.isNotEmpty() && targetHost == pHost
++                    val pathMatches = pPath.isEmpty() || targetPath == pPath || targetPath.startsWith("$pPath/") ||
++                        targetPath.startsWith(pPath)
++                    hostMatches && pathMatches
++                } else {
++                    targetUrl.startsWith(prefix)
++                }
++            }
+         }
+ 
+         web.webViewClient = object : WebViewClient() {
+@@ -79,7 +104,8 @@ class ControlledBrowserSession(
+                 request: WebResourceRequest?,
+             ): Boolean {
+                 val target = request?.url?.toString().orEmpty()
+-                if (target.isNotEmpty() && interceptPrefixes.any { it.isNotEmpty() && target.startsWith(it) }) {
++                val isMainFrame = request?.isForMainFrame ?: true
++                if (isMainFrame && target.isNotEmpty() && matchesInterceptPrefix(target)) {
+                     send("intercepted", target)
+                     if (closeOnIntercept) {
+                         activity.runOnUiThread { close() }
+@@ -87,7 +113,7 @@ class ControlledBrowserSession(
+                     // true = 这次导航由我们接管，WebView 不再继续。
+                     return true
+                 }
+-                if (target.isNotEmpty()) {
++                if (isMainFrame && target.isNotEmpty()) {
+                     send("navigated", target)
+                 }
+                 return false
+@@ -146,7 +172,20 @@ class ControlledBrowserSession(
+         dialog = created
+         created.show()
+ 
+-        web.loadUrl(url)
++        if (ephemeral) {
++            // 仅在开窗加载前清掉共享 Cookie，确保同机退号换号不会自动回到旧号；
++            // 关闭窗口时不立刻清 Cookie，避免拦截命中后 Rust 侧读取会话 Cookie 时已被清空。
++            cookieManager.removeAllCookies {
++                cookieManager.flush()
++                activity.runOnUiThread {
++                    if (!finished) {
++                        web.loadUrl(url)
++                    }
++                }
++            }
++        } else {
++            web.loadUrl(url)
++        }
+     }
+ 
+     fun navigate(url: String) {
 diff --git a/android/src/main/java/moe/astralsight/astrobox/plugin/inappbrowser/InappbrowserPlugin.kt b/android/src/main/java/moe/astralsight/astrobox/plugin/inappbrowser/InappbrowserPlugin.kt
 index 5218713..70d9d48 100644
 --- a/android/src/main/java/moe/astralsight/astrobox/plugin/inappbrowser/InappbrowserPlugin.kt

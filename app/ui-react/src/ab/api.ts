@@ -25,12 +25,15 @@ export function deviceIndex(name: string) {
   return 2
 }
 
+export type DeepLinkScheme = "panfang" | "astrobox"
+
 export interface Launch {
   pk: string
   device: string
   ext: boolean
   tab: Kind
   canvas: number
+  scheme: DeepLinkScheme
 }
 
 export interface Session {
@@ -194,12 +197,15 @@ function takeLoginContext(): Launch | null {
 
 export function readLaunch(): Launch {
   const p = new URLSearchParams(location.search)
-  const explicit = ["tab", "pk", "device", "ext", "canvas"].some((key) =>
+  const explicit = ["tab", "pk", "device", "ext", "canvas", "scheme", "host"].some((key) =>
     p.has(key),
   )
   const login = readSession() && !explicit ? takeLoginContext() : null
   if (login) {
     if (isUnsupportedRedmiWatchName(login.device)) login.canvas = -1
+    if (login.scheme !== "panfang" && login.scheme !== "astrobox") {
+      login.scheme = "astrobox"
+    }
     updateLaunchUrl(login)
     return login
   }
@@ -208,12 +214,15 @@ export function readLaunch(): Launch {
     ({ screen }) => keyOf(screen) === p.get("canvas"),
   )
   const inferred = deviceIndex(device)
+  const rawScheme = (p.get("scheme") ?? p.get("host") ?? "").trim().toLowerCase()
+  const scheme: DeepLinkScheme = rawScheme === "panfang" ? "panfang" : "astrobox"
   return {
     pk: deviceKey(p.get("pk") ?? ""),
     device,
     ext: p.get("ext") === "1",
     tab: p.get("tab") === "depth" ? "depth" : "video",
     canvas: inferred < 0 ? inferred : canvas >= 0 ? canvas : inferred,
+    scheme,
   }
 }
 
@@ -227,6 +236,8 @@ export function updateLaunchUrl(launch: Launch) {
   if (launch.device) url.searchParams.set("device", launch.device)
   if (launch.ext) url.searchParams.set("ext", "1")
   else url.searchParams.delete("ext")
+  if (launch.scheme === "panfang") url.searchParams.set("scheme", "panfang")
+  else url.searchParams.delete("scheme")
   history.replaceState(null, "", url)
 }
 
@@ -295,6 +306,7 @@ export function installHref(
   job: Pick<Job, "id" | "kind">,
   token: string,
   external: boolean,
+  scheme: DeepLinkScheme = "astrobox",
 ) {
   const data = new URLSearchParams({
     job: job.id,
@@ -302,7 +314,7 @@ export function installHref(
     kind: job.kind,
   }).toString()
   return external
-    ? "astrobox://open?plugin=" +
+    ? `${scheme}://open?plugin=` +
         encodeURIComponent("盘坊工具箱") +
         "&data=" +
         encodeURIComponent(data)

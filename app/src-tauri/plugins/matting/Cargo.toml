@@ -1,0 +1,16 @@
+[package]
+name = "matting"
+version = "0.1.0"
+description = "景深表盘本地抠图（安卓 ONNX Runtime，模型在手机上离线推理）"
+edition = "2021"
+rust-version = "1.77.2"
+exclude = ["/android"]
+links = "matting"
+
+[dependencies]
+tauri = { version = "2.11.3", features = ["rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+tauri-plugin = { version = "2.6.3", features = ["build"] }

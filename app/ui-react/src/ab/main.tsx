@@ -670,13 +670,15 @@ function App() {
         <Dialog title="制作完成" onClose={() => setCompleted(undefined)}>
           <p className="ab-complete">
             <CheckCircleIcon size={24} />
-            已完成，请切回 AstroBox 安装。
+            {launch.scheme === "panfang"
+              ? "已完成，请切回盘坊安装。"
+              : "已完成，请切回 AstroBox 安装。"}
           </p>
           <a
             className="ab-button ab-primary"
-            href={installHref(completed, token, true)}
+            href={installHref(completed, token, true, launch.scheme)}
           >
-            打开 AstroBox
+            {launch.scheme === "panfang" ? "打开盘坊" : "打开 AstroBox"}
           </a>
         </Dialog>
       )}

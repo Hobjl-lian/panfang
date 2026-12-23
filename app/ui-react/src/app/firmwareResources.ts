@@ -37,6 +37,9 @@ export const isFirmwareBound = (resource: FirmwareResource) =>
 export const isNativeBin = (resource: FirmwareResource) =>
   resourceKind(resource) === "native_bin";
 
+export const isCanopusModule = (resource: FirmwareResource) =>
+  resourceKind(resource) === "canopus_module";
+
 export const isPaidMarketFace = (face: MarketFace) =>
   face.kind === "paid" || !!face.paidProductId || (!!face.buyUrl && face.kind !== "free");
 
@@ -222,29 +225,129 @@ export function selectFirmwareVariant<T extends FirmwareResource>(
       .filter(([code]) => !forModel || matchesXiaomiDeviceCode(device, code, false, savedModel))
       .flatMap(([, versions]) => versions);
   };
+  const isCanopus =
+    isCanopusModule(resource) ||
+    (variants.length > 0 && variants.every(v => isCanopusModule(v)));
   const relevant = modelVariants.length ? modelVariants : variants;
+  const extExactFirmwares = [
+    ...(Array.isArray(resource.ext?.exactFirmwares) ? resource.ext.exactFirmwares : []),
+    ...relevant.flatMap(v => (Array.isArray(v.ext?.exactFirmwares) ? v.ext.exactFirmwares : [])),
+  ];
   const versions = [...new Set([
     ...relevant.flatMap(v => [v.firmware_version, ...declared(v, !!modelVariants.length)]),
     ...declared(resource, !!modelVariants.length),
+    ...extExactFirmwares,
   ].filter((version): version is string => typeof version === "string" && !!version))];
   const suffix = versions.length ? `，该作品仅适配：${versions.join(" / ")}` : "";
   const blocked = (reason: string) => ({ variant: null, reason: reason + suffix });
-  if (resourceKind(resource) === "canopus_module" ||
-      (variants.length > 0 && variants.every(v => resourceKind(v) === "canopus_module"))) {
-    return blocked("暂不支持安装 Canopus 模块");
-  }
   if (!connected || vendor !== "xiaomi") return blocked("请连接适配的小米设备");
   if (!device?.firmwareVersion) return blocked("尚未读到设备固件版本");
   if (!codes.size) return blocked("尚未读到设备型号");
   const currentCode = getXiaomiDeviceCode(device, savedModel);
   if (!currentCode) return blocked("暂不支持当前设备型号");
-  if (!isNativeBinSupportedDevice(currentCode)) return blocked("当前机型暂未开放原生应用安装");
+  if (!isCanopus && !isNativeBinSupportedDevice(currentCode)) {
+    return blocked("当前机型暂未开放原生应用安装");
+  }
 
-  const hits = modelVariants.filter(v => resourceKind(v) !== "canopus_module" &&
-    v.firmware_version === device.firmwareVersion);
+  const hits = (() => {
+    if (!isCanopus) {
+      return modelVariants.filter(
+        v => resourceKind(v) !== "canopus_module" && v.firmware_version === device.firmwareVersion,
+      );
+    }
+    const canopusModelVariants = modelVariants.filter(isCanopusModule);
+    const rExact = Array.isArray(resource.ext?.exactFirmwares)
+      ? resource.ext.exactFirmwares.map(f => (typeof f === "string" ? f.trim() : "")).filter(Boolean)
+      : [];
+    const getOwnVariantConstraints = (v: T) => {
+      const vExact = Array.isArray(v.ext?.exactFirmwares)
+        ? v.ext.exactFirmwares.map(f => (typeof f === "string" ? f.trim() : "")).filter(Boolean)
+        : [];
+      const vFw =
+        typeof v.firmware_version === "string" && v.firmware_version.trim()
+          ? v.firmware_version.trim()
+          : null;
+      return { vExact, vFw, hasOwn: vExact.length > 0 || vFw !== null };
+    };
+    // 只要任一变体自身声明了精确固件约束，就不再用商品级并集 ext.exactFirmwares 覆盖或放宽单个变体的匹配范围
+    const anyVariantHasOwnConstraint = canopusModelVariants.some(
+      v => getOwnVariantConstraints(v).hasOwn,
+    );
+    const currentFw = device.firmwareVersion.trim();
+    return canopusModelVariants.filter(v => {
+      const { vExact, vFw } = getOwnVariantConstraints(v);
+      if (vFw !== null) {
+        // 实体变体自身绑定的 firmware_version 是精确目标，绝不被商品级 ext.exactFirmwares 放宽；
+        // 若同时声明了 exactFirmwares，则按交集校验。
+        return vFw === currentFw && (vExact.length === 0 || vExact.includes(vFw));
+      }
+      if (vExact.length > 0) {
+        return vExact.includes(currentFw);
+      }
+      if (!anyVariantHasOwnConstraint) {
+        return rExact.includes(currentFw);
+      }
+      return false;
+    });
+  })();
   if (hits.length === 1) return { variant: hits[0], reason: null };
   if (hits.length > 1) return blocked("当前设备和固件对应多个安装包");
   return blocked(modelVariants.length
     ? `当前固件 ${device.firmwareVersion} 暂不支持`
     : "该作品暂不支持当前设备型号");
+}
+
+export interface CanopusFirmwareMatchSummary {
+  isCanopus: boolean;
+  status: "matched" | "disconnected" | "mismatch" | "unsupported";
+  badgeLabel: string;
+  detail: string | null;
+}
+
+/** 计算 Canopus 模块在卡片/详情页展示的精确固件匹配状态 */
+export function describeCanopusFirmwareStatus(
+  resource: FirmwareResource,
+  variants: readonly FirmwareResource[],
+  device: XiaomiDeviceInfo | null,
+  connected: boolean,
+  vendor: "xiaomi" | "vivo",
+  savedModel?: string,
+): CanopusFirmwareMatchSummary {
+  const isCanopus =
+    isCanopusModule(resource) ||
+    (variants.length > 0 && variants.every(v => isCanopusModule(v)));
+  if (!isCanopus) {
+    return { isCanopus: false, status: "unsupported", badgeLabel: "", detail: null };
+  }
+  if (!connected) {
+    return {
+      isCanopus: true,
+      status: "disconnected",
+      badgeLabel: "Canopus · 连接后校验固件",
+      detail: "连接适配小米设备后将自动核对精确固件版本",
+    };
+  }
+  if (vendor !== "xiaomi") {
+    return {
+      isCanopus: true,
+      status: "unsupported",
+      badgeLabel: "Canopus · 仅支持小米设备",
+      detail: "Canopus 模块仅支持小米穿戴设备通道",
+    };
+  }
+  const match = selectFirmwareVariant(resource, variants, device, connected, vendor, savedModel);
+  if (match.variant && !match.reason) {
+    return {
+      isCanopus: true,
+      status: "matched",
+      badgeLabel: `Canopus · 已匹配固件 ${device?.firmwareVersion ?? ""}`.trim(),
+      detail: `当前设备固件 ${device?.firmwareVersion ?? ""} 已通过精确匹配核验`,
+    };
+  }
+  return {
+    isCanopus: true,
+    status: "mismatch",
+    badgeLabel: "Canopus · 固件不匹配",
+    detail: match.reason ?? "当前设备固件未在精确适配列表中",
+  };
 }

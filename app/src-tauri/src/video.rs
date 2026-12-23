@@ -307,7 +307,7 @@ fn check_owner(meta: &Value, account: &VideoAccount) -> Result<(), VideoError> {
 /// 模板列表允许未绑定访问：没 token 也照发（服务端按未解锁返回）。
 async fn get_json_optional(state: &AppState, path: &str) -> Result<Value, String> {
     let base = paid::service_base(state)?;
-    let mut req = paid::http()
+    let mut req = paid::json_http()
         .map_err(|e| e.to_string())?
         .get(format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/')));
     if let Some(t) = auth_token(state) {
@@ -639,34 +639,37 @@ pub async fn video_project_install(
     job_id: Option<String>,
     recover_previous: Option<bool>,
 ) -> Result<String, String> {
-    let paid_dir = paid::paid_dir(&app_data(&state)?);
-    let dir = project_dir(&state, &project_id)?;
-    let recovery_app = app.clone();
-    let recovery_addr = addr.clone();
-    let (bytes, ext) = tauri::async_runtime::spawn_blocking(move || {
-        if recover_previous == Some(true) {
-            let meta = read_meta(&dir)?;
-            let id = meta["watchface_id"].as_str().ok_or_else(|| "作品没有可恢复的旧版".to_string())?;
-            return crate::bridge::read_replacement_backup(&recovery_app, &recovery_addr, id);
-        }
-        read_current_bin(&dir, &paid_dir, job_id.as_deref()).map(|bytes| (bytes, "bin".to_string()))
-    })
-    .await
-    .map_err(|e| format!("读取成品失败: {e}"))?
-    .inspect_err(|_| crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}")))?;
-    // 视频作品的成品 .bin 也走同一条安装通道：留下作品 id，失败时才对得上是哪一支
-    crate::diag::set_context(
-        "install",
-        serde_json::json!({
-            "source": "video",
-            "project_id": &project_id,
-            "bytes": bytes.len(),
-            "mb": bytes.len() / 1_048_576,
-        }),
-    );
-    crate::bridge::install_file_bytes_with_recovery(&app, &addr, bytes, ext, None, true)
+    crate::diag::trace::run("install_video", serde_json::json!({"recover_previous": recover_previous == Some(true)}), async {
+        crate::diag::trace::stage("read_video_project", Value::Null);
+        let paid_dir = paid::paid_dir(&app_data(&state)?);
+        let dir = project_dir(&state, &project_id)?;
+        let recovery_app = app.clone();
+        let recovery_addr = addr.clone();
+        let (bytes, ext) = tauri::async_runtime::spawn_blocking(move || {
+            if recover_previous == Some(true) {
+                let meta = read_meta(&dir)?;
+                let id = meta["watchface_id"].as_str().ok_or_else(|| "作品没有可恢复的旧版".to_string())?;
+                return crate::bridge::read_replacement_backup(&recovery_app, &recovery_addr, id);
+            }
+            read_current_bin(&dir, &paid_dir, job_id.as_deref()).map(|bytes| (bytes, "bin".to_string()))
+        })
         .await
-        .map(|_| "安装完成".to_string())
+        .map_err(|e| format!("读取成品失败: {e}"))?
+        .inspect_err(|_| crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}")))?;
+        // 视频作品的成品 .bin 也走同一条安装通道：留下作品 id，失败时才对得上是哪一支
+        crate::diag::set_context(
+            "install",
+            serde_json::json!({
+                "source": "video",
+                "project_id": &project_id,
+                "bytes": bytes.len(),
+                "mb": bytes.len() / 1_048_576,
+            }),
+        );
+        crate::bridge::install_file_bytes_with_recovery(&app, &addr, bytes, ext, None, true)
+            .await
+            .map(|_| "安装完成".to_string())
+    }).await
 }
 
 #[tauri::command]
@@ -1423,7 +1426,8 @@ fn cleanup_parts(dir: &Path, current: Option<&str>) {
 }
 
 fn download_request(client: &reqwest::Client, url: &str, token: &str, part: &Path) -> (reqwest::RequestBuilder, u64, Option<String>) {
-    let req = client.get(url).bearer_auth(token);
+    let req = client.get(url).bearer_auth(token)
+        .header("X-Panfang-App-Version", env!("CARGO_PKG_VERSION"));
     let offset = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let etag = std::fs::read_to_string(part_etag(part)).ok().filter(|v| strong_etag(v));
     if let Some(etag) = etag.filter(|_| offset > 0) {
@@ -1545,6 +1549,7 @@ async fn fetch_manifest(
             "{}/v1/video/jobs/{job_id}/download-url",
             base.trim_end_matches('/')
         ))
+        .header("X-Panfang-App-Version", env!("CARGO_PKG_VERSION"))
         .bearer_auth(token)
         .timeout(std::time::Duration::from_secs(15))
         .send()
@@ -1732,6 +1737,7 @@ pub async fn video_job_fetch(
     current_job_meta(&pdir, job_id)?;
     let account = video_account(&state).await?;
     check_owner(&meta, &account).map_err(VideoError::ipc)?;
+    crate::integrity::resource_check()?;
     let old_url = format!("{}/v1/video/jobs/{job_id}/download", account.base.trim_end_matches('/'));
     let part = pdir.join(format!("bin-{job_id}.part"));
     let limit = max_bin_for_canvas(

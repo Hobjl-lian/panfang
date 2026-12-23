@@ -6,10 +6,8 @@ import DialPreviewFrame from "../DialPreviewFrame";
 import { frameSizeFor, defaultGenParams } from "../tauri";
 import { GenSlider } from "../Slider";
 import { EditorResetButton, FlipToggleRow, FrameTemplateCard, LayerSourceCard, PfButton, PfPillButton, TopBar } from "../components";
-import { SheetLayer } from "../components/ModalSheet";
-import { CircleNotch, Plus, ArrowClockwise, MagnifyingGlassPlus, SunDim, Drop, CopySimple, CheckCircle, WarningCircle } from "@phosphor-icons/react";
+import { CircleNotch, Plus, ArrowClockwise, MagnifyingGlassPlus, SunDim, Drop, CopySimple } from "@phosphor-icons/react";
 import { genSlotLabel } from "../app/helpers";
-import { quickAppStageLabel } from "../app/quickAppCompanions";
 import { useAppCtx } from "../app/AppContext";
 
 /** 成品按生成序号交替放在两侧，保留原始保存顺序。 */
@@ -108,13 +106,6 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
     genDragDelta,
     genDragCommit,
     handleGenerateWallpaper,
-    quickAppGenTarget,
-    quickAppResetting,
-    quickAppSendState,
-    handleSendQuickAppWallpaper,
-    handleCancelQuickAppWallpaper,
-    handleResetQuickAppWallpaper,
-    closeQuickAppSendSheet,
     genSessionMade,
     genDirty,
     saveGenWallpapers,
@@ -132,15 +123,12 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
           {/* 7.6 壁纸制作页（照片表盘专用；方案来自服务端 → 模板/控件都不写死）。
               浅色，与外面一致；预览用画布直接画（拖动/滑杆要跟手），成品走 Rust。 */}
           {currentStep === "photo_generator" && genPlan?.config && (() => {
-            const isQuickAppMode = !!quickAppGenTarget;
             const cfg = genPlan.config!;
             const genScreen: [number, number] = [
               cfg.canvas.w || canvasScreen.width,
               cfg.canvas.h || canvasScreen.height
             ];
-            const previewRadius = isQuickAppMode
-              ? quickAppGenTarget.screen.radius
-              : Math.round(Math.min(genScreen[0], genScreen[1]) * 0.13);
+            const previewRadius = Math.round(Math.min(genScreen[0], genScreen[1]) * 0.13);
             const genPreviewFrame = frameSizeFor(
               {
                 width: genScreen[0],
@@ -353,37 +341,24 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
             return (
               <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative">
                 <TopBar
-                  title={isQuickAppMode ? "更换壁纸" : "制作壁纸"}
+                  title="制作壁纸"
                   onBack={() => {
-                    if (genRendering || quickAppSendState.sending) return;
-                    if (!trial && !isQuickAppMode && genDirty) {
+                    if (genRendering) return;
+                    if (!trial && genDirty) {
                       genPoppedHistoryRef.current = false;
                       setGenExitAsk(true);
                     } else goBackOr("main/manage");
                   }}
                   right={
-                    isQuickAppMode ? (
-                      quickAppGenTarget.supportsReset ? (
-                        <PfPillButton
-                          variant="secondary"
-                          aria-label="恢复手表默认壁纸"
-                          disabled={genRendering || quickAppSendState.sending || quickAppResetting}
-                          onClick={() => void handleResetQuickAppWallpaper()}
-                        >
-                          {quickAppResetting ? <CircleNotch className="animate-spin" /> : <span>恢复默认</span>}
-                        </PfPillButton>
-                      ) : undefined
-                    ) : (
-                      tools?.editing ? undefined : <PfPillButton
-                        aria-label={trial ? "生成作品" : "保存并返回"}
-                        disabled={genRendering || !genDirty || missingAssets}
-                        onClick={() => void saveGenWallpapers()}
-                      >
-                        {genRendering && genSaving ? <CircleNotch className="animate-spin" /> : (
-                          <span>{trial ? "生成作品" : "保存"}</span>
-                        )}
-                      </PfPillButton>
-                    )
+                    tools?.editing ? undefined : <PfPillButton
+                      aria-label={trial ? "生成作品" : "保存并返回"}
+                      disabled={genRendering || !genDirty || missingAssets}
+                      onClick={() => void saveGenWallpapers()}
+                    >
+                      {genRendering && genSaving ? <CircleNotch className="animate-spin" /> : (
+                        <span>{trial ? "生成作品" : "保存"}</span>
+                      )}
+                    </PfPillButton>
                   }
                 />
 
@@ -496,7 +471,7 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
 
                 {tools?.pill}
                 </div>}
-                {!tools?.editing && !isQuickAppMode && genSessionMade > 0 && (
+                {!tools?.editing && genSessionMade > 0 && (
                   <WallpaperGallery layers={tools?.thumbnails} wallpapers={wallpapers} count={genSessionMade} screen={genScreen}
                     overlay={genOverlayUrl} width={genThumbFrame.w} height={genThumbFrame.h} />
                 )}
@@ -528,17 +503,13 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
                     <PfButton
                       size="lg"
                       fullWidth
-                      onClick={isQuickAppMode ? () => void handleSendQuickAppWallpaper() : handleGenerateWallpaper}
-                      aria-label={!trial && !isQuickAppMode ? "生成作品" : undefined}
-                      disabled={genRendering || quickAppSendState.sending}
+                      onClick={handleGenerateWallpaper}
+                      aria-label={!trial ? "生成作品" : undefined}
+                      disabled={genRendering}
                     >
-                      {isQuickAppMode
-                        ? quickAppSendState.sending
-                          ? <><CircleNotch className="size-5 animate-spin" />发送中</>
-                          : "发送到手表"
-                        : genRendering
-                          ? <><CircleNotch className="size-5 animate-spin" />合成中</>
-                          : trial ? "加入画廊" : "生成作品"}
+                      {genRendering
+                        ? <><CircleNotch className="size-5 animate-spin" />合成中</>
+                        : trial ? "加入画廊" : "生成作品"}
                     </PfButton>
                   ) : (
                     <PfButton size="lg" fullWidth
@@ -553,84 +524,6 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
                     </PfButton>
                   )}
                 </div>
-
-                {isQuickAppMode && quickAppSendState.open && (
-                  <SheetLayer
-                    label="发送壁纸到手表"
-                    className="fixed inset-0 z-[70] bg-black/40 backdrop-blur-[2px] flex items-end justify-center p-4"
-                    onClick={closeQuickAppSendSheet}
-                  >
-                    <div
-                      onClick={e => e.stopPropagation()}
-                      className="w-full max-w-md bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 flex flex-col gap-4 shadow-[0_16px_48px_rgba(0,0,0,0.18)] text-center"
-                    >
-                      <div className="flex flex-col items-center text-center gap-2">
-                        {quickAppSendState.sending ? (
-                          <CircleNotch className="size-8 text-[var(--pf-primary)] animate-spin shrink-0" />
-                        ) : quickAppSendState.done ? (
-                          <CheckCircle weight="fill" className="size-8 text-[var(--pf-ok)] shrink-0" />
-                        ) : (
-                          <WarningCircle weight="fill" className="size-8 text-[var(--pf-danger)] shrink-0" />
-                        )}
-                        <div className="min-w-0 w-full">
-                          <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)]">
-                            {quickAppSendState.done
-                              ? "壁纸已更换"
-                              : quickAppSendState.error
-                                ? quickAppSendState.needManualOpen
-                                  ? "请在手表打开快应用"
-                                  : "发送未完成"
-                                : "正在发送到手表"}
-                          </h3>
-                          <p className="pf-fs-13 text-[var(--pf-muted)] mt-1 break-words text-balance">
-                            {quickAppSendState.error
-                              ? quickAppSendState.error
-                              : quickAppStageLabel(quickAppSendState.stage, quickAppSendState.percent)}
-                          </p>
-                        </div>
-                      </div>
-
-                      {quickAppSendState.sending && (
-                        <div className="w-full h-2 rounded-full bg-[var(--pf-bg-5)] overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[var(--pf-primary-solid)] transition-[width] duration-200"
-                            style={{ width: `${Math.max(4, quickAppSendState.percent)}%` }}
-                          />
-                        </div>
-                      )}
-
-                      {quickAppSendState.sending ? (
-                        <PfButton size="lg" variant="secondary" fullWidth onClick={handleCancelQuickAppWallpaper}>
-                          取消发送
-                        </PfButton>
-                      ) : quickAppSendState.done ? (
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <PfButton size="lg" variant="secondary" onClick={closeQuickAppSendSheet}>
-                            继续换一张
-                          </PfButton>
-                          <PfButton
-                            size="lg"
-                            onClick={() => {
-                              closeQuickAppSendSheet();
-                              goBackOr("main/manage");
-                            }}
-                          >
-                            完成返回
-                          </PfButton>
-                        </div>
-                      ) : (
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <PfButton size="lg" variant="secondary" onClick={closeQuickAppSendSheet}>
-                            关闭
-                          </PfButton>
-                          <PfButton size="lg" onClick={() => void handleSendQuickAppWallpaper()}>
-                            重试
-                          </PfButton>
-                        </div>
-                      )}
-                    </div>
-                  </SheetLayer>
-                )}
               </div>
             );
           })()}

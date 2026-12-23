@@ -1,3 +1,5 @@
+import {rankPages} from "../app/useMarketPager";
+import { useMarketWindow } from "../app/useMarketWindow";
 import { deviceDialKey } from "../app/deviceStore";
 import SettingsRow from "../components/SettingsRow";
 import AwosCover from "../components/AwosCover";
@@ -15,10 +17,11 @@ import type { ActionMenuItem, InstalledDial } from "../app/types";
 import { TAB_TITLES, TOPBAR_H, TITLE_END_TOP, PREVIEW_MAX_H, APP_BEIAN_NO, BEIAN_URL } from "../app/constants";
 import { formatCleanDeviceName, fmtBattery } from "../app/helpers";
 import { marketAppBrief, marketAuthorName, marketInstallState, marketTagOptions, isMarketFaceOwned, isMarketQuickAppInstalled, filterMarketFaces, marketRotateSeed, rankMarketApps } from "../app/marketUtils";
-import { isFirmwareBound, isPaidMarketFace, resourcePackage } from "../app/firmwareResources";
+import { describeCanopusFirmwareStatus, isCanopusModule, isFirmwareBound, isPaidMarketFace, resourcePackage } from "../app/firmwareResources";
 import { MarketCardPrice } from "../components/AppSubComponents";
 import { useAppCtx } from "../app/AppContext";
-import { findQuickAppCompanion } from "../app/quickAppCompanions";
+import { formatBytes } from "../tauri";
+import { PluginMarketTab } from "../plugin";
 
 const MarketFaceGrid = React.memo(function MarketFaceGrid({
   columns, faces, ownedProducts, memberTier, onOpenFace,
@@ -69,7 +72,7 @@ const MarketFaceGrid = React.memo(function MarketFaceGrid({
                   alt=""
                   width={previewW}
                   height={previewH}
-                  loading={faceIndex < 15 ? "eager" : "lazy"}
+                  loading={faceIndex < 24 ? "eager" : "lazy"}
                   fetchPriority={faceIndex < 15 ? "high" : "auto"}
                   decoding="async"
                   style={imgScale > 1 ? { transform: `scale(${imgScale})` } : undefined}
@@ -109,6 +112,7 @@ export function MainTabsView() {
     connectingId,
     linkRetrying,
     activeTab,
+    bottomBarH,
     enableLocalInstall,
     paidBound,
     memberTier,
@@ -119,6 +123,7 @@ export function MainTabsView() {
     collapseTitleRef,
     collapseSmallRef,
     handleTabScroll,
+    facePager, appPager,
     marketFaces,
     marketBanners,
     marketLoaded,
@@ -136,6 +141,15 @@ export function MainTabsView() {
     setMarketBannerIndex,
     marketBannerRef,
     marketMode,
+    openPluginManage,
+    openMarketPluginDetail,
+    editorFor,
+    openLinkedEditor,
+    deviceStorage: { storage },
+    deviceCounts,
+    tabPluginsScroll,
+    openPluginDetail,
+    openPluginRun,
     marketApps,
     quickAppsLive,
     marketAppsLoaded,
@@ -155,7 +169,8 @@ export function MainTabsView() {
     quickAppsLoading,
     uninstallingQuickAppPkg,
     setUninstallConfirmApp,
-    openQuickAppWallpaper,
+    requiredPluginForApp,
+    openRequiredAppPlugin,
     videoDialProjects,
     manageEditing,
     setManageEditing,
@@ -227,7 +242,7 @@ export function MainTabsView() {
   const marketTags = useMemo(() => marketTagOptions(marketFaces), [marketFaces]);
   const sortSeed = marketRotateSeed();
   const filteredMarketFaces = useMemo(
-    () => filterMarketFaces(marketFaces, marketTagsSelected, marketQuery, marketOwnedProducts),
+    () => rankPages(marketFaces, rows => filterMarketFaces(rows, marketTagsSelected, marketQuery, marketOwnedProducts)),
     [marketFaces, marketTagsSelected, marketQuery, marketOwnedProducts, sortSeed],
   );
   // 快应用：按名称/作者/描述搜索 + 工具/游戏/其他分类
@@ -250,9 +265,19 @@ export function MainTabsView() {
         s.toLowerCase().includes(q)
       );
     });
-    return rankMarketApps(matches, { seed: sortSeed, ownedProducts: marketOwnedProducts, installedPkgs, search: q });
+    return rankPages(matches, rows => rankMarketApps(rows, { seed: sortSeed, ownedProducts: marketOwnedProducts, installedPkgs, search: q }));
   }, [marketApps, marketAppCat, marketAppQuery, sortSeed, marketOwnedProducts, installedPkgs]);
 
+  const faceLimit = useMarketWindow(filteredMarketFaces, tabVisible("market") && marketMode === "watchface", marketColumns === 2 ? 2 : 3);
+  const appLimit = useMarketWindow(filteredMarketApps, tabVisible("market") && marketMode === "quickapp", 1);
+  const wantsFaces = tabVisible("market") && marketMode==="watchface" &&
+    (filteredMarketFaces.length-faceLimit < 160 || !!marketQuery.trim() || marketTagsSelected.length>0);
+  const wantsApps = tabVisible("market") && marketMode==="quickapp" &&
+    (filteredMarketApps.length-appLimit < 160 || !!marketAppQuery.trim() || !!marketAppCat);
+  // Demand is specific to the current end of the list. Never reuse it for another page.
+  React.useEffect(()=>{facePager?.setWanted(wantsFaces ? marketFaces.length : null)},[wantsFaces,marketFaces.length,facePager?.setWanted]);
+  React.useEffect(()=>{appPager?.setWanted(wantsApps ? marketApps.length : null)},[wantsApps,marketApps.length,appPager?.setWanted]);
+  const mountedFaces = useMemo(() => filteredMarketFaces.slice(0, faceLimit), [filteredMarketFaces, faceLimit]);
   return (
             // 独立层叠上下文，常驻的模糊层和折叠标题始终在子页下方。
             <div aria-hidden={!mainVisible || undefined} inert={!mainVisible || undefined}
@@ -426,7 +451,7 @@ export function MainTabsView() {
                       : `已选 ${marketTagsSelected.length}`;
                 return (
                 <CoverPlaybackVisible.Provider value={tabVisible("market") && marketMode === "watchface"}>
-                <div data-paid-display={paidSnapshotStatus} key="tab-market" {...tabHiddenProps("market")} ref={tabMarketScroll.ref} onScroll={e => {
+                <div data-paid-display={paidSnapshotStatus} data-pf-market="" key="tab-market" {...tabHiddenProps("market")} ref={tabMarketScroll.ref} onScroll={e => {
                   tabMarketScroll.onScroll(e);
                   if (tabVisible("market")) handleTabScroll(e);
                 }} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar pf-gutter safe-top-tab pb-24">
@@ -444,6 +469,11 @@ export function MainTabsView() {
                   <div className="pf-segments grid grid-cols-2 gap-1 p-1 rounded-full bg-[var(--pf-seg-bg)] border border-[var(--pf-control-bd)] mb-3 shrink-0">
                     {(["watchface", "quickapp"] as const).map(m => {
                       const active = marketMode === m;
+                      const label = m === "watchface" ? "表盘" : "快应用";
+                      const hasDot =
+                        m === "watchface"
+                          ? marketUpdateCount > 0
+                          : marketAppUpdates.count > 0;
                       return (
                         <button
                           key={m}
@@ -457,8 +487,8 @@ export function MainTabsView() {
                           }`}
                         >
                           <span className="relative inline-block">
-                            {m === "watchface" ? "表盘" : "快应用"}
-                            {(m === "watchface" ? marketUpdateCount : marketAppUpdates.count) > 0 && (
+                            {label}
+                            {hasDot && (
                               <span
                                 role="img"
                                 aria-label="有更新"
@@ -471,7 +501,8 @@ export function MainTabsView() {
                     })}
                   </div>
 
-                    {/* 搜索 + 筛选胶囊同一排（高度统一 44px） */}
+
+                    {/* 搜索 + 筛选胶囊同一排（高度统一 44px；表盘与快应用共用） */}
                     <div ref={marketTagWrapRef} className="relative z-30 flex items-center gap-2 mb-4 shrink-0">
                       <div className="relative flex-1 min-w-0">
                         <MagnifyingGlass className="w-4 h-4 text-[var(--pf-muted)] stroke-[2] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -690,7 +721,7 @@ export function MainTabsView() {
                         <LoadError message={marketAppsError} onRetry={() => void loadMarketApps()} />
                       ) : null}
 
-                      {!marketAppsError && marketAppsLoaded && filteredMarketApps.length === 0 && (
+                      {!marketAppsError && marketAppsLoaded && !appPager?.more && filteredMarketApps.length === 0 && (
                         <EmptyState title={marketAppQuery.trim() || marketAppCat ? "没有找到相关快应用" : "暂无适配的快应用"}>
                           {(marketAppCat || marketAppQuery.trim()) && (
                             <PfButton aria-label="清除搜索和筛选" variant="secondary" onClick={() => {
@@ -704,11 +735,22 @@ export function MainTabsView() {
 
                       {!marketAppsError && filteredMarketApps.length > 0 && (
                         <div data-tab-list="" className="flex flex-col">
-                          {filteredMarketApps.map(app => {
+                          {filteredMarketApps.slice(0, appLimit).map(app => {
                             const paid = isPaidMarketFace(app);
                             const isNative = isFirmwareBound(app);
-                            const { ownedPaid, ownedVariant, firmwareReason, blockedHere, compatible } =
+                            const { ownedPaid, ownedVariant, isPurePluginPaid, firmwareReason, blockedHere, compatible, isCanopus } =
                               marketInstallState(app, ctx);
+                            const canopusCardStatus =
+                              isCanopus || isCanopusModule(app)
+                                ? describeCanopusFirmwareStatus(
+                                    app,
+                                    ownedPaid ? ownedPaid.variants : [app],
+                                    ctx.xiaomiDeviceInfo,
+                                    isDeviceConnected,
+                                    deviceVendor(),
+                                    selectedDevice.model,
+                                  )
+                                : null;
                             const buying = paid && !ownedPaid;
                             const pkg = !isNative
                               ? ((paid && ownedPaid && ownedVariant
@@ -727,9 +769,8 @@ export function MainTabsView() {
                                 : quickAppInstalled;
                             const hasUpdate = (isNative || isInstalled) && (paid ? !!ownedVariant?.has_update : !!app.has_update);
                             const uninstalling = uninstallingId === app.id || (!!pkg && uninstallingQuickAppPkg === pkg);
-                            const companion = !isNative ? findQuickAppCompanion(pkg) : null;
                             const reason = buying ? null : firmwareReason ||
-                              (ownedPaid && (blockedHere || !compatible || (isDeviceConnected && !ownedVariant))
+                              (ownedPaid && (blockedHere || !compatible || (isDeviceConnected && !ownedVariant && !isPurePluginPaid))
                                 ? "已购，暂不适配此设备" : null);
                             const brief = marketAppBrief(app.description) || "暂无简介";
                             const triggerInstall = () => {
@@ -739,9 +780,11 @@ export function MainTabsView() {
                               else if (!isDeviceConnected) {
                                 showToast("请先连接设备", "info");
                                 openDeviceDrawer();
-                              } else if (ownedPaid && ownedVariant) runPaidInstall(ownedPaid, ownedVariant);
+                              } else if (ownedPaid && (ownedVariant || isPurePluginPaid)) {
+                                runPaidInstall(ownedPaid, ownedVariant ?? null);
+                              }
                             };
-                            const canReinstall = !buying && !reason && (!paid || !isDeviceConnected || (!!ownedPaid && !!ownedVariant));
+                            const canReinstall = !buying && !reason && (!paid || !isDeviceConnected || (!!ownedPaid && (!!ownedVariant || isPurePluginPaid)));
                             const moreItems: ActionMenuItem[] = [];
                             if (isNative && isInstalled && !buying) {
                               if (installedDial && !installedDial.isCurrent) {
@@ -767,13 +810,6 @@ export function MainTabsView() {
                                 });
                               }
                             } else if (!isNative && isInstalled && !buying) {
-                              if (hasUpdate && companion && pkg) {
-                                moreItems.push({
-                                  label: companion.actionLabel,
-                                  ariaLabel: `${companion.actionLabel} ${app.name}`,
-                                  onSelect: () => openQuickAppWallpaper({ packageName: pkg, name: app.name }),
-                                });
-                              }
                               if (canReinstall) {
                                 moreItems.push({
                                   label: "重新安装",
@@ -815,11 +851,6 @@ export function MainTabsView() {
                               actionDisabled = uninstalling;
                               actionSoftDisabled = !uninstalling && !!reason;
                               onAction = (e) => { e.stopPropagation(); triggerInstall(); };
-                            } else if (companion && pkg) {
-                              actionLabel = companion.actionLabel;
-                              actionVariant = "secondary";
-                              actionDisabled = uninstalling;
-                              onAction = (e) => { e.stopPropagation(); openQuickAppWallpaper({ packageName: pkg, name: app.name }); };
                             }
 
                             return (
@@ -829,10 +860,29 @@ export function MainTabsView() {
                             >
                               <AppIconFrame src={app.coverUrl} size={48} />
                               <div className="flex-1 min-w-0">
-                                <button type="button" onClick={() => openMarketFace(app)}
-                                  className="block w-full text-left pf-title truncate after:absolute after:inset-0">
-                                  {app.name}
-                                </button>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <button type="button" onClick={() => openMarketFace(app)}
+                                    className="block min-w-0 text-left pf-title truncate after:absolute after:inset-0">
+                                    {app.name}
+                                  </button>
+                                  {canopusCardStatus?.isCanopus && (
+                                    <span
+                                      className={`shrink-0 px-1.5 py-0.5 rounded-md pf-fs-11 font-semibold ${
+                                        canopusCardStatus.status === "matched"
+                                          ? "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]"
+                                          : canopusCardStatus.status === "disconnected"
+                                            ? "bg-[var(--pf-bg-6)] text-[var(--pf-muted)]"
+                                            : "bg-[var(--pf-danger-10)] text-[var(--pf-danger)]"
+                                      }`}
+                                    >
+                                      {canopusCardStatus.status === "matched"
+                                        ? "Canopus 已匹配"
+                                        : canopusCardStatus.status === "disconnected"
+                                          ? "Canopus"
+                                          : "固件不匹配"}
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="pf-meta mt-1 truncate">{brief}</p>
                               </div>
                               <PfListActions
@@ -866,7 +916,7 @@ export function MainTabsView() {
                     <LoadError message={marketError} onRetry={() => void loadMarket()} />
                   ) : null}
 
-                  {!marketError && marketLoaded && filteredMarketFaces.length === 0 && (
+                  {!marketError && marketLoaded && !facePager?.more && filteredMarketFaces.length === 0 && (
                     <EmptyState title={marketQuery.trim() || marketTagsSelected.length ? "没有找到相关表盘" : "暂无适配的表盘"}>
                       {(marketQuery.trim() || marketTagsSelected.length > 0) && (
                         <PfButton aria-label="清除搜索和筛选" variant="secondary" onClick={() => { setMarketQuery(""); toggleMarketTag(null); }}>
@@ -879,7 +929,7 @@ export function MainTabsView() {
                   {!marketError && filteredMarketFaces.length > 0 && (
                     <MarketFaceGrid
                       columns={marketColumns === 2 ? 2 : 3}
-                      faces={filteredMarketFaces}
+                      faces={mountedFaces}
                       ownedProducts={marketOwnedProducts}
                       memberTier={memberTier}
                       onOpenFace={openMarketFace}
@@ -892,14 +942,30 @@ export function MainTabsView() {
                 );
               })()}
 
-              {/* Tab 3: 管理 */}
+              {visited.has("plugins") && (
+                <div key="tab-plugins" {...tabHiddenProps("plugins")} ref={tabPluginsScroll.ref} onScroll={e => {
+                  tabPluginsScroll.onScroll(e);
+                  if (tabVisible("plugins")) handleTabScroll(e);
+                }} data-rb="y" data-rb-always="1" className="flex-1 flex flex-col overflow-y-auto no-scrollbar pf-gutter safe-top-tab">
+                  <div className="flex h-[52px] shrink-0">
+                  <h1 ref={tabVisible("plugins") ? collapseTitleRef : undefined}
+                    className="pf-title-big ml-2 h-[52px] pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-none">
+                    {TAB_TITLES.plugins}
+                  </h1>
+                  </div>
+                  <PluginMarketTab bottomInset={bottomBarH || 68} onOpenManage={openPluginManage} onOpenPluginDetail={openPluginDetail}
+                    onOpenMarketDetail={openMarketPluginDetail} onOpenPluginRun={openPluginRun} onToast={showToast} />
+                </div>
+              )}
+
+              {/* 设备 */}
               {visited.has("manage") && (() => {
                 /** 进入「我的表盘」画廊：凡是通过盘坊安装有本机留档（含 Lua）或视频作品的表盘都展示预览 */
                 const isDialInGallery = (d: InstalledDial) =>
-                  !invoke || !!archivedIds.current[d.id] || !!videoDialProjects[d.id];
+                  !invoke || !!archivedIds.current[d.id] || !!videoDialProjects[d.id] || !!editorFor("dial", d.id);
                 /** 可编辑：非 Lua、非原生应用、非 vivo，且有本机留档（视频作品有自己的工程） */
                 const isDialEditable = (d: InstalledDial) =>
-                  isDeviceConnected && !luaIds.current[d.id] &&
+                  !!editorFor("dial", d.id) || isDeviceConnected && !luaIds.current[d.id] &&
                   !nativeIds.current[d.id] &&
                   selectedDevice.brand !== "vivo" &&
                   isDialInGallery(d);
@@ -940,7 +1006,7 @@ export function MainTabsView() {
                   ? getManageDialScreen(currentDial, manageFallbackScreen)
                   : manageFallbackScreen;
                 const heroScreen = screenInfoFromSize(heroScreenTuple[0], heroScreenTuple[1]);
-                const heroFrame = frameSizeFor(heroScreen, 108, 144);
+                const heroFrame = frameSizeFor(heroScreen, 96, 136);
                 const heroImgScale = previewImageScale(heroScreenTuple);
                 const hasUpdate = (d: InstalledDial) =>
                   paidUpdateDials.has(d.id) || marketUpdateDials.has(d.id);
@@ -1109,8 +1175,9 @@ export function MainTabsView() {
                       </section>
                     ) : (
                       <div className={`transition-opacity duration-300 ${isDeviceSwitchingAnim ? "opacity-75" : "opacity-100"}`}>
-                        <div data-tab-item="" className="flex items-center mx-[calc(16px-var(--pf-gutter))] pl-5 pr-1 pt-2 pb-7 max-[360px]:pl-2">
-                          <div className="w-[43%] shrink-0 flex items-center justify-center">
+                        <div data-tab-item="" className="bg-[var(--pf-card)] pf-card-border rounded-3xl px-4 mb-4">
+                          <div className="flex items-center justify-center gap-[clamp(16px,8vw,36px)] py-4">
+                          <div className="shrink-0 flex items-center justify-center">
                             <DialPreviewFrame
                               screen={heroScreenTuple}
                               width={heroFrame.w}
@@ -1131,7 +1198,7 @@ export function MainTabsView() {
                             </DialPreviewFrame>
                           </div>
 
-                          <div className="flex-1 min-w-0 flex flex-col items-start justify-center">
+                          <div className="min-w-0 w-fit max-w-[62%] flex flex-col items-start justify-center">
                             <button
                               type="button"
                               onClick={openDeviceDrawer}
@@ -1149,8 +1216,9 @@ export function MainTabsView() {
                               <span>{isDeviceConnected ? "已连接" : linkRetrying ? "重连中 · 上次同步" : connectingId ? "连接中 · 上次同步" : "离线 · 上次同步"}</span>
                               {isDeviceConnected && selectedDevice.battery != null && <span>电量 {fmtBattery(selectedDevice.battery)}%</span>}
                             </div>
+                            {storage && <div className="pf-note mt-1">可用空间 {formatBytes(storage.free)}</div>}
                             {currentDial && (
-                              <div className="mt-1 flex flex-wrap items-center gap-1.5 max-w-full pf-note">
+                              <div className="mt-1 flex flex-wrap items-center gap-1.5 max-w-full pf-note" data-device-current="">
                                 <span className="min-w-0 max-w-full pf-scroll-name no-scrollbar">{currentDial.name}</span>
                                 {nativeIds.current[currentDial.id] && (
                                   <span className="px-2 py-0.5 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-11 font-medium shrink-0">
@@ -1160,7 +1228,7 @@ export function MainTabsView() {
                                 {renderUpdatePill(currentDial)}
                               </div>
                             )}
-                            {isDeviceConnected && <div className="mt-3 flex w-full items-center gap-2 max-[360px]:gap-1">
+                            {isDeviceConnected && <div className="mt-2 flex max-w-full items-center gap-2 max-[360px]:gap-1">
                               {dials.length === 0 ? (
                                 <PfButton aria-label="刷新表盘列表" size="sm" variant="secondary" onClick={refetchDials}>刷新</PfButton>
                               ) : currentDial && nativeIds.current[currentDial.id] && otherDials.length > 0 ? (
@@ -1192,6 +1260,15 @@ export function MainTabsView() {
                               ) : null}
                             </div>}
                           </div>
+                          </div>
+                          <button type="button" className="flex w-full items-center gap-2 min-h-13 py-3 border-t border-[var(--pf-bd-5)] pf-press" onClick={() => pushRoute("device/detail")}>
+                            <span className="pf-fs-15 font-medium shrink-0 mr-auto">设备详情</span>
+                            <span className="pf-note flex flex-wrap justify-end gap-x-3">
+                              {deviceCounts.dials != null && <span>表盘 {deviceCounts.dials}</span>}
+                              {deviceCounts.apps != null && <span>快应用 {deviceCounts.apps}</span>}
+                            </span>
+                            <CaretRight size={16} className="shrink-0 text-[var(--pf-i-55)]" />
+                          </button>
                         </div>
 
                         {/* 区块 2：我的表盘（白色圆角卡片，只放可编辑表盘） */}
@@ -1202,7 +1279,7 @@ export function MainTabsView() {
                           const manageGridMaxW = isManageCircle ? 96 : isManageRun ? 64 : 84;
                           const manageGridMaxH = isManageCircle ? 104 : isManageRun ? 130 : 120;
                           return (
-                          <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
+                          <div data-device-dials="" className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
                             <div className="flex items-center justify-between mb-3.5">
                               <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)] tracking-tight">我的表盘</h3>
                               {isDeviceConnected && <PfButton
@@ -1312,7 +1389,7 @@ export function MainTabsView() {
                         })()}
 
                         {/* 区块 2.5：我的快应用（展示当前连接设备已安装的快应用，单行列表风格与「其他表盘」一致） */}
-                        <div data-tab-list="" ref={motionList} className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
+                        <div data-device-apps="" data-tab-list="" ref={motionList} className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
                           <div className="px-4 pt-3.5 pb-2 flex items-baseline justify-between">
                             <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">我的快应用</h3>
                           </div>
@@ -1323,12 +1400,16 @@ export function MainTabsView() {
                             </div>
                           ) : quickApps.length === 0 ? (
                             <div className="px-4 py-4 border-t border-[var(--pf-bd-5)] pf-fs-13 font-normal text-[var(--pf-muted)]">
-                              暂无已安装的快应用
+                              {deviceCounts.apps === 0 ? "暂无已安装的快应用" : "暂时无法读取快应用"}
                             </div>
                           ) : (
                             quickApps.map(app => {
                               const busy = uninstallingQuickAppPkg === app.packageName;
-                              const companion = findQuickAppCompanion(app.packageName);
+                              const linked = editorFor("app", app.packageName);
+                              const req = linked ? null : requiredPluginForApp(app.packageName);
+                              const openEditor = linked
+                                ? () => void openLinkedEditor(linked)
+                                : req ? () => void openRequiredAppPlugin(app, req) : undefined;
                               const update = marketAppUpdates.byPackage.get(app.packageName);
                               const runUpdate = update
                                 ? () => (update.paid
@@ -1359,11 +1440,11 @@ export function MainTabsView() {
                                   </div>
                                   {isDeviceConnected && <PfListActions
                                     name={app.name}
-                                    label={update ? "更新" : companion ? companion.actionLabel : undefined}
+                                    label={update ? "更新" : openEditor ? "打开插件" : undefined}
                                     variant={update ? "primary" : "secondary"}
                                     disabled={busy}
                                     moreDisabled={busy}
-                                    onAction={update ? runUpdate : companion ? () => openQuickAppWallpaper(app) : undefined}
+                                    onAction={update ? runUpdate : openEditor}
                                     onMore={e => {
                                       e.stopPropagation();
                                       openActionMenu(
@@ -1371,11 +1452,10 @@ export function MainTabsView() {
                                         `manage-qa:${app.packageName}`,
                                         "快应用操作",
                                         [
-                                          // 「更新」占了主按钮，伴随应用入口（壁纸等）收进菜单
-                                          ...(update && companion ? [{
-                                            label: companion.actionLabel,
-                                            ariaLabel: `${companion.actionLabel} ${app.name}`,
-                                            onSelect: () => openQuickAppWallpaper(app),
+                                          ...(update && openEditor ? [{
+                                            label: "打开插件",
+                                            ariaLabel: "打开配套插件",
+                                            onSelect: openEditor,
                                           }] : []),
                                           {
                                             label: "卸载",
@@ -1395,7 +1475,7 @@ export function MainTabsView() {
 
                         {/* 区块 3：其他表盘（不可编辑表盘统一沉底，独立白卡） */}
                         {compactDials.length > 0 && (
-                          <div data-tab-list="" ref={motionList} className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
+                          <div data-device-dials="" data-tab-list="" ref={motionList} className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] mb-4">
                             <div className="px-4 pt-3.5 pb-2 flex items-baseline justify-between">
                               <h3 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">其他表盘</h3>
                             </div>

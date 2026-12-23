@@ -479,7 +479,6 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
         value={{
           ...ctx,
           currentStep: "photo_generator",
-          quickAppGenTarget: null,
           wallpapers: images,
           genSessionMade: images.length,
           genOverlayUrl: overlay,

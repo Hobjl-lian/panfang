@@ -2,7 +2,4 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
   <cache-path name="pf_updates" path="updates/" />
   <cache-path name="pf_diag" path="diag/" />
-  <!-- 兼容回退到外部 cache 的场景，同样只暴露专用子目录 -->
-  <external-cache-path name="pf_ext_updates" path="updates/" />
-  <external-cache-path name="pf_ext_diag" path="diag/" />
 </paths>

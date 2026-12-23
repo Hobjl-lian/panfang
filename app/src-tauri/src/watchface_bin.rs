@@ -143,7 +143,7 @@ pub struct DecodedImage {
 pub fn uncompress_rle_v10(mut src: &[u8], out_len: usize, unit: usize) -> Vec<u8> {
     // 单张表盘贴图上限 32 MiB，防异常头字段触发 OOM abort
     let safe_out_len = out_len.min(32 * 1024 * 1024);
-    let mut out: Vec<u8> = Vec::with_capacity(safe_out_len);
+    let mut out: Vec<u8> = Vec::with_capacity(out_len.min(1024 * 1024));
     if unit == 0 || safe_out_len == 0 {
         return out;
     }

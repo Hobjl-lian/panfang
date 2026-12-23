@@ -182,6 +182,23 @@ pub async fn transport_profile_last() -> Result<serde_json::Value, String> {
 
 // ---------- ECS 访问辅助（复刻 app_wasm，适配原生多线程） ----------
 
+#[derive(Debug)]
+enum DeviceSystemUnavailable {
+    MissingDevice,
+    MissingComponent,
+}
+
+impl std::fmt::Display for DeviceSystemUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingDevice => "设备不存在",
+            Self::MissingComponent => "组件未就绪（设备可能未连接）",
+        })
+    }
+}
+
+impl std::error::Error for DeviceSystemUnavailable {}
+
 pub(crate) async fn with_device_system<S, F, R>(addr: &str, f: F) -> anyhow::Result<R>
 where
     S: Component,
@@ -189,17 +206,17 @@ where
     R: Send + 'static,
 {
     let owned = addr.to_string();
-    let result: Result<R, String> = ecs::with_rt_mut(move |rt: &mut Runtime| {
+    let result: Result<R, DeviceSystemUnavailable> = ecs::with_rt_mut(move |rt: &mut Runtime| {
         rt.with_device_mut(&owned, |world, entity| {
             let mut sys = world
                 .get_mut::<S>(entity)
-                .ok_or_else(|| "组件未就绪（设备可能未连接）".to_string())?;
+                .ok_or(DeviceSystemUnavailable::MissingComponent)?;
             Ok(f(&mut sys))
         })
-        .ok_or_else(|| "设备不存在".to_string())?
+        .ok_or(DeviceSystemUnavailable::MissingDevice)?
     })
     .await;
-    result.map_err(|e| anyhow::anyhow!(e))
+    result.map_err(anyhow::Error::new)
 }
 
 pub(crate) async fn await_oneshot<T, E: std::fmt::Display>(
@@ -254,7 +271,7 @@ fn emit_connect_started(app: &tauri::AppHandle, addr: &str, request_id: Option<&
     }
 }
 
-const CONNECT_BUDGET: Duration = Duration::from_secs(43);
+pub(crate) const CONNECT_BUDGET: Duration = Duration::from_secs(43);
 const SPP_ROUND: Duration = Duration::from_millis(15_500);
 const BLE_ROUND: Duration = Duration::from_secs(8);
 const AUTH_BUDGET: Duration = Duration::from_secs(8);
@@ -286,7 +303,7 @@ impl TransportPreference {
             let model = model.strip_prefix("xiaomi.").unwrap_or(&model);
             model.starts_with("m2239")
                 || model.starts_with("m2333")
-                || matches!(model, "m66" | "m67" | "xmb8" | "xmb8p")
+                || matches!(model, "m66" | "m67" | "lchz.watch.m67" | "xmb8" | "xmb8p")
         });
         if self == Self::Ble || self == Self::Auto && needs_ble {
             ConnectType::BLE
@@ -398,6 +415,7 @@ pub async fn device_connect(
             }
             let _connection =
                 wait_connect_lock(attempt, deadline, crate::conn::connection_lock(&addr)).await?;
+            ensure_native_cleanup_finished(&addr)?;
             teardown_device(&addr).await;
             if attempt.is_cancelled() {
                 return Err(attempt.cancellation_code().into());
@@ -444,7 +462,9 @@ pub async fn device_connect(
                 trace::stage("connected", json!({}));
                 return result;
             }
-            teardown_device(&addr).await;
+            if !result.as_ref().is_err_and(|error| native_cleanup_error(error)) {
+                teardown_device(&addr).await;
+            }
             if attempt.is_cancelled() {
                 Err(attempt.cancellation_code().into())
             } else if let Some(reason) = attempt.link_loss() {
@@ -468,7 +488,12 @@ pub async fn device_connect(
     };
     result.map_err(|error| {
         crate::diag::mark_connection_failure(sequence, &error);
-        legacy_cancel_error(error)
+        let error = legacy_cancel_error(error);
+        if error == CONNECT_CANCELLED {
+            error
+        } else {
+            attempt.with_transport_details(error)
+        }
     })
 }
 
@@ -596,7 +621,6 @@ pub(crate) const CONNECT_CANCELLED: &str = "CONNECT_CANCELLED";
 
 #[derive(Clone)]
 struct TransportRound {
-    #[cfg(not(target_os = "android"))]
     addr: String,
     kind: ConnectType,
     #[cfg(target_os = "android")]
@@ -630,7 +654,45 @@ fn native_connect_error(kind: ConnectType, error: impl std::fmt::Display) -> Str
     format!("{default}: {error}")
 }
 
+const NATIVE_CLEANUP_TIMEOUT: &str = "BT_SESSION_CLEANUP_TIMEOUT: 蓝牙旧会话尚未释放，请稍后重试";
+
 impl TransportRound {
+    async fn cleanup<T: Send + 'static>(
+        &self,
+        worker: Option<tokio::task::JoinHandle<T>>,
+        session_id: Option<u64>,
+        operation: &'static str,
+        elapsed: Duration,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        let round = self.clone();
+        let guard = crate::conn::native_cleanup_lock(&self.addr)
+            .try_lock_owned()
+            .map_err(|_| NATIVE_CLEANUP_TIMEOUT.to_string())?;
+        // Keep the address reserved while the old call and close drain.
+        let cleanup = tokio::spawn(async move {
+            let _guard = guard;
+            #[cfg(target_os = "android")]
+            let close = round.close().await;
+            if let Some(worker) = worker {
+                let _ = worker.await;
+            }
+            #[cfg(not(target_os = "android"))]
+            let close = round.close().await;
+            close
+        });
+        let result: Result<(), String> = match tokio::time::timeout_at(started + CLEANUP_RESERVE, cleanup).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(_) => Err("BT_SESSION_CLEANUP_FAILED: 蓝牙旧会话释放失败".into()),
+            Err(_) => Err(NATIVE_CLEANUP_TIMEOUT.into()),
+        };
+        crate::diag::record_native_cleanup(
+            transport_name(self.kind), session_id, operation, elapsed, started.elapsed(),
+            result.as_ref().err().map(|error| connection_error_code(error)),
+        );
+        result
+    }
+
     async fn close(&self) -> Result<(), String> {
         #[cfg(target_os = "android")]
         {
@@ -673,15 +735,14 @@ impl TransportRound {
                     .map_err(|error| error.to_string())
             })
         };
+        let started = Instant::now();
         tokio::select! {
             biased;
             result = &mut worker => return result.map_err(|error| error.to_string())?,
             _ = attempt.cancelled() => {}
             _ = tokio::time::sleep_until(deadline) => {}
         }
-        #[cfg(target_os = "android")]
-        self.close().await?;
-        let _ = worker.await;
+        self.cleanup(Some(worker), None, "subscribe", started.elapsed()).await?;
         if attempt.is_cancelled() {
             Err(attempt.cancellation_code().into())
         } else {
@@ -732,7 +793,6 @@ async fn transport_connect(
         return Err(attempt.cancellation_code().to_owned().into());
     }
     let round = TransportRound {
-        #[cfg(not(target_os = "android"))]
         addr: addr.to_owned(),
         kind,
         #[cfg(target_os = "android")]
@@ -742,7 +802,9 @@ async fn transport_connect(
     };
     #[cfg(not(target_os = "android"))]
     let _ = attempt_id;
-    let native_deadline = Instant::now() + budget;
+    attempt.record_transport(kind);
+    let started = Instant::now();
+    let native_deadline = started + budget;
     let mut worker = tokio::task::spawn_blocking({
         let round = round.clone();
         let attempt = attempt.clone();
@@ -799,6 +861,7 @@ async fn transport_connect(
                     "transport": transport_name(kind), "session_id": session_id,
                     "result": if error.is_some() { "failed" } else { "connected" },
                     "error_code": error.as_deref().map(connection_error_code),
+                    "connect_elapsed_ms": started.elapsed().as_millis() as u64,
                     "details": details,
                 }),
             );
@@ -813,14 +876,7 @@ async fn transport_connect(
         Some(Ok(Err(error))) => Err(error.into()),
         Some(Err(err)) => Err(native_connect_error(kind, err).into()),
         None => {
-            #[cfg(target_os = "android")]
-            round
-                .close()
-                .await
-                .map_err(|error| format!("PREEMPTED: 原生会话释放失败 {error}"))?;
-            let _ = worker.await;
-            #[cfg(not(target_os = "android"))]
-            round.close().await?;
+            round.cleanup(Some(worker), Some(session_id), "connect", started.elapsed()).await?;
             let error: String = if attempt.is_cancelled() {
                 attempt.cancellation_code().into()
             } else if kind == ConnectType::BLE {
@@ -831,11 +887,29 @@ async fn transport_connect(
             return Err(TransportFailure::from(error));
         }
     };
-    round
-        .close()
-        .await
-        .map_err(|error| format!("PREEMPTED: 原生会话释放失败 {error}"))?;
+    round.cleanup::<()>(None, Some(session_id), "connect", started.elapsed()).await?;
     result
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+#[tokio::test]
+async fn timed_out_native_cleanup_keeps_the_address_reserved() {
+    let round = TransportRound {
+        addr: "test-cleanup-address".into(),
+        kind: ConnectType::SPP,
+    };
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move { blocked.await.unwrap() });
+    let error = round.cleanup(Some(worker), Some(1), "connect", Duration::ZERO).await;
+    assert_eq!(error, Err(NATIVE_CLEANUP_TIMEOUT.into()));
+    assert!(ensure_native_cleanup_finished(&round.addr).is_err());
+
+    release.send(()).unwrap();
+    let guard = tokio::time::timeout(
+        Duration::from_secs(2), crate::conn::native_cleanup_lock(&round.addr).lock_owned(),
+    ).await.unwrap();
+    drop(guard);
+    assert!(ensure_native_cleanup_finished(&round.addr).is_ok());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -967,6 +1041,11 @@ fn transport_policy_limits_ble_fallback_to_spp_build_failures() {
         TransportPreference::Spp.first(Some("m2239b1")),
         ConnectType::SPP
     );
+    for model in ["m67", "xiaomi.m67", " LCHZ.WATCH.M67 "] {
+        assert_eq!(TransportPreference::Auto.first(Some(model)), ConnectType::BLE);
+        assert_eq!(TransportPreference::Spp.first(Some(model)), ConnectType::SPP);
+    }
+    assert_eq!(TransportPreference::Auto.first(Some("lchz.watch.m670")), ConnectType::SPP);
     assert_eq!(TransportPreference::Auto.first(None), ConnectType::SPP);
     assert!(spp_allows_ble_fallback(
         "RFCOMM_CANDIDATES_EXHAUSTED: socket refused"
@@ -999,6 +1078,7 @@ pub(crate) fn is_xiaomi_authkey_mismatch(message: &str) -> bool {
 enum XiaomiHandshakeError {
     AuthkeyMismatch,
     ExplicitAuth(String),
+    DeviceRejected(Option<u32>),
     LinkDropped(String),
     ResponseTimeout,
     Protocol(String),
@@ -1073,6 +1153,15 @@ fn classify_xiaomi_handshake_error(
     if causes.iter().any(|cause| is_xiaomi_authkey_mismatch(cause)) {
         return XiaomiHandshakeError::AuthkeyMismatch;
     }
+    for cause in causes {
+        if let Some((_, code)) = cause.split_once("Device rejected authentication: account error ") {
+            let code = code.split(|ch: char| !ch.is_ascii_digit()).next();
+            return XiaomiHandshakeError::DeviceRejected(code.and_then(|code| code.parse().ok()));
+        }
+        if cause.contains("Device rejected authentication confirmation") {
+            return XiaomiHandshakeError::DeviceRejected(None);
+        }
+    }
     let detail = causes
         .first()
         .map(|s| s.trim())
@@ -1128,6 +1217,22 @@ fn identifies_wrapped_xiaomi_hmac_mismatch() {
     ] {
         assert!(!is_xiaomi_authkey_mismatch(message), "{message}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn preserves_xiaomi_device_rejection_code() {
+    assert_eq!(
+        classify_xiaomi_handshake_error(
+            &["handshake failed".into(), "Device rejected authentication: account error 402 [auth.rs:165]".into()],
+            Some("socket closed"),
+        ),
+        XiaomiHandshakeError::DeviceRejected(Some(402)),
+    );
+    assert_eq!(
+        classify_xiaomi_handshake_error(&["Device rejected authentication confirmation".into()], None),
+        XiaomiHandshakeError::DeviceRejected(None),
+    );
 }
 
 #[cfg(test)]
@@ -1216,6 +1321,7 @@ pub(crate) async fn connect_inner(
     let deadline = Instant::now() + CONNECT_BUDGET;
     trace::run("device_connect", metadata.clone(), async {
         trace::stage("preflight", json!({"mode":"reconnect"}));
+        ensure_native_cleanup_finished(&addr)?;
         teardown_device(&addr).await;
         let result = connect_xiaomi(
             core_handle,
@@ -1231,10 +1337,10 @@ pub(crate) async fn connect_inner(
             deadline,
         )
         .await;
-        if result.is_err() {
-            teardown_device(&addr).await;
-        } else {
-            trace::stage("connected", json!({}));
+        match &result {
+            Ok(_) => trace::stage("connected", json!({})),
+            Err(error) if !native_cleanup_error(error) => teardown_device(&addr).await,
+            Err(_) => {}
         }
         result
     })
@@ -1329,7 +1435,10 @@ async fn connect_xiaomi(
             }
             match result {
                 Ok(data) => dispatcher::on_packet(handle.clone(), addr.clone(), data),
-                Err(error) => notify_loss(error),
+                Err(error) => {
+                    let notify_loss = notify_loss.clone();
+                    dispatcher::enqueue_after_pending_frames(&addr, move || notify_loss(error));
+                }
             }
         })
     };
@@ -1343,9 +1452,11 @@ async fn connect_xiaomi(
         .await?;
 
     let send_attempt = attempt.clone();
+    let send_addr = addr.clone();
     let hello_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sender = move |packets: Vec<Vec<u8>>| {
         let attempt = send_attempt.clone();
+        let addr = send_addr.clone();
         let transport = transport.clone();
         let notify_loss = notify_loss.clone();
         let hello = hello.clone();
@@ -1367,7 +1478,10 @@ async fn connect_xiaomi(
                 if matches!(error, btinterface::SendError::Disconnected)
                     || error.to_string().starts_with("LINK_DROPPED:")
                 {
-                    notify_loss(error.to_string());
+                    let notify_loss = notify_loss.clone();
+                    let reason = error.to_string();
+                    // 与订阅断连一致，排在该连接已收到的 L1 帧之后执行，且早于返回给 SAR 写任务的错误触发清理
+                    dispatcher::enqueue_after_pending_frames(&addr, move || notify_loss(reason));
                 }
             }
             result.map_err(map_send_error)
@@ -1461,6 +1575,15 @@ async fn connect_xiaomi(
                     XiaomiHandshakeError::ResponseTimeout => {
                         "AUTH_RESPONSE_TIMEOUT: 未收到设备认证响应".into()
                     }
+                    XiaomiHandshakeError::DeviceRejected(code) => {
+                        trace::stage("auth_device_rejected", json!({
+                            "error_code": "AUTH_DEVICE_REJECTED", "device_error_code": code,
+                        }));
+                        match code {
+                            Some(code) => format!("AUTH_DEVICE_REJECTED: 设备拒绝认证（设备回码 {code}）"),
+                            None => "AUTH_DEVICE_REJECTED: 设备拒绝确认认证".into(),
+                        }
+                    }
                     XiaomiHandshakeError::ExplicitAuth(message)
                     | XiaomiHandshakeError::Protocol(message)
                     | XiaomiHandshakeError::LinkDropped(message) => message,
@@ -1517,6 +1640,19 @@ pub async fn device_disconnect(_state: State<'_, AppState>, addr: String) -> Res
     Ok(())
 }
 
+#[tauri::command]
+pub async fn miwear_disconnect(window: tauri::WebviewWindow, addr: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("该命令仅供主窗口调用".into());
+    }
+    let current = crate::conn::get().and_then(|supervisor| supervisor.state().addr);
+    let addr = current.filter(|actual| {
+        crate::plugin::normalize_device_addr(actual) == crate::plugin::normalize_device_addr(&addr)
+    }).unwrap_or(addr);
+    disconnect_device(&addr).await;
+    Ok(())
+}
+
 pub(crate) async fn disconnect_device(addr: &str) {
     let supervisor = crate::conn::get();
     if let Some(sup) = supervisor.as_ref() {
@@ -1547,6 +1683,7 @@ pub(crate) async fn connect_vivo(
     });
     #[cfg(not(target_os = "android"))]
     let _ = attempt_id;
+    ensure_native_cleanup_finished(addr)?;
     let result = crate::vivo::connect(app, core, name, addr, None, attempt).await;
     if attempt.is_cancelled() {
         Err(attempt.cancellation_code().into())
@@ -1624,9 +1761,22 @@ pub(crate) async fn disconnect_transport(addr: &str) {
     .await;
 }
 
+fn native_cleanup_error(error: &str) -> bool {
+    matches!(connection_error_code(error), "BT_SESSION_CLEANUP_TIMEOUT" | "BT_SESSION_CLEANUP_FAILED")
+}
+
+fn ensure_native_cleanup_finished(addr: &str) -> Result<(), String> {
+    crate::conn::native_cleanup_lock(addr)
+        .try_lock_owned()
+        .map(|_| ())
+        .map_err(|_| NATIVE_CLEANUP_TIMEOUT.into())
+}
+
 /// Close the native session, fail pending requests and remove its ECS device.
 pub(crate) async fn teardown_device(addr: &str) {
-    disconnect_transport(addr).await;
+    if ensure_native_cleanup_finished(addr).is_ok() {
+        disconnect_transport(addr).await;
+    }
     let owned = addr.to_string();
     let kind = corelib::ecs::with_rt_mut(move |rt: &mut Runtime| {
         rt.component_ref::<corelib::device::Device>(&owned)
@@ -1661,7 +1811,7 @@ pub async fn device_get_data(
             if vivo {
                 return crate::vivo::device_info(&addr)
                     .await
-                    .map_err(|e| e.to_string());
+                    .map_err(|error| classify_device_info_error(&format!("{error:#}")).message());
             }
             let v = xiaomi_device_info(&addr).await?;
             if let Ok(mut target)=DIAG_TARGET.lock(){
@@ -1707,12 +1857,54 @@ pub async fn device_get_data(
 
 // 地址只用于本机比对，切换设备时不沿用上次的固件信息。
 static DIAG_TARGET: std::sync::Mutex<Option<(String,String,String)>> = std::sync::Mutex::new(None);
+#[derive(Debug, PartialEq, Eq)]
+enum DeviceInfoFailure {
+    Disconnected,
+    Timeout,
+    Failed,
+}
+
+impl DeviceInfoFailure {
+    fn message(self) -> String {
+        match self {
+            Self::Disconnected => "DEVICE_INFO_DISCONNECTED: 读取设备信息时蓝牙已断开，请重连后再试",
+            Self::Timeout => "DEVICE_INFO_TIMEOUT: 读取设备信息超时，请保持设备连接后再试",
+            Self::Failed => "DEVICE_INFO_READ_FAILED: 无法读取设备信息，请重连后再试",
+        }.into()
+    }
+}
+
+fn classify_device_info_error(error: &str) -> DeviceInfoFailure {
+    if is_xiaomi_transport_disconnect(error)
+        || ["设备不存在", "组件未就绪", "设备未返回信息"].iter().any(|reason| error.contains(reason))
+    {
+        DeviceInfoFailure::Disconnected
+    } else {
+        let lower = error.to_ascii_lowercase();
+        if ["timeout", "timed out", "超时"].iter().any(|reason| lower.contains(reason)) {
+            DeviceInfoFailure::Timeout
+        } else {
+            DeviceInfoFailure::Failed
+        }
+    }
+}
+
 async fn xiaomi_device_info(addr: &str) -> Result<pb::xiaomi::protocol::DeviceInfo, String> {
     use corelib::device::xiaomi::components::info::InfoSystem;
     let rx = with_device_system::<InfoSystem, _, _>(addr, |sys| sys.request_device_info())
         .await
-        .map_err(|e| e.to_string())?;
-    await_oneshot(rx, "设备未返回信息").await.map_err(|e| e.to_string())
+        .map_err(|_| DeviceInfoFailure::Disconnected.message())?;
+    await_oneshot(rx, "设备未返回信息")
+        .await
+        .map_err(|error| classify_device_info_error(&format!("{error:#}")).message())
+}
+
+#[test]
+fn distinguishes_device_info_disconnect_and_timeout() {
+    assert_eq!(classify_device_info_error("Transport send failed: Disconnected"), DeviceInfoFailure::Disconnected);
+    assert_eq!(classify_device_info_error("设备未返回信息"), DeviceInfoFailure::Disconnected);
+    assert_eq!(classify_device_info_error("设备响应超时"), DeviceInfoFailure::Timeout);
+    assert_eq!(classify_device_info_error("invalid device info message"), DeviceInfoFailure::Failed);
 }
 
 fn xiaomi_hardware_token(value: &str) -> Option<String> {
@@ -1804,7 +1996,13 @@ pub struct FirmwareTarget {
 
 impl FirmwareTarget {
     pub(crate) async fn verify(&self, addr: &str) -> Result<(), String> {
-        let info = xiaomi_device_info(addr).await?;
+        let info = xiaomi_device_info(addr).await.map_err(|error| {
+            if error.starts_with("DEVICE_INFO_DISCONNECTED:") {
+                format!("install_preflight_disconnected: {error}")
+            } else {
+                error
+            }
+        })?;
         self.verify_info(&info.model, &info.product_device, &info.firmware_version)
     }
 
@@ -1872,7 +2070,7 @@ fn check_native_battery(battery: Option<u32>) -> Result<(), String> {
     if let Some(pct) = battery {
         if pct <= 100 && pct < NATIVE_MIN_BATTERY {
             return Err(format!(
-                "手环电量较低（当前 {pct}%），为避免安装中断请先充电至 {NATIVE_MIN_BATTERY}% 以上再试"
+                "install_low_battery: 手环电量较低（当前 {pct}%），为避免安装中断请先充电至 {NATIVE_MIN_BATTERY}% 以上再试"
             ));
         }
     }
@@ -1884,7 +2082,7 @@ fn check_native_storage(free_bytes: Option<u64>, package_bytes: usize) -> Result
         let need = package_bytes as u64;
         if package_bytes > 0 && free < need {
             return Err(format!(
-                "手环剩余空间不足（约 {}，该原生应用需要约 {}），请先在管理页删除不需要的表盘再试",
+                "install_low_storage: 手环剩余空间不足（约 {}，该原生应用需要约 {}），请先在管理页删除不需要的表盘再试",
                 fmt_storage_size(free),
                 fmt_storage_size(need)
             ));
@@ -2170,7 +2368,7 @@ fn decode_local_install_payload(data_b64: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn extract_install_watchface_bin(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn extract_install_watchface_bin(data: &[u8]) -> Option<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).ok()?;
     let mut root_bin = None;
     let mut any_bin = None;
@@ -2199,54 +2397,80 @@ fn extract_install_watchface_bin(data: &[u8]) -> Option<Vec<u8>> {
     (out.len() as u64 == size).then_some(out)
 }
 
-/// 从快应用 .rpk（zip）里的 manifest.json 读出包名。
-/// 设备安装快应用时「准备安装」请求必须带 package_name（corelib 的 ThirdPartyApp 分支
-/// 拿不到就直接拒绝），包名不对也一样装不上。
+/// 从快应用 .rpk（ZIP）里的 manifest.json 读出包名。
 pub(crate) fn rpk_package_name(data: &[u8]) -> Option<String> {
-    use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).ok()?;
-    let mut nested = None;
-    let mut root = None;
-    for i in 0..archive.len().min(500) {
-        let Ok(mut file) = archive.by_index(i) else {
-            continue;
-        };
-        if file.size() > 1024 * 1024 {
-            continue;
-        }
-        let is_manifest = std::path::Path::new(file.name())
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.eq_ignore_ascii_case("manifest.json"))
-            .unwrap_or(false);
-        if !is_manifest {
-            continue;
-        }
-        let at_root = file.name().eq_ignore_ascii_case("manifest.json");
-        let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
-            continue;
-        }
-        // 导出工具偶尔带 BOM，serde_json 不认
-        let body = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf);
-        let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(body) else {
-            continue;
-        };
-        let Some(pkg) = manifest
-            .get("package")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if at_root {
-            root = Some(pkg.to_string());
-            break;
-        }
-        nested.get_or_insert(pkg.to_string());
+    match rpk_package_name_from_reader(std::io::Cursor::new(data)) {
+        RpkPackageLookup::Found(package) => Some(package),
+        _ => None,
     }
-    root.or(nested)
+}
+
+pub(crate) enum RpkPackageLookup {
+    Found(String),
+    MissingManifest,
+    InvalidManifest(String),
+    InvalidArchive(String),
+}
+
+pub(crate) fn rpk_package_name_from_reader(
+    reader: impl std::io::Read + std::io::Seek,
+) -> RpkPackageLookup {
+    use self::RpkPackageLookup::*;
+    use std::io::Read;
+
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let invalid_archive = |error| InvalidArchive(format!("小米快应用 ZIP 无法读取：{error}"));
+    let mut archive = match zip::ZipArchive::new(reader) {
+        Ok(archive) => archive,
+        Err(error) => return invalid_archive(error),
+    };
+    let mut root = None;
+    let mut nested = None;
+    for i in 0..archive.len() {
+        // Validate each local header without decompressing unrelated entries.
+        let file = match archive.by_index_raw(i) {
+            Ok(file) => file,
+            Err(error) => return invalid_archive(error),
+        };
+        let name = file.name();
+        if name.eq_ignore_ascii_case("manifest.json") {
+            root.get_or_insert(i);
+        } else if std::path::Path::new(name).file_name().and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("manifest.json"))
+        {
+            nested.get_or_insert(i);
+        }
+    }
+    let Some(index) = root.or(nested) else {
+        return MissingManifest;
+    };
+    let file = match archive.by_index(index) {
+        Ok(file) => file,
+        Err(error) => return InvalidManifest(format!("小米快应用的 manifest.json 无法读取：{error}")),
+    };
+    let too_large = || InvalidManifest("小米快应用的 manifest.json 超过 1 MiB".into());
+    if file.size() > MAX_MANIFEST_BYTES {
+        return too_large();
+    }
+    let mut buf = Vec::new();
+    if let Err(error) = file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf) {
+        return InvalidManifest(format!("小米快应用的 manifest.json 无法读取：{error}"));
+    }
+    if buf.len() as u64 > MAX_MANIFEST_BYTES {
+        return too_large();
+    }
+    // 导出工具偶尔带 BOM，serde_json 不认。
+    let body = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf);
+    let manifest = match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(manifest) => manifest,
+        Err(error) => return InvalidManifest(format!("小米快应用的 manifest.json 无法解析：{error}")),
+    };
+    match manifest.get("package").and_then(|value| value.as_str()).map(str::trim) {
+        Some(package) if pluginsystem::device_transfer::valid_quickapp_package_name(package) => {
+            Found(package.to_owned())
+        }
+        _ => InvalidManifest("小米快应用的 manifest.json 缺少有效的 package".into()),
+    }
 }
 
 async fn resolve_watchface_id(addr: &str, file_data: &[u8]) -> Option<String> {
@@ -2585,7 +2809,7 @@ pub(crate) async fn install_file_bytes_with_recovery(
     rewrite_watchface_id: Option<String>,
     protect_previous: bool,
 ) -> Result<Option<String>, String> {
-    install_file_bytes_inner(app, addr, file_data, ext, rewrite_watchface_id, protect_previous, None).await
+    install_file_bytes_inner(app, addr, file_data, ext, rewrite_watchface_id, protect_previous, None, None).await
 }
 
 pub(crate) async fn install_native_bin(
@@ -2594,7 +2818,55 @@ pub(crate) async fn install_native_bin(
     file_data: Vec<u8>,
     target: &FirmwareTarget,
 ) -> Result<Option<String>, String> {
-    install_file_bytes_inner(app, addr, file_data, "bin".into(), None, false, Some(target)).await
+    install_file_bytes_inner(app, addr, file_data, "bin".into(), None, false, Some(target), None).await
+}
+
+pub(crate) async fn install_paid_bytes(
+    app: &tauri::AppHandle,
+    addr: &str,
+    file_data: Vec<u8>,
+    ext: String,
+    firmware_target: Option<&FirmwareTarget>,
+    control: &crate::paid::PaidInstallControl,
+    generation: u64,
+    target: crate::paid::PaidTarget<'_>,
+) -> Result<Option<String>, String> {
+    install_file_bytes_inner(app, addr, file_data, ext, None, false, firmware_target, Some((control, generation, target))).await
+}
+
+const INSTALL_SESSION_NOT_READY: &str = "install_session_not_ready: 设备会话未就绪，请重新连接后再安装";
+const INSTALL_TARGET_CHANGED: &str = "install_target_changed: 所选设备连接已变化，请重新选择后再安装";
+
+fn check_install_selection(addr: &str, generation: Option<u64>) -> Result<(), String> {
+    if let Some(sup) = crate::conn::get() {
+        if generation.is_none() {
+            return Err(INSTALL_SESSION_NOT_READY.into());
+        }
+        if sup.install_generation(addr) != generation {
+            return Err(INSTALL_TARGET_CHANGED.into());
+        }
+    }
+    Ok(())
+}
+
+fn submit_install_write<T>(
+    addr: &str,
+    generation: Option<u64>,
+    control: Option<&crate::paid::PaidInstallControl>,
+    submit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let submit = || {
+        if let Some(control) = control {
+            control.begin_write()?;
+        }
+        submit()
+    };
+    match crate::conn::get() {
+        Some(sup) => sup.with_install_selection(
+            addr, generation.ok_or(INSTALL_SESSION_NOT_READY)?, submit,
+        ).ok_or(INSTALL_TARGET_CHANGED)?,
+        None => submit(),
+    }
 }
 
 async fn install_file_bytes_inner(
@@ -2605,11 +2877,30 @@ async fn install_file_bytes_inner(
     rewrite_watchface_id: Option<String>,
     protect_previous: bool,
     firmware_target: Option<&FirmwareTarget>,
+    paid: Option<(&crate::paid::PaidInstallControl, u64, crate::paid::PaidTarget<'_>)>,
 ) -> Result<Option<String>, String> {
-    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static INSTALL_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     crate::diag::trace::stage("wait_install_lock", serde_json::Value::Null);
-    let _install = INSTALL.lock().await;
+    let supervisor = crate::conn::get();
+    let generation = paid.map(|(_, generation, _)| generation).or_else(|| {
+        supervisor.as_ref().and_then(|sup| sup.install_generation(addr))
+    });
+    let control = paid.map(|(control, _, _)| control);
+    let mut paid_target = paid.map(|(_, _, target)| target);
+    let install = crate::plugin::device_transfer_lock(addr);
+    let _install = match control {
+        Some(control) => control.until_cancelled(install.lock()).await?,
+        None => install.lock().await,
+    };
+    let _transfer = pluginsystem::begin_resource_transfer();
+    check_install_selection(addr, generation)?;
+    if let Some((control, generation, _)) = paid {
+        let sup = supervisor.as_ref().ok_or(INSTALL_SESSION_NOT_READY)?;
+        if let Some(target) = paid_target.as_mut() {
+            control.until_cancelled(target.verify(addr, sup, generation)).await??;
+        }
+    }
+    let mut link_started_at = supervisor.as_ref().and_then(|sup| sup.install_link_started_at());
     crate::diag::trace::stage("inspect_package", serde_json::json!({"bytes": file_data.len()}));
     if let Some(target) = firmware_target {
         target.verify(addr).await?;
@@ -2625,13 +2916,17 @@ async fn install_file_bytes_inner(
 
     // vivo 走完全不同的一条安装链：rpk（manifest 里有 router.watchfaces）→ file_v2 + DialInstall。
     // 必须在下面「.rpk 一律当快应用」的判定之前拦掉，否则会被当小米快应用装。
-    let vivo_dev = crate::vivo::is_vivo(addr).await;
+    let vivo_dev = supervisor.as_ref()
+        .and_then(|sup| sup.desired_addr(crate::conn::DevBrand::Vivo))
+        .is_some_and(|target| target.eq_ignore_ascii_case(addr))
+        || crate::vivo::is_vivo(addr).await;
     if vivo_dev {
         crate::diag::trace::stage("check_device_session", serde_json::json!({"platform": "vivo"}));
         // 握手闸门：ECS 实体可能残留在「连过但没认证」的状态，不能直接发安装请求。
         if !crate::vivo::is_handshake_ok(addr).await {
-            return Err("连接尚未准备好（握手未完成），请重新连接后再安装".to_string());
+            return Err(INSTALL_SESSION_NOT_READY.into());
         }
+        submit_install_write(addr, generation, control, || Ok(()))?;
         return install_vivo_payload(app, addr, file_data, &ext, rewrite_watchface_id).await;
     }
     // 反过来也要拦：连着小米却收到 vivo 表盘（付费/集市匹配错品牌时会出现），
@@ -2678,7 +2973,7 @@ async fn install_file_bytes_inner(
     };
     if let Some(id) = original_id.as_deref() {
         if id.trim().starts_with("1209") {
-            return Err("表盘文件已损坏".to_string());
+            return Err("watchface_restricted_or_corrupt: 表盘文件已损坏".to_string());
         }
     }
 
@@ -2695,7 +2990,7 @@ async fn install_file_bytes_inner(
         match rewrite_watchface_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(new_id) => {
                 if !valid_watchface_id(new_id) {
-                    return Err("表盘 ID 需要 9 或 12 位字母数字".to_string());
+                    return Err("invalid_watchface_id: 表盘 ID 需要 9 或 12 位字母数字".to_string());
                 }
                 let res_config = corelib::device::xiaomi::config::ResConfig::default();
                 corelib::device::xiaomi::resutils::set_watchface_id_vec(
@@ -2703,7 +2998,7 @@ async fn install_file_bytes_inner(
                     &res_config,
                     new_id,
                 )
-                .map_err(|e| format!("复写表盘 ID 失败：{e}"))?;
+                .map_err(|e| format!("invalid_watchface_id: 复写表盘 ID 失败：{e}"))?;
                 log::info!(
                     "[install] 表盘 ID 复写：{:?} → {new_id}",
                     original_id.as_deref().unwrap_or("(读不出来)")
@@ -2767,7 +3062,7 @@ async fn install_file_bytes_inner(
     };
 
     // 同 ID 表盘处理：
-    // - **没复写**：先卸载再装（corelib 的 version_code 写死 65536，同 ID 重装必然 Downgrade）
+    // - **没复写**：先卸载再装（同版本或降级直接覆盖会被设备拒绝）
     // - **复写了**：新 ID 必须没被占用 —— 占用就明确拒绝，**绝不卸载别人的表盘**
     //   （这正是这次要解决的问题：撞 ID 时把另一张顶掉）
     let mut removed_previous = false;
@@ -2795,8 +3090,22 @@ async fn install_file_bytes_inner(
                     recovery_available = tauri::async_runtime::spawn_blocking(move || {
                         preserve_install_archive(&app, &addr_owned, &old_id)
                     }).await.map_err(|e| format!("保留旧表盘任务失败: {e}"))??;
-                    if let Err(e) = uninstall_xiaomi_watchface(addr, &id).await {
-                        return Err(replacement_error(false, recovery_available, &e.to_string()));
+                    trace::stage("replacement_uninstall", json!({
+                        "uninstall_confirmed": false, "recovery_available": recovery_available,
+                    }));
+                    let uninstall = uninstall_xiaomi_watchface(addr, &id, generation, control).await;
+                    let error = uninstall.as_ref().err().map(|error| trace::safe_text(&format!("{error:#}"), 450));
+                    trace::stage("replacement_uninstall_result", json!({
+                        "uninstall_confirmed": uninstall.is_ok(), "recovery_available": recovery_available,
+                        "error": error,
+                    }));
+                    if let Some(error) = error {
+                        crate::diag::update_context("install", json!({
+                            "phase": "failed", "error_code": "dial_replacement_interrupted",
+                            "uninstall_confirmed": false, "recovery_available": recovery_available,
+                            "replacement_error": &error,
+                        }));
+                        return Err(replacement_error(false, recovery_available, &error));
                     }
                     removed_previous = true;
                 }
@@ -2809,7 +3118,7 @@ async fn install_file_bytes_inner(
                 }
             }
         } else {
-            match uninstall_if_exists(addr, &id).await {
+            match uninstall_if_exists(addr, &id, generation, control).await {
                 Ok(true) => {
                     log::info!("[install] 设备已有同 ID 表盘 {id}，已先卸载再安装");
                     removed_same_id = true;
@@ -2829,15 +3138,8 @@ async fn install_file_bytes_inner(
         check_native_storage(effective_free, install_bytes)?;
     }
 
-    let supervisor = crate::conn::get();
-    let generation = supervisor
-        .as_ref()
-        .and_then(|sup| sup.install_generation(addr));
-    let mut link_started_at = supervisor
-        .as_ref()
-        .and_then(|sup| sup.install_link_started_at());
     // 表盘已有留档副本，其余类型保留原始字节，重试时可直接重发。
-    let retry_bytes = (!is_watchface).then(|| file_data.clone());
+    let retry_bytes = (!is_watchface && generation.is_some()).then(|| file_data.clone());
     let mut result = send_xiaomi_install(
         app,
         addr,
@@ -2845,30 +3147,35 @@ async fn install_file_bytes_inner(
         file_data,
         package_name.as_deref(),
         watchface_id.as_deref(),
+        generation,
+        control,
     )
     .await;
+    let request_unsent = result.as_ref().is_err_and(|error| error == INSTALL_SESSION_NOT_READY);
     if let (Err(reason), Some(sup), Some(generation), Some(bytes)) = (
         &result,
         supervisor.as_ref(),
         generation,
-        if is_quickapp { retry_bytes.as_ref() } else { archive_copy.as_ref() },
+        retry_bytes.as_ref().or(archive_copy.as_ref()),
     ) {
-        if install_transfer_lost(reason)
-            || (reason.contains("timed out waiting for install prepare response")
-                && !sup.install_link_ready(addr, generation))
-        {
+        let transfer_interrupted = (is_watchface || is_quickapp)
+            && (install_transfer_lost(reason)
+                || (reason.contains("timed out waiting for install prepare response")
+                    && !sup.install_link_ready(addr, generation)));
+        if request_unsent || transfer_interrupted {
             log::warn!("[install] transfer interrupted; waiting for reconnect: {reason}");
             emit_install_event(app, "wf-install-stage", serde_json::json!({ "stage": "reconnecting" }));
-            if sup.install_generation(addr) == Some(generation)
-                && sup.install_link_started_at() == link_started_at
-            {
-                sup.note_lost(addr, reason, true);
-            }
+            sup.request_install_reconnect(addr, generation, link_started_at, reason);
             // Allow the supervisor to replace the socket while the install waits.
             drop(busy.take());
-            result = Err(format!("dial_transfer_lost: {reason}"));
-            crate::diag::trace::stage("wait_reconnect", serde_json::Value::Null);
-            let reconnected = sup.wait_for_install_reconnect(addr, generation).await;
+            result = Err(if request_unsent { reason.clone() } else { format!("dial_transfer_lost: {reason}") });
+            trace::stage("wait_reconnect", json!({"request_unsent": request_unsent}));
+            let wait = sup.wait_for_install_reconnect(addr, generation, link_started_at);
+            let reconnected = match control {
+                Some(control) => control.until_cancelled(wait).await?,
+                None => wait.await,
+            };
+            check_install_selection(addr, Some(generation))?;
             crate::diag::trace::stage("reconnect_result", serde_json::json!({"ready": reconnected}));
             if reconnected {
                 // Let the supervisor finish publishing the restored connection before writing.
@@ -2883,6 +3190,9 @@ async fn install_file_bytes_inner(
                 {
                     busy = crate::conn::busy_guard();
                     drop(connection);
+                    if let Some(target) = paid_target.as_mut() {
+                        target.verify(addr, sup, generation).await?;
+                    }
                     if let Some(target) = firmware_target {
                         target.verify(addr).await?;
                     }
@@ -2895,6 +3205,8 @@ async fn install_file_bytes_inner(
                         bytes.clone(),
                         package_name.as_deref(),
                         watchface_id.as_deref(),
+                        Some(generation),
+                        control,
                     )
                     .await;
                 }
@@ -2903,7 +3215,7 @@ async fn install_file_bytes_inner(
     }
 
     // 协议回包暂未就绪或设备正忙时继续持有忙碌 guard，等设备空出后在当前链路等待重试。
-    if let Some(first_reason) = result.as_ref().err().cloned() {
+    if !request_unsent && let Some(first_reason) = result.as_ref().err().cloned() {
         let delays = prepare_retry_delays(&first_reason);
         for (attempt, delay_secs) in delays.iter().copied().enumerate() {
             let Some(reason) = result.as_ref().err() else {
@@ -2953,11 +3265,16 @@ async fn install_file_bytes_inner(
                 bytes,
                 package_name.as_deref(),
                 watchface_id.as_deref(),
+                generation,
+                control,
             )
             .await;
         }
     }
     let _busy = busy;
+    if result.as_ref().is_err_and(|error| error == crate::paid::CANCELLED_BY_USER) {
+        return Err(crate::paid::CANCELLED_BY_USER.into());
+    }
 
     // 失败现场：先记原始结果码（InstallFailed / VerifyFailed 就在这句里），
     // 再后台补采手环剩余空间，以及表盘或快应用是否已经装上。
@@ -2969,7 +3286,11 @@ async fn install_file_bytes_inner(
             "install",
             serde_json::json!({ "error": raw, "failed": true }),
         );
-        if (is_watchface || is_quickapp) && !install_transfer_lost(&raw) {
+        if (is_watchface || is_quickapp)
+            && raw != INSTALL_SESSION_NOT_READY
+            && raw != INSTALL_TARGET_CHANGED
+            && !install_transfer_lost(&raw)
+        {
             let addr_after = addr.to_string();
             let id_after = watchface_id.clone();
             let package_after = package_name.clone();
@@ -3062,6 +3383,13 @@ async fn install_file_bytes_inner(
     }
     result.map(|()| resolved_id).map_err(|error| {
         if removed_previous || recovery_available {
+            let details = json!({
+                "phase": "failed", "error_code": "dial_replacement_interrupted",
+                "uninstall_confirmed": removed_previous, "recovery_available": recovery_available,
+                "error": trace::safe_text(&error, 450),
+            });
+            trace::stage("replacement_install_failed", details.clone());
+            crate::diag::update_context("install", details);
             replacement_error(removed_previous, recovery_available, &error)
         } else {
             error
@@ -3227,6 +3555,8 @@ async fn send_xiaomi_install(
     file_data: Vec<u8>,
     package_name: Option<&str>,
     watchface_id: Option<&str>,
+    generation: Option<u64>,
+    control: Option<&crate::paid::PaidInstallControl>,
 ) -> Result<(), String> {
     use corelib::device::xiaomi::components::install::InstallSystem;
     use corelib::device::xiaomi::components::mass::SendMassCallbackData;
@@ -3249,31 +3579,46 @@ async fn send_xiaomi_install(
     let addr_owned = addr.to_string();
     let wf_id_for_install = watchface_id.map(str::to_owned);
     let pkg_for_install = package_name.map(str::to_owned);
+    let target_addr = addr_owned.clone();
+    let control = control.cloned();
     let request = with_device_system::<InstallSystem, _, _>(&addr_owned, move |sys| {
-        sys.send_install_request_with_progress(
-            data_type,
-            file_data,
-            pkg_for_install.as_deref(),
-            progress_cb,
-            wf_id_for_install.as_deref(),
-        )
-        .map_err(|e| e.to_string())
+        submit_install_write(&target_addr, generation, control.as_ref(), || {
+            sys.send_install_request_with_progress(
+                data_type,
+                file_data,
+                pkg_for_install.as_deref(),
+                progress_cb,
+                wf_id_for_install.as_deref(),
+            )
+            .map_err(|error| {
+                let error = format!("{error:#}");
+                if error.contains("invalid watchface id") || error.contains("failed to set watchface id") {
+                    format!("invalid_watchface_id: {error}")
+                } else {
+                    error
+                }
+            })
+        })
     })
     .await
-    .map_err(|e| e.to_string());
-    let install_future = match request {
-        Ok(Ok(future)) => future,
-        Ok(Err(e)) => {
-            if let Some(profiler) = transport_profiler.as_ref() {
-                record_transport_profile(&profiler.stop(), profile_file_len, false);
-            }
-            return Err(e);
+    .map_err(|error| {
+        if error.is::<DeviceSystemUnavailable>() {
+            check_install_selection(addr, generation).err().unwrap_or_else(|| INSTALL_SESSION_NOT_READY.into())
+        } else {
+            error.to_string()
         }
-        Err(e) => {
+    });
+    let install_future = match request.and_then(|request| request) {
+        Ok(future) => future,
+        Err(error) => {
             if let Some(profiler) = transport_profiler.as_ref() {
                 record_transport_profile(&profiler.stop(), profile_file_len, false);
             }
-            return Err(e);
+            trace::stage("install_request_not_sent", json!({
+                "error_code": error.split_once(':').map(|(code, _)| code),
+                "error": trace::safe_text(&error, 450),
+            }));
+            return Err(error);
         }
     };
 
@@ -3319,7 +3664,7 @@ async fn send_xiaomi_install(
 }
 
 /// 设备上的表盘 id 列表（「复写 ID 前查占用」与「同 ID 先卸载」共用）。
-async fn device_watchface_ids(addr: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn device_watchface_ids(addr: &str) -> anyhow::Result<Vec<String>> {
     use corelib::device::xiaomi::components::resource::ResourceSystem;
 
     let list = with_device_system::<ResourceSystem, _, _>(addr, |sys| {
@@ -3360,22 +3705,48 @@ async fn device_free_bytes(addr: &str) -> Option<u64> {
 
 /// 设备上若已有同 ID 表盘 → 卸载它，返回是否真的卸了。
 /// 用于「重装同一个表盘」（设备判 Downgrade）与「更新表盘」两条路径。
-async fn uninstall_if_exists(addr: &str, face_id: &str) -> anyhow::Result<bool> {
+async fn uninstall_if_exists(
+    addr: &str,
+    face_id: &str,
+    generation: Option<u64>,
+    control: Option<&crate::paid::PaidInstallControl>,
+) -> anyhow::Result<bool> {
     let ids = device_watchface_ids(addr).await?;
     if !ids.iter().any(|x| x == face_id) {
         return Ok(false);
     }
-    uninstall_xiaomi_watchface(addr, face_id).await?;
+    uninstall_xiaomi_watchface(addr, face_id, generation, control).await?;
     Ok(true)
 }
 
-async fn uninstall_xiaomi_watchface(addr: &str, face_id: &str) -> anyhow::Result<()> {
+async fn uninstall_xiaomi_watchface(
+    addr: &str,
+    face_id: &str,
+    generation: Option<u64>,
+    control: Option<&crate::paid::PaidInstallControl>,
+) -> anyhow::Result<()> {
+    uninstall_xiaomi_watchface_checked(addr, face_id, generation, control, || Ok(())).await
+}
+
+/// 复用普通安装的选择锁；插件还要在实际提交卸载时复核授权和物理连接。
+pub(crate) async fn uninstall_xiaomi_watchface_checked(
+    addr: &str,
+    face_id: &str,
+    generation: Option<u64>,
+    control: Option<&crate::paid::PaidInstallControl>,
+    check: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> anyhow::Result<()> {
     use corelib::device::xiaomi::components::watchface::WatchfaceSystem;
 
-    let id = face_id.to_string();
+    let id = face_id.to_owned();
+    let target_addr = addr.to_owned();
+    let control = control.cloned();
     let rx = with_device_system::<WatchfaceSystem, _, _>(addr, move |sys| {
-        sys.request_uninstall_watchface(&id)
-    }).await?;
+        check()?;
+        submit_install_write(&target_addr, generation, control.as_ref(), || {
+            Ok(sys.request_uninstall_watchface(&id))
+        })
+    }).await?.map_err(anyhow::Error::msg)?;
     await_oneshot(rx, "设备未确认卸载").await?;
     Ok(())
 }
@@ -3388,7 +3759,7 @@ fn replacement_error(removed: bool, backup: bool, detail: &str) -> String {
         "重连后请重试安装新版。"
     };
     log::warn!("[install] 同 ID 重装中断: {detail}");
-    format!("{status}{action}")
+    format!("dial_replacement_interrupted: {status}{action}")
 }
 
 pub(crate) fn replacement_backup(
@@ -4276,6 +4647,9 @@ pub async fn watchface_uninstall(
         crate::market::forget_install_by_watchface_id(&app, &watchface_id);
         return Ok(());
     }
+    if !safe_face_id(&watchface_id) {
+        return Err("无效表盘 ID".into());
+    }
     let wid = watchface_id.clone();
     let rx = with_device_system::<WatchfaceSystem, _, _>(&addr, move |sys| {
         sys.request_uninstall_watchface(&wid)
@@ -4440,67 +4814,6 @@ fn extracts_quickapp_packages_and_checks_absence_safely() {
     assert!(extract_quickapp_packages(&serde_json::json!({"unexpected": true})).is_none());
 }
 
-/// 刷新一次小米设备的快应用列表缓存（防止 `ResourceComponent.quick_apps` 为空报 `AppInfo not found`）
-async fn refresh_xiaomi_quickapps_cache(addr: &str) {
-    use corelib::device::xiaomi::components::resource::ResourceSystem;
-    if crate::vivo::is_vivo(addr).await {
-        return;
-    }
-    if let Ok(rx) = with_device_system::<ResourceSystem, _, _>(addr, move |sys| {
-        sys.request_quick_app_list()
-    })
-    .await
-    {
-        let _ = await_oneshot(rx, "设备未返回应用列表").await;
-    }
-}
-
-/// 向手表端快应用发送一条 Interconnect 消息（遇 `AppInfo not found` 自动补拉一次列表重试）
-#[tauri::command]
-pub async fn quickapp_send_message(
-    addr: String,
-    package_name: String,
-    payload: Vec<u8>,
-) -> Result<(), String> {
-    match corelib::device::thirdparty_app::send_message(
-        addr.clone(),
-        package_name.clone(),
-        payload.clone(),
-    )
-    .await
-    {
-        Ok(()) => Ok(()),
-        Err(err) if err.to_string().contains("AppInfo not found") => {
-            refresh_xiaomi_quickapps_cache(&addr).await;
-            corelib::device::thirdparty_app::send_message(addr, package_name, payload)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        Err(err) => Err(err.to_string()),
-    }
-}
-
-/// 唤醒手表端快应用到指定页面（遇 `AppInfo not found` 自动补拉一次列表重试）
-#[tauri::command]
-pub async fn quickapp_launch(
-    addr: String,
-    package_name: String,
-    page: String,
-) -> Result<(), String> {
-    match corelib::device::thirdparty_app::launch(addr.clone(), package_name.clone(), page.clone())
-        .await
-    {
-        Ok(()) => Ok(()),
-        Err(err) if err.to_string().contains("AppInfo not found") => {
-            refresh_xiaomi_quickapps_cache(&addr).await;
-            corelib::device::thirdparty_app::launch(addr, package_name, page)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        Err(err) => Err(err.to_string()),
-    }
-}
-
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct QuickAppMessageEvent {
@@ -4641,8 +4954,15 @@ pub async fn app_version(app: tauri::AppHandle) -> Result<String, String> {
 #[tauri::command]
 pub async fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
+    let link = url::Url::parse(&url).map_err(|_| "链接格式无效".to_string())?;
+    if !matches!(link.scheme(), "http" | "https")
+        || !link.username().is_empty()
+        || link.password().is_some()
+    {
+        return Err("仅支持不含登录信息的 HTTP 或 HTTPS 链接".into());
+    }
     app.opener()
-        .open_url(url, None::<&str>)
+        .open_url(link.as_str(), None::<&str>)
         .map_err(|e| e.to_string())
 }
 

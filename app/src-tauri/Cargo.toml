@@ -1,6 +1,6 @@
 [package]
 name = "wf_installer"
-version = "0.5.1"
+version = "0.6.1"
 description = "小米 Vela 设备表盘安装工具（个人/私域使用）"
 edition = "2024"
 default-run = "wf_installer"
@@ -17,9 +17,11 @@ tauri-build = { version = "2", features = [] }
 # 前端 accept="image/*" 会把它一路送到这里，没这个 feature 就会报
 # "The image format WebP is not supported"（2026-10-17 线上 3 次）。
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-tauri = { version = "2.11.3", features = ["rustls-tls"] }
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
+tauri = { version = "~2.11.3", features = ["rustls-tls"] }
+tauri-plugin-clipboard-manager = "~2.3.2"
+tauri-plugin-dialog = "~2.7.1"
+tauri-plugin-fs = "~2.5.1"
+tauri-plugin-opener = "~2.5.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -27,12 +29,13 @@ anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
 parking_lot = "0.12"
-reqwest = { version = "0.12.22", features = ["json", "rustls-tls", "cookies", "multipart"], default-features = false }
+reqwest = { version = "0.12.22", features = ["json", "rustls-tls", "cookies", "multipart", "gzip"], default-features = false }
 reqwest_cookie_store = "0.8.0"
 url = "2.5.8"
 base64 = "0.22.1"
 sha1 = "0.10.6"
 sha2 = "0.10.9"
+uuid = { version = "1", features = ["v4"] }
 md-5 = "0.10.6"
 rc4 = "0.1.0"
 cipher = "0.4"
@@ -47,6 +50,8 @@ corelib = { path = "../../repos/AstroBox-NG/src-tauri/modules/core", default-fea
 pb = { path = "../../repos/AstroBox-NG/src-tauri/modules/pb" }
 account = { path = "../../repos/AstroBox-NG/src-tauri/modules/account" }
 bluetooth = { path = "../../repos/AstroBox-NG/src-tauri/modules/bluetooth" }
+frontbridge = { path = "../../repos/AstroBox-NG/src-tauri/modules/frontbridge" }
+pluginsystem = { path = "../../repos/AstroBox-NG/src-tauri/modules/pluginsystem" }
 # vivo 绑定域的 MsgPack 消息定义（BindAuth / BindInit 等，来自 corelib 同源的 vivo 栈）
 vivo-msgpack = { path = "../../repos/AstroBox-NG/src-tauri/modules/vivo_msgpack" }
 inappbrowser = { path = "../../repos/AstroBox-NG/src-tauri/plugins/inappbrowser" }
@@ -58,11 +63,24 @@ livephoto = { path = "plugins/livephoto" }
 matting = { path = "plugins/matting" }
 # 连接保活：前台服务钉住进程（防后台冻结）+ 常驻静默通知（源码在本仓 plugins/connkeep）
 connkeep = { path = "plugins/connkeep" }
+# API 5 插件独立隔离 WebView 容器（Android 独立无 Tauri IPC WebView，源码在本仓 plugins/pluginwebview）
+pluginwebview = { path = "plugins/pluginwebview" }
 # 直接依赖，确保 tauri CLI 的安卓插件扫描能发现它（它是 bluetooth 的二级依赖）
 btclassic-spp = { path = "../../repos/AstroBox-NG/src-tauri/plugins/btclassic-spp" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
+jni = "0.21"
+
+[patch.crates-io]
+# 安卓页面销毁后仍须完成后台插件回调，避免直接退出进程。
+wry = { path = "../../docs/patches/wry-0.55.1" }
+# 仅匹配 Wasmtime 38.0.4 的 Android aarch64 fiber/PAuth 修复（API 2/3 插件运行时必需，锁定已验证完整 SHA）
+wasmtime-internal-fiber = { git = "https://github.com/Searchstars/wasmtime", rev = "4d70c12a65ae7f4bff69aa3051b8a9b6b5793d16" }
+# 解决 Windows 上双 Wasmtime（38.0.4 + 51.0.1）__jit_debug_* 符号冲突（由 init-upstream.sh 拉取）
+wasmtime-internal-jit-debug = { path = "../../repos/AstroBox-NG/src-tauri/vendor/wasmtime-internal-jit-debug" }
+# 与上游对齐两代 Wasmtime 的 WASI system-interface / rustix 依赖
+system-interface = { git = "https://github.com/bytecodealliance/system-interface", rev = "ec07f4951fe8e8b2fd5889977e8a53f94a42a5da" }
 
 [profile.release]
 strip = true

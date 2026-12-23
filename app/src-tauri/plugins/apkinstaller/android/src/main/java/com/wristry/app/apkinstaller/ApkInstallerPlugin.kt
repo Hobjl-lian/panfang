@@ -2,9 +2,11 @@ package com.wristry.app.apkinstaller
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Debug
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
@@ -73,6 +75,30 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("version_code", versionCode())
         ret.put("can_install", canInstall())
         invoke.resolve(ret)
+    }
+
+    /** 只从系统取本应用的当前身份。来源商店、开发者选项均不能证明应用真伪。 */
+    @Command
+    fun installedIdentity(invoke: Invoke) {
+        val result = try {
+            @Suppress("DEPRECATION")
+            val flags = PackageManager.GET_SIGNATURES or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES else 0)
+            @Suppress("DEPRECATION")
+            val info = activity.packageManager.getPackageInfo(activity.packageName, flags)
+            val current = signerDigests(info, currentOnly = true)
+            JSObject().apply {
+                put("package_name", info.packageName)
+                put("version_name", info.versionName.orEmpty())
+                put("signers", org.json.JSONArray(current.toList()))
+                put("debug_observed", Debug.isDebuggerConnected() ||
+                    (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+            }
+        } catch (_: Exception) {
+            invoke.reject("读取盘坊安装信息失败，请稍后重试")
+            return
+        }
+        invoke.resolve(result)
     }
 
     /**
@@ -167,29 +193,28 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** 分享诊断包：校验源路径必须在应用私有数据/缓存目录内，复制到内部 cacheDir/diag 后分享。 */
+    /** 分享诊断包：仅允许两个内部诊断目录，统一从 cacheDir/diag 分享。 */
     @Command
     fun shareFile(invoke: Invoke) {
         val args = invoke.parseArgs(ShareArg::class.java)
         try {
             val src = File(args.path).canonicalFile
-            val allowedRoots = listOfNotNull(
-                activity.cacheDir.canonicalFile,
-                activity.dataDir.canonicalFile,
-                activity.externalCacheDir?.canonicalFile,
+            val dir = File(activity.cacheDir, "diag").canonicalFile
+            val allowedRoots = listOf(
+                File(activity.dataDir, "diag").canonicalFile,
+                dir,
             )
             if (allowedRoots.none { src.path.startsWith(it.path + File.separator) }) {
-                invoke.reject("PATH_FORBIDDEN", "不允许分享应用目录之外的文件")
+                invoke.reject("PATH_FORBIDDEN", "只能分享诊断目录中的文件")
                 return
             }
             if (!src.exists() || !src.isFile || src.length() <= 0) {
                 invoke.reject("FILE_NOT_FOUND", "要分享的文件不存在")
                 return
             }
-            val dir = File(activity.cacheDir, "diag")
             if (!dir.exists()) dir.mkdirs()
             val dst = File(dir, src.name)
-            src.copyTo(dst, overwrite = true)
+            if (src != dst) src.copyTo(dst, overwrite = true)
             val uri = FileProvider.getUriForFile(
                 activity,
                 "${activity.packageName}.fileprovider",
@@ -311,13 +336,14 @@ class ApkInstallerPlugin(private val activity: Activity) : Plugin(activity) {
      * 只比当前签名者，不比历史证书链：轮换过密钥的包，两个包的历史链长度可能不同，
      * 那属于正常情况；`GET_SIGNATURES` 在老系统上还会回退成最老的证书，口径也不一致。
      */
-    private fun signerDigests(info: android.content.pm.PackageInfo): Set<String> {
+    private fun signerDigests(info: android.content.pm.PackageInfo, currentOnly: Boolean = false): Set<String> {
         // SigningInfo 在没有证书时会抛 IllegalStateException：读不出来就按「没有」处理（宁拒绝不错放）
         val raw: Array<android.content.pm.Signature>? = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val si = info.signingInfo
                 when {
                     si == null -> null
+                    currentOnly -> si.apkContentsSigners
                     si.hasMultipleSigners() -> si.apkContentsSigners
                     si.apkContentsSigners?.isNotEmpty() == true -> si.apkContentsSigners
                     else -> si.signingCertificateHistory

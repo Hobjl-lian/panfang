@@ -1,5 +1,5 @@
 import { SheetLayer, SheetPresence } from "./ModalSheet"
-import { CaretDown, Check, MagnifyingGlass, WarningCircle, Watch } from "@phosphor-icons/react"
+import { CaretDown, Check, MagnifyingGlass, WarningCircle, Watch, Info, PuzzlePiece } from "@phosphor-icons/react"
 import { PfButton, PfButtonGroup, PfTextButton } from "./Button"
 
 export type InstallSheetPhase = "idle" | "installing" | "done" | "error"
@@ -12,12 +12,15 @@ export interface InstallRecoveryAction {
 }
 
 export interface InstallSheetProps {
-  phase: InstallSheetPhase
+  phase: InstallSheetPhase | "notice" | "confirm"
+  companion?: { name: string; accept: () => void }
   title: string
   statusText: string
   progress: number
   etaText?: string | null
-  kind?: "watchface" | "quickapp"
+  kind?: "watchface" | "quickapp" | "plugin" | "device"
+  queueCancel?: { pending: boolean; run: () => void }
+  onHide?: () => void
   error?: string | null
   errorHint?: string | null
   stoppable?: boolean
@@ -36,7 +39,7 @@ export interface InstallSheetProps {
   onClose: () => void
 }
 
-/** 表盘与快应用共用的全屏安装托盘 */
+/** 表盘、快应用与插件共用的全屏安装托盘 */
 export function InstallSheet(props: InstallSheetProps) {
   return (
     <SheetPresence>
@@ -53,6 +56,9 @@ function InstallPanel({
   progress,
   etaText,
   kind = "watchface",
+  companion,
+  queueCancel,
+  onHide,
   error,
   errorHint,
   stoppable = false,
@@ -75,9 +81,11 @@ function InstallPanel({
   const badgeClass =
     phase === "done"
       ? "bg-[var(--pf-ok-15)] text-[var(--pf-ok)]"
+      : phase === "notice" ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]"
       : phase === "error"
         ? "bg-[var(--pf-danger-8)] text-[var(--pf-danger)]"
         : "bg-[var(--pf-primary-10)] text-[var(--pf-primary)] ring-4 ring-[var(--pf-primary-10)] animate-pulse"
+  const InstallIcon = kind === "plugin" ? PuzzlePiece : Watch;
   const busy = phase === "installing"
   const recoveryFirst = recovery?.kind === "connect" || recovery?.kind === "manage"
   const firstLine = error?.split("\n", 1)[0]
@@ -88,7 +96,7 @@ function InstallPanel({
 
   return (
     <SheetLayer exiting={exiting}
-      className="fixed inset-0 z-[120] flex items-end justify-center bg-[var(--pf-mask)] backdrop-blur-[2px] px-4 pb-5 safe-bottom pf-sheet-layer"
+      className={`fixed inset-0 ${kind === "device" || kind === "plugin" ? "z-[104]" : "z-[120]"} flex items-end justify-center bg-[var(--pf-mask)] backdrop-blur-[2px] px-4 pb-5 safe-bottom pf-sheet-layer`}
       onClick={() => {
         if (!busy) onClose()
       }}
@@ -97,17 +105,37 @@ function InstallPanel({
         role="dialog"
         aria-modal="true"
         aria-busy={busy}
-        aria-label={kind === "quickapp" ? "快应用安装" : "表盘安装"}
+        aria-label={companion ? title : {quickapp:"快应用安装",watchface:"表盘安装",plugin:"插件安装",device:"设备安装"}[kind]}
         data-kind={kind}
         onClick={(event) => event.stopPropagation()}
         className="pf-sheet-in w-full max-w-md bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl max-h-[84vh] overflow-y-auto no-scrollbar p-5"
       >
-        <div className="flex flex-col items-center text-center">
+        {companion && (
+          <>
+            <h3 className="pf-fs-17 font-semibold text-center">{title}</h3>
+            <div className="my-4 grid grid-cols-2 gap-3 text-center">
+              {[[<Watch size={22}/>, statusText, "安装到设备"], [<PuzzlePiece size={22}/>, companion.name, "安装到盘坊"]].map(([icon, name, label], i) =>
+                <div key={i} className="min-w-0 flex flex-col items-center gap-2">
+                  <span className="shrink-0 grid place-items-center rounded-xl size-10 bg-[var(--pf-primary-10)] text-[var(--pf-primary)]">{icon}</span>
+                  <div className="min-w-0 flex-1"><div className="pf-fs-15 font-medium break-all">{name}</div><div className="pf-note">{label}</div></div>
+                </div>)}
+            </div>
+            <p className="pf-note text-center">安装后将打开插件详情</p>
+            {error && <p role="alert" className="mt-3 text-center text-[var(--pf-danger)] pf-fs-14 break-words">{error}</p>}
+            <PfButtonGroup columns={2} className="mt-5">
+              <PfButton variant="secondary" onClick={onClose}>取消</PfButton>
+              <PfButton onClick={companion.accept}>{error ? "重试" : "一起安装"}</PfButton>
+            </PfButtonGroup>
+          </>
+        )}
+        {!companion && <div className="flex flex-col items-center text-center">
           <div
             className={`w-12 h-12 rounded-full flex items-center justify-center shrink-0 ${badgeClass}`}
           >
             {phase === "installing" ? (
-              <Watch className="w-6 h-6" weight="bold" />
+              <InstallIcon className="w-6 h-6" weight="bold" />
+            ) : phase === "notice" ? (
+              <Info className="w-6 h-6" weight="bold" />
             ) : phase === "done" ? (
               <Check className="pf-complete w-6 h-6" weight="bold" />
             ) : (
@@ -123,7 +151,7 @@ function InstallPanel({
           >
             {statusText}
           </p>
-        </div>
+        </div>}
 
         {(busy || phase === "done") && <div className="pf-progress" data-done={!busy} aria-hidden={!busy}>
           <div role={busy ? "progressbar" : undefined} aria-label="安装进度" aria-valuenow={pct > 0 ? pct : undefined} className="h-1.5 rounded-full bg-[var(--pf-bg-10)] overflow-hidden">
@@ -162,12 +190,19 @@ function InstallPanel({
                 )}
               </PfButtonGroup>
             ) : null}
+            {queueCancel && (
+              <PfButton className="mt-4" fullWidth variant="secondary" disabled={queueCancel.pending} onClick={queueCancel.run}>
+                {queueCancel.pending ? "正在取消" : "取消排队"}
+              </PfButton>
+            )}
+            {onHide && <PfTextButton className="mt-2 w-full" onClick={onHide}>收起</PfTextButton>}
             <p className="mt-4 text-center pf-fs-12 font-normal text-[var(--pf-muted)]">
               请保持屏幕亮起，留在盘坊
             </p>
           </>
         ) : null}
 
+        {phase === "notice" && <PfButton className="mt-5" fullWidth onClick={onClose}>知道了</PfButton>}
         {phase === "error" ? (
           <>
             {error || errorHint ? (

@@ -4,16 +4,16 @@ import { ConfirmDialog, SheetLayer, SheetPresence, UnsavedChangesSheet } from ".
 import { DeviceDrawerFrame } from "./DeviceDrawerFrame";
 import React, { lazy, Suspense } from "react";
 import { invoke } from "../tauri";
-import { BottomSheet, InstallSheet, PfButton, PfIconButton } from "./index";
+import { BottomSheet, PfButton, PfIconButton } from "./index";
+import { InstallSheet, type InstallSheetProps } from "./InstallSheet";
 import { FlapRescueSheet } from "./FlapRescueSheet";
 import { MarketPreviewPicker } from "./MarketPreviewPicker";
 import SpotlightTour from "../SpotlightTour";
-import { Check, House, SlidersHorizontal, Watch, X, GearSix, Info, LockSimple, Storefront, DotsThree } from "@phosphor-icons/react";
+import { Check, House, PuzzlePiece, Watch, X, GearSix, Info, LockSimple, Storefront, DotsThree } from "@phosphor-icons/react";
 import { DIALOG_ACTION_PAIR, SECONDARY_PAGES, SPOTLIGHT_STEPS } from "../app/constants";
 import { formatEta, profileFromAccount, fmtSize, orderDevicesForSwitch } from "../app/helpers";
 import { isFirmwareBound, isMarketQuickApp, isPaidMarketFace, resourcePackage } from "../app/firmwareResources";
 import { marketInstallState } from "../app/marketUtils";
-import { findQuickAppCompanion } from "../app/quickAppCompanions";
 import type { ActionMenuItem } from "../app/types";
 import { BoundedScroll } from "./PageElements";
 import { SubPageTopBar, DeviceCard } from "./AppSubComponents";
@@ -188,7 +188,6 @@ export function AppOverlays() {
     confirmInstallPicker,
     requestStopPaidInstall,
     goMakeWallpaper,
-    openQuickAppWallpaper,
     genSessionMade,
     genPendingEdit,
     genPartial,
@@ -313,16 +312,7 @@ export function AppOverlays() {
                 : null) ?? resourcePackage(face);
               const isAppInstalled = isMarketQuickAppInstalled(pkg, !!(face.installed || ownedVariant?.installed), ctx);
               if (isAppInstalled) {
-                const companion = findQuickAppCompanion(pkg);
                 const uninstalling = uninstallingId === face.id || (!!pkg && uninstallingQuickAppPkg === pkg);
-                if (companion && pkg) {
-                  detailMenuItems.push({
-                    label: companion.actionLabel,
-                    ariaLabel: `${companion.actionLabel} ${face.name}`,
-                    disabled: uninstalling,
-                    onSelect: () => openQuickAppWallpaper({ packageName: pkg, name: face.name }),
-                  });
-                }
                 if (canReinstall) {
                   detailMenuItems.push({
                     label: "重新安装",
@@ -435,7 +425,7 @@ export function AppOverlays() {
             >
               <span
                 data-tour="market"
-                className={`flex flex-col items-center gap-1 px-4 py-1 rounded-2xl transition-colors ${
+                className={`flex flex-col items-center gap-1 px-2 py-1 rounded-2xl transition-colors ${
                   activeTab === "market" ? "text-[var(--pf-primary)]" : "text-[var(--pf-muted)] hover:text-[var(--pf-i-60)]"
                 }`}
               >
@@ -451,18 +441,35 @@ export function AppOverlays() {
 
             <button
               type="button"
+              aria-current={activeTab === "plugins" ? "page" : undefined}
+              onClick={() => switchTab("plugins")}
+              className="flex-1 flex items-center justify-center cursor-pointer"
+            >
+              <span
+                data-tour="plugins"
+                className={`flex flex-col items-center gap-1 px-2 py-1 rounded-2xl transition-colors ${
+                  activeTab === "plugins" ? "text-[var(--pf-primary)]" : "text-[var(--pf-muted)] hover:text-[var(--pf-i-60)]"
+                }`}
+              >
+                <PuzzlePiece className="w-6 h-6 stroke-[2.2]" />
+                <span className="pf-fs-12 font-medium">插件</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
               aria-current={activeTab === "manage" ? "page" : undefined}
               onClick={() => switchTab("manage")}
               className="flex-1 flex items-center justify-center cursor-pointer"
             >
               <span
                 data-tour="manage"
-                className={`flex flex-col items-center gap-1 px-4 py-1 rounded-2xl transition-colors ${
+                className={`flex flex-col items-center gap-1 px-2 py-1 rounded-2xl transition-colors ${
                   activeTab === "manage" ? "text-[var(--pf-primary)]" : "text-[var(--pf-muted)] hover:text-[var(--pf-i-60)]"
                 }`}
               >
-                <SlidersHorizontal className="w-6 h-6 stroke-[2.2]" />
-                <span className="pf-fs-12 font-medium">管理</span>
+                <Watch className="w-6 h-6 stroke-[2.2]" />
+                <span className="pf-fs-12 font-medium">设备</span>
               </span>
             </button>
 
@@ -947,7 +954,7 @@ export function AppOverlays() {
         )}
 
         {/* 全站统一安装浮层：集市/付费/本地/视频/景深都走这一层，不再跳全屏安装页 */}
-        <InstallSheet
+        <UnifiedInstallSheet plugin={ctx.pluginSheet}
           phase={installSheetPhase}
           title={dialName}
           statusText={
@@ -1011,11 +1018,9 @@ export function AppOverlays() {
               ? "制作视频表盘"
               : installedFeatureAction?.kind === "depth"
                 ? "制作景深表盘"
-                : installedFeatureAction?.kind === "quickapp_wallpaper"
-                  ? "去换壁纸"
-                  : installedGenPlan
-                    ? "制作壁纸"
-                    : null
+                : installedGenPlan
+                  ? "制作壁纸"
+                  : null
           }
           onNextAction={() => {
             setInstallSheetPhase("idle");
@@ -1026,10 +1031,6 @@ export function AppOverlays() {
             } else if (installedFeatureAction?.kind === "depth") {
               setInstalledFeatureAction(null);
               openDepthFlow({ openTemplates: true });
-            } else if (installedFeatureAction?.kind === "quickapp_wallpaper") {
-              const { packageName, appName } = installedFeatureAction;
-              setInstalledFeatureAction(null);
-              openQuickAppWallpaper({ packageName, name: appName });
             } else {
               goMakeWallpaper();
             }
@@ -1438,4 +1439,10 @@ export function AppOverlays() {
 
     </>
   );
+}
+
+
+// 整个应用只挂载一份安装托盘。切换任务时不能继承上一个任务的重试、停止或制作操作。
+function UnifiedInstallSheet({ plugin, ...standard }: InstallSheetProps & { plugin: InstallSheetProps | null }) {
+  return <InstallSheet {...(plugin ?? standard)} />;
 }

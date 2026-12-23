@@ -1,0 +1,3394 @@
+diff --git a/src/crypto/aesccm.rs b/src/crypto/aesccm.rs
+index f3bd1f5..9fd3781 100755
+--- a/src/crypto/aesccm.rs
++++ b/src/crypto/aesccm.rs
+@@ -18,21 +18,19 @@ pub fn aes128_ccm_encrypt(
+     nonce: &[u8; 12],
+     aad: &[u8],
+     plaintext: &[u8],
+-) -> Vec<u8> {
++) -> Result<Vec<u8>, ccm::aead::Error> {
+     let mut key_buf = Key::<Aes128Ccm>::default();
+     key_buf.copy_from_slice(key);
+     let cipher = Aes128Ccm::new(&key_buf);
+     let mut nonce_buf = Nonce::<Aes128Ccm>::default();
+     nonce_buf.copy_from_slice(nonce);
+-    cipher
+-        .encrypt(
+-            &nonce_buf,
+-            Payload {
+-                msg: plaintext,
+-                aad,
+-            },
+-        )
+-        .expect("CCM 加密失败")
++    cipher.encrypt(
++        &nonce_buf,
++        Payload {
++            msg: plaintext,
++            aad,
++        },
++    )
+ }
+ 
+ /// CCM 解密
+diff --git a/src/device.rs b/src/device.rs
+index 03e075f..9c306d5 100644
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -273,11 +273,17 @@ where
+             let auth_rx = crate::ecs::with_rt_mut(move |rt| {
+                 rt.with_device_mut(&device_id_for_auth, |world, entity| {
+                     if binding {
+-                        world.get_mut::<BindSystem>(entity)
+-                            .expect("BindSystem missing").prepare_bind().map(Some)
++                        world
++                            .get_mut::<BindSystem>(entity)
++                            .context("BindSystem missing")?
++                            .prepare_bind()
++                            .map(Some)
+                     } else {
+-                        world.get_mut::<AuthSystem>(entity)
+-                            .expect("AuthSystem missing").prepare_auth().map(Some)
++                        world
++                            .get_mut::<AuthSystem>(entity)
++                            .context("AuthSystem missing")?
++                            .prepare_auth()
++                            .map(Some)
+                     }
+                 })
+                 .unwrap_or_else(|| Err(crate::anyhow_site!("Device removed before authentication")))
+@@ -285,7 +291,7 @@ where
+             .await?;
+ 
+             if let Some(rx) = auth_rx {
+-                let auth_result = rx.await.context("Auth await response not received")?;
++                let auth_result = xiaomi::components::auth::await_auth_response(rx).await;
+                 auth_result?;
+             }
+ 
+@@ -299,10 +305,11 @@ where
+             // 在Auth完成后同步网络状态以确保蓝牙联网可用
+             crate::ecs::with_rt_mut(move |rt| {
+                 rt.with_device_mut(&device_id_for_network, |world, entity| {
+-                    let mut sys = world
+-                        .get_mut::<NetworkSystem>(entity)
+-                        .expect("NetworkSystem missing");
+-                    let _ = sys.sync_network_status();
++                    if let Some(mut sys) = world.get_mut::<NetworkSystem>(entity) {
++                        if let Err(err) = sys.sync_network_status() {
++                            log::warn!("Failed to sync Xiaomi network status: {err:#}");
++                        }
++                    }
+                 });
+             })
+             .await;
+@@ -384,10 +391,10 @@ where
+         rt.with_device_mut(&device_id_for_auth, |world, entity| {
+             let mut auth_system = world
+                 .get_mut::<VivoAuthSystem>(entity)
+-                .expect("VivoAuthSystem missing");
++                .context("VivoAuthSystem missing")?;
+             auth_system.prepare_auth().map(Some)
+         })
+-        .unwrap_or_else(|| Ok(None))
++        .unwrap_or_else(|| Err(crate::anyhow_site!("Vivo device removed before authentication")))
+     })
+     .await?;
+ 
+diff --git a/src/device/canopus.rs b/src/device/canopus.rs
+index 17d0efb..c4bd82d 100644
+--- a/src/device/canopus.rs
++++ b/src/device/canopus.rs
+@@ -358,11 +358,13 @@ pub const MAX_NEGOTIATED_RPC_SLOTS: usize = 32;
+ 
+ /// ECS component that listens on `L2Channel::Canopus` and dispatches CPC2 responses
+ /// to pending futures and CPC2 events to the core event bus.
++type PendingCpc2Map = Arc<Mutex<HashMap<u32, (Option<u64>, oneshot::Sender<Cpc2Response>)>>>;
++
+ #[derive(Component)]
+ pub struct CanopusSystem {
+     owner_id: String,
+     next_request_id: AtomicU32,
+-    pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Cpc2Response>>>>,
++    pending: PendingCpc2Map,
+     install_lock: Arc<tokio::sync::Mutex<()>>,
+     /// Plugin CanopusConnect messages in flight ([`MAX_CONNECT_PLUGIN_SLOTS`]).
+     connect_plugin_sem: Arc<tokio::sync::Semaphore>,
+@@ -445,7 +447,10 @@ impl CanopusSystem {
+         self.alloc_id_locked(&map)
+     }
+ 
+-    fn alloc_id_locked(&self, map: &HashMap<u32, oneshot::Sender<Cpc2Response>>) -> u32 {
++    fn alloc_id_locked(
++        &self,
++        map: &HashMap<u32, (Option<u64>, oneshot::Sender<Cpc2Response>)>,
++    ) -> u32 {
+         for _ in 0..=u16::MAX as usize {
+             let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+             if id != 0 && !map.contains_key(&id) {
+@@ -464,7 +469,8 @@ impl CanopusSystem {
+             return Err(format!("Canopus request_id {request_id} is already pending"));
+         }
+         let (tx, rx) = oneshot::channel();
+-        map.insert(request_id, tx);
++        let session_gen = crate::device::xiaomi::current_session_generation(&self.owner_id);
++        map.insert(request_id, (session_gen, tx));
+         Ok(rx)
+     }
+ 
+@@ -473,7 +479,8 @@ impl CanopusSystem {
+         let mut map = self.pending.lock().unwrap();
+         let request_id = self.alloc_id_locked(&map);
+         let (tx, rx) = oneshot::channel();
+-        map.insert(request_id, tx);
++        let session_gen = crate::device::xiaomi::current_session_generation(&self.owner_id);
++        map.insert(request_id, (session_gen, tx));
+         (request_id, rx)
+     }
+ 
+@@ -482,7 +489,17 @@ impl CanopusSystem {
+     /// recoverable in place (the L1 session restarts on the next enqueue), so the
+     /// permit semaphores must stay open for subsequent requests on the same entity.
+     pub fn fail_waiters(&self) {
+-        self.pending.lock().unwrap().clear();
++        self.fail_waiters_up_to(None);
++    }
++
++    /// 按会话代次清理旧会话的 CPC2 等待者，保留新会话（`session_gen > max_gen`）的在途请求。
++    pub(crate) fn fail_waiters_up_to(&self, max_gen: Option<u64>) {
++        let mut map = self.pending.lock().unwrap();
++        if let Some(limit) = max_gen {
++            map.retain(|_, (waiter_gen, _)| waiter_gen.is_some_and(|g| g > limit));
++        } else {
++            map.clear();
++        }
+     }
+ 
+     pub(crate) fn concurrency_handles(&self) -> ConcurrencyHandles {
+@@ -506,14 +523,11 @@ pub(crate) struct ConcurrencyHandles {
+ 
+ pub(crate) struct PendingRequest {
+     request_id: u32,
+-    pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Cpc2Response>>>>,
++    pending: PendingCpc2Map,
+ }
+ 
+ impl PendingRequest {
+-    pub(crate) fn new(
+-        request_id: u32,
+-        pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Cpc2Response>>>>,
+-    ) -> Self {
++    pub(crate) fn new(request_id: u32, pending: PendingCpc2Map) -> Self {
+         Self {
+             request_id,
+             pending,
+@@ -1119,7 +1133,7 @@ impl XiaomiSystemExt for CanopusSystem {
+                     resp.request_id,
+                     resp.result
+                 );
+-                if let Some(tx) = self.pending.lock().unwrap().remove(&resp.request_id) {
++                if let Some((_, tx)) = self.pending.lock().unwrap().remove(&resp.request_id) {
+                     let _ = tx.send(resp);
+                 }
+             }
+diff --git a/src/device/xiaomi.rs b/src/device/xiaomi.rs
+index 2b26d8f..74fc54f 100644
+--- a/src/device/xiaomi.rs
++++ b/src/device/xiaomi.rs
+@@ -1,4 +1,12 @@
+-use std::{future::Future, pin::Pin, sync::Arc};
++use std::{
++    collections::HashMap,
++    future::Future,
++    pin::Pin,
++    sync::{
++        Arc, OnceLock,
++        atomic::{AtomicU64, Ordering},
++    },
++};
+ 
+ #[cfg(not(target_arch = "wasm32"))]
+ use std::time::Instant;
+@@ -39,6 +47,10 @@ pub enum SendError {
+ 
+ type SendFuture = Pin<Box<dyn Future<Output = Result<(), SendError>> + Send>>;
+ type SendFn = Arc<dyn Fn(Vec<Vec<u8>>) -> SendFuture + Send + Sync>;
++/// Xiaomi SPP preamble, sent before authentication traffic.
++pub const SPP_HELLO: [u8; 11] = [0xba, 0xdc, 0xfe, 0x00, 0xc0, 0x03, 0x00, 0x00, 0x01, 0x00, 0xef];
++pub const SPP_HELLO_ATTEMPTS: usize = 2;
++
+ const SPP_STREAM_SEND_COALESCE_CAP: usize = 60 * 1024;
+ 
+ #[derive(Component, serde::Serialize)]
+@@ -57,9 +69,32 @@ pub struct XiaomiDevice {
+     pub config: XiaomiDeviceConfig,
+ }
+ 
++static SESSION_GENERATIONS: OnceLock<ParkingMutex<HashMap<String, Arc<AtomicU64>>>> =
++    OnceLock::new();
++
++fn session_generation_registry() -> &'static ParkingMutex<HashMap<String, Arc<AtomicU64>>> {
++    SESSION_GENERATIONS.get_or_init(|| ParkingMutex::new(HashMap::new()))
++}
++
++fn register_session_generation(device_id: &str, handle: Arc<AtomicU64>) {
++    session_generation_registry()
++        .lock()
++        .insert(device_id.to_string(), handle);
++}
++
++/// 无锁读取设备当前 SAR 会话代次，供各组件在已持有 ECS `&mut System` 时安全记录代次，
++/// 避免嵌套重入 ECS Runtime。
++pub(crate) fn current_session_generation(device_id: &str) -> Option<u64> {
++    session_generation_registry()
++        .lock()
++        .get(device_id)
++        .map(|g| g.load(Ordering::Acquire))
++}
++
+ pub fn cleanup_cached_state(device_id: &str) {
+     cipher::remove_l2_cipher(device_id);
+     dispatcher::clear_recv_buffer(device_id);
++    session_generation_registry().lock().remove(device_id);
+ }
+ 
+ impl XiaomiDevice {
+@@ -144,15 +179,21 @@ impl XiaomiDevice {
+             })
+         };
+ 
+-        // 不知道为什么傻逼小米针对SPP连接要发这么一个神秘Hello
+         if connect_type == ConnectType::SPP {
+-            universal_block_on(|| async {
+-                sender(vec![
+-                    crate::tools::hex_stream_to_bytes("badcfe00c00300000100ef").unwrap(),
+-                ])
+-                .await
+-                .unwrap();
++            let hello_sender = sender.clone();
++            let result = universal_block_on(move || async move {
++                for index in 0..SPP_HELLO_ATTEMPTS {
++                    let result = hello_sender(vec![SPP_HELLO.to_vec()]).await;
++                    if result.is_ok() || index + 1 == SPP_HELLO_ATTEMPTS {
++                        return result;
++                    }
++                    crate::asyncrt::sleep(std::time::Duration::from_millis(80)).await;
++                }
++                unreachable!("SPP_HELLO_ATTEMPTS is positive")
+             });
++            if let Err(error) = result {
++                log::warn!("PROTO_HELLO_WRITE_FAILED: {error:?}");
++            }
+         }
+ 
+         let base = Device::new(name, addr, DeviceKind::Xiaomi);
+@@ -168,6 +209,7 @@ impl XiaomiDevice {
+             link,
+         );
+         sar.set_shared_link_watch(connect_type == ConnectType::BLE);
++        register_session_generation(base.addr(), sar.generation_handle());
+ 
+         let dev = Self {
+             device: base,
+@@ -204,42 +246,232 @@ impl XiaomiDevice {
+ }
+ 
+ pub async fn fail_all_device_slots(device_id: &str, err: anyhow::Error) {
++    fail_device_slots(device_id, err, None).await;
++}
++
++pub(crate) fn fail_device_slots_in_world(
++    world: &mut bevy_ecs::world::World,
++    entity: bevy_ecs::entity::Entity,
++    err: &anyhow::Error,
++    source: Option<(Arc<tokio::sync::Notify>, u64)>,
++) {
++    let max_gen = if let Some((source, aborted_gen)) = source {
++        let Some(dev) = world.get::<XiaomiDevice>(entity) else {
++            return;
++        };
++        if !Arc::ptr_eq(&source, &dev.sar.lock().ack_notifier()) {
++            return;
++        }
++        Some(aborted_gen)
++    } else {
++        None
++    };
++
++    if let Some(comp) = world.get::<components::install::InstallComponent>(entity) {
++        comp.fail_waiters_up_to(max_gen, err);
++    }
++    // 认证/绑定的回包同样跟着在途数据一起没了：认证换个 nonce 重来，绑定（要用户在手环上
++    // 确认，重来会让手环那边再弹一次）直接失败。均按会话代次隔离，不误伤新会话请求。
++    if let Some(mut sys) = world.get_mut::<components::auth::AuthSystem>(entity) {
++        sys.on_link_reset_up_to(max_gen, err);
++    }
++    if let Some(mut sys) = world.get_mut::<components::bind::BindSystem>(entity) {
++        sys.fail_pending_up_to(max_gen, err);
++    }
++    if let Some(mut sys) = world.get_mut::<components::info::InfoSystem>(entity) {
++        sys.fail_waiters_up_to(max_gen, err);
++    }
++    if let Some(mut sys) = world.get_mut::<components::resource::ResourceSystem>(entity) {
++        sys.fail_waiters_up_to(max_gen, err);
++    }
++    if let Some(mut sys) = world.get_mut::<components::watchface::WatchfaceSystem>(entity) {
++        sys.fail_waiters_up_to(max_gen, err);
++    }
++    if let Some(mut sys) = world.get_mut::<components::media::MediaSystem>(entity) {
++        sys.fail_waiters_up_to(max_gen, err);
++    }
++    // MASS（表盘图传 / 文件安装）也要立刻唤醒：按会话代次过滤且不重入 ECS。
++    if let Some(mut sys) = world.get_mut::<components::mass::MassSystem>(entity) {
++        sys.fail_reverse_waiters_up_to(max_gen, err);
++    }
++    if let Some(mut sys) = world.get_mut::<components::report::ReportSystem>(entity) {
++        sys.fail_waiters_up_to(max_gen, err);
++    }
++    if let Some(comp) = world.get_mut::<components::mass::MassComponent>(entity) {
++        comp.fail_waiters_up_to_with_err(max_gen, &format!("{err:#}"));
++    }
++    if let Some(sys) = world.get::<crate::device::canopus::CanopusSystem>(entity) {
++        sys.fail_waiters_up_to(max_gen);
++    }
++}
++
++async fn fail_device_slots(
++    device_id: &str,
++    err: anyhow::Error,
++    source: Option<(Arc<tokio::sync::Notify>, u64)>,
++) {
+     let dev_id = device_id.to_string();
+-    crate::ecs::with_rt_mut(move |rt| {
++    if let Err(err) = crate::ecs::try_with_rt_mut(move |rt| {
+         let _ = rt.with_device_mut(&dev_id, |world, entity| {
+-            // 认证/绑定的回包同样跟着在途数据一起没了：认证换个 nonce 重来，绑定（要用户在手环上
+-            // 确认，重来会让手环那边再弹一次）直接失败。以前它们不在这里，只能干等 app 侧 30s 超时。
+-            if let Some(mut sys) = world.get_mut::<components::auth::AuthSystem>(entity) {
+-                sys.on_link_reset(&err);
+-            }
+-            if let Some(mut sys) = world.get_mut::<components::bind::BindSystem>(entity) {
+-                sys.fail_pending(&err);
+-            }
+-            if let Some(mut sys) = world.get_mut::<components::info::InfoSystem>(entity) {
+-                sys.fail_waiters(&err);
+-            }
+-            if let Some(mut sys) = world.get_mut::<components::resource::ResourceSystem>(entity) {
+-                sys.fail_waiters(&err);
+-            }
+-            if let Some(mut sys) = world.get_mut::<components::watchface::WatchfaceSystem>(entity) {
+-                sys.fail_waiters(&err);
+-            }
+-            if let Some(mut sys) = world.get_mut::<components::media::MediaSystem>(entity) {
+-                sys.fail_waiters(&err);
+-            }
+-            if let Some(mut sys) = world.get_mut::<components::report::ReportSystem>(entity) {
+-                sys.fail_waiters(&err);
+-            }
+-            if let Some(comp) = world.get_mut::<components::install::InstallComponent>(entity) {
+-                comp.fail_waiters(&err);
+-            }
+-            if let Some(comp) = world.get_mut::<components::mass::MassComponent>(entity) {
+-                comp.fail_waiters();
+-            }
+-            if let Some(sys) = world.get::<crate::device::canopus::CanopusSystem>(entity) {
+-                sys.fail_waiters();
+-            }
++            fail_device_slots_in_world(world, entity, &err, source.clone());
+         });
+     })
+-    .await;
++    .await
++    {
++        log::warn!("Unable to fail Xiaomi request slots: {err:#}");
++    }
++}
++
++#[cfg(test)]
++mod session_isolation_tests {
++    use super::*;
++    use bevy_ecs::world::World;
++
++    #[tokio::test]
++    async fn late_cleanup_from_old_session_does_not_abort_new_install_auth_or_mass_requests() {
++        let addr = "test_late_cleanup_isolation".to_string();
++        let dev = XiaomiDevice::new(
++            tokio::runtime::Handle::current(),
++            "Band".into(),
++            addr.clone(),
++            String::new(),
++            2,
++            ConnectType::BLE,
++            false,
++            XiaomiDeviceConfig::default(),
++            |_frames| async { Ok(()) },
++        );
++        let source = dev.sar.lock().ack_notifier();
++        let old_gen = dev.sar.lock().current_generation();
++        // 推进真实会话代次，模拟重握后的新会话
++        dev.sar.lock().generation_handle().fetch_add(2, Ordering::AcqRel);
++        let new_gen = dev.sar.lock().current_generation();
++        assert_eq!(current_session_generation(&addr), Some(new_gen));
++
++        let install_comp = components::install::InstallComponent::new();
++        let (mut install_prepare_rx, mut install_interrupt_rx) =
++            install_comp.register_test_waiter_for_gen(new_gen);
++
++        let mut auth_sys = components::auth::AuthSystem::new(addr.clone());
++        let mut auth_rx = auth_sys.register_test_waiter_for_gen(new_gen);
++
++        let mass_comp = components::mass::MassComponent::new();
++        let mut mass_rx = mass_comp.register_test_prepare_waiter_for_gen(new_gen);
++
++        let mut info_sys = components::info::InfoSystem::new(addr.clone());
++        let mut info_rx = info_sys.register_test_info_waiter_for_owner();
++
++        let mut res_sys = components::resource::ResourceSystem::new(addr.clone());
++        let mut wf_list_rx = res_sys.register_test_watchface_waiter_for_owner();
++
++        let mut wf_sys = components::watchface::WatchfaceSystem::new(addr.clone());
++        let mut wf_bg_rx = wf_sys.prepare_bg_image_wait();
++
++        let mut report_sys = components::report::ReportSystem::new(addr.clone());
++        let mut log_rx = report_sys.register_test_log_waiter_for_owner();
++
++        let canopus_sys = crate::device::canopus::CanopusSystem::new(addr.clone());
++        let (_cpc_id, mut cpc_rx) = canopus_sys.allocate_waiter();
++
++        let mut mass_sys = components::mass::MassSystem::new(addr.clone());
++        let mut rev_mass_rx = mass_sys
++            .begin_reverse_mass_receive(
++                packet::v2::layer2::L2Channel::Mass,
++                Arc::new(|_| {}),
++            )
++            .unwrap();
++
++        let mut world = World::new();
++        let entity = world
++            .spawn((
++                dev,
++                install_comp,
++                auth_sys,
++                mass_comp,
++                mass_sys,
++                info_sys,
++                res_sys,
++                wf_sys,
++                report_sys,
++                canopus_sys,
++            ))
++            .id();
++
++        // 先已登记新会话（new_gen）的全部请求，随后投递来自旧会话（old_gen）的迟到清理任务
++        let stale_err = anyhow::anyhow!("stale session abort");
++        fail_device_slots_in_world(&mut world, entity, &stale_err, Some((source.clone(), old_gen)));
++
++        assert!(install_prepare_rx.try_recv().is_err(), "new install must survive stale cleanup");
++        assert!(install_interrupt_rx.try_recv().is_err(), "new install interrupt must survive stale cleanup");
++        assert!(auth_rx.try_recv().is_err(), "new auth must survive stale cleanup");
++        assert!(mass_rx.try_recv().is_err(), "new mass prepare must survive stale cleanup");
++        assert!(rev_mass_rx.try_recv().is_err(), "new reverse mass must survive stale cleanup");
++        assert!(info_rx.try_recv().is_err(), "new info query must survive stale cleanup");
++        assert!(wf_list_rx.try_recv().is_err(), "new watchface list query must survive stale cleanup");
++        assert!(wf_bg_rx.try_recv().is_err(), "new watchface bg wait must survive stale cleanup");
++        assert!(log_rx.try_recv().is_err(), "new report log wait must survive stale cleanup");
++        assert!(cpc_rx.try_recv().is_err(), "new canopus rpc wait must survive stale cleanup");
++
++        // 投递当前代次（new_gen）的清理任务：所有请求均应立即被唤醒失败
++        let current_err = anyhow::anyhow!("current session abort");
++        fail_device_slots_in_world(&mut world, entity, &current_err, Some((source, new_gen)));
++
++        assert!(install_prepare_rx.await.unwrap().unwrap_err().to_string().contains("current session abort"));
++        assert!(auth_rx.await.unwrap().unwrap_err().to_string().contains("current session abort"));
++        assert!(mass_rx.await.unwrap().unwrap_err().to_string().contains("current session abort"));
++        assert!(rev_mass_rx.await.unwrap().unwrap_err().to_string().contains("current session abort"));
++        assert!(info_rx.await.unwrap().unwrap_err().to_string().contains("current session abort"));
++        assert!(wf_list_rx.await.unwrap().unwrap_err().to_string().contains("current session abort"));
++        assert!(wf_bg_rx.await.unwrap().unwrap_err().to_string().contains("current session abort"));
++        assert!(log_rx.await.unwrap().unwrap_err().to_string().contains("current session abort"));
++        assert!(cpc_rx.await.is_err());
++
++        cleanup_cached_state(&addr);
++    }
++
++    #[tokio::test]
++    async fn reverse_mass_registration_via_ecs_runtime_does_not_reenter_runtime() {
++        crate::ecs::init_runtime_default();
++        let addr = format!("test_rev_mass_no_reenter_{}", std::process::id());
++        let dev = XiaomiDevice::new(
++            tokio::runtime::Handle::current(),
++            "Band".into(),
++            addr.clone(),
++            String::new(),
++            2,
++            ConnectType::BLE,
++            false,
++            XiaomiDeviceConfig::default(),
++            |_frames| async { Ok(()) },
++        );
++        let mass_sys = components::mass::MassSystem::new(addr.clone());
++        let addr_spawn = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            rt.spawn_device(addr_spawn, (dev, mass_sys));
++        })
++        .await;
++
++        // 模拟 rpc::transfer::reverse_receive 的真实路径：在已持有 &mut MassSystem 的 ECS 回调内登记
++        let addr_reg = addr.clone();
++        let rx = crate::ecs::with_rt_mut(move |rt| {
++            rt.with_device_mut(&addr_reg, |world, entity| {
++                let mut sys = world.get_mut::<components::mass::MassSystem>(entity).unwrap();
++                sys.begin_reverse_mass_receive_multi(
++                    &[packet::v2::layer2::L2Channel::Mass],
++                    Arc::new(|_| {}),
++                )
++            })
++            .unwrap()
++        })
++        .await
++        .unwrap();
++        drop(rx);
++
++        let addr_despawn = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            let _ = rt.remove_device(&addr_despawn);
++        })
++        .await;
++        cleanup_cached_state(&addr);
++    }
+ }
+diff --git a/src/device/xiaomi/components/auth.rs b/src/device/xiaomi/components/auth.rs
+index fe511da..2829a0d 100644
+--- a/src/device/xiaomi/components/auth.rs
++++ b/src/device/xiaomi/components/auth.rs
+@@ -27,6 +27,8 @@ const AUTH_HMAC_MISMATCH: &str = "Auth HMAC mismatch";
+ pub struct AuthSystem {
+     owner_id: String,
+     auth_wait: Mutex<Option<oneshot::Sender<anyhow::Result<()>>>>,
++    /// 当前认证流程所属的 SAR 会话代次，用于忽略旧会话迟到的异步清理任务
++    session_gen: Option<u64>,
+     /// 本次认证已经因为会话重置重发过几次第一步
+     restarts: u8,
+     /// 重发第一步后，设备对上一轮 nonce 的迟到回包还可能到达，按新 nonce 校验必然对不上。
+@@ -46,18 +48,25 @@ impl AuthSystem {
+         Self {
+             owner_id,
+             auth_wait: Mutex::new(None),
++            session_gen: None,
+             restarts: 0,
+             stale_replies_allowed: 0,
+         }
+     }
+ 
+     pub fn prepare_auth(&mut self) -> anyhow::Result<oneshot::Receiver<anyhow::Result<()>>> {
+-        if self.auth_wait.lock().is_some() {
++        if self
++            .auth_wait
++            .lock()
++            .as_ref()
++            .is_some_and(|waiter| !waiter.is_closed())
++        {
+             bail_site!("auth flow already in progress");
+         }
+ 
+         let (tx, rx) = oneshot::channel::<anyhow::Result<()>>();
+         *self.auth_wait.lock() = Some(tx);
++        self.session_gen = None;
+         self.restarts = 0;
+         self.stale_replies_allowed = 0;
+ 
+@@ -69,6 +78,32 @@ impl AuthSystem {
+         Ok(rx)
+     }
+ 
++    /// 按会话代次处理 L1 会话重置；若当前认证已在更新的会话代次启动，忽略迟到的旧清理。
++    pub(in crate::device::xiaomi) fn on_link_reset_up_to(
++        &mut self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
++        if let (Some(limit), Some(current_gen)) = (max_gen, self.session_gen) {
++            if current_gen > limit {
++                return;
++            }
++        }
++        self.on_link_reset(err);
++    }
++
++    #[cfg(test)]
++    pub(in crate::device::xiaomi) fn register_test_waiter_for_gen(
++        &mut self,
++        session_gen: u64,
++    ) -> oneshot::Receiver<anyhow::Result<()>> {
++        let (tx, rx) = oneshot::channel();
++        *self.auth_wait.lock() = Some(tx);
++        self.session_gen = Some(session_gen);
++        self.restarts = MAX_AUTH_RESTARTS;
++        rx
++    }
++
+     /// L1 会话被重置、在途数据全部作废时由 [`crate::device::xiaomi::fail_all_device_slots`] 调用。
+     /// 正在认证就换个新 nonce 从第一步重来（设备那边会话也清空了，旧的半截认证不会再有回包）；
+     /// 重来次数用完、或者重发本身失败，就把这次的错误交给认证等待方。
+@@ -106,7 +141,7 @@ impl AuthSystem {
+     }
+ 
+     /// 生成新的手机 nonce、清掉上一轮的会话密钥，发出认证第一步（AuthAppVerify）。
+-    fn send_step_1(&self) -> anyhow::Result<()> {
++    fn send_step_1(&mut self) -> anyhow::Result<()> {
+         let nonce = crate::tools::generate_random_bytes(16);
+ 
+         let nonce_clone = nonce.clone();
+@@ -123,24 +158,26 @@ impl AuthSystem {
+         let app_device_id = with_device_component_mut::<AuthComponent, _, _>(
+             self.owner_id.clone(), |comp| comp.app_device_id.clone(),
+         ).map_err(|err| anyhow_site!("failed to read app device ID: {err:?}"))?;
+-        with_device_component_mut::<XiaomiDevice, _, _>(self.owner_id.clone(), move |dev| {
++        let sent_gen = with_device_component_mut::<XiaomiDevice, _, _>(self.owner_id.clone(), move |dev| {
+             let mut packet = build_auth_step_1(&nonce);
+             if let Some(pb::xiaomi::protocol::wear_packet::Payload::Account(account)) = &mut packet.payload {
+                 if let Some(pb::xiaomi::protocol::account::Payload::AuthAppVerify(verify)) = &mut account.payload {
+                     verify.app_device_id = app_device_id;
+                 }
+             }
+-            dev.sar.lock().enqueue(L2Packet::pb_write(packet).to_bytes());
++            let mut sar = dev.sar.lock();
++            sar.enqueue(L2Packet::pb_write(packet).to_bytes());
++            sar.current_generation()
+         })
+         .map_err(|err| anyhow_site!("failed to send auth step 1 packet: {err:?}"))?;
++        self.session_gen = Some(sent_gen);
+ 
+         Ok(())
+     }
+ 
+     pub async fn start_auth(&mut self) -> anyhow::Result<()> {
+         let rx = self.prepare_auth()?;
+-        let result = rx.await.context("Auth await response not received")?;
+-        result
++        await_auth_response(rx).await
+     }
+ 
+     /// 我们没在认证，设备却回了认证报文：同一条链路上有别的 App 刚认证过，设备的会话密钥
+@@ -175,6 +212,15 @@ fn is_device_auth_reply(packet: &WearPacket) -> bool {
+     )
+ }
+ 
++pub(crate) async fn await_auth_response(
++    rx: oneshot::Receiver<anyhow::Result<()>>,
++) -> anyhow::Result<()> {
++    crate::asyncrt::timeout(std::time::Duration::from_secs(30), rx)
++        .await
++        .context("Xiaomi authentication timed out")?
++        .context("Auth await response not received")?
++}
++
+ impl L2PbExt for AuthSystem {
+     fn on_pb_packet(&mut self, payload: WearPacket) {
+         if !self.auth_wait.lock().as_ref().is_some_and(|waiter| !waiter.is_closed()) {
+@@ -184,8 +230,6 @@ impl L2PbExt for AuthSystem {
+             return;
+         }
+         let packet_id = payload.id;
+-        #[cfg(not(target_os = "espidf"))]
+-        log::trace!("on_pb_packet: {}", serde_json::to_string(&payload).unwrap());
+         if let Some(pkt) = payload.payload {
+             match pkt {
+                 pb::xiaomi::protocol::wear_packet::Payload::Account(acc) => {
+@@ -240,8 +284,12 @@ impl L2PbExt for AuthSystem {
+                                 }
+                             }
+                             pb::xiaomi::protocol::account::Payload::ErrorCode(code)
+-                                if packet_id == pb::xiaomi::protocol::account::AccountId::AuthVerify as u32
+-                                    || packet_id == pb::xiaomi::protocol::account::AccountId::AuthConfirm as u32 =>
++                                if packet_id
++                                    == pb::xiaomi::protocol::account::AccountId::AuthVerify
++                                        as u32
++                                    || packet_id
++                                        == pb::xiaomi::protocol::account::AccountId::AuthConfirm
++                                            as u32 =>
+                             {
+                                 if let Some(waiter) = self.auth_wait.lock().take() {
+                                     let _ = waiter.send(Err(anyhow_site!(
+@@ -277,8 +325,10 @@ impl AuthComponent {
+         if !accepted {
+             bail_site!("Device rejected authentication confirmation");
+         }
+-        if self.enc_key.len() != 16 || self.dec_key.len() != 16
+-            || self.enc_nonce.len() != 4 || self.dec_nonce.len() != 4
++        if self.enc_key.len() != 16
++            || self.dec_key.len() != 16
++            || self.enc_nonce.len() != 4
++            || self.dec_nonce.len() != 4
+         {
+             bail_site!("Authentication confirmation arrived before device verification");
+         }
+@@ -357,11 +407,23 @@ fn build_auth_step_2(
+         return Err(anyhow_site!("phone nonce length mismatch"));
+     }
+ 
++    let key = string_to_u8_16(&authkey).map_err(|err| match err {
++        AuthkeyParseError::BadLen(len) => {
++            anyhow_site!("invalid authkey hex len (got {len}, expected 32)")
++        }
++        AuthkeyParseError::NonHex(len) => anyhow_site!("invalid authkey non-hex char (len {len})"),
++    })?;
+     let block64 = kdf_miwear(
+-        &string_to_u8_16(&authkey).ok_or_else(|| anyhow_site!("invalid authkey hex len"))?,
+-        (&p_random_vec[..]).try_into().unwrap(), // &[u8;16]
+-        (&w_random[..]).try_into().unwrap(),     // &[u8;16]
+-    );
++        &key,
++        p_random_vec
++            .as_slice()
++            .try_into()
++            .context("Invalid phone nonce")?,
++        w_random
++            .as_slice()
++            .try_into()
++            .context("Invalid device nonce")?,
++    )?;
+ 
+     let dec_key: Vec<u8> = block64[0..16].to_vec();
+     let enc_key: Vec<u8> = block64[16..32].to_vec();
+@@ -369,7 +431,8 @@ fn build_auth_step_2(
+     let enc_nonce: Vec<u8> = block64[36..40].to_vec();
+ 
+     use hmac::Mac as _;
+-    let mut mac = Hmac::<Sha256>::new_from_slice(&dec_key).unwrap();
++    let mut mac = Hmac::<Sha256>::new_from_slice(&dec_key)
++        .map_err(|_| anyhow_site!("Invalid auth decryption key"))?;
+     mac.update(&w_random);
+     mac.update(&p_random_vec);
+     let expect = mac.finalize().into_bytes();
+@@ -378,7 +441,8 @@ fn build_auth_step_2(
+     }
+ 
+     // encryptedSigns (HMAC) ---
+-    let mut mac2 = Hmac::<Sha256>::new_from_slice(&enc_key).unwrap();
++    let mut mac2 = Hmac::<Sha256>::new_from_slice(&enc_key)
++        .map_err(|_| anyhow_site!("Invalid auth encryption key"))?;
+     mac2.update(&p_random_vec);
+     mac2.update(&w_random);
+     let encrypted_signs = mac2.finalize().into_bytes().to_vec(); // 32 B
+@@ -406,10 +470,14 @@ fn build_auth_step_2(
+     pkt_nonce.extend_from_slice(&0u32.to_le_bytes()); // counterHi
+     pkt_nonce.extend_from_slice(&0u32.to_le_bytes()); // counterLo
+ 
+-    let enc_key_arr: &[u8; 16] = (&enc_key[..]).try_into().unwrap();
+-    let nonce_arr: &[u8; 12] = (&pkt_nonce[..]).try_into().unwrap();
++    let enc_key_arr: &[u8; 16] = enc_key.as_slice().try_into().context("Invalid AES key")?;
++    let nonce_arr: &[u8; 12] = pkt_nonce
++        .as_slice()
++        .try_into()
++        .context("Invalid CCM nonce")?;
+ 
+-    let encrypted_device_info = aes128_ccm_encrypt(enc_key_arr, nonce_arr, &[], &companion_device);
++    let encrypted_device_info = aes128_ccm_encrypt(enc_key_arr, nonce_arr, &[], &companion_device)
++        .map_err(|_| anyhow_site!("Failed to encrypt Xiaomi authentication payload"))?;
+ 
+     let account_payload = pb::xiaomi::protocol::auth::AppConfirm {
+         app_sign: encrypted_signs,
+@@ -446,23 +514,34 @@ fn build_auth_step_2(
+     Ok(pkt)
+ }
+ 
+-fn string_to_u8_16(s: &String) -> Option<[u8; 16]> {
+-    if s.len() != 32 {
+-        return None;
++#[derive(Debug, PartialEq, Eq)]
++enum AuthkeyParseError {
++    BadLen(usize),
++    NonHex(usize),
++}
++
++fn string_to_u8_16(s: &str) -> Result<[u8; 16], AuthkeyParseError> {
++    // 按字节解析，避免在 UTF-8 字符中间切片。
++    let bytes = s.as_bytes();
++    if bytes.len() != 32 {
++        return Err(AuthkeyParseError::BadLen(bytes.len()));
+     }
+ 
+     let mut result = [0u8; 16];
+-    for i in 0..16 {
+-        let byte_str = &s[i * 2..i * 2 + 2];
+-        match u8::from_str_radix(byte_str, 16) {
+-            Ok(val) => result[i] = val,
+-            Err(_) => return None,
+-        }
++    for (pair, slot) in bytes.chunks_exact(2).zip(&mut result) {
++        let invalid = || AuthkeyParseError::NonHex(bytes.len());
++        let hi = (pair[0] as char).to_digit(16).ok_or_else(invalid)?;
++        let lo = (pair[1] as char).to_digit(16).ok_or_else(invalid)?;
++        *slot = ((hi << 4) | lo) as u8;
+     }
+-    Some(result)
++    Ok(result)
+ }
+ 
+-fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8; 16]) -> [u8; 64] {
++fn kdf_miwear(
++    secret_key: &[u8; 16],
++    phone_nonce: &[u8; 16],
++    watch_nonce: &[u8; 16],
++) -> anyhow::Result<[u8; 64]> {
+     type HmacSha256 = Hmac<Sha256>;
+ 
+     // 1) hmac_key = HMAC(init_key, secret_key)
+@@ -470,7 +549,8 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
+     init_key[..16].copy_from_slice(phone_nonce);
+     init_key[16..].copy_from_slice(watch_nonce);
+ 
+-    let mut mac = HmacSha256::new_from_slice(&init_key).expect("HMAC key length fixed");
++    let mut mac = HmacSha256::new_from_slice(&init_key)
++        .map_err(|_| anyhow_site!("Invalid KDF initial key"))?;
+     mac.update(secret_key);
+     let hmac_key = mac.finalize().into_bytes(); // 32 B
+ 
+@@ -481,7 +561,8 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
+     let mut prev: Vec<u8> = Vec::new();
+     for counter in 1u8..=3 {
+         // 3*32 >= 64
+-        let mut mac = HmacSha256::new_from_slice(&hmac_key).unwrap();
++        let mut mac = HmacSha256::new_from_slice(&hmac_key)
++            .map_err(|_| anyhow_site!("Invalid KDF expansion key"))?;
+         mac.update(&prev);
+         mac.update(tag);
+         mac.update(&[counter]);
+@@ -490,7 +571,7 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8;
+         okm[offset..end].copy_from_slice(&prev[..end - offset]);
+         offset = end;
+     }
+-    okm
++    Ok(okm)
+ }
+ 
+ #[cfg(test)]
+@@ -630,4 +711,40 @@ mod tests {
+         assert!(first.is_authed);
+         assert!(!second.is_authed);
+     }
++
++    #[test]
++    fn authkey_hex_is_decoded() {
++        for key in [
++            "000102030405060708090a0b0c0d0e0f",
++            "000102030405060708090A0B0C0D0E0F",
++            "000102030405060708090A0b0C0d0E0f",
++        ] {
++            assert_eq!(
++                string_to_u8_16(key),
++                Ok([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
++            );
++        }
++    }
++
++    #[test]
++    fn authkey_with_multibyte_utf8_is_rejected_instead_of_panicking() {
++        for key in ["🙂".repeat(8), "中文".repeat(5) + "ab"] {
++            assert_eq!(key.len(), 32);
++            assert_eq!(string_to_u8_16(&key), Err(AuthkeyParseError::NonHex(32)));
++        }
++    }
++
++    #[test]
++    fn authkey_wrong_length_and_invalid_ascii_are_distinct() {
++        for len in [0, 22, 24, 31, 33, 64] {
++            assert_eq!(
++                string_to_u8_16(&"a".repeat(len)),
++                Err(AuthkeyParseError::BadLen(len))
++            );
++        }
++        assert_eq!(
++            string_to_u8_16(&format!("{} g", "a".repeat(30))),
++            Err(AuthkeyParseError::NonHex(32))
++        );
++    }
+ }
+diff --git a/src/device/xiaomi/components/bind.rs b/src/device/xiaomi/components/bind.rs
+index ccd00d5..ffbaa12 100644
+--- a/src/device/xiaomi/components/bind.rs
++++ b/src/device/xiaomi/components/bind.rs
+@@ -109,7 +109,8 @@ impl Exchange {
+         proto::BindResultV2 {
+             encrypt_result_info: aes128_ccm_encrypt(
+                 keys[16..32].try_into().unwrap(), &nonce, b"bind-data", &info.encode_to_vec(),
+-            ),
++            )
++            .expect("bind result CCM encryption failed"),
+         }
+     }
+ }
+@@ -121,12 +122,20 @@ pub struct BindSystem {
+     stage: Stage,
+     exchange: Option<Exchange>,
+     waiter: Option<oneshot::Sender<anyhow::Result<()>>>,
++    session_gen: Option<u64>,
+ }
+ 
+ impl BindSystem {
+     pub fn new(owner_id: String, config: LocalBindConfig) -> Self {
+         register_xiaomi_system_ext_on_l2packet::<Self>();
+-        Self { owner_id, config, stage: Stage::Idle, exchange: None, waiter: None }
++        Self {
++            owner_id,
++            config,
++            stage: Stage::Idle,
++            exchange: None,
++            waiter: None,
++            session_gen: None,
++        }
+     }
+ 
+     pub fn prepare_bind(&mut self) -> anyhow::Result<oneshot::Receiver<anyhow::Result<()>>> {
+@@ -135,34 +144,51 @@ impl BindSystem {
+         self.exchange = Some(Exchange::new()?);
+         let (tx, rx) = oneshot::channel();
+         self.waiter = Some(tx);
++        self.session_gen = None;
+         self.stage = Stage::Info;
+-        if let Err(err) = self.send(AccountId::BindStartV2, Payload::BindStartV2(proto::BindStartV2 {
++        match self.send(AccountId::BindStartV2, Payload::BindStartV2(proto::BindStartV2 {
+             check_dynamic_code: false,
+             hash_user_id: md5::Md5::digest(self.config.user_id.as_bytes()).to_vec(),
+             device_name: "AstroBox".into(),
+             pid: None,
+         })) {
+-            self.finish(Err(err));
++            Ok(sent_gen) => self.session_gen = Some(sent_gen),
++            Err(err) => self.finish(Err(err)),
+         }
+         Ok(rx)
+     }
+ 
+-    fn send(&self, id: AccountId, payload: Payload) -> anyhow::Result<()> {
++    fn send(&self, id: AccountId, payload: Payload) -> anyhow::Result<u64> {
+         let packet = proto::WearPacket {
+             r#type: proto::wear_packet::Type::Account as i32,
+             id: id as u32,
+             payload: Some(proto::wear_packet::Payload::Account(proto::Account { payload: Some(payload) })),
+         };
+         with_device_component_mut::<XiaomiDevice, _, _>(self.owner_id.clone(), move |dev| {
+-            dev.sar.lock().enqueue(L2Packet::pb_write(packet).to_bytes());
++            let mut sar = dev.sar.lock();
++            sar.enqueue(L2Packet::pb_write(packet).to_bytes());
++            sar.current_generation()
+         }).map_err(|err| anyhow::anyhow!("Could not send binding packet: {err:?}"))
+     }
+ 
+     /// L1 会话被重置、在途数据作废：正在绑定就以这个错误结束。
+     pub fn fail_pending(&mut self, err: &anyhow::Error) {
++        self.fail_pending_up_to(None, err);
++    }
++
++    pub(in crate::device::xiaomi) fn fail_pending_up_to(
++        &mut self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
+         if self.waiter.is_none() {
+             return;
+         }
++        if let (Some(limit), Some(current_gen)) = (max_gen, self.session_gen) {
++            if current_gen > limit {
++                return;
++            }
++        }
+         self.finish(Err(anyhow::anyhow!(
+             "Local binding interrupted by an L1 session reset: {err:#}"
+         )));
+@@ -171,6 +197,7 @@ impl BindSystem {
+     fn finish(&mut self, result: anyhow::Result<()>) {
+         self.stage = Stage::Idle;
+         self.exchange = None;
++        self.session_gen = None;
+         if let Some(tx) = self.waiter.take() {
+             let _ = tx.send(result);
+         }
+diff --git a/src/device/xiaomi/components/info.rs b/src/device/xiaomi/components/info.rs
+index c89908e..750f1ae 100644
+--- a/src/device/xiaomi/components/info.rs
++++ b/src/device/xiaomi/components/info.rs
+@@ -57,15 +57,31 @@ impl InfoSystem {
+         .await
+     }
+ 
++    #[cfg_attr(not(test), allow(dead_code))]
+     pub fn fail_waiters(&mut self, err: &anyhow::Error) {
++        self.fail_waiters_up_to(None, err);
++    }
++
++    pub(in crate::device::xiaomi) fn fail_waiters_up_to(
++        &mut self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
+         let msg = err.to_string();
+-        self.device_info_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.device_status_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.device_storage_wait.fail(anyhow::anyhow!("{msg}"));
++        self.device_info_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.device_status_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.device_storage_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++    }
++
++    #[cfg(test)]
++    pub(in crate::device::xiaomi) fn register_test_info_waiter_for_owner(
++        &mut self,
++    ) -> oneshot::Receiver<anyhow::Result<DeviceInfo>> {
++        self.device_info_wait.prepare_for_owner(&self.owner_id).0
+     }
+ 
+     pub fn request_device_info(&mut self) -> oneshot::Receiver<anyhow::Result<DeviceInfo>> {
+-        let (rx, should_enqueue) = self.device_info_wait.prepare();
++        let (rx, should_enqueue) = self.device_info_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(Self::build_system_packet(
+                 protocol::system::SystemId::GetDeviceInfo,
+@@ -77,7 +93,7 @@ impl InfoSystem {
+     }
+ 
+     pub fn request_device_status(&mut self) -> oneshot::Receiver<anyhow::Result<DeviceStatus>> {
+-        let (rx, should_enqueue) = self.device_status_wait.prepare();
++        let (rx, should_enqueue) = self.device_status_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(Self::build_system_packet(
+                 protocol::system::SystemId::GetDeviceStatus,
+@@ -91,7 +107,7 @@ impl InfoSystem {
+     pub fn request_device_storage(
+         &mut self,
+     ) -> oneshot::Receiver<anyhow::Result<protocol::StorageInfo>> {
+-        let (rx, should_enqueue) = self.device_storage_wait.prepare();
++        let (rx, should_enqueue) = self.device_storage_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(Self::build_system_packet(
+                 protocol::system::SystemId::GetStorageInfo,
+@@ -195,7 +211,7 @@ impl L2PbExt for InfoSystem {
+                         let update_res = with_device_component_mut::<InfoComponent, _, _>(
+                             self.owner_id.clone(),
+                             move |comp| {
+-                                comp.storage.free = total - used;
++                                comp.storage.free = total.saturating_sub(used);
+                                 comp.storage.total = total;
+                             },
+                         );
+diff --git a/src/device/xiaomi/components/media.rs b/src/device/xiaomi/components/media.rs
+index 32348bc..000c1d6 100644
+--- a/src/device/xiaomi/components/media.rs
++++ b/src/device/xiaomi/components/media.rs
+@@ -64,17 +64,19 @@ impl MediaFileDescriptor {
+     }
+ }
+ 
++type GenSingleWaiter<T> = Option<(Option<u64>, oneshot::Sender<Result<T>>)>;
++
+ #[derive(Component)]
+ pub struct MediaSystem {
+     owner_id: String,
+     song_summary_wait: RequestSlot<protocol::SongSummary>,
+     media_file_summary_wait: RequestSlot<protocol::media_file::Summary>,
+-    media_file_list_wait: Option<oneshot::Sender<Result<Vec<MediaFileDescriptor>>>>,
+-    song_page_wait: Option<oneshot::Sender<Result<protocol::song::GetResponse>>>,
+-    songlist_wait: Option<oneshot::Sender<Result<protocol::songlist::Response>>>,
+-    song_remove_wait: Option<oneshot::Sender<Result<protocol::song::RemoveResponse>>>,
+-    song_add_wait: Option<oneshot::Sender<Result<protocol::song::AddResponse>>>,
+-    song_report_wait: Option<oneshot::Sender<Result<protocol::song::ReportResult>>>,
++    media_file_list_wait: GenSingleWaiter<Vec<MediaFileDescriptor>>,
++    song_page_wait: GenSingleWaiter<protocol::song::GetResponse>,
++    songlist_wait: GenSingleWaiter<protocol::songlist::Response>,
++    song_remove_wait: GenSingleWaiter<protocol::song::RemoveResponse>,
++    song_add_wait: GenSingleWaiter<protocol::song::AddResponse>,
++    song_report_wait: GenSingleWaiter<protocol::song::ReportResult>,
+ }
+ 
+ impl Default for MediaSystem {
+@@ -99,32 +101,29 @@ impl MediaSystem {
+         }
+     }
+ 
++    #[cfg_attr(not(test), allow(dead_code))]
+     pub fn fail_waiters(&mut self, err: &anyhow::Error) {
++        self.fail_waiters_up_to(None, err);
++    }
++
++    pub(in crate::device::xiaomi) fn fail_waiters_up_to(
++        &mut self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
+         let msg = err.to_string();
+-        self.song_summary_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.media_file_summary_wait.fail(anyhow::anyhow!("{msg}"));
+-        if let Some(tx) = self.media_file_list_wait.take() {
+-            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+-        }
+-        if let Some(tx) = self.song_page_wait.take() {
+-            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+-        }
+-        if let Some(tx) = self.songlist_wait.take() {
+-            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+-        }
+-        if let Some(tx) = self.song_remove_wait.take() {
+-            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+-        }
+-        if let Some(tx) = self.song_add_wait.take() {
+-            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+-        }
+-        if let Some(tx) = self.song_report_wait.take() {
+-            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+-        }
++        self.song_summary_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.media_file_summary_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        fail_single_waiter_up_to(&mut self.media_file_list_wait, max_gen, &msg);
++        fail_single_waiter_up_to(&mut self.song_page_wait, max_gen, &msg);
++        fail_single_waiter_up_to(&mut self.songlist_wait, max_gen, &msg);
++        fail_single_waiter_up_to(&mut self.song_remove_wait, max_gen, &msg);
++        fail_single_waiter_up_to(&mut self.song_add_wait, max_gen, &msg);
++        fail_single_waiter_up_to(&mut self.song_report_wait, max_gen, &msg);
+     }
+ 
+     pub fn request_song_summary(&mut self) -> oneshot::Receiver<Result<protocol::SongSummary>> {
+-        let (rx, should_enqueue) = self.song_summary_wait.prepare();
++        let (rx, should_enqueue) = self.song_summary_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             self.enqueue_request(build_media_packet(
+                 protocol::media::MediaId::GetSongSummary,
+@@ -137,7 +136,9 @@ impl MediaSystem {
+     pub fn request_media_file_summary(
+         &mut self,
+     ) -> oneshot::Receiver<Result<protocol::media_file::Summary>> {
+-        let (rx, should_enqueue) = self.media_file_summary_wait.prepare();
++        let (rx, should_enqueue) = self
++            .media_file_summary_wait
++            .prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             self.enqueue_request(build_media_packet(
+                 protocol::media::MediaId::GetMediaFileSummary,
+@@ -150,7 +151,11 @@ impl MediaSystem {
+     pub fn request_media_file_list(
+         &mut self,
+     ) -> Result<oneshot::Receiver<Result<Vec<MediaFileDescriptor>>>> {
+-        let rx = prepare_single_waiter(&mut self.media_file_list_wait, "media file list request")?;
++        let rx = prepare_single_waiter(
++            &mut self.media_file_list_wait,
++            &self.owner_id,
++            "media file list request",
++        )?;
+         self.enqueue_request(build_media_packet(
+             protocol::media::MediaId::SyncMediaFileList,
+             None,
+@@ -163,6 +168,7 @@ impl MediaSystem {
+     ) -> Result<oneshot::Receiver<Result<Vec<MediaFileDescriptor>>>> {
+         let rx = prepare_single_waiter(
+             &mut self.media_file_list_wait,
++            &self.owner_id,
+             "media file list compatibility request",
+         )?;
+         self.enqueue_request(build_media_packet(
+@@ -201,7 +207,7 @@ impl MediaSystem {
+         &mut self,
+         index: u32,
+     ) -> Result<oneshot::Receiver<Result<protocol::song::GetResponse>>> {
+-        let rx = prepare_single_waiter(&mut self.song_page_wait, "song page request")?;
++        let rx = prepare_single_waiter(&mut self.song_page_wait, &self.owner_id, "song page request")?;
+         let request = protocol::song::GetRequest { index };
+         self.enqueue_request(build_media_packet(
+             protocol::media::MediaId::GetSong,
+@@ -215,7 +221,7 @@ impl MediaSystem {
+         request: protocol::songlist::Request,
+         media_id: protocol::media::MediaId,
+     ) -> Result<oneshot::Receiver<Result<protocol::songlist::Response>>> {
+-        let rx = prepare_single_waiter(&mut self.songlist_wait, "songlist request")?;
++        let rx = prepare_single_waiter(&mut self.songlist_wait, &self.owner_id, "songlist request")?;
+         self.enqueue_request(build_media_packet(
+             media_id,
+             Some(protocol::media::Payload::SonglistRequest(request)),
+@@ -227,7 +233,7 @@ impl MediaSystem {
+         &mut self,
+         song_id: Vec<u8>,
+     ) -> Result<oneshot::Receiver<Result<protocol::song::RemoveResponse>>> {
+-        let rx = prepare_single_waiter(&mut self.song_remove_wait, "song remove request")?;
++        let rx = prepare_single_waiter(&mut self.song_remove_wait, &self.owner_id, "song remove request")?;
+         let request = protocol::song::RemoveRequest { id: song_id };
+         self.enqueue_request(build_media_packet(
+             protocol::media::MediaId::RemoveSong,
+@@ -243,7 +249,7 @@ impl MediaSystem {
+         progress_cb: Arc<dyn Fn(SendMassCallbackData) + Send + Sync>,
+     ) -> Result<MediaUploadFuture> {
+         let owner = self.owner_id.clone();
+-        let add_rx = prepare_single_waiter(&mut self.song_add_wait, "song add request")?;
++        let add_rx = prepare_single_waiter(&mut self.song_add_wait, &self.owner_id, "song add request")?;
+         self.enqueue_request(build_media_packet(
+             protocol::media::MediaId::AddSong,
+             Some(protocol::media::Payload::SongAddRequest(
+@@ -565,33 +571,48 @@ fn build_media_packet(
+ }
+ 
+ fn prepare_single_waiter<T>(
+-    slot: &mut Option<oneshot::Sender<Result<T>>>,
++    slot: &mut GenSingleWaiter<T>,
++    owner_id: &str,
+     context: &'static str,
+ ) -> Result<oneshot::Receiver<Result<T>>> {
+     if slot.is_some() {
+         bail_site!("{} already in progress", context);
+     }
+     let (tx, rx) = oneshot::channel();
+-    *slot = Some(tx);
++    let session_gen = crate::device::xiaomi::current_session_generation(owner_id);
++    *slot = Some((session_gen, tx));
+     Ok(rx)
+ }
+ 
+-fn fulfill_single_waiter<T>(slot: &mut Option<oneshot::Sender<Result<T>>>, value: T) {
+-    if let Some(tx) = slot.take() {
++fn fulfill_single_waiter<T>(slot: &mut GenSingleWaiter<T>, value: T) {
++    if let Some((_, tx)) = slot.take() {
+         if tx.send(Ok(value)).is_err() {
+             log::debug!("media waiter receiver dropped before fulfillment");
+         }
+     }
+ }
+ 
+-fn fail_single_waiter<T>(slot: &mut Option<oneshot::Sender<Result<T>>>, err: anyhow::Error) {
+-    if let Some(tx) = slot.take() {
++fn fail_single_waiter<T>(slot: &mut GenSingleWaiter<T>, err: anyhow::Error) {
++    if let Some((_, tx)) = slot.take() {
+         if tx.send(Err(err)).is_err() {
+             log::debug!("media waiter receiver dropped before failure");
+         }
+     }
+ }
+ 
++fn fail_single_waiter_up_to<T>(slot: &mut GenSingleWaiter<T>, max_gen: Option<u64>, msg: &str) {
++    if let Some((waiter_gen, _)) = slot.as_ref() {
++        if let (Some(limit), Some(g)) = (max_gen, *waiter_gen) {
++            if g > limit {
++                return;
++            }
++        }
++    }
++    if let Some((_, tx)) = slot.take() {
++        let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
++    }
++}
++
+ fn emit_media_state_changed(device_addr: String) {
+     crate::events::emit(crate::events::CoreEvent::DeviceStateChanged(
+         crate::events::DeviceStateChanged { device_addr },
+@@ -929,7 +950,8 @@ pub async fn prepare_song_report_waiter_for_owner(
+             let mut system = world
+                 .get_mut::<MediaSystem>(entity)
+                 .ok_or_else(|| anyhow_site!("Media system not found"))?;
+-            prepare_single_waiter(&mut system.song_report_wait, "song report wait")
++            let owner = system.owner_id.clone();
++            prepare_single_waiter(&mut system.song_report_wait, &owner, "song report wait")
+         })
+         .ok_or_else(|| anyhow_site!("Device not found"))?
+     })
+diff --git a/src/device/xiaomi/components/report.rs b/src/device/xiaomi/components/report.rs
+index 904ea18..cf81b88 100644
+--- a/src/device/xiaomi/components/report.rs
++++ b/src/device/xiaomi/components/report.rs
+@@ -29,15 +29,31 @@ impl ReportSystem {
+         }
+     }
+ 
++    #[cfg_attr(not(test), allow(dead_code))]
+     pub fn fail_waiters(&mut self, err: &anyhow::Error) {
++        self.fail_waiters_up_to(None, err);
++    }
++
++    pub(in crate::device::xiaomi) fn fail_waiters_up_to(
++        &mut self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
+         let msg = err.to_string();
+-        self.device_log_wait.fail(anyhow::anyhow!("{msg}"));
++        self.device_log_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++    }
++
++    #[cfg(test)]
++    pub(in crate::device::xiaomi) fn register_test_log_waiter_for_owner(
++        &mut self,
++    ) -> oneshot::Receiver<anyhow::Result<protocol::report_data::Result>> {
++        self.device_log_wait.prepare_for_owner(&self.owner_id).0
+     }
+ 
+     pub fn request_device_log_export(
+         &mut self,
+     ) -> oneshot::Receiver<anyhow::Result<protocol::report_data::Result>> {
+-        let (rx, should_enqueue) = self.device_log_wait.prepare();
++        let (rx, should_enqueue) = self.device_log_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(build_report_data_packet(
+                 protocol::report_data::Type::DeviceLog,
+diff --git a/src/device/xiaomi/components/resource.rs b/src/device/xiaomi/components/resource.rs
+index bda280b..f38c6f2 100644
+--- a/src/device/xiaomi/components/resource.rs
++++ b/src/device/xiaomi/components/resource.rs
+@@ -32,10 +32,26 @@ impl ResourceSystem {
+         }
+     }
+ 
++    #[cfg_attr(not(test), allow(dead_code))]
+     pub fn fail_waiters(&mut self, err: &anyhow::Error) {
++        self.fail_waiters_up_to(None, err);
++    }
++
++    pub(in crate::device::xiaomi) fn fail_waiters_up_to(
++        &mut self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
+         let msg = err.to_string();
+-        self.watchface_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.quick_app_wait.fail(anyhow::anyhow!("{msg}"));
++        self.watchface_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.quick_app_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++    }
++
++    #[cfg(test)]
++    pub(in crate::device::xiaomi) fn register_test_watchface_waiter_for_owner(
++        &mut self,
++    ) -> oneshot::Receiver<anyhow::Result<Vec<protocol::WatchFaceItem>>> {
++        self.watchface_wait.prepare_for_owner(&self.owner_id).0
+     }
+ 
+     pub async fn get_installed_watchfaces(
+@@ -59,7 +75,7 @@ impl ResourceSystem {
+     pub fn request_watchface_list(
+         &mut self,
+     ) -> oneshot::Receiver<anyhow::Result<Vec<protocol::WatchFaceItem>>> {
+-        let (rx, should_enqueue) = self.watchface_wait.prepare();
++        let (rx, should_enqueue) = self.watchface_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(build_watchface_get_installed()) {
+                 self.watchface_wait.fail(err);
+@@ -71,7 +87,7 @@ impl ResourceSystem {
+     pub fn request_quick_app_list(
+         &mut self,
+     ) -> oneshot::Receiver<anyhow::Result<Vec<protocol::AppItem>>> {
+-        let (rx, should_enqueue) = self.quick_app_wait.prepare();
++        let (rx, should_enqueue) = self.quick_app_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(build_thirdparty_app_get_installed()) {
+                 self.quick_app_wait.fail(err);
+diff --git a/src/device/xiaomi/components/shared.rs b/src/device/xiaomi/components/shared.rs
+index 02333c5..4a0dfeb 100644
+--- a/src/device/xiaomi/components/shared.rs
++++ b/src/device/xiaomi/components/shared.rs
+@@ -10,7 +10,7 @@ use crate::{
+ use parking_lot::Mutex;
+ 
+ pub struct RequestSlot<T> {
+-    waiters: Mutex<Vec<oneshot::Sender<Result<T>>>>,
++    waiters: Mutex<Vec<(Option<u64>, oneshot::Sender<Result<T>>)>>,
+ }
+ 
+ impl<T> RequestSlot<T> {
+@@ -20,7 +20,19 @@ impl<T> RequestSlot<T> {
+         }
+     }
+ 
++    #[cfg_attr(not(test), allow(dead_code))]
+     pub fn prepare(&mut self) -> (oneshot::Receiver<Result<T>>, bool) {
++        self.prepare_with_gen(None)
++    }
++
++    pub fn prepare_for_owner(&mut self, owner_id: &str) -> (oneshot::Receiver<Result<T>>, bool) {
++        self.prepare_with_gen(crate::device::xiaomi::current_session_generation(owner_id))
++    }
++
++    pub fn prepare_with_gen(
++        &mut self,
++        session_gen: Option<u64>,
++    ) -> (oneshot::Receiver<Result<T>>, bool) {
+         let (tx, rx) = oneshot::channel();
+         let mut waiters = self.waiters.lock();
+ 
+@@ -28,9 +40,9 @@ impl<T> RequestSlot<T> {
+         // slot until it is explicitly fulfilled or failed.  Do not let such a
+         // closed sender make the next request look like a request already in
+         // flight.
+-        waiters.retain(|waiter| !waiter.is_closed());
++        waiters.retain(|(_, waiter)| !waiter.is_closed());
+         let should_enqueue = waiters.is_empty();
+-        waiters.push(tx);
++        waiters.push((session_gen, tx));
+         (rx, should_enqueue)
+     }
+ 
+@@ -39,7 +51,7 @@ impl<T> RequestSlot<T> {
+         T: Clone,
+     {
+         let mut waiters = self.take_waiters();
+-        for tx in waiters.drain(..) {
++        for (_, tx) in waiters.drain(..) {
+             if tx.send(Ok(value.clone())).is_err() {
+                 log::debug!("request slot receiver dropped before fulfillment");
+             }
+@@ -47,13 +59,36 @@ impl<T> RequestSlot<T> {
+     }
+ 
+     pub fn fail(&mut self, err: anyhow::Error) {
+-        let mut waiters = self.take_waiters();
+-        if waiters.is_empty() {
++        self.fail_up_to(None, err);
++    }
++
++    /// 仅失败登记于 `<= max_gen` 的旧会话等待者；`max_gen == None` 时清理全部等待者。
++    pub fn fail_up_to(&mut self, max_gen: Option<u64>, err: anyhow::Error) {
++        let mut to_fail = Vec::new();
++        {
++            let mut waiters = self.waiters.lock();
++            if let Some(limit) = max_gen {
++                let mut kept = Vec::with_capacity(waiters.len());
++                for entry in waiters.drain(..) {
++                    if entry.0.is_some_and(|g| g > limit) {
++                        kept.push(entry);
++                    } else {
++                        to_fail.push(entry.1);
++                    }
++                }
++                *waiters = kept;
++            } else {
++                for (_, tx) in waiters.drain(..) {
++                    to_fail.push(tx);
++                }
++            }
++        }
++        if to_fail.is_empty() {
+             return;
+         }
+ 
+         let err_text = format!("{err:#}");
+-        for tx in waiters.drain(..) {
++        for tx in to_fail {
+             if tx.send(Err(anyhow::Error::msg(err_text.clone()))).is_err() {
+                 log::debug!("request slot receiver dropped before failure");
+             }
+@@ -64,7 +99,7 @@ impl<T> RequestSlot<T> {
+         self.take_waiters();
+     }
+ 
+-    fn take_waiters(&mut self) -> Vec<oneshot::Sender<Result<T>>> {
++    fn take_waiters(&mut self) -> Vec<(Option<u64>, oneshot::Sender<Result<T>>)> {
+         std::mem::take(&mut *self.waiters.lock())
+     }
+ }
+diff --git a/src/device/xiaomi/components/thirdparty_app.rs b/src/device/xiaomi/components/thirdparty_app.rs
+index 362fb80..0f6ae6e 100644
+--- a/src/device/xiaomi/components/thirdparty_app.rs
++++ b/src/device/xiaomi/components/thirdparty_app.rs
+@@ -119,7 +119,7 @@ impl L2PbExt for ThirdpartyAppSystem {
+                     log::debug!(
+                         "Wearable reports app status: {} => {:?}",
+                         status.basic_info.package_name,
+-                        serde_json::to_string(&status).unwrap()
++                        status
+                     );
+                 }
+                 _ => {}
+diff --git a/src/device/xiaomi/components/watchface.rs b/src/device/xiaomi/components/watchface.rs
+index 5723649..3bf9922 100644
+--- a/src/device/xiaomi/components/watchface.rs
++++ b/src/device/xiaomi/components/watchface.rs
+@@ -40,14 +40,23 @@ impl WatchfaceSystem {
+         }
+     }
+ 
++    #[cfg_attr(not(test), allow(dead_code))]
+     pub fn fail_waiters(&mut self, err: &anyhow::Error) {
++        self.fail_waiters_up_to(None, err);
++    }
++
++    pub(in crate::device::xiaomi) fn fail_waiters_up_to(
++        &mut self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
+         let msg = err.to_string();
+-        self.set_current_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.uninstall_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.edit_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.bg_image_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.font_wait.fail(anyhow::anyhow!("{msg}"));
+-        self.support_data_wait.fail(anyhow::anyhow!("{msg}"));
++        self.set_current_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.uninstall_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.edit_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.bg_image_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.font_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
++        self.support_data_wait.fail_up_to(max_gen, anyhow::anyhow!("{msg}"));
+     }
+ 
+     /// Fire-and-forget variant retained for callers that do not need the
+@@ -68,7 +77,7 @@ impl WatchfaceSystem {
+         &mut self,
+         watchface_id: &str,
+     ) -> oneshot::Receiver<anyhow::Result<()>> {
+-        let (rx, should_enqueue) = self.set_current_wait.prepare();
++        let (rx, should_enqueue) = self.set_current_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(build_watchface_set(watchface_id)) {
+                 self.set_current_wait.fail(err);
+@@ -81,7 +90,7 @@ impl WatchfaceSystem {
+         &mut self,
+         watchface_id: &str,
+     ) -> oneshot::Receiver<anyhow::Result<()>> {
+-        let (rx, should_enqueue) = self.uninstall_wait.prepare();
++        let (rx, should_enqueue) = self.uninstall_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(build_watchface_uninstall(watchface_id)) {
+                 self.uninstall_wait.fail(err);
+@@ -94,7 +103,7 @@ impl WatchfaceSystem {
+         &mut self,
+         request: protocol::EditRequest,
+     ) -> oneshot::Receiver<anyhow::Result<protocol::EditResponse>> {
+-        let (rx, _should_enqueue) = self.edit_wait.prepare();
++        let (rx, _should_enqueue) = self.edit_wait.prepare_for_owner(&self.owner_id);
+         if let Err(err) = self.enqueue_request(build_watchface_edit(request)) {
+             self.edit_wait.fail(err);
+         }
+@@ -104,17 +113,17 @@ impl WatchfaceSystem {
+     pub fn prepare_bg_image_wait(
+         &mut self,
+     ) -> oneshot::Receiver<anyhow::Result<protocol::BgImageResult>> {
+-        let (rx, _should_enqueue) = self.bg_image_wait.prepare();
++        let (rx, _should_enqueue) = self.bg_image_wait.prepare_for_owner(&self.owner_id);
+         rx
+     }
+ 
+     pub fn prepare_font_wait(&mut self) -> oneshot::Receiver<anyhow::Result<protocol::FontResult>> {
+-        let (rx, _should_enqueue) = self.font_wait.prepare();
++        let (rx, _should_enqueue) = self.font_wait.prepare_for_owner(&self.owner_id);
+         rx
+     }
+ 
+     pub fn request_support_data(&mut self) -> oneshot::Receiver<anyhow::Result<Vec<i32>>> {
+-        let (rx, should_enqueue) = self.support_data_wait.prepare();
++        let (rx, should_enqueue) = self.support_data_wait.prepare_for_owner(&self.owner_id);
+         if should_enqueue {
+             if let Err(err) = self.enqueue_request(build_watchface_get_support_data()) {
+                 self.support_data_wait.fail(err);
+diff --git a/src/device/xiaomi/packet/cipher.rs b/src/device/xiaomi/packet/cipher.rs
+index 39cb8d8..f013655 100644
+--- a/src/device/xiaomi/packet/cipher.rs
++++ b/src/device/xiaomi/packet/cipher.rs
+@@ -177,18 +177,12 @@ impl V2L2Cipher {
+ 
+ impl L2Cipher for V2L2Cipher {
+     fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, ()> {
+-        Ok(crate::crypto::aesctr::aes128_ctr_crypt(
+-            &crate::tools::vec_to_array_16_opt(&self.enc_key).unwrap(),
+-            &crate::tools::vec_to_array_16_opt(&self.enc_key).unwrap(),
+-            plaintext,
+-        ))
++        let key: &[u8; 16] = self.enc_key.as_slice().try_into().map_err(|_| ())?;
++        Ok(crate::crypto::aesctr::aes128_ctr_crypt(key, key, plaintext))
+     }
+ 
+     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, ()> {
+-        Ok(crate::crypto::aesctr::aes128_ctr_crypt(
+-            &crate::tools::vec_to_array_16_opt(&self.dec_key).unwrap(),
+-            &crate::tools::vec_to_array_16_opt(&self.dec_key).unwrap(),
+-            ciphertext,
+-        ))
++        let key: &[u8; 16] = self.dec_key.as_slice().try_into().map_err(|_| ())?;
++        Ok(crate::crypto::aesctr::aes128_ctr_crypt(key, key, ciphertext))
+     }
+ }
+diff --git a/src/device/xiaomi/packet/dispatcher.rs b/src/device/xiaomi/packet/dispatcher.rs
+index b142832..9ba4df9 100644
+--- a/src/device/xiaomi/packet/dispatcher.rs
++++ b/src/device/xiaomi/packet/dispatcher.rs
+@@ -40,9 +40,17 @@ pub struct XiaomiPacketEvent {
+     pub protobuf_packet_id: Option<u32>,
+ }
+ 
+-/// 每台设备一条接收流水线：完整的 L1 帧按到达顺序进队，由唯一的消费任务依次交给 SAR 和上层（对齐官方串行接收队列）。
++type RxAsyncTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
++
++enum RxItem {
++    Frame(Vec<u8>),
++    Callback(Box<dyn FnOnce() + Send + 'static>),
++    AsyncTask(RxAsyncTask),
++}
++
++/// 每台设备一条接收流水线：完整的 L1 帧与同连接断连回调按到达顺序进队，由唯一的消费任务依次交给 SAR 和上层（对齐官方串行接收队列）。
+ struct RxPipeline {
+-    tx: mpsc::UnboundedSender<Vec<u8>>,
++    tx: mpsc::UnboundedSender<RxItem>,
+     closed: Arc<AtomicBool>,
+ }
+ 
+@@ -100,7 +108,7 @@ pub fn on_packet(tk_handle: Handle, device_id: String, data: Vec<u8>) {
+         let pipeline = registry
+             .entry(device_id.clone())
+             .or_insert_with(|| spawn_rx_pipeline(tk_handle.clone(), device_id.clone()));
+-        let Err(mpsc::error::SendError(frame)) = pipeline.tx.send(frame) else {
++        let Err(mpsc::error::SendError(RxItem::Frame(frame))) = pipeline.tx.send(RxItem::Frame(frame)) else {
+             continue;
+         };
+         registry.remove(&device_id);
+@@ -120,7 +128,7 @@ pub fn on_packet(tk_handle: Handle, device_id: String, data: Vec<u8>) {
+         let pipeline = registry
+             .entry(device_id.clone())
+             .or_insert_with(|| spawn_rx_pipeline(tk_handle.clone(), device_id.clone()));
+-        if pipeline.tx.send(frame).is_err() {
++        if pipeline.tx.send(RxItem::Frame(frame)).is_err() {
+             registry.remove(&device_id);
+             log::error!(
+                 "[Dispatcher] cannot start rx pipeline for {}, dropping received frames",
+@@ -131,17 +139,89 @@ pub fn on_packet(tk_handle: Handle, device_id: String, data: Vec<u8>) {
+     }
+ }
+ 
++/// 将断连等生命周期回调排在该连接已收数据帧之后串行执行，避免队列中尚未消费的 ACK 或设备显式回包被断连抢跑。
++/// 若当前不存在活跃接收流水线（或通道已关闭），则立即同步执行回调。
++pub fn enqueue_after_pending_frames<F>(device_id: &str, callback: F)
++where
++    F: FnOnce() + Send + 'static,
++{
++    let pending_tx = {
++        let registry = rx_pipeline_registry()
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        registry
++            .get(device_id)
++            .filter(|p| !p.closed.load(Ordering::Acquire))
++            .map(|p| p.tx.clone())
++    };
++    if let Some(tx) = pending_tx {
++        if let Err(mpsc::error::SendError(RxItem::Callback(cb))) =
++            tx.send(RxItem::Callback(Box::new(callback)))
++        {
++            cb();
++        }
++    } else {
++        callback();
++    }
++}
++
++/// 将异步清理/回调任务排在该连接已收数据帧与既有回调之后串行执行，并等待该任务完成。
++/// 用于将 SAR 写失败中止统一纳入同连接的接收顺序；若当前不存在活跃接收流水线（或通道已关闭），则在当前任务直接执行。
++pub async fn run_after_pending_frames<F>(device_id: &str, task: F)
++where
++    F: std::future::Future<Output = ()> + Send + 'static,
++{
++    let pending_tx = {
++        let registry = rx_pipeline_registry()
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        registry
++            .get(device_id)
++            .filter(|p| !p.closed.load(Ordering::Acquire))
++            .map(|p| p.tx.clone())
++    };
++    if let Some(tx) = pending_tx {
++        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
++        let wrapped: RxAsyncTask = Box::pin(async move {
++            task.await;
++            let _ = done_tx.send(());
++        });
++        match tx.send(RxItem::AsyncTask(wrapped)) {
++            Ok(()) => {
++                let _ = done_rx.await;
++                return;
++            }
++            Err(mpsc::error::SendError(RxItem::AsyncTask(wrapped))) => {
++                wrapped.await;
++                return;
++            }
++            Err(_) => unreachable!(),
++        }
++    }
++    task.await;
++}
++
+ fn spawn_rx_pipeline(tk_handle: Handle, device_id: String) -> RxPipeline {
+-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
++    let (tx, mut rx) = mpsc::unbounded_channel::<RxItem>();
+     let closed = Arc::new(AtomicBool::new(false));
+     let closed_flag = closed.clone();
+     crate::asyncrt::spawn_with_handle(
+         async move {
+-            while let Some(frame) = rx.recv().await {
+-                if closed_flag.load(Ordering::Acquire) {
+-                    break;
++            while let Some(item) = rx.recv().await {
++                match item {
++                    RxItem::Frame(frame) => {
++                        if closed_flag.load(Ordering::Acquire) {
++                            continue;
++                        }
++                        process_frame(&device_id, frame).await;
++                    }
++                    RxItem::Callback(cb) => {
++                        cb();
++                    }
++                    RxItem::AsyncTask(fut) => {
++                        fut.await;
++                    }
+                 }
+-                process_frame(&device_id, frame).await;
+             }
+         },
+         tk_handle,
+@@ -235,14 +315,27 @@ async fn process_frame(device_id: &str, frame: Vec<u8>) {
+         let l1_clone = l1.clone();
+         move |rt| {
+             rt.with_device_mut(&device_id_lookup, |world, entity| {
+-                if let Some(dev) = world.get_mut::<XiaomiDevice>(entity) {
++                let (deliver, version, aborted) = if let Some(dev) = world.get_mut::<XiaomiDevice>(entity) {
+                     let version = dev.sar_version;
+                     if version == 2 {
+-                        return (dev.sar.lock().on_l1_packet(&l1_clone), Some(version));
++                        let (deliver, aborted) = dev.sar.lock().on_l1_packet_with_abort(&l1_clone);
++                        (deliver, Some(version), aborted)
++                    } else {
++                        (false, Some(version), None)
+                     }
+-                    return (false, Some(version));
++                } else {
++                    (false, None, None)
++                };
++                if let Some((source, aborted_gen, err)) = aborted {
++                    // 在原 ECS 操作内同步清理旧会话等待者，避免异步清理波及后续新会话
++                    crate::device::xiaomi::fail_device_slots_in_world(
++                        world,
++                        entity,
++                        &err,
++                        Some((source, aborted_gen)),
++                    );
+                 }
+-                (false, None)
++                (deliver, version)
+             })
+             .unwrap_or((false, None))
+         }
+@@ -384,4 +477,666 @@ mod tests {
+         buffer.extend_from_slice(&whole[50..]);
+         assert_eq!(drain_frames(&mut buffer), vec![whole]);
+     }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn firmware_ack_queued_before_disconnect_completes_as_reboot_success() {
++        use crate::device::xiaomi::{
++            components::install::{
++                InstallComponent, InstallSystem, TestTransferOutcome,
++                await_transfer_phase_for_test,
++            },
++            config::{InstallConfig, XiaomiDeviceConfig},
++            packet::mass::MassDataType,
++            r#type::ConnectType,
++        };
++
++        crate::ecs::init_runtime_default();
++        let addr = format!("test_fw_ack_then_disc_{}", std::process::id());
++        let dev = XiaomiDevice::new(
++            tokio::runtime::Handle::current(),
++            "Band".into(),
++            addr.clone(),
++            String::new(),
++            2,
++            ConnectType::BLE,
++            false,
++            XiaomiDeviceConfig::default(),
++            |_frames| async { Ok(()) },
++        );
++        let payload_acked = Arc::new(AtomicBool::new(false));
++        let (last_seq, session_gen) = {
++            let mut sar = dev.sar.lock();
++            let seq = sar.enqueue(vec![
++                crate::device::xiaomi::packet::v2::layer2::L2Channel::Mass as u8,
++                0x01,
++            ]);
++            let epoch = sar.session_epoch();
++            sar.watch_seq_ack(epoch, seq, Arc::clone(&payload_acked));
++            (seq, sar.current_generation())
++        };
++        let comp = InstallComponent::new();
++        let (_result_rx, mut interrupt_rx) = comp.register_test_firmware_waiter(session_gen);
++        let disc = comp.disconnect_handler();
++        let sys = InstallSystem::new(addr.clone(), InstallConfig::default());
++
++        let addr_spawn = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            rt.spawn_device(addr_spawn, (dev, comp, sys));
++        })
++        .await;
++
++        // 模拟蓝牙回调先收到最后一片 ACK 帧，紧接着在 ACK 尚未被异步流水线消费时立刻断连
++        let ack_frame = L1Packet::new(L1DataType::Ack, false, last_seq, vec![]).to_bytes();
++        on_packet(tokio::runtime::Handle::current(), addr.clone(), ack_frame);
++        enqueue_after_pending_frames(&addr, move || disc("device rebooted right after ack".into()));
++
++        let outcome = tokio::time::timeout(
++            std::time::Duration::from_secs(2),
++            await_transfer_phase_for_test(
++                MassDataType::Firmare,
++                &payload_acked,
++                &mut interrupt_rx,
++                async { std::future::pending::<anyhow::Result<()>>().await },
++            ),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++        assert_eq!(outcome, TestTransferOutcome::FirmwareRebootAfterFinalAck);
++        assert!(payload_acked.load(Ordering::Acquire));
++
++        let addr_rm = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            let _ = rt.remove_device(&addr_rm);
++        })
++        .await;
++        crate::device::xiaomi::cleanup_cached_state(&addr);
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn firmware_explicit_failure_queued_before_disconnect_reports_failure() {
++        use crate::device::xiaomi::{
++            components::install::{
++                InstallComponent, InstallSystem, await_install_result_phase_for_test,
++                handle_install_result_for_test,
++            },
++            config::{InstallConfig, XiaomiDeviceConfig},
++            packet::mass::MassDataType,
++            packet::v2::layer1cmd::{CmdCode, L1CmdBuilder},
++            r#type::ConnectType,
++        };
++        use pb::xiaomi::protocol;
++
++        crate::ecs::init_runtime_default();
++        let addr = format!("test_fw_fail_then_disc_{}", std::process::id());
++        let dev = XiaomiDevice::new(
++            tokio::runtime::Handle::current(),
++            "Band".into(),
++            addr.clone(),
++            String::new(),
++            2,
++            ConnectType::BLE,
++            false,
++            XiaomiDeviceConfig::default(),
++            |_frames| async { Ok(()) },
++        );
++        let session_gen = {
++            let mut sar = dev.sar.lock();
++            let rsp = L1CmdBuilder::new()
++                .cmd(CmdCode::CmdL1startRsp)
++                .tx_win(16)
++                .build()
++                .unwrap()
++                .to_payload_bytes();
++            sar.on_l1_packet(&L1Packet::new(L1DataType::Cmd, false, 0, rsp));
++            sar.current_generation()
++        };
++        let comp = InstallComponent::new();
++        let (result_rx, interrupt_rx) = comp.register_test_firmware_waiter(session_gen);
++        let disc = comp.disconnect_handler();
++        let sys = InstallSystem::new(addr.clone(), InstallConfig::default());
++
++        let addr_spawn = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            rt.spawn_device(addr_spawn, (dev, comp, sys));
++        })
++        .await;
++
++        // 构造设备显式失败的 PrepareOtaResponse（状态为 Busy 而非 Ready），紧接着立刻断连
++        let fail_pkt = protocol::WearPacket {
++            r#type: protocol::wear_packet::Type::System as i32,
++            id: protocol::system::SystemId::PrepareOta as u32,
++            payload: Some(protocol::wear_packet::Payload::System(protocol::System {
++                payload: Some(protocol::system::Payload::PrepareOtaResponse(
++                    protocol::prepare_ota::Response {
++                        prepare_status: protocol::PrepareStatus::Busy as i32,
++                        expected_slice_length: None,
++                        min_battery: None,
++                        progress: None,
++                    },
++                )),
++            })),
++        };
++        let l2 = L2Packet::pb_write(fail_pkt).to_bytes();
++        let fail_frame = L1Packet::new(L1DataType::Data, false, 0, l2).to_bytes();
++        on_packet(tokio::runtime::Handle::current(), addr.clone(), fail_frame);
++        enqueue_after_pending_frames(&addr, move || disc("link dropped after explicit failure".into()));
++
++        let event = tokio::time::timeout(
++            std::time::Duration::from_secs(2),
++            await_install_result_phase_for_test(
++                MassDataType::Firmare,
++                std::time::Duration::from_secs(2),
++                result_rx,
++                interrupt_rx,
++            ),
++        )
++        .await
++        .unwrap()
++        .unwrap()
++        .expect("explicit firmware failure response must arrive before disconnect");
++        let err = handle_install_result_for_test(MassDataType::Firmare, event).unwrap_err();
++        assert!(err.to_string().contains("firmware install reported status"));
++
++        let addr_rm = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            let _ = rt.remove_device(&addr_rm);
++        })
++        .await;
++        crate::device::xiaomi::cleanup_cached_state(&addr);
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn firmware_ack_queued_before_send_disconnect_completes_as_reboot_success() {
++        use crate::device::xiaomi::{
++            SendError,
++            components::install::{
++                InstallComponent, InstallSystem, TestTransferOutcome,
++                await_transfer_phase_for_test,
++            },
++            config::{InstallConfig, XiaomiDeviceConfig},
++            packet::mass::MassDataType,
++            packet::v2::layer1cmd::{CmdCode, L1CmdBuilder},
++            r#type::ConnectType,
++        };
++        use std::sync::atomic::AtomicUsize;
++
++        crate::ecs::init_runtime_default();
++        let addr = format!("test_fw_ack_send_disc_{}", std::process::id());
++        let comp = InstallComponent::new();
++        let disc = Arc::new(comp.disconnect_handler());
++
++        let send_calls = Arc::new(AtomicUsize::new(0));
++        let send_entered = Arc::new(tokio::sync::Notify::new());
++        let send_release = Arc::new(tokio::sync::Notify::new());
++        let send_done = Arc::new(tokio::sync::Notify::new());
++        let sender_addr = addr.clone();
++        let sender_disc = Arc::clone(&disc);
++        let sender_calls = Arc::clone(&send_calls);
++        let sender_entered = Arc::clone(&send_entered);
++        let sender_release = Arc::clone(&send_release);
++        let sender_done = Arc::clone(&send_done);
++
++        let dev = XiaomiDevice::new(
++            tokio::runtime::Handle::current(),
++            "Band".into(),
++            addr.clone(),
++            String::new(),
++            2,
++            ConnectType::BLE,
++            false,
++            XiaomiDeviceConfig::default(),
++            move |_frames| {
++                let n = sender_calls.fetch_add(1, Ordering::SeqCst);
++                let addr = sender_addr.clone();
++                let disc = Arc::clone(&sender_disc);
++                let entered = Arc::clone(&sender_entered);
++                let release = Arc::clone(&sender_release);
++                let done = Arc::clone(&sender_done);
++                async move {
++                    if n == 0 {
++                        // L1StartReq
++                        return Ok(());
++                    }
++                    // 模拟正在写出的帧卡住，期间对端已回最终 ACK 并排队在接收流水线中，随后写入发现物理断连
++                    entered.notify_one();
++                    release.notified().await;
++                    enqueue_after_pending_frames(&addr, move || {
++                        disc("send discovered physical disconnect".into());
++                    });
++                    done.notify_one();
++                    Err(SendError::Disconnected)
++                }
++            },
++        );
++        let sys = InstallSystem::new(addr.clone(), InstallConfig::default());
++        let addr_spawn = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            rt.spawn_device(addr_spawn, (dev, comp, sys));
++        })
++        .await;
++
++        // 先通过真实 RxPipeline 消费一次 L1StartRsp，建立活跃接收流水线并完成握手
++        let rsp = L1CmdBuilder::new()
++            .cmd(CmdCode::CmdL1startRsp)
++            .tx_win(16)
++            .build()
++            .unwrap()
++            .to_payload_bytes();
++        let rsp_frame = L1Packet::new(L1DataType::Cmd, false, 0, rsp).to_bytes();
++        on_packet(tokio::runtime::Handle::current(), addr.clone(), rsp_frame);
++        run_after_pending_frames(&addr, async {}).await;
++
++        let payload_acked = Arc::new(AtomicBool::new(false));
++        let (last_seq, _result_rx, mut interrupt_rx) = crate::ecs::with_rt_mut({
++            let addr = addr.clone();
++            let payload_acked = Arc::clone(&payload_acked);
++            move |rt| {
++                rt.with_device_mut(&addr, |world, entity| {
++                    let (seq, session_gen) = {
++                        let dev = world.get::<XiaomiDevice>(entity).unwrap();
++                        let mut sar = dev.sar.lock();
++                        let seq = sar.enqueue(vec![
++                            crate::device::xiaomi::packet::v2::layer2::L2Channel::Mass as u8,
++                            0x01,
++                        ]);
++                        let epoch = sar.session_epoch();
++                        sar.watch_seq_ack(epoch, seq, payload_acked);
++                        (seq, sar.current_generation())
++                    };
++                    let comp = world.get::<InstallComponent>(entity).unwrap();
++                    let (result_rx, interrupt_rx) = comp.register_test_firmware_waiter(session_gen);
++                    (seq, result_rx, interrupt_rx)
++                })
++                .unwrap()
++            }
++        })
++        .await;
++
++        // 等真实 Outbound 写任务进入模拟发送
++        tokio::time::timeout(std::time::Duration::from_secs(2), send_entered.notified())
++            .await
++            .unwrap();
++
++        // 占住 RxPipeline，让随后到达的最终 ACK 确定停留在接收队列中尚未被消费
++        let rx_gate_entered = Arc::new(tokio::sync::Notify::new());
++        let rx_gate_release = Arc::new(tokio::sync::Notify::new());
++        let gate_task = tokio::spawn({
++            let addr = addr.clone();
++            let entered = Arc::clone(&rx_gate_entered);
++            let release = Arc::clone(&rx_gate_release);
++            async move {
++                run_after_pending_frames(&addr, async move {
++                    entered.notify_one();
++                    release.notified().await;
++                })
++                .await;
++            }
++        });
++        tokio::time::timeout(std::time::Duration::from_secs(2), rx_gate_entered.notified())
++            .await
++            .unwrap();
++
++        // 最终固件 ACK 进入接收队列，紧接着放行发送任务返回物理断连错误（同时触发 bridge 断连回调与 SAR on_send_failure）
++        let ack_frame = L1Packet::new(L1DataType::Ack, false, last_seq, vec![]).to_bytes();
++        on_packet(tokio::runtime::Handle::current(), addr.clone(), ack_frame);
++        send_release.notify_one();
++        tokio::time::timeout(std::time::Duration::from_secs(2), send_done.notified())
++            .await
++            .unwrap();
++
++        // 在 RxPipeline 放行前，写入断连与 SAR 写失败都不得抢先结束安装等待者
++        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
++        assert!(matches!(
++            interrupt_rx.try_recv(),
++            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
++        ));
++
++        // 放行接收流水线：顺序必为 FinalAck -> PhysicalDisconnect -> on_send_failure
++        rx_gate_release.notify_one();
++        gate_task.await.unwrap();
++
++        let outcome = tokio::time::timeout(
++            std::time::Duration::from_secs(2),
++            await_transfer_phase_for_test(
++                MassDataType::Firmare,
++                &payload_acked,
++                &mut interrupt_rx,
++                async { std::future::pending::<anyhow::Result<()>>().await },
++            ),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++        assert_eq!(outcome, TestTransferOutcome::FirmwareRebootAfterFinalAck);
++        assert!(payload_acked.load(Ordering::Acquire));
++
++        let addr_rm = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            let _ = rt.remove_device(&addr_rm);
++        })
++        .await;
++        crate::device::xiaomi::cleanup_cached_state(&addr);
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn firmware_explicit_failure_queued_before_send_failure_reports_failure() {
++        use crate::device::xiaomi::{
++            SendError,
++            components::install::{
++                InstallComponent, InstallSystem, await_install_result_phase_for_test,
++                handle_install_result_for_test,
++            },
++            config::{InstallConfig, XiaomiDeviceConfig},
++            packet::mass::MassDataType,
++            packet::v2::layer1cmd::{CmdCode, L1CmdBuilder},
++            r#type::ConnectType,
++        };
++        use pb::xiaomi::protocol;
++        use std::sync::atomic::AtomicUsize;
++
++        crate::ecs::init_runtime_default();
++
++        // 覆盖两条发送侧错误分支：1) 写入发现物理断连（bridge 排队断连 + SendError::Disconnected）
++        // 2) 纯 SAR 写失败（SendError::Io，无物理断连）
++        for (case_idx, send_disconnect) in [(0usize, true), (1usize, false)] {
++            let addr = format!("test_fw_busy_send_err_{}_{}", std::process::id(), case_idx);
++            let comp = InstallComponent::new();
++            let disc = Arc::new(comp.disconnect_handler());
++
++            let send_calls = Arc::new(AtomicUsize::new(0));
++            let send_entered = Arc::new(tokio::sync::Notify::new());
++            let send_release = Arc::new(tokio::sync::Notify::new());
++            let send_done = Arc::new(tokio::sync::Notify::new());
++            let sender_addr = addr.clone();
++            let sender_disc = Arc::clone(&disc);
++            let sender_calls = Arc::clone(&send_calls);
++            let sender_entered = Arc::clone(&send_entered);
++            let sender_release = Arc::clone(&send_release);
++            let sender_done = Arc::clone(&send_done);
++
++            let dev = XiaomiDevice::new(
++                tokio::runtime::Handle::current(),
++                "Band".into(),
++                addr.clone(),
++                String::new(),
++                2,
++                ConnectType::BLE,
++                false,
++                XiaomiDeviceConfig::default(),
++                move |_frames| {
++                    let n = sender_calls.fetch_add(1, Ordering::SeqCst);
++                    let addr = sender_addr.clone();
++                    let disc = Arc::clone(&sender_disc);
++                    let entered = Arc::clone(&sender_entered);
++                    let release = Arc::clone(&sender_release);
++                    let done = Arc::clone(&sender_done);
++                    async move {
++                        if n == 0 {
++                            return Ok(());
++                        }
++                        entered.notify_one();
++                        release.notified().await;
++                        if send_disconnect {
++                            enqueue_after_pending_frames(&addr, move || {
++                                disc("send discovered disconnect after busy".into());
++                            });
++                            done.notify_one();
++                            Err(SendError::Disconnected)
++                        } else {
++                            done.notify_one();
++                            Err(SendError::Io("simulated gatt write failure".into()))
++                        }
++                    }
++                },
++            );
++            let sys = InstallSystem::new(addr.clone(), InstallConfig::default());
++            let addr_spawn = addr.clone();
++            crate::ecs::with_rt_mut(move |rt| {
++                rt.spawn_device(addr_spawn, (dev, comp, sys));
++            })
++            .await;
++
++            let rsp = L1CmdBuilder::new()
++                .cmd(CmdCode::CmdL1startRsp)
++                .tx_win(16)
++                .build()
++                .unwrap()
++                .to_payload_bytes();
++            on_packet(
++                tokio::runtime::Handle::current(),
++                addr.clone(),
++                L1Packet::new(L1DataType::Cmd, false, 0, rsp).to_bytes(),
++            );
++            run_after_pending_frames(&addr, async {}).await;
++
++            let (result_rx, mut interrupt_rx) = crate::ecs::with_rt_mut({
++                let addr = addr.clone();
++                move |rt| {
++                    rt.with_device_mut(&addr, |world, entity| {
++                        let session_gen = {
++                            let dev = world.get::<XiaomiDevice>(entity).unwrap();
++                            let mut sar = dev.sar.lock();
++                            let _ = sar.enqueue(vec![0x01, 0x02]);
++                            sar.current_generation()
++                        };
++                        let comp = world.get::<InstallComponent>(entity).unwrap();
++                        comp.register_test_firmware_waiter(session_gen)
++                    })
++                    .unwrap()
++                }
++            })
++            .await;
++
++            tokio::time::timeout(std::time::Duration::from_secs(2), send_entered.notified())
++                .await
++                .unwrap();
++
++            let rx_gate_entered = Arc::new(tokio::sync::Notify::new());
++            let rx_gate_release = Arc::new(tokio::sync::Notify::new());
++            let gate_task = tokio::spawn({
++                let addr = addr.clone();
++                let entered = Arc::clone(&rx_gate_entered);
++                let release = Arc::clone(&rx_gate_release);
++                async move {
++                    run_after_pending_frames(&addr, async move {
++                        entered.notify_one();
++                        release.notified().await;
++                    })
++                    .await;
++                }
++            });
++            tokio::time::timeout(std::time::Duration::from_secs(2), rx_gate_entered.notified())
++                .await
++                .unwrap();
++
++            // 显式 Busy 回包先入接收队列，紧接着放行真实发送任务返回错误
++            let fail_pkt = protocol::WearPacket {
++                r#type: protocol::wear_packet::Type::System as i32,
++                id: protocol::system::SystemId::PrepareOta as u32,
++                payload: Some(protocol::wear_packet::Payload::System(protocol::System {
++                    payload: Some(protocol::system::Payload::PrepareOtaResponse(
++                        protocol::prepare_ota::Response {
++                            prepare_status: protocol::PrepareStatus::Busy as i32,
++                            expected_slice_length: None,
++                            min_battery: None,
++                            progress: None,
++                        },
++                    )),
++                })),
++            };
++            let fail_frame = L1Packet::new(
++                L1DataType::Data,
++                false,
++                0,
++                L2Packet::pb_write(fail_pkt).to_bytes(),
++            )
++            .to_bytes();
++            on_packet(tokio::runtime::Handle::current(), addr.clone(), fail_frame);
++            send_release.notify_one();
++            tokio::time::timeout(std::time::Duration::from_secs(2), send_done.notified())
++                .await
++                .unwrap();
++
++            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
++            assert!(matches!(
++                interrupt_rx.try_recv(),
++                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
++            ));
++
++            rx_gate_release.notify_one();
++            gate_task.await.unwrap();
++
++            let event = tokio::time::timeout(
++                std::time::Duration::from_secs(2),
++                await_install_result_phase_for_test(
++                    MassDataType::Firmare,
++                    std::time::Duration::from_secs(2),
++                    result_rx,
++                    interrupt_rx,
++                ),
++            )
++            .await
++            .unwrap()
++            .unwrap()
++            .expect("explicit firmware Busy response must beat send failure");
++            let err = handle_install_result_for_test(MassDataType::Firmare, event).unwrap_err();
++            assert!(
++                err.to_string().contains("firmware install reported status: Busy"),
++                "unexpected error for case {}: {err:#}",
++                case_idx
++            );
++
++            let addr_rm = addr.clone();
++            crate::ecs::with_rt_mut(move |rt| {
++                let _ = rt.remove_device(&addr_rm);
++            })
++            .await;
++            crate::device::xiaomi::cleanup_cached_state(&addr);
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn firmware_ack_queued_before_non_disconnect_send_error_does_not_claim_reboot_success() {
++        use crate::device::xiaomi::{
++            SendError,
++            components::install::{
++                InstallComponent, InstallSystem, await_transfer_phase_for_test,
++            },
++            config::{InstallConfig, XiaomiDeviceConfig},
++            packet::mass::MassDataType,
++            packet::v2::layer1cmd::{CmdCode, L1CmdBuilder},
++            r#type::ConnectType,
++        };
++        use std::sync::atomic::AtomicUsize;
++
++        crate::ecs::init_runtime_default();
++        let addr = format!("test_fw_ack_send_io_err_{}", std::process::id());
++        let send_calls = Arc::new(AtomicUsize::new(0));
++        let send_entered = Arc::new(tokio::sync::Notify::new());
++        let send_release = Arc::new(tokio::sync::Notify::new());
++        let sender_calls = Arc::clone(&send_calls);
++        let sender_entered = Arc::clone(&send_entered);
++        let sender_release = Arc::clone(&send_release);
++
++        let dev = XiaomiDevice::new(
++            tokio::runtime::Handle::current(),
++            "Band".into(),
++            addr.clone(),
++            String::new(),
++            2,
++            ConnectType::BLE,
++            false,
++            XiaomiDeviceConfig::default(),
++            move |_frames| {
++                let n = sender_calls.fetch_add(1, Ordering::SeqCst);
++                let entered = Arc::clone(&sender_entered);
++                let release = Arc::clone(&sender_release);
++                async move {
++                    if n == 0 {
++                        return Ok(());
++                    }
++                    entered.notify_one();
++                    release.notified().await;
++                    Err(SendError::Io("transient write failure".into()))
++                }
++            },
++        );
++        let comp = InstallComponent::new();
++        let sys = InstallSystem::new(addr.clone(), InstallConfig::default());
++        let addr_spawn = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            rt.spawn_device(addr_spawn, (dev, comp, sys));
++        })
++        .await;
++
++        let rsp = L1CmdBuilder::new()
++            .cmd(CmdCode::CmdL1startRsp)
++            .tx_win(16)
++            .build()
++            .unwrap()
++            .to_payload_bytes();
++        on_packet(
++            tokio::runtime::Handle::current(),
++            addr.clone(),
++            L1Packet::new(L1DataType::Cmd, false, 0, rsp).to_bytes(),
++        );
++        run_after_pending_frames(&addr, async {}).await;
++
++        let payload_acked = Arc::new(AtomicBool::new(false));
++        let (last_seq, _result_rx, mut interrupt_rx) = crate::ecs::with_rt_mut({
++            let addr = addr.clone();
++            let payload_acked = Arc::clone(&payload_acked);
++            move |rt| {
++                rt.with_device_mut(&addr, |world, entity| {
++                    let (seq, session_gen) = {
++                        let dev = world.get::<XiaomiDevice>(entity).unwrap();
++                        let mut sar = dev.sar.lock();
++                        let seq = sar.enqueue(vec![
++                            crate::device::xiaomi::packet::v2::layer2::L2Channel::Mass as u8,
++                            0x01,
++                        ]);
++                        let epoch = sar.session_epoch();
++                        sar.watch_seq_ack(epoch, seq, payload_acked);
++                        (seq, sar.current_generation())
++                    };
++                    let comp = world.get::<InstallComponent>(entity).unwrap();
++                    let (result_rx, interrupt_rx) = comp.register_test_firmware_waiter(session_gen);
++                    (seq, result_rx, interrupt_rx)
++                })
++                .unwrap()
++            }
++        })
++        .await;
++
++        tokio::time::timeout(std::time::Duration::from_secs(2), send_entered.notified())
++            .await
++            .unwrap();
++
++        let ack_frame = L1Packet::new(L1DataType::Ack, false, last_seq, vec![]).to_bytes();
++        on_packet(tokio::runtime::Handle::current(), addr.clone(), ack_frame);
++        send_release.notify_one();
++
++        // 即使最后一片 ACK 已确认，非物理断连的 SAR 写失败属于 SessionReset，不得误报固件重启成功
++        let res = tokio::time::timeout(
++            std::time::Duration::from_secs(2),
++            await_transfer_phase_for_test(
++                MassDataType::Firmare,
++                &payload_acked,
++                &mut interrupt_rx,
++                async { std::future::pending::<anyhow::Result<()>>().await },
++            ),
++        )
++        .await
++        .unwrap();
++        assert!(res.is_err(), "non-disconnect send failure must not claim reboot success");
++        assert!(payload_acked.load(Ordering::Acquire));
++
++        let addr_rm = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            let _ = rt.remove_device(&addr_rm);
++        })
++        .await;
++        crate::device::xiaomi::cleanup_cached_state(&addr);
++    }
+ }
+diff --git a/src/device/xiaomi/packet/v2/layer2.rs b/src/device/xiaomi/packet/v2/layer2.rs
+index cc7a09f..7574bcc 100644
+--- a/src/device/xiaomi/packet/v2/layer2.rs
++++ b/src/device/xiaomi/packet/v2/layer2.rs
+@@ -140,7 +140,10 @@ impl L2Packet {
+ 
+     pub fn pb_write(packet: WearPacket) -> Self {
+         #[cfg(not(target_os = "espidf"))]
+-        log::trace!("l2_pb_write: {}", serde_json::to_string(&packet).unwrap());
++        log::trace!(
++            "l2_pb_write: {}",
++            serde_json::to_string(&packet).unwrap_or_default()
++        );
+         Self::new(L2Channel::Pb, L2OpCode::Write, packet.encode_to_vec())
+     }
+ 
+@@ -148,7 +151,7 @@ impl L2Packet {
+         #[cfg(not(target_os = "espidf"))]
+         log::trace!(
+             "l2_pb_write_enc: {}",
+-            serde_json::to_string(&packet).unwrap()
++            serde_json::to_string(&packet).unwrap_or_default()
+         );
+         let ct = cipher
+             .encrypt(&packet.encode_to_vec())
+diff --git a/src/device/xiaomi/sar/mod.rs b/src/device/xiaomi/sar/mod.rs
+index 445415b..1815dc1 100644
+--- a/src/device/xiaomi/sar/mod.rs
++++ b/src/device/xiaomi/sar/mod.rs
+@@ -1,5 +1,8 @@
+ use std::collections::{HashSet, VecDeque};
+-use std::sync::Arc;
++use std::sync::{
++    Arc,
++    atomic::{AtomicBool, AtomicU64, Ordering},
++};
+ 
+ #[cfg(not(target_arch = "wasm32"))]
+ use std::time::{Duration, Instant};
+@@ -98,15 +101,16 @@ impl SarLinkParams {
+     }
+ }
+ 
+-/// 一批要写出的帧，外加其中要等 ACK 的数据帧（发送时的会话代数，序号）。
++/// 一批要写出的帧，外加所属会话代次及要等 ACK 的数据帧（发送时的会话代次，序号）。
+ struct OutboundBatch {
++    generation: u64,
+     frames: Vec<Vec<u8>>,
+-    data: Vec<(u32, u8)>,
++    data: Vec<(u64, u8)>,
+ }
+ 
+ /// 一个数据帧真正写完（交给蓝牙/串口）的时刻。
+ struct WrittenFrame {
+-    generation: u32,
++    generation: u64,
+     seq: u8,
+     at: Instant,
+ }
+@@ -124,19 +128,44 @@ struct Outbound {
+ }
+ 
+ impl Outbound {
+-    fn spawn(sender: SendFn, device_id: String, tk_handle: Handle, written: WriteLog) -> Self {
++    fn spawn(
++        sender: SendFn,
++        device_id: String,
++        tk_handle: Handle,
++        written: WriteLog,
++        source: Arc<Notify>,
++        current_generation: Arc<AtomicU64>,
++    ) -> Self {
+         let (tx, mut rx) = mpsc::unbounded_channel::<OutboundBatch>();
+         spawn_with_handle(
+             async move {
+                 while let Some(mut batch) = rx.recv().await {
+-                    // 把已经排着的帧并成一次写出，少过几次发送锁
++                    let active_gen = current_generation.load(Ordering::Acquire);
++                    if batch.generation != active_gen {
++                        continue;
++                    }
++                    // 把已经排着的同代帧并成一次写出，少过几次发送锁；若会话已切到新代次，丢弃旧批次改发新批次
+                     while let Ok(more) = rx.try_recv() {
+-                        batch.frames.extend(more.frames);
+-                        batch.data.extend(more.data);
++                        let latest_gen = current_generation.load(Ordering::Acquire);
++                        if more.generation != latest_gen {
++                            continue;
++                        }
++                        if batch.generation != latest_gen {
++                            batch = more;
++                        } else {
++                            batch.frames.extend(more.frames);
++                            batch.data.extend(more.data);
++                        }
++                    }
++                    let batch_gen = batch.generation;
++                    if batch_gen != current_generation.load(Ordering::Acquire) {
++                        continue;
+                     }
+                     match (sender)(batch.frames).await {
+                         Ok(()) => {
+-                            if !batch.data.is_empty() {
++                            if !batch.data.is_empty()
++                                && batch_gen == current_generation.load(Ordering::Acquire)
++                            {
+                                 let at = Instant::now();
+                                 let mut log = written.lock();
+                                 log.extend(batch.data.into_iter().map(|(generation, seq)| {
+@@ -148,7 +177,17 @@ impl Outbound {
+                                 }
+                             }
+                         }
+-                        Err(err) => SarController::on_send_failure(&device_id, err).await,
++                        Err(err) => {
++                            if batch_gen == current_generation.load(Ordering::Acquire) {
++                                SarController::on_send_failure(
++                                    &device_id,
++                                    source.clone(),
++                                    batch_gen,
++                                    err,
++                                )
++                                .await;
++                            }
++                        }
+                     }
+                 }
+             },
+@@ -157,13 +196,17 @@ impl Outbound {
+         Self { tx }
+     }
+ 
+-    fn send(&self, frames: Vec<Vec<u8>>) {
+-        self.send_tracked(frames, Vec::new());
++    fn send(&self, generation: u64, frames: Vec<Vec<u8>>) {
++        self.send_tracked(generation, frames, Vec::new());
+     }
+ 
+-    fn send_tracked(&self, frames: Vec<Vec<u8>>, data: Vec<(u32, u8)>) {
++    fn send_tracked(&self, generation: u64, frames: Vec<Vec<u8>>, data: Vec<(u64, u8)>) {
+         if !frames.is_empty() {
+-            let _ = self.tx.send(OutboundBatch { frames, data });
++            let _ = self.tx.send(OutboundBatch {
++                generation,
++                frames,
++                data,
++            });
+         }
+     }
+ }
+@@ -173,8 +216,8 @@ pub struct SarController {
+     outbound: Outbound,
+     /// 有序发送任务记下的「数据帧真正写出去的时刻」，用来把重传计时改成从写完开始算
+     written: WriteLog,
+-    /// 发送序号每归零一次（中止/重启会话）就 +1，作废之前那一代的写出记录
+-    tx_generation: u32,
++    /// 会话代次：每次中止/重启会话都单调递增，用于作废旧写出记录、丢弃排队旧帧与忽略旧写失败回调
++    tx_generation: Arc<AtomicU64>,
+     tk_handle: Handle,
+     device_id: String,
+     pub command_pool: CommandPool,
+@@ -211,9 +254,14 @@ pub struct SarController {
+     last_nak_retransmit: Option<(u8, Instant)>,
+     /// 记录已经确认的 seq，供上层查询（会在 seq 重用或消费后清理）。
+     acked: HashSet<u8>,
++    /// 独立于 ECS 实体生命周期的最终 ACK 观察者：在 `ack_through` 收到对应 `(epoch, seq)` ACK 时同步置 `true`。
++    ack_watchers: Vec<(u32, u8, Arc<AtomicBool>)>,
+     ack_notify: Arc<Notify>,
+     profiler: TransportProfilerHandle,
+     timeout_checker: Option<TaskHandle>,
++    /// 链路已中止（发送失败 / 重传超限）：等 ACK 的上层（MASS 图传）据此立刻失败，
++    /// 而不是干等到自己的超时。收到任何回包即视为链路又活了，自动清掉。
++    aborted: bool,
+ }
+ 
+ impl SarController {
+@@ -232,15 +280,19 @@ impl SarController {
+         );
+ 
+         let written: WriteLog = Arc::new(parking_lot::Mutex::new(Vec::new()));
++        let ack_notify = Arc::new(Notify::new());
++        let tx_generation = Arc::new(AtomicU64::new(0));
+         let mut ctrl = Self {
+             outbound: Outbound::spawn(
+                 sender,
+                 device_id.clone(),
+                 tk_handle.clone(),
+                 written.clone(),
++                ack_notify.clone(),
++                tx_generation.clone(),
+             ),
+             written,
+-            tx_generation: 0,
++            tx_generation,
+             tk_handle,
+             device_id: device_id.clone(),
+             command_pool: CommandPool::new(),
+@@ -270,9 +322,11 @@ impl SarController {
+             session_epoch: 0,
+             last_nak_retransmit: None,
+             acked: HashSet::new(),
+-            ack_notify: Arc::new(Notify::new()),
++            ack_watchers: Vec::new(),
++            ack_notify,
+             profiler,
+             timeout_checker: None,
++            aborted: false,
+         };
+ 
+         // 启动定时检查超时任务
+@@ -369,6 +423,11 @@ impl SarController {
+         self.acked.contains(&seq)
+     }
+ 
++    /// 链路是否已被中止（发送失败 / 重传超限）。上层等 ACK 的循环据此立刻失败。
++    pub fn is_aborted(&self) -> bool {
++        self.aborted
++    }
++
+     /// 判断一组 seq 是否全部确认。
+     pub fn is_all_acked(&self, seqs: &[u8]) -> bool {
+         seqs.iter().all(|s| self.acked.contains(s))
+@@ -384,6 +443,23 @@ impl SarController {
+         self.acked.remove(&seq);
+     }
+ 
++    /// 登记一个独立于 ECS 实体生命周期的原子完成标志：当本会话内 `(epoch, seq)` 收到设备 ACK 时同步置 `true`。
++    pub(crate) fn watch_seq_ack(&mut self, epoch: u32, seq: u8, acked: Arc<AtomicBool>) {
++        if self.session_epoch != epoch {
++            return;
++        }
++        if self.acked.contains(&seq) {
++            acked.store(true, Ordering::Release);
++            return;
++        }
++        self.ack_watchers.push((epoch, seq, acked));
++    }
++
++    #[inline]
++    pub(crate) fn generation_handle(&self) -> Arc<AtomicU64> {
++        Arc::clone(&self.tx_generation)
++    }
++
+     fn alloc_seq(&mut self) -> u8 {
+         let seq = self.tx_next_seq;
+         self.tx_next_seq = self.tx_next_seq.wrapping_add(1);
+@@ -478,10 +554,21 @@ impl SarController {
+             .is_some_and(|at| now.duration_since(at) < DUPLICATE_START_RSP_GRACE)
+     }
+ 
++    #[inline]
++    pub(crate) fn current_generation(&self) -> u64 {
++        self.tx_generation.load(Ordering::Acquire)
++    }
++
++    #[inline]
++    fn bump_generation(&self) -> u64 {
++        self.tx_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
++    }
++
+     /// 清空收发序号状态，回到会话初始（对齐官方 clearTranCtl）
+     fn reset_sequence_state(&mut self) {
+         self.tx_queue.clear();
+-        self.tx_generation = self.tx_generation.wrapping_add(1);
++        self.ack_watchers.clear();
++        self.bump_generation();
+         self.tx_next_seq = 0;
+         self.tx_base = 0;
+         self.rx_expect_seq = 0;
+@@ -489,6 +576,7 @@ impl SarController {
+         self.stop_cum_ack_timer();
+         self.rx_cum_ack_seq = 0;
+         self.acked.clear();
++        self.ack_watchers.clear();
+         self.last_nak_retransmit = None;
+     }
+ 
+@@ -538,7 +626,7 @@ impl SarController {
+             Some(true),
+             None,
+         );
+-        self.outbound.send(vec![bytes]);
++        self.outbound.send(self.current_generation(), vec![bytes]);
+     }
+ 
+     fn send_nak(&self, seq: u8) {
+@@ -554,7 +642,7 @@ impl SarController {
+             Some(false),
+             None,
+         );
+-        self.outbound.send(vec![bytes]);
++        self.outbound.send(self.current_generation(), vec![bytes]);
+     }
+ 
+     fn start_cum_ack_timer(&mut self, device: String) {
+@@ -599,8 +687,16 @@ impl SarController {
+                     let dev_id = device.clone();
+                     crate::ecs::with_rt_mut(move |rt| {
+                         let _ = rt.with_device_mut(&dev_id, |world, entity| {
+-                            if let Some(dev) = world.get_mut::<super::XiaomiDevice>(entity) {
+-                                dev.sar.lock().check_timeouts_internal();
++                            let aborted = world
++                                .get_mut::<super::XiaomiDevice>(entity)
++                                .and_then(|dev| dev.sar.lock().check_timeouts_internal_local());
++                            if let Some((source, aborted_gen, err)) = aborted {
++                                super::fail_device_slots_in_world(
++                                    world,
++                                    entity,
++                                    &err,
++                                    Some((source, aborted_gen)),
++                                );
+                             }
+                         });
+                     })
+@@ -611,7 +707,7 @@ impl SarController {
+         )
+     }
+ 
+-    fn check_timeouts_internal(&mut self) {
++    fn check_timeouts_internal_local(&mut self) -> Option<(Arc<Notify>, u64, anyhow::Error)> {
+         let now = Instant::now();
+ 
+         if !self.cmd_exchanged {
+@@ -640,10 +736,10 @@ impl SarController {
+ 
+         // 对齐官方：只有队头（最老的待确认帧）超时才算数，超时就把窗口内所有待确认帧整体重传
+         let Some(base) = self.tx_queue.front() else {
+-            return;
++            return None;
+         };
+         if !base.wait_ack || now < base.deadline {
+-            return;
++            return None;
+         }
+         if base.retries >= MAX_PACKET_RETRIES {
+             log::warn!(
+@@ -654,11 +750,12 @@ impl SarController {
+             );
+             // 只清队列而不重新握手的话，本端序号已经前进、设备还停在丢的那一帧上，
+             // 之后发出的每一帧都会被设备当成乱序帧拒收，直到重连为止。
+-            self.abort_all_pending(crate::anyhow_site!(
++            let err = crate::anyhow_site!(
+                 "SAR retransmission limit exceeded: device stopped acknowledging (timed out)"
+-            ));
++            );
++            let (source, aborted_gen) = self.abort_all_pending_local(&err);
+             self.restart_session();
+-            return;
++            return Some((source, aborted_gen, err));
+         }
+         for item in self.tx_queue.iter_mut() {
+             if item.wait_ack {
+@@ -670,6 +767,21 @@ impl SarController {
+             base.retries = base.retries.saturating_add(1);
+         }
+         self.try_run_next();
++        None
++    }
++
++    #[cfg(test)]
++    fn check_timeouts_internal(&mut self) {
++        if let Some((source, aborted_gen, err)) = self.check_timeouts_internal_local() {
++            let device_id = self.device_id.clone();
++            let handle = self.tk_handle.clone();
++            spawn_with_handle(
++                async move {
++                    super::fail_device_slots(&device_id, err, Some((source, aborted_gen))).await;
++                },
++                handle,
++            );
++        }
+     }
+ 
+     /// 对齐官方：重传计时从这一帧真正写完才开始（官方在 L0 写循环结束后才挂定时器）。
+@@ -680,8 +792,9 @@ impl SarController {
+     /// 再超时，三次后中止成「SAR retransmission limit exceeded」。
+     fn apply_write_completions(&mut self) {
+         let written = std::mem::take(&mut *self.written.lock());
++        let active_gen = self.current_generation();
+         for frame in written {
+-            if frame.generation != self.tx_generation {
++            if frame.generation != active_gen {
+                 continue;
+             }
+             let refreshed = frame.at + self.send_timeout;
+@@ -697,68 +810,158 @@ impl SarController {
+         }
+     }
+ 
+-    /// 丢弃所有在途/排队的数据并让等待者立刻失败。序号状态留到下次真正发数据时随会话重启一起归零，
+-    /// 这样链路已断时不会反复发 L1StartReq。
+-    pub fn abort_all_pending(&mut self, err: anyhow::Error) {
++    /// 在本控制器上清空队列并推进代次，返回 `(source, aborted_gen)` 供调用方立即同步或异步清理等待者。
++    fn abort_all_pending_local(&mut self, err: &anyhow::Error) -> (Arc<Notify>, u64) {
+         log::warn!(
+             "[SarController] Aborting all pending packets for {}: {err:#}",
+             self.device_id
+         );
++        let aborted_gen = self.current_generation();
+         self.tx_queue.clear();
+-        self.tx_generation = self.tx_generation.wrapping_add(1);
++        self.ack_watchers.clear();
++        self.bump_generation();
+         self.command_pool = CommandPool::new();
+         self.session_epoch = self.session_epoch.wrapping_add(1);
+         self.needs_restart = true;
++        self.aborted = true;
+         self.ack_notify.notify_waiters();
++        (self.ack_notifier(), aborted_gen)
++    }
+ 
++    /// 丢弃所有在途/排队的数据并让等待者立刻失败。序号状态留到下次真正发数据时随会话重启一起归零，
++    /// 这样链路已断时不会反复发 L1StartReq。
++    pub fn abort_all_pending(&mut self, err: anyhow::Error) {
++        let (source, aborted_gen) = self.abort_all_pending_local(&err);
+         let device_id = self.device_id.clone();
+         let handle = self.tk_handle.clone();
+         spawn_with_handle(
+             async move {
+-                crate::device::xiaomi::fail_all_device_slots(&device_id, err).await;
++                super::fail_device_slots(&device_id, err, Some((source, aborted_gen))).await;
+             },
+             handle,
+         );
+     }
+ 
+-    async fn on_send_failure(device_id: &str, err: super::SendError) {
++    /// 仅当来源控制器与会话代次均匹配当前会话时才中止，返回 `(source, aborted_gen)` 供同 ECS 闭包同步清理。
++    pub(crate) fn abort_if_matching_session_local(
++        &mut self,
++        source: &Arc<Notify>,
++        generation: u64,
++        err: &anyhow::Error,
++    ) -> Option<(Arc<Notify>, u64)> {
++        if Arc::ptr_eq(source, &self.ack_notify) && self.current_generation() == generation {
++            Some(self.abort_all_pending_local(err))
++        } else {
++            None
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn abort_if_matching_session(
++        &mut self,
++        source: &Arc<Notify>,
++        generation: u64,
++        err: anyhow::Error,
++    ) -> bool {
++        if let Some((src, aborted_gen)) = self.abort_if_matching_session_local(source, generation, &err) {
++            let device_id = self.device_id.clone();
++            let handle = self.tk_handle.clone();
++            spawn_with_handle(
++                async move {
++                    super::fail_device_slots(&device_id, err, Some((src, aborted_gen))).await;
++                },
++                handle,
++            );
++            true
++        } else {
++            false
++        }
++    }
++
++    async fn on_send_failure(
++        device_id: &str,
++        source: Arc<Notify>,
++        generation: u64,
++        err: super::SendError,
++    ) {
+         log::warn!(
+-            "[SarController] Transport send failed for {}: {:?}",
++            "[SarController] Transport send failed for {} (gen={}): {:?}",
+             device_id,
++            generation,
+             err
+         );
+         let dev_id = device_id.to_string();
+-        crate::ecs::with_rt_mut(move |rt| {
+-            let _ = rt.with_device_mut(&dev_id, |world, entity| {
+-                if let Some(dev) = world.get_mut::<super::XiaomiDevice>(entity) {
+-                    dev.sar.lock().abort_all_pending(crate::anyhow_site!(
+-                        "Transport send failed: {err:?}"
+-                    ));
+-                }
+-            });
++        // 将写失败后的会话中止与等待者清理纳入同一连接的接收流水线顺序：
++        // 确保先消费完已入队的最终 ACK、设备显式回包以及先于本错误排队的物理断连通知，
++        // 避免发送侧失败抢跑覆盖已确认送达的固件重启或设备显式失败状态。
++        super::packet::dispatcher::run_after_pending_frames(device_id, async move {
++            if let Err(err) = crate::ecs::try_with_rt_mut(move |rt| {
++                let _ = rt.with_device_mut(&dev_id, |world, entity| {
++                    let abort_err = crate::anyhow_site!("Transport send failed: {err:?}");
++                    let aborted = world
++                        .get_mut::<super::XiaomiDevice>(entity)
++                        .and_then(|dev| {
++                            dev.sar
++                                .lock()
++                                .abort_if_matching_session_local(&source, generation, &abort_err)
++                        });
++                    if let Some((src, aborted_gen)) = aborted {
++                        // 在当前 ECS 操作内当场同步摘出旧会话等待者，彻底消除异步清理排队窗口
++                        super::fail_device_slots_in_world(
++                            world,
++                            entity,
++                            &abort_err,
++                            Some((src, aborted_gen)),
++                        );
++                    }
++                });
++            })
++            .await
++            {
++                log::warn!("Unable to notify Xiaomi waiters after send failure: {err:#}");
++            }
+         })
+         .await;
+     }
+ 
+     pub fn on_l1_packet(&mut self, l1: &L1Packet) -> bool {
++        let (deliver_up, aborted) = self.on_l1_packet_with_abort(l1);
++        if let Some((source, aborted_gen, err)) = aborted {
++            let device_id = self.device_id.clone();
++            let handle = self.tk_handle.clone();
++            spawn_with_handle(
++                async move {
++                    super::fail_device_slots(&device_id, err, Some((source, aborted_gen))).await;
++                },
++                handle,
++            );
++        }
++        deliver_up
++    }
++
++    /// 在 ECS 闭包内同步处理 L1 包：若对端重握或连续 NAK 触发了会话中止，返回待清理令牌供调用方在原 ECS 闭包内当场同步清理。
++    pub(crate) fn on_l1_packet_with_abort(
++        &mut self,
++        l1: &L1Packet,
++    ) -> (bool, Option<(Arc<Notify>, u64, anyhow::Error)>) {
++        // 收到任何回包 = 链路是活的：清掉中止标记（重连后重建的控制器本来就是干净的）
++        self.aborted = false;
+         match l1.pkt_type {
+             L1DataType::Ack => {
+                 self.handle_ack(l1.seq);
+-                false
+-            }
+-            L1DataType::Nak => {
+-                self.handle_nak(l1.seq);
+-                false
++                (false, None)
+             }
++            L1DataType::Nak => (false, self.handle_nak(l1.seq)),
+             L1DataType::Cmd => {
++                let mut aborted = None;
+                 if let Some(cmd) = L1CmdPacket::from_payload_bytes(&l1.payload) {
+                     match cmd.cmd {
+                         CmdCode::CmdL1startRsp => self.handle_start_rsp(&cmd),
+-                        CmdCode::CmdL1startReq => self.handle_peer_start_req(&cmd),
++                        CmdCode::CmdL1startReq => aborted = self.handle_peer_start_req(&cmd),
+                         _ => {}
+                     }
+                 }
+-                false
++                (false, aborted)
+             }
+             L1DataType::Data => {
+                 let channel = l1.payload.get(0).and_then(|b| L2Channel::try_from(*b).ok());
+@@ -766,13 +969,13 @@ impl SarController {
+                 let ackable = self.cmd_exchanged
+                     && !matches!(channel, Some(L2Channel::Network | L2Channel::MultiModal));
+                 if !ackable {
+-                    return true;
++                    return (true, None);
+                 }
+ 
+                 if l1.frx {
+                     // 快速接收(frx)不需要 ACK，也不占用顺序序号空间——与官方一致不推进
+                     // rx_expect_seq，否则一旦设备走 frx，期望序号会与设备永久错位致后续误 NAK。
+-                    return true;
++                    return (true, None);
+                 }
+ 
+                 if l1.seq != self.rx_expect_seq {
+@@ -786,7 +989,7 @@ impl SarController {
+                         // 让它停下；不回 NAK，免得每个重复帧都触发一次整窗重传。
+                         self.send_ack(self.rx_expect_seq.wrapping_sub(1));
+                     }
+-                    return false;
++                    return (false, None);
+                 }
+ 
+                 let immediate = u32::from(self.rx_cum_ack_index)
+@@ -803,7 +1006,7 @@ impl SarController {
+ 
+                 self.rx_expect_seq = self.rx_expect_seq.wrapping_add(1);
+                 self.rx_in_order_seen = true;
+-                true
++                (true, None)
+             }
+         }
+     }
+@@ -850,35 +1053,52 @@ impl SarController {
+ 
+     /// 设备主动发起 L1Start：官方收到后 clearTranCtl 再回 L1StartRsp。会话中途收到说明
+     /// 设备侧已经清空了会话，本端在途数据作废、序号归零；以前这里直接忽略，设备就再也收不到回包。
+-    fn handle_peer_start_req(&mut self, cmd: &L1CmdPacket) {
++    fn handle_peer_start_req(
++        &mut self,
++        cmd: &L1CmdPacket,
++    ) -> Option<(Arc<Notify>, u64, anyhow::Error)> {
++        let mut aborted = None;
+         if self.cmd_exchanged {
+             log::warn!(
+                 "[SarController] Device {} restarted the L1 session",
+                 self.device_id
+             );
+-            self.abort_all_pending(crate::anyhow_site!(
++            let err = crate::anyhow_site!(
+                 "device restarted the L1 session; pending transfer dropped"
+-            ));
++            );
++            let (source, aborted_gen) = self.abort_all_pending_local(&err);
+             self.reset_sequence_state();
++            aborted = Some((source, aborted_gen, err));
+         }
+         if let Some(win) = cmd.get_tx_win() {
+             self.tx_win = win.clamp(1, u16::from(u8::MAX)) as u8;
+         }
+         self.needs_restart = false;
+         self.cmd_exchanged = true;
++        self.aborted = false;
+         self.start_req_deadline = None;
+         let rsp = self.build_start_cmd(CmdCode::CmdL1startRsp);
+         self.command_pool.push_cmd_front(rsp);
+         self.try_run_next();
++        aborted
+     }
+ 
+     /// 把 seq 及之前的待确认帧出队，返回是否有推进
+     fn ack_through(&mut self, seq: u8) -> bool {
+         let mut advanced = false;
++        let current_epoch = self.session_epoch;
+         while let Some(item) = self.tx_queue.front() {
+             if Self::seq_le(item.packet.seq, seq) {
+                 let seq_val = item.packet.seq;
+                 self.acked.insert(seq_val);
++                self.ack_watchers.retain(|(watch_epoch, watch_seq, flag)| {
++                    if *watch_epoch == current_epoch && *watch_seq == seq_val {
++                        flag.store(true, Ordering::Release);
++                        false
++                    } else {
++                        true
++                    }
++                });
+                 self.tx_queue.pop_front();
+                 self.tx_base = self.tx_base.wrapping_add(1);
+                 advanced = true;
+@@ -907,7 +1127,7 @@ impl SarController {
+         self.try_run_next();
+     }
+ 
+-    fn handle_nak(&mut self, seq: u8) {
++    fn handle_nak(&mut self, seq: u8) -> Option<(Arc<Notify>, u64, anyhow::Error)> {
+         self.profiler.record(
+             "sar",
+             "nak_received",
+@@ -926,12 +1146,12 @@ impl SarController {
+         let holdoff = self.send_timeout / 4;
+         if let Some((last_seq, at)) = self.last_nak_retransmit {
+             if last_seq == seq && now.duration_since(at) < holdoff {
+-                return;
++                return None;
+             }
+         }
+ 
+         let Some(base) = self.tx_queue.front() else {
+-            return;
++            return None;
+         };
+         let base_covered = Self::seq_le(seq, base.packet.seq);
+         if base_covered && base.retries >= MAX_PACKET_RETRIES {
+@@ -943,11 +1163,12 @@ impl SarController {
+                 seq,
+                 base.packet.seq
+             );
+-            self.abort_all_pending(crate::anyhow_site!(
++            let err = crate::anyhow_site!(
+                 "SAR retransmission limit exceeded: device keeps rejecting packets (timed out)"
+-            ));
++            );
++            let (source, aborted_gen) = self.abort_all_pending_local(&err);
+             self.restart_session();
+-            return;
++            return Some((source, aborted_gen, err));
+         }
+ 
+         for item in self.tx_queue.iter_mut() {
+@@ -963,6 +1184,7 @@ impl SarController {
+         }
+         self.last_nak_retransmit = Some((seq, now));
+         self.try_run_next();
++        None
+     }
+ 
+     fn seq_le(a: u8, b: u8) -> bool {
+@@ -980,9 +1202,8 @@ impl SarController {
+             frames.push(L1Packet::new(L1DataType::Cmd, false, 0, cmd).to_bytes());
+             cmd_count += 1;
+         }
+-
+         // 要等 ACK 的数据帧：写完后据此刷新重传截止时间
+-        let generation = self.tx_generation;
++        let generation = self.current_generation();
+         let mut tracked = Vec::new();
+ 
+         // 再按序号顺序把所有被标记的帧一次补发（以前一次只补一帧，剩下的要等下一轮才发）
+@@ -1062,7 +1283,7 @@ impl SarController {
+                 )),
+             );
+         }
+-        self.outbound.send_tracked(frames, tracked);
++        self.outbound.send_tracked(generation, frames, tracked);
+     }
+ }
+ 
+@@ -1262,7 +1483,7 @@ mod tests {
+ 
+         expire_base(&mut sar);
+         sar.written.lock().push(WrittenFrame {
+-            generation: sar.tx_generation.wrapping_sub(1),
++            generation: sar.current_generation().wrapping_sub(1),
+             seq,
+             at: Instant::now(),
+         });
+@@ -1535,4 +1756,101 @@ mod tests {
+         assert_eq!(sar.tx_win, 32);
+         assert_eq!(shared_link_reports(&mut events, "test_spp_start_rsp"), 0);
+     }
++
++    #[tokio::test]
++    async fn stale_session_write_failure_does_not_abort_restarted_session() {
++        let (mut sar, _sent) = new_controller("test_stale_gen_abort", SarLinkParams::SPP);
++        sar.on_l1_packet(&start_rsp());
++        sar.enqueue(vec![L2Channel::Pb as u8, 1]);
++        let old_gen = sar.current_generation();
++        let source = sar.ack_notifier();
++
++        // 模拟设备重启会话并恢复正常，新会话开始发包
++        let req = L1CmdBuilder::new()
++            .cmd(CmdCode::CmdL1startReq)
++            .tx_win(8)
++            .build()
++            .unwrap()
++            .to_payload_bytes();
++        sar.on_l1_packet(&L1Packet::new(L1DataType::Cmd, false, 0, req));
++        assert!(!sar.is_aborted());
++        assert_eq!(sar.enqueue(vec![L2Channel::Pb as u8, 2]), 0);
++        let new_epoch = sar.session_epoch();
++
++        // 旧会话的写失败回调延迟到达：必须被代次校验忽略，不能中止新会话
++        let aborted = sar.abort_if_matching_session(
++            &source,
++            old_gen,
++            crate::anyhow_site!("late write error from old session"),
++        );
++        assert!(!aborted);
++        assert!(!sar.is_aborted());
++        assert_eq!(sar.session_epoch(), new_epoch);
++        assert_eq!(sar.tx_queue.len(), 1);
++    }
++
++    #[tokio::test]
++    async fn queued_frames_from_previous_session_are_dropped_by_outbound() {
++        let gate = Arc::new(tokio::sync::Semaphore::new(0));
++        let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
++        let first_call = Arc::new(std::sync::atomic::AtomicBool::new(true));
++        let sender: SendFn = {
++            let gate = gate.clone();
++            let sent = sent.clone();
++            let first_call = first_call.clone();
++            Arc::new(move |frames| {
++                let gate = gate.clone();
++                let sent = sent.clone();
++                let is_first = first_call.swap(false, Ordering::AcqRel);
++                Box::pin(async move {
++                    if is_first {
++                        // 卡住首包，让后续旧会话批次先堆在 channel 里，然后模拟旧会话延迟写失败
++                        gate.acquire().await.unwrap().forget();
++                        return Err(super::super::SendError::Io("stale batch failed".into()));
++                    }
++                    sent.lock().unwrap().extend(frames);
++                    Ok(())
++                })
++            })
++        };
++
++        let mut sar = SarController::new(
++            tokio::runtime::Handle::current(),
++            sender,
++            "test_drop_stale_outbound".to_string(),
++            TransportProfilerHandle::new(),
++            SarConfig::default(),
++            SarLinkParams::SPP,
++        );
++        // 让首包（初始 L1StartReq）进入 sender 并被 gate 阻塞
++        for _ in 0..10 {
++            tokio::task::yield_now().await;
++        }
++        sar.on_l1_packet(&start_rsp());
++        // 排队旧会话的数据帧（载荷标记 0xAA），它留在 outbound channel 中未写出
++        sar.enqueue(vec![L2Channel::Pb as u8, 0xAA]);
++
++        // 此时重启会话并入队新会话帧（载荷标记 0xBB）
++        sar.restart_session();
++        sar.on_l1_packet(&start_rsp());
++        sar.enqueue(vec![L2Channel::Pb as u8, 0xBB]);
++
++        // 放行被阻塞的旧首包，触发其延迟失败，并等待 outbound 排空
++        gate.add_permits(1);
++        let packets = flushed(&sent).await;
++        let data_payloads: Vec<Vec<u8>> = packets
++            .into_iter()
++            .filter(|p| p.pkt_type == L1DataType::Data)
++            .map(|p| p.payload)
++            .collect();
++        assert!(!sar.is_aborted());
++        assert!(
++            !data_payloads.iter().any(|p| p == &vec![L2Channel::Pb as u8, 0xAA]),
++            "stale session frame must be dropped before write"
++        );
++        assert!(
++            data_payloads.iter().any(|p| p == &vec![L2Channel::Pb as u8, 0xBB]),
++            "new session frame must still be written"
++        );
++    }
+ }
+diff --git a/src/device/xiaomi/system.rs b/src/device/xiaomi/system.rs
+index b9482d9..575d8dd 100644
+--- a/src/device/xiaomi/system.rs
++++ b/src/device/xiaomi/system.rs
+@@ -80,7 +80,7 @@ where
+ {
+     let mut map = xiaomi_ext_on_l2packet_registry()
+         .write()
+-        .expect("poisoned XiaomiSystemExt registry");
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
+     map.insert(
+         TypeId::of::<T>(),
+         make_xiaomi_ext_on_l2packet_dispatcher::<T>(),
+@@ -96,7 +96,7 @@ pub fn dispatch_xiaomi_system_ext_on_l2packet(
+ ) -> bool {
+     let map = xiaomi_ext_on_l2packet_registry()
+         .read()
+-        .expect("poisoned XiaomiSystemExt registry");
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
+     if map.is_empty() {
+         return false;
+     }
+diff --git a/src/ecs.rs b/src/ecs.rs
+index 5a841f6..0ec3cf6 100644
+--- a/src/ecs.rs
++++ b/src/ecs.rs
+@@ -91,6 +91,14 @@ mod native {
+ 
+     /// 将闭包任务扔到ECS线程中执行
+     pub async fn with_rt_mut<F, R>(f: F) -> R
++    where
++        F: FnOnce(&mut Runtime) -> R + Send + 'static,
++        R: Send + 'static,
++    {
++        try_with_rt_mut(f).await.expect("ECS runtime unavailable")
++    }
++
++    pub async fn try_with_rt_mut<F, R>(f: F) -> anyhow::Result<R>
+     where
+         F: FnOnce(&mut Runtime) -> R + Send + 'static,
+         R: Send + 'static,
+@@ -99,18 +107,17 @@ mod native {
+         // 这样可以避免跨线程传递数据，减少性能开销
+         let in_rt = IN_RT_THREAD.with(|flag| flag.get());
+         if in_rt {
+-            return RT_LOCAL_PTR.with(|cell| {
++            return Ok(RT_LOCAL_PTR.with(|cell| {
+                 let ptr = cell.get();
+                 debug_assert!(!ptr.is_null(), "Runtime thread-local pointer not set");
+                 unsafe { f(&mut *ptr) }
+-            });
++            }));
+         }
+ 
+         // 如果调用方不是ECS线程，则将闭包任务扔到ECS线程中执行
+         let tx = RT_TX
+             .get()
+-            .expect("RT not initialized. Call ecs::init_runtime_* first.")
+-            .clone();
++            .ok_or_else(|| crate::anyhow_site!("ECS runtime not initialized"))?;
+ 
+         let (ret_tx, ret_rx) = oneshot::channel::<R>();
+ 
+@@ -119,8 +126,10 @@ mod native {
+             let _ = ret_tx.send(out);
+         });
+ 
+-        tx.send(job).expect("runtime thread has stopped");
+-        ret_rx.await.expect("runtime thread dropped the response")
++        tx.send(job)
++            .map_err(|_| crate::anyhow_site!("ECS runtime thread has stopped"))?;
++        ret_rx.await
++            .map_err(|_| crate::anyhow_site!("ECS runtime dropped the response"))
+     }
+ 
+     pub fn in_rt_thread() -> bool {
+@@ -191,6 +200,15 @@ mod wasm {
+         })
+     }
+ 
++    pub async fn try_with_rt_mut<F, R>(f: F) -> anyhow::Result<R>
++    where
++        F: FnOnce(&mut Runtime) -> R + 'static,
++        R: 'static,
++    {
++        try_with_rt_local_mut(f)
++            .ok_or_else(|| crate::anyhow_site!("ECS runtime not initialized"))
++    }
++
+     pub fn in_rt_thread() -> bool {
+         RT.with(|cell| cell.borrow().is_some())
+     }
+diff --git a/src/ecs/access.rs b/src/ecs/access.rs
+index 27f843e..7bb9ca5 100644
+--- a/src/ecs/access.rs
++++ b/src/ecs/access.rs
+@@ -4,6 +4,7 @@ use crate::ecs::runtime::Runtime;
+ 
+ #[derive(Debug)]
+ pub enum EcsAccessError {
++    RuntimeUnavailable(anyhow::Error),
+     DeviceNotFound { id: String },
+     ComponentMissing { id: String, component: &'static str },
+ }
+@@ -14,13 +15,14 @@ where
+     R: Send + 'static,
+ {
+     crate::asyncrt::universal_block_on(|| async move {
+-        crate::ecs::with_rt_mut(move |rt: &mut Runtime| {
++        crate::ecs::try_with_rt_mut(move |rt: &mut Runtime| {
+             rt.with_device_mut(&owner_id, |world, entity| f(world, entity))
+                 .ok_or_else(|| EcsAccessError::DeviceNotFound {
+                     id: owner_id.clone(),
+                 })?
+         })
+         .await
++        .map_err(EcsAccessError::RuntimeUnavailable)?
+     })
+ }
+ 

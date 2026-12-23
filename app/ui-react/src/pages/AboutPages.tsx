@@ -17,6 +17,26 @@ const licenses = [
     title: "AstroBox-NG", detail: "AstralSight Studios · AGPL-3.0 + 附加署名条款", icon: Code,
     href: "https://github.com/AstralSightStudios/AstroBox-NG", showUrl: true,
   },
+  {
+    title: "AstroBox-NG-Module-PluginSystem", detail: "AstralSight Studios · AGPL-3.0 + 附加署名条款", icon: Code,
+    href: "https://github.com/AstralSightStudios/AstroBox-NG-Module-PluginSystem", showUrl: true,
+  },
+  {
+    title: "AstroBox-NG-Module-FrontBridge", detail: "AstralSight Studios · AGPL-3.0 + 附加署名条款", icon: Code,
+    href: "https://github.com/AstralSightStudios/AstroBox-NG-Module-FrontBridge", showUrl: true,
+  },
+  {
+    title: "AstroBox-Plugin-WIT", detail: "AstralSight Studios · MIT License", icon: FileText,
+    href: "https://github.com/AstralSightStudios/AstroBox-Plugin-WIT", showUrl: true,
+  },
+  {
+    title: "QuickJS-ng (WASI Runtime)", detail: "MIT License", icon: Code,
+    href: "https://github.com/quickjs-ng/quickjs", showUrl: true,
+  },
+  {
+    title: "CPython WASI Build", detail: "PSF License", icon: Code,
+    href: "https://github.com/brettcannon/cpython-wasi-build", showUrl: true,
+  },
   { title: "Noto Serif SC 字体", detail: "SIL OFL 1.1", icon: FileText, href: "https://openfontlicense.org/open-font-license-official-text/" },
 ];
 
@@ -88,7 +108,7 @@ function FeedbackContacts() {
 export function AboutPages() {
   const {
     currentStep,
-    aboutScroll,
+    aboutScroll, statsOptIn, chooseStats,
     appUpdateKnown,
     runAppUpdateCheck,
     pushRoute,
@@ -136,12 +156,14 @@ export function AboutPages() {
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)]">
                   <SettingsRow icon={<ArrowClockwise size={20} />} title="检查更新"
                     highlighted={!!appUpdateKnown}
-                    detail={appUpdateKnown ? `有新版本 v${appUpdateKnown}` : `当前版本 v${appVersion ?? "0.5.1"}`}
+                    detail={appUpdateKnown ? `有新版本 v${appUpdateKnown}` : `当前版本 v${appVersion ?? "0.6.1"}`}
                     onClick={() => void runAppUpdateCheck("manual")} />
                   <SettingsRow avatar icon={<img src={developerAvatar} alt="" className="size-9 object-cover" />}
                     title="关于开发者" detail="Hobjl，独立设计与开发" onClick={() => pushRoute("about/developer")} />
                   <SettingsRow icon={<FileText size={20} />} title="开源许可与致谢"
                     detail="AGPL-3.0 与 AstroBox-NG" onClick={() => pushRoute("about/licenses")} />
+                  <SettingsRow icon={<ShieldCheck size={20}/>} title="分享使用统计"
+                    detail={statsOptIn ? "已开启 · 点击关闭" : "已关闭 · 点击开启"} onClick={()=>chooseStats(!statsOptIn)}/>
                   <SettingsRow external icon={<ShieldCheck size={20} />} title="隐私政策"
                     detail="数据怎么处理" onClick={e => openLink(e, `${LEGAL_BASE}/privacy`)} />
                   <SettingsRow external icon={<Scroll size={20} />} title="用户协议"

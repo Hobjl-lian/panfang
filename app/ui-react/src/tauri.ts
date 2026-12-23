@@ -1,3 +1,5 @@
+import type { ResourcePluginExt } from "./plugin/types";
+
 /**
  * Tauri 后端桥接层（唯一的数据来源开关）。
  *
@@ -703,6 +705,8 @@ export interface FirmwareResource {
   device_code?: string | null;
   firmware_version?: string | null;
   supported_firmwares?: string[] | Record<string, string[]> | null;
+  /** 服务端下发的插件接管 / 捆绑依赖元数据（仅当客户端能力头 >= 0.6.0 时下发） */
+  ext?: ResourcePluginExt | null;
 }
 
 export interface MarketGalleryItem {
@@ -712,6 +716,7 @@ export interface MarketGalleryItem {
 }
 
 export interface MarketFace extends FirmwareResource {
+  cataloguePage?: number;
   supportsDepth?: boolean;
   videoTemplateId?: string;
   /** 资源 id（一个表盘；列表里一个资源只出现一次） */
@@ -735,8 +740,8 @@ export interface MarketFace extends FirmwareResource {
   watchfaceId?: string;
   /** 内容指纹（sha256），与本地安装记录比较判断可更新 */
   sha?: string;
-  /** 资源类型：watchface（缺省）/ quickapp / native_bin（集市分类） */
-  restype?: "watchface" | "quickapp" | "native_bin";
+  /** 资源类型：watchface（缺省）/ quickapp / native_bin / canopus_module（集市分类） */
+  restype?: "watchface" | "quickapp" | "native_bin" | "canopus_module";
   /** 资源作者，缺省时可从创作者名称或来源署名获取 */
   author?: string | null;
   /** 快应用包名 / 版本（当前设备那一份的） */
@@ -790,6 +795,9 @@ export interface MarketBanner {
 }
 
 export interface MarketList {
+  offset?: number;
+  nextOffset?: number | null;
+  snapshot?: string;
   faces: MarketFace[];
   banners: MarketBanner[];
   screen?: [number, number] | null;

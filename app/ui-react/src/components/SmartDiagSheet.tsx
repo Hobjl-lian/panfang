@@ -3,7 +3,7 @@ import {
   CopySimple, DownloadSimple, GearSix, Package, WarningCircle, XCircle,
 } from "@phosphor-icons/react"
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
-import { getDiagTicket, sendDiagFeedback, type DiagTicket, type SavedDiagTicket } from "../smartDiag"
+import { DIAG_FEEDBACK_NOTE_MAX_LENGTH, getDiagTicket, sendDiagFeedback, type DiagTicket, type SavedDiagTicket } from "../smartDiag"
 import { PfButton, PfIconButton, SheetCloseButton } from "./Button"
 import { BottomSheet } from "./ModalSheet"
 
@@ -60,6 +60,8 @@ export default function SmartDiagSheet({
   notify,
 }: SmartDiagSheetProps) {
   const titleId = useId()
+  const noteId = useId()
+  const feedbackNote = useRef<HTMLTextAreaElement>(null)
   const copyOfflineButton = useRef<HTMLButtonElement>(null)
   const isOpen = useRef(false)
   const [loading, setLoading] = useState(initialTicket === undefined)
@@ -68,6 +70,7 @@ export default function SmartDiagSheet({
   const [offline, setOffline] = useState(false)
   const [ticket, setTicket] = useState<DiagTicket | null>(initialTicket ?? null)
   const [activity, setActivity] = useState<"refresh" | "solve" | "escalate" | null>(null)
+  const [feedbackDraft, setFeedbackDraft] = useState<{ code: string; note: string } | null>(null)
   const [tipsOpen, setTipsOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const savedCode = savedTicket?.code
@@ -140,21 +143,55 @@ export default function SmartDiagSheet({
     }
   }
 
-  const feedback = async (code: string, helpful: boolean) => {
+  const feedback = async (code: string, helpful: boolean, note?: string) => {
     setError(null)
     setActivity(helpful ? "solve" : "escalate")
     try {
-      setTicket(await sendDiagFeedback(code, helpful, ticket?.access_token))
+      setTicket(await sendDiagFeedback(code, helpful, ticket?.access_token ?? savedTicket?.accessToken, note))
+      setFeedbackDraft(null)
       if (helpful && isOpen.current) {
         notify("很高兴问题解决了，谢谢你的反馈")
         onClose()
       }
     } catch {
-      setError(helpful ? "反馈暂未提交，请稍后再试。" : "暂时转交失败，请再试一次。")
+      setError("反馈暂未提交，请稍后再试。")
     } finally {
       setActivity(null)
     }
   }
+
+  const draft = ticket && feedbackDraft?.code === ticket.ticket_code ? feedbackDraft : null
+  const draftCode = draft?.code
+  useLayoutEffect(() => {
+    if (open && draftCode) feedbackNote.current?.focus()
+  }, [open, draftCode])
+  const unresolvedFeedback = ticket && (draft ? (
+    <div className="grid gap-2 text-left">
+      <label htmlFor={noteId} className="pf-fs-14 leading-relaxed">
+        你试过哪些步骤，重试后遇到了什么？（选填）
+      </label>
+      <textarea
+        ref={feedbackNote}
+        id={noteId}
+        rows={3}
+        maxLength={DIAG_FEEDBACK_NOTE_MAX_LENGTH}
+        value={draft.note}
+        disabled={activity !== null}
+        onChange={event => setFeedbackDraft({ code: ticket.ticket_code, note: event.target.value })}
+        placeholder="例如，重新连接后可以下载，但手表还是没有显示新表盘。"
+        className="w-full resize-y rounded-xl bg-[var(--pf-bg-5)] px-3 py-2.5 pf-fs-14 leading-relaxed placeholder:text-[var(--pf-muted)] focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+      />
+      <PfButton fullWidth variant="secondary" disabled={activity !== null}
+        onClick={() => void feedback(ticket.ticket_code, false, draft.note)}>
+        {activity === "escalate" ? "提交中" : "提交反馈"}
+      </PfButton>
+    </div>
+  ) : (
+    <PfButton fullWidth variant="secondary" disabled={activity !== null}
+      onClick={() => { setError(null); setFeedbackDraft({ code: ticket.ticket_code, note: "" }) }}>
+      仍未解决，继续排查
+    </PfButton>
+  ))
 
   const copyCode = async (code: string, url?: string) => {
     setError(null)
@@ -374,8 +411,7 @@ export default function SmartDiagSheet({
                   <PfButton fullWidth disabled={activity !== null} onClick={() => void feedback(ticket.ticket_code, true)}>
                     {activity === "solve" ? "提交中" : "已解决"}
                   </PfButton>
-                  <PfButton fullWidth variant="secondary" disabled={activity !== null}
-                    onClick={() => void feedback(ticket.ticket_code, false)}>仍未解决，继续排查</PfButton>
+                  {unresolvedFeedback}
                   <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
                     <PfButton aria-label="继续求助" fullWidth variant="secondary" className="px-3"
                       onClick={() => void copyCode(ticket.ticket_code, ticket.afdian_url || DEFAULT_AFDIAN_URL)}>
@@ -429,10 +465,7 @@ export default function SmartDiagSheet({
                   <PfButton fullWidth disabled={activity !== null} onClick={() => void feedback(ticket.ticket_code, true)}>
                     {activity === "solve" ? "提交中" : "已解决"}
                   </PfButton>
-                  <PfButton aria-label="仍未解决，继续排查" fullWidth variant="secondary" disabled={activity !== null}
-                    onClick={() => void feedback(ticket.ticket_code, false)}>
-                    仍未解决，继续排查
-                  </PfButton>
+                  {unresolvedFeedback}
                 </div>
               )}
             </div>

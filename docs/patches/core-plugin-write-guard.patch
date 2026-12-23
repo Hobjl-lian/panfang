@@ -1,0 +1,685 @@
+diff --git a/src/device/canopus.rs b/src/device/canopus.rs
+index c4bd82d..d670366 100644
+--- a/src/device/canopus.rs
++++ b/src/device/canopus.rs
+@@ -545,6 +545,15 @@ pub async fn send_cpc2_request(
+     addr: &str,
+     req: Cpc2Request,
+     timeout: std::time::Duration,
++) -> Result<Cpc2Response, String> {
++    send_cpc2_request_checked(addr, req, timeout, || Ok(())).await
++}
++
++async fn send_cpc2_request_checked(
++    addr: &str,
++    req: Cpc2Request,
++    timeout: std::time::Duration,
++    check: impl FnOnce() -> Result<(), String> + Send + 'static,
+ ) -> Result<Cpc2Response, String> {
+     use crate::device::xiaomi::XiaomiDevice;
+     use crate::ecs::access::with_device_component_mut;
+@@ -576,9 +585,11 @@ pub async fn send_cpc2_request(
+         .map_err(|e| format!("L2 packet build failed: {:?}", e))?;
+ 
+     with_device_component_mut::<XiaomiDevice, _, _>(addr.to_string(), move |dev| {
++        check()?;
+         dev.sar.lock().enqueue(l2_pkt.to_bytes());
++        Ok::<_, String>(())
+     })
+-    .map_err(|e| format!("Failed to enqueue packet: {:?}", e))?;
++    .map_err(|e| format!("Failed to enqueue packet: {:?}", e))??;
+ 
+     let response = tokio::time::timeout(timeout, rx)
+         .await
+@@ -595,12 +606,22 @@ pub async fn request(
+     command: CanopusCommand,
+     payload: Vec<u8>,
+     timeout: std::time::Duration,
++) -> Result<Cpc2Response, String> {
++    request_checked(addr, command, payload, timeout, || Ok(())).await
++}
++
++async fn request_checked(
++    addr: &str,
++    command: CanopusCommand,
++    payload: Vec<u8>,
++    timeout: std::time::Duration,
++    check: impl FnOnce() -> Result<(), String> + Send + 'static,
+ ) -> Result<Cpc2Response, String> {
+     use crate::ecs::access::with_device_component_mut;
+     let id =
+         with_device_component_mut::<CanopusSystem, _, _>(addr.to_string(), |sys| sys.next_id())
+             .map_err(|e| format!("Canopus component access failed: {e:?}"))?;
+-    send_cpc2_request(addr, Cpc2Request::new(command, id, payload), timeout).await
++    send_cpc2_request_checked(addr, Cpc2Request::new(command, id, payload), timeout, check).await
+ }
+ 
+ pub async fn query_device(addr: &str) -> Result<Cpc2Response, String> {
+@@ -993,6 +1014,15 @@ pub async fn install_native_package(
+     addr: &str,
+     data: &[u8],
+     on_progress: Arc<dyn Fn(f32, CanopusInstallPhase) + Send + Sync>,
++) -> Result<CanopusInstallOutcome, String> {
++    install_native_package_checked(addr, data, on_progress, || Ok(())).await
++}
++
++pub async fn install_native_package_checked(
++    addr: &str,
++    data: &[u8],
++    on_progress: Arc<dyn Fn(f32, CanopusInstallPhase) + Send + Sync>,
++    check: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+ ) -> Result<CanopusInstallOutcome, String> {
+     use crate::ecs::access::with_device_component_mut;
+     let lock = with_device_component_mut::<CanopusSystem, _, _>(addr.to_string(), |sys| {
+@@ -1006,16 +1036,20 @@ pub async fn install_native_package(
+         .target_id
+         .ok_or("Canopus native install unsupported: supervisor has no exact target_id")?;
+     let package = package::prepare_install(data, &target_id)?;
++    let check = Arc::new(check);
++    let send = |command, payload, timeout| {
++        let check = Arc::clone(&check);
++        request_checked(addr, command, payload, timeout, move || check())
++    };
+     let staged = stage_package_with(
+         &package,
+-        |command, payload| request(addr, command, payload, std::time::Duration::from_secs(10)),
++        |command, payload| send(command, payload, std::time::Duration::from_secs(10)),
+         on_progress.as_ref(),
+     )
+     .await;
+     if let Err(error) = staged {
+         // Best effort cleanup also covers a Begin/Write whose ACK was lost.
+-        if let Err(abort_error) = request(
+-            addr,
++        if let Err(abort_error) = send(
+             CanopusCommand::StageAbort,
+             vec![],
+             std::time::Duration::from_secs(5),
+@@ -1027,8 +1061,7 @@ pub async fn install_native_package(
+         }
+         return Err(error);
+     }
+-    let response = request(
+-        addr,
++    let response = send(
+         CanopusCommand::Install,
+         module_id_payload(&package.module_id)?,
+         std::time::Duration::from_secs(30),
+diff --git a/src/device/canopus/connect.rs b/src/device/canopus/connect.rs
+index 2412d0b..97e6f31 100644
+--- a/src/device/canopus/connect.rs
++++ b/src/device/canopus/connect.rs
+@@ -22,6 +22,8 @@ use std::time::Duration;
+ use once_cell::sync::OnceCell;
+ use tokio::sync::OwnedSemaphorePermit;
+ 
++use crate::ecs::runtime::Runtime;
++
+ use super::{
+     CanopusCommand, CanopusResult, CanopusSystem, ConcurrencyHandles, Cpc2Event, Cpc2Request,
+     Cpc2Response, MAX_CONNECT_DATA_SLOTS, MAX_CONNECT_PLUGIN_SLOTS, PendingRequest,
+@@ -188,10 +190,13 @@ enum Lane {
+ 
+ pub type InflightConnectFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+ 
++pub type EnqueueCheck = Box<dyn FnOnce(&Runtime) -> Result<(), String> + Send>;
++
+ pub trait ConnectEnqueueBackend: Send + Sync {
+     fn enqueue_connect_send<'a>(
+         &'a self,
+         req: Cpc2Request,
++        check: Option<EnqueueCheck>,
+     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+ }
+ 
+@@ -203,6 +208,7 @@ impl ConnectEnqueueBackend for DeviceSarBackend {
+     fn enqueue_connect_send<'a>(
+         &'a self,
+         req: Cpc2Request,
++        check: Option<EnqueueCheck>,
+     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+         Box::pin(async move {
+             use crate::device::xiaomi::XiaomiDevice;
+@@ -222,11 +228,16 @@ impl ConnectEnqueueBackend for DeviceSarBackend {
+                 .to_l2_packet(Some(cipher.as_ref()))
+                 .map_err(|e| format!("L2 packet build failed: {e:?}"))?;
+             let addr_for_enq = self.addr.clone();
++            let bytes = l2_pkt.to_bytes();
+             crate::ecs::with_rt_mut(move |rt| {
+                 let dev = rt
+-                    .component_mut::<XiaomiDevice>(&addr_for_enq)
++                    .component_ref::<XiaomiDevice>(&addr_for_enq)
+                     .ok_or_else(|| "device_not_connected: XiaomiDevice not found".to_string())?;
+-                dev.sar.lock().enqueue(l2_pkt.to_bytes());
++                let mut sar = dev.sar.lock();
++                if let Some(check) = check {
++                    check(rt)?;
++                }
++                sar.enqueue(bytes);
+                 Ok::<_, String>(())
+             })
+             .await
+@@ -286,8 +297,18 @@ impl ConnectWindowSender {
+         payload: ConnectPayload,
+         timeout: Duration,
+     ) -> Result<(), String> {
+-        let fut = self.enqueue_internal(payload, timeout, Lane::Control).await?;
+-        fut.await
++        self.send_control_checked(payload, timeout, None).await
++    }
++
++    pub(crate) async fn send_control_checked(
++        &self,
++        payload: ConnectPayload,
++        timeout: Duration,
++        check: Option<EnqueueCheck>,
++    ) -> Result<(), String> {
++        self.enqueue_internal(payload, timeout, Lane::Control, check)
++            .await?
++            .await
+     }
+ 
+     /// Acquires a DATA window permit (bounded by both session `max_rpc` and device
+@@ -302,7 +323,7 @@ impl ConnectWindowSender {
+         payload: ConnectPayload,
+         timeout: Duration,
+     ) -> Result<InflightConnectFuture, String> {
+-        self.enqueue_internal(payload, timeout, Lane::Data).await
++        self.enqueue_internal(payload, timeout, Lane::Data, None).await
+     }
+ 
+     /// A sender for plugin messages to `module`: they draw on the device's plugin window, not on a
+@@ -329,7 +350,7 @@ impl ConnectWindowSender {
+         payload: ConnectPayload,
+         timeout: Duration,
+     ) -> Result<InflightConnectFuture, String> {
+-        self.enqueue_internal(payload, timeout, lane).await
++        self.enqueue_internal(payload, timeout, lane, None).await
+     }
+ 
+     /// Enqueues a batch of payloads in strict slice order, bounding concurrency to `max_rpc`
+@@ -368,6 +389,7 @@ impl ConnectWindowSender {
+         payload: ConnectPayload,
+         timeout: Duration,
+         lane: Lane,
++        check: Option<EnqueueCheck>,
+     ) -> Result<InflightConnectFuture, String> {
+         let body = encode_send(&self.module, &payload)?;
+         let deadline = tokio::time::Instant::now() + timeout;
+@@ -438,7 +460,7 @@ impl ConnectWindowSender {
+                 addr: self.addr.clone(),
+             }),
+         };
+-        backend.enqueue_connect_send(req).await?;
++        backend.enqueue_connect_send(req, check).await?;
+         drop(_enqueue_guard);
+ 
+         let module = self.module.clone();
+@@ -809,9 +831,15 @@ mod tests {
+         fn enqueue_connect_send<'a>(
+             &'a self,
+             req: Cpc2Request,
++            check: Option<EnqueueCheck>,
+         ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+-            self.enqueued.lock().unwrap().push(req);
+-            Box::pin(async { Ok(()) })
++            Box::pin(async move {
++                if let Some(check) = check {
++                    crate::ecs::with_rt_mut(move |rt| check(rt)).await?;
++                }
++                self.enqueued.lock().unwrap().push(req);
++                Ok(())
++            })
+         }
+     }
+ 
+@@ -1075,4 +1103,58 @@ mod tests {
+         })
+         .await;
+     }
++
++    #[tokio::test]
++    async fn send_control_checked_rechecks_after_waiting_for_enqueue_lock() {
++        ensure_test_ecs();
++        let addr = "cc:win-checked-enqueue-lock";
++        let handles = crate::ecs::with_rt_mut(move |rt| {
++            let sys = CanopusSystem::new(addr.into());
++            let handles = sys.concurrency_handles();
++            rt.spawn_device(addr.into(), (sys,));
++            handles
++        })
++        .await;
++
++        let backend = RecordingBackend::new();
++        let sender =
++            ConnectWindowSender::with_mock_backend(addr, "corona", 2, backend.clone()).unwrap();
++        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        let revoked_for_check = Arc::clone(&revoked);
++
++        // Hold the enqueue_lock so send_control_checked blocks before allocating waiter/enqueuing.
++        let lock_guard = handles.enqueue_lock.lock().await;
++        let send_task = tokio::spawn(async move {
++            sender
++                .send_control_checked(
++                    ConnectPayload::Binary(vec![0x01, 0x02]),
++                    Duration::from_secs(2),
++                    Some(Box::new(move |_rt| {
++                        if revoked_for_check.load(std::sync::atomic::Ordering::SeqCst) {
++                            Err("authorization revoked while waiting for enqueue".into())
++                        } else {
++                            Ok(())
++                        }
++                    })),
++                )
++                .await
++        });
++
++        tokio::task::yield_now().await;
++        // Revoke authorization while send_control_checked is waiting for enqueue_lock.
++        revoked.store(true, std::sync::atomic::Ordering::SeqCst);
++        drop(lock_guard);
++
++        let err = send_task.await.unwrap().unwrap_err();
++        assert!(err.contains("authorization revoked"));
++        assert!(
++            backend.take().is_empty(),
++            "revocation while waiting on enqueue_lock must prevent frame enqueue"
++        );
++
++        crate::ecs::with_rt_mut(move |rt| {
++            rt.remove_device(addr);
++        })
++        .await;
++    }
+ }
+diff --git a/src/device/res_pack.rs b/src/device/res_pack.rs
+index a521549..c1ef7a3 100644
+--- a/src/device/res_pack.rs
++++ b/src/device/res_pack.rs
+@@ -177,6 +177,16 @@ pub async fn install(
+     path: PathBuf,
+     resume: Option<ResumeToken>,
+     progress: impl Fn(ResourcePackProgress) + Send,
++) -> anyhow::Result<()> {
++    install_checked(addr, path, resume, progress, || Ok(())).await
++}
++
++pub async fn install_checked(
++    addr: String,
++    path: PathBuf,
++    resume: Option<ResumeToken>,
++    progress: impl Fn(ResourcePackProgress) + Send,
++    check: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+ ) -> anyhow::Result<()> {
+     let device_addr = addr.clone();
+     let lock = crate::ecs::with_rt_mut(move |rt| {
+@@ -201,8 +211,10 @@ pub async fn install(
+     }
+     let config = SessionConfig::default();
+     let mut transport = LiveCoronaTransport::new(addr, lock, config.host_max_rpc as usize)?;
++    check().map_err(anyhow::Error::msg)?;
+     let result =
+-        run_install_session(&mut transport, &path, &prepared, resume, config, progress).await;
++        run_install_session(&mut transport, &path, &prepared, resume, config, progress, check)
++            .await;
+     transport.close().await;
+     result
+ }
+@@ -1251,6 +1263,18 @@ mod tests {
+             })
+         }
+ 
++        fn send_open<'a>(
++            &'a mut self,
++            frame: Vec<u8>,
++            timeout: Duration,
++            check: session::OpenCheck,
++        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
++            Box::pin(async move {
++                check().map_err(anyhow::Error::msg)?;
++                self.send_control(frame, timeout).await
++            })
++        }
++
+         fn submit_data<'a>(
+             &'a mut self,
+             offset: u32,
+@@ -1360,6 +1384,33 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn crpack_revocation_after_hello_prevents_open_and_data() {
++        let path = std::env::temp_dir().join(format!("corona-revoked-{}.crpack", std::process::id()));
++        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
++        zip.start_file("corona.json", zip::write::FileOptions::default()).unwrap();
++        zip.write_all(MANIFEST).unwrap();
++        drop(zip.finish().unwrap());
++        let prepared = prepare_archive_streaming(&path).unwrap();
++        let state = Arc::new(StdMutex::new(MockDeviceState::new()));
++        let mut transport = MockCoronaTransport::new(state.clone());
++        let state_for_check = Arc::clone(&state);
++        let result = run_install_session(
++            &mut transport, &path, &prepared, None, SessionConfig::default(), |_| {},
++            move || {
++                let device = state_for_check.lock().unwrap();
++                assert_eq!(device.listen_count, 1);
++                assert_eq!(device.hello_count, 1);
++                Err("connection changed after HELLO".into())
++            },
++        ).await;
++        std::fs::remove_file(&path).unwrap();
++        assert_eq!(result.unwrap_err().to_string(), "connection changed after HELLO");
++        let device = state.lock().unwrap();
++        assert_eq!(device.open_count, 0);
++        assert!(device.enqueued_data_offsets.is_empty());
++    }
++
+     #[tokio::test]
+     async fn end_to_end_1mib_crpack_streaming_window_out_of_order_ack_loss_and_reconnect() {
+         let zip_path = std::env::temp_dir().join(format!(
+@@ -1423,6 +1474,7 @@ mod tests {
+                     list.push(prog.status);
+                 }
+             },
++            || Ok(()),
+         )
+         .await
+         .unwrap();
+diff --git a/src/device/res_pack/session.rs b/src/device/res_pack/session.rs
+index 3c434b6..2e0b493 100644
+--- a/src/device/res_pack/session.rs
++++ b/src/device/res_pack/session.rs
+@@ -90,6 +90,8 @@ impl Default for SessionConfig {
+     }
+ }
+ 
++pub type OpenCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
++
+ /// Abstract transport for Corona CanopusConnect binary frames so the full state machine
+ /// can run both against a live Canopus device and against deterministic host mocks.
+ pub trait CoronaTransport: Send {
+@@ -105,6 +107,13 @@ pub trait CoronaTransport: Send {
+         timeout: Duration,
+     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+ 
++    fn send_open<'a>(
++        &'a mut self,
++        frame: Vec<u8>,
++        timeout: Duration,
++        check: OpenCheck,
++    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
++
+     fn submit_data<'a>(
+         &'a mut self,
+         offset: u32,
+@@ -201,6 +210,34 @@ impl CoronaTransport for LiveCoronaTransport {
+         })
+     }
+ 
++    fn send_open<'a>(
++        &'a mut self,
++        frame: Vec<u8>,
++        timeout: Duration,
++        check: OpenCheck,
++    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
++        let addr = self.addr.clone();
++        let session = Arc::clone(&self.session);
++        Box::pin(async move {
++            self.ensure_current_session().await?;
++            self.sender
++                .send_control_checked(
++                    ConnectPayload::Binary(frame),
++                    timeout,
++                    Some(Box::new(move |rt| {
++                        if !rt.component_ref::<ResourcePackComponent>(&addr)
++                            .is_some_and(|comp| Arc::ptr_eq(&comp.session, &session))
++                        {
++                            return Err("device_not_connected: resource pack connection changed".into());
++                        }
++                        check()
++                    })),
++                )
++                .await
++                .map_err(anyhow::Error::msg)
++        })
++    }
++
+     fn submit_data<'a>(
+         &'a mut self,
+         _offset: u32,
+@@ -491,6 +528,7 @@ pub async fn run_install_session<T: CoronaTransport>(
+     resume: Option<ResumeToken>,
+     config: SessionConfig,
+     progress_cb: impl Fn(ResourcePackProgress) + Send,
++    check: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+ ) -> anyhow::Result<()> {
+     if let Some(token) = &resume {
+         ensure!(
+@@ -499,6 +537,7 @@ pub async fn run_install_session<T: CoronaTransport>(
+         );
+     }
+ 
++    let check: OpenCheck = Arc::new(check);
+     let mut file = File::open(archive_path).context("failed to open CRPack for streaming")?;
+     let mut read_buf = [0u8; MAX_PAYLOAD_BYTES];
+     let mut recovery_round = 0usize;
+@@ -534,6 +573,7 @@ pub async fn run_install_session<T: CoronaTransport>(
+ 
+         if cancel_hash_or_pack {
+             if let Some(old_token) = previous_token_for_cancel.take() {
++                check().map_err(anyhow::Error::msg)?;
+                 let _ = exchange_control(
+                     transport,
+                     &mut seq_alloc,
+@@ -556,6 +596,7 @@ pub async fn run_install_session<T: CoronaTransport>(
+             &prepared.sha256,
+             &open_nonce,
+             config.control_timeout,
++            Arc::clone(&check),
+         )
+         .await?;
+ 
+@@ -1137,12 +1178,14 @@ async fn exchange_open_with_timeout<T: CoronaTransport>(
+     sha256: &[u8; 32],
+     open_nonce: &[u8; 8],
+     timeout: Duration,
++    check: OpenCheck,
+ ) -> anyhow::Result<ControlResponse> {
+     let seq = seq_alloc
+         .next()
+         .context("control seq exhausted before OPEN")?;
+     let req = encode_open_request(seq, archive_bytes, sha256, open_nonce)?;
+-    transport.send_control(req, timeout).await?;
++    check().map_err(anyhow::Error::msg)?;
++    transport.send_open(req, timeout, check).await?;
+     let deadline = Instant::now() + timeout;
+     while let Some(bytes) = transport.recv_frame(deadline).await? {
+         if let Ok((hdr, _)) = super::proto::decode_frame(&bytes) {
+diff --git a/src/device/xiaomi/components/install.rs b/src/device/xiaomi/components/install.rs
+index 0fcedc6..a686f06 100644
+--- a/src/device/xiaomi/components/install.rs
++++ b/src/device/xiaomi/components/install.rs
+@@ -192,6 +192,20 @@ impl InstallSystem {
+         package_name: Option<&str>,
+         progress_cb: Arc<dyn Fn(SendMassCallbackData) + Send + Sync>,
+         watchface_id: Option<&str>,
++    ) -> Result<InstallFuture> {
++        self.send_install_request_checked(
++            r#type, file_data, package_name, progress_cb, watchface_id, || Ok(()),
++        )
++    }
++
++    pub(crate) fn send_install_request_checked(
++        &mut self,
++        r#type: MassDataType,
++        file_data: Vec<u8>,
++        package_name: Option<&str>,
++        progress_cb: Arc<dyn Fn(SendMassCallbackData) + Send + Sync>,
++        watchface_id: Option<&str>,
++        check: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
+     ) -> Result<InstallFuture> {
+         if crate::device::canopus::package::is_canopus_archive(&file_data) {
+             bail_site!("native .canopus packages require Canopus CPC2 staging, never MASS installation");
+@@ -218,6 +232,7 @@ impl InstallSystem {
+             package_name,
+             progress_cb,
+             watchface_id,
++            check,
+         )
+     }
+ 
+@@ -233,6 +248,7 @@ impl InstallSystem {
+             Some("a.b.c"),
+             progress,
+             None,
++            || Ok(()),
+         )
+     }
+ 
+@@ -244,6 +260,7 @@ impl InstallSystem {
+         package_name: Option<&str>,
+         progress_cb: Arc<dyn Fn(SendMassCallbackData) + Send + Sync>,
+         watchface_id: Option<&str>,
++        check: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
+     ) -> Result<InstallFuture> {
+         let owner = self.owner_id.clone();
+         let (prepare_tx, prepare_rx) = oneshot::channel::<Result<PrepareAck>>();
+@@ -339,6 +356,7 @@ impl InstallSystem {
+                 let mut dev = world
+                     .get_mut::<XiaomiDevice>(entity)
+                     .context("Xiaomi device missing")?;
++                check().map_err(anyhow::Error::msg)?;
+                 packet::cipher::enqueue_pb_packet(
+                     &mut dev,
+                     req,
+@@ -1113,6 +1131,73 @@ pub fn build_notification_icon_request(package_name: &str) -> protocol::WearPack
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn mass_firmware_final_check_prevents_the_prepare_frame() {
++        use crate::device::xiaomi::{
++            config::XiaomiDeviceConfig,
++            packet::v2::layer1::{L1DataType, L1Packet},
++            r#type::ConnectType,
++        };
++
++        crate::ecs::init_runtime_default();
++        let addr = "test_revoked_mass_firmware".to_owned();
++        let (sent, mut frames) = tokio::sync::mpsc::unbounded_channel();
++        let dev = XiaomiDevice::new(
++            tokio::runtime::Handle::current(),
++            "Band".into(),
++            addr.clone(),
++            String::new(),
++            2,
++            ConnectType::BLE,
++            false,
++            XiaomiDeviceConfig::default(),
++            move |batch| {
++                if batch.iter().any(|bytes| {
++                    L1Packet::from_bytes(bytes).unwrap().pkt_type == L1DataType::Data
++                }) {
++                    let _ = sent.send(());
++                }
++                async { Ok(()) }
++            },
++        );
++        let component = InstallComponent::new();
++        let install_state = component.state.clone();
++        let device_addr = addr.clone();
++        crate::ecs::with_rt_mut(move |rt| {
++            let system = InstallSystem::new(device_addr.clone(), InstallConfig::default());
++            rt.spawn_device(device_addr, (dev, component, system));
++        })
++        .await;
++
++        let result =
++            crate::rpc::with_component::<InstallSystem, _, _>(&addr, "Install system", move |sys| {
++                sys.send_install_request_checked(
++                    MassDataType::Firmare,
++                    vec![42; 64 * 1024],
++                    None,
++                    Arc::new(|_| {}),
++                    None,
++                    move || {
++                        // Waiters are registered after the firmware request and digest are built.
++                        assert!(install_state.lock().waiters.is_some());
++                        Err("authorization revoked before prepare".into())
++                    },
++                )
++            })
++            .await;
++        let error = result.err().expect("firmware prepare must be rejected");
++        assert!(format!("{error:#}").contains("authorization revoked before prepare"));
++        assert!(
++            tokio::time::timeout(Duration::from_millis(100), frames.recv())
++                .await
++                .is_err()
++        );
++        crate::ecs::with_rt_mut(move |rt| {
++            let _ = rt.remove_device(&addr);
++        })
++        .await;
++    }
++
+     fn register_type_with_gen(
+         comp: &InstallComponent,
+         data_type: MassDataType,
+diff --git a/src/rpc/mod.rs b/src/rpc/mod.rs
+index 43bcb44..9604a4c 100644
+--- a/src/rpc/mod.rs
++++ b/src/rpc/mod.rs
+@@ -19,6 +19,8 @@ mod device;
+ mod media;
+ mod transfer;
+ 
++pub use transfer::install_xiaomi_checked;
++
+ use std::future::Future;
+ use std::pin::Pin;
+ use std::sync::Arc;
+diff --git a/src/rpc/transfer.rs b/src/rpc/transfer.rs
+index b9c14f7..6b2c434 100644
+--- a/src/rpc/transfer.rs
++++ b/src/rpc/transfer.rs
+@@ -33,6 +33,23 @@ pub struct InstallXiaomi {
+ 
+ /// 小米设备经 MASS 安装资源；进度为 `SendMassCallbackData`。
+ pub async fn install_xiaomi(args: InstallXiaomi, progress: Option<Progress>) -> anyhow::Result<()> {
++    install_xiaomi_with_check(args, progress, || Ok(())).await
++}
++
++/// Recheck host authorization in the ECS turn immediately before submitting the request.
++pub async fn install_xiaomi_checked(
++    args: serde_json::Value,
++    progress: Option<Progress>,
++    check: impl FnOnce() -> Result<(), String> + Send + 'static,
++) -> anyhow::Result<()> {
++    install_xiaomi_with_check(serde_json::from_value(args)?, progress, check).await
++}
++
++async fn install_xiaomi_with_check(
++    args: InstallXiaomi,
++    progress: Option<Progress>,
++    check: impl FnOnce() -> Result<(), String> + Send + 'static,
++) -> anyhow::Result<()> {
+     let InstallXiaomi {
+         addr,
+         res_type,
+@@ -42,12 +59,13 @@ pub async fn install_xiaomi(args: InstallXiaomi, progress: Option<Progress>) ->
+     } = args;
+     let data = read_file(&path).await?;
+     let future = with_component::<InstallSystem, _, _>(&addr, "Install system", move |sys| {
+-        sys.send_install_request_with_progress(
++        sys.send_install_request_checked(
+             res_type,
+             data,
+             package_name.as_deref(),
+             Arc::new(move |pg: SendMassCallbackData| emit(&progress, pg)),
+             watchface_id.as_deref(),
++            check,
+         )
+     })
+     .await?;

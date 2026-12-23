@@ -18,7 +18,7 @@ export function usePageMotion() {
   return { seq, className, move }
 }
 
-const tabOrder: TabKey[] = ["home", "market", "manage", "settings"]
+const tabOrder: TabKey[] = ["home", "market", "plugins", "manage", "settings"]
 
 /** 只在相邻两次提交都是主界面时启用。仅对可见 Tab 播放列表入场，底栏常驻。 */
 export function useTabMotion(tab: TabKey | null, marketMode: string, marketReady: boolean) {

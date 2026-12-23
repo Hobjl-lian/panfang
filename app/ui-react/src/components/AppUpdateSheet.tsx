@@ -1,8 +1,9 @@
 import { X } from "@phosphor-icons/react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAppCtx } from "../app/AppContext";
 import { snoozeUpdate } from "../app/storage";
-import { PfButton, PfIconButton } from "./Button";
+import { verifiedQuarkLink } from "../app/updatePolicy";
+import { PfButton, PfIconButton, PfTextButton } from "./Button";
 import { SheetLayer, SheetPresence } from "./ModalSheet";
 import { BoundedScroll } from "./PageElements";
 
@@ -10,7 +11,27 @@ export function AppUpdateSheet() {
   const { appUpdate, appUpdatePrompt, setAppUpdatePrompt, openExternal, runAppUpdateCheck } = useAppCtx();
   const dialog = useRef<HTMLDialogElement>(null);
   const [downloadError, setDownloadError] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "manual">("idle");
+  const [checking, setChecking] = useState(false);
+  const [checked, setChecked] = useState(false);
   const mandatory = !!appUpdate?.mandatory;
+  const link = verifiedQuarkLink(appUpdate?.quark_share_url);
+
+  useEffect(() => {
+    setDownloadError(false);
+    setCopyStatus("idle");
+    setChecked(false);
+  }, [link, appUpdatePrompt]);
+
+  const copyLink = async () => {
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopyStatus("copied");
+    } catch {
+      setCopyStatus("manual");
+    }
+  };
 
   useLayoutEffect(() => {
     const element = dialog.current;
@@ -48,22 +69,43 @@ export function AppUpdateSheet() {
           <p className="pf-note leading-relaxed">建议更新到最新版本</p>
         )}
         <p className="mt-3 pf-meta text-balance">
-          {appUpdate.quark_share_url ? "使用夸克下载后，请手动打开安装包。" : "下载链接暂未提供，请稍后重试。"}
+          {link ? "使用夸克下载后，请手动打开安装包。" : "暂时无法获取夸克链接，请重新检查更新。"}
         </p>
         <p className="mt-1 pf-meta">当前 v{appUpdate.current}</p>
       </BoundedScroll>
       <div className="shrink-0 px-5 pt-2 pb-5">
-        {downloadError && appUpdate.quark_share_url && (
-          <p role="alert" className="mb-2 pf-note text-[var(--pf-danger)]">无法打开夸克网盘，请稍后重试</p>
+        {downloadError && link && copyStatus === "idle" && (
+          <p role="alert" className="mb-2 pf-note text-[var(--pf-danger)]">未能打开夸克，可重试或复制链接到浏览器打开。</p>
         )}
-        <PfButton size="lg" fullWidth onClick={() => {
+        {!link && checked && !checking && (
+          <p role="alert" className="mb-2 pf-note text-[var(--pf-danger)]">还没有获取到链接，请检查网络后再试。</p>
+        )}
+        <PfButton size="lg" fullWidth disabled={checking} onClick={async () => {
           setDownloadError(false);
-          if (appUpdate.quark_share_url) {
-            void openExternal(appUpdate.quark_share_url).catch(() => setDownloadError(true));
+          setCopyStatus("idle");
+          if (link) {
+            await openExternal(link).catch(() => setDownloadError(true));
           } else {
-            void runAppUpdateCheck("manual");
+            setChecking(true);
+            try {
+              await runAppUpdateCheck("manual");
+              setChecked(true);
+            } finally {
+              setChecking(false);
+            }
           }
-        }}>{appUpdate.quark_share_url ? "前往夸克下载" : "重新检查更新"}</PfButton>
+        }}>{link ? (downloadError ? "重新打开夸克" : "前往夸克下载") : checking ? "正在检查更新…" : "重新检查更新"}</PfButton>
+        {link && (copyStatus === "manual" ? (
+          <div className="mt-2">
+            <p role="status" className="pf-note">请长按下方链接复制</p>
+            <input aria-label="夸克下载链接" className="w-full select-text bg-transparent text-center pf-note" readOnly
+              value={link} onFocus={event => event.currentTarget.select()} />
+          </div>
+        ) : (
+          <PfTextButton onClick={() => void copyLink()} aria-live="polite">
+            {copyStatus === "copied" ? "已复制，请粘贴到浏览器打开" : "复制夸克链接"}
+          </PfTextButton>
+        ))}
       </div>
     </div>
   );

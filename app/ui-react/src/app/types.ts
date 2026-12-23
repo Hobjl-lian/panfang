@@ -8,7 +8,7 @@ export type SmartDiagRequest = {
 };
 
 
-export type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "about_developer" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_templates" | "photo_trial";
+export type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "about_developer" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "device_detail" | "plugin_manage" | "plugin_detail" | "plugin_run" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_templates" | "photo_trial";
 
 /** 逐包更新状态（服务端 packages + App 安装快照逐包比较后补上 needs_update/new） */
 export interface PaidPackageStatus {
@@ -25,6 +25,7 @@ export interface PaidPackageStatus {
 /** 付费资源（服务端 /v1/me 的返回，只含有包体的设备行） */
 export interface PaidVariant extends FirmwareResource {
   variant_id: string;
+  watchface_id?: string | null;
   name: string;
   device_models: string[];
   coverUrl?: string | null;
@@ -179,7 +180,7 @@ export type AccordionSection = "style" | "color" | `container-${number}` | null;
 
 /** 读取本地持久化开关（无 localStorage / 无值时退回默认值） */
 
-export type TabKey = "home" | "market" | "manage" | "settings";
+export type TabKey = "home" | "market" | "plugins" | "manage" | "settings";
 
 /**
  * 一级页的标题（首页没有大标题，只有设备胶囊）。

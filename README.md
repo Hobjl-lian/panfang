@@ -2,11 +2,6 @@
 
 面向小米 Vela 穿戴设备的第三方表盘安装工具。目标设备：小米手环 9 / 9 Pro / 10 / 10 Pro / 11、REDMI 手表 5 / 6 等。
 
-> 🗺️ **跨项目坐标**：其余项目的路径、产出去向、开工入口，见
-> `D:\zcode工作空间\项目地图.md`。**改动会影响另一个项目时，先读它。**
-
-> 📚 **跨项目知识库**：涉及表盘 / AOD / Lua 运行时 / 快应用 / 盘坊安装 / vivo 蓝河等跨项目背景时，先查共用知识库 `D:\zcode工作空间\手表开发知识库\AGENTS.md`（AI 入口）与 `知识库.md`（正文，事实带 KB-ID）。引用带事实 ID 和适用范围；`待确认问题.md` 的未决项不得当定论；新增/修改只改知识库 `data/` 并跑 `check_kb.py` + `build_kb.py`，不在本项目复制第二份。
-
 功能：
 
 - 小米账号登录 → 自动读取账号下的设备列表（含 authkey），一键连接手环
@@ -21,26 +16,17 @@
 
 ## 开源许可与署名（重要）
 
-本项目以 **AGPL-3.0** 分发（见根目录 [`LICENSE`](./LICENSE)）。
+盘坊由 Hobjl 开发，[项目源码](https://github.com/Hobjl-lian/panfang)以 [AGPL-3.0](./LICENSE) 分发。客户端通过 Cargo 路径依赖复用 **AstralSight Studios** 的 [AstroBox-NG](https://github.com/AstralSightStudios/AstroBox-NG) 及以下独立仓库。
 
-它以下列方式复用了 **[AstroBox-NG](https://github.com/AstralSightStudios/AstroBox-NG)** 的代码（作者：**AstralSight Studios**）：
+- AstroBox-NG 主仓和以下模块采用 AGPL-3.0，并要求保留作者名、仓库地址等署名信息。[`core`](https://github.com/AstralSightStudios/AstroBox-NG-Module-Core)、[`account`](https://github.com/AstralSightStudios/AstroBox-NG-Module-Account)、[`bluetooth`](https://github.com/AstralSightStudios/AstroBox-NG-Module-Bluetooth)、[`btclassic-spp`](https://github.com/AstralSightStudios/AstroBox-NG-Plugin-BtClassicSpp)、[`app_wasm`](https://github.com/AstralSightStudios/AstroBox-NG-Module-AppWasm)、[`provider`](https://github.com/AstralSightStudios/AstroBox-NG-Module-Provider)、[`pluginsystem`](https://github.com/AstralSightStudios/AstroBox-NG-Module-PluginSystem)、[`frontbridge`](https://github.com/AstralSightStudios/AstroBox-NG-Module-FrontBridge)。其中 `core` 提供 `corelib`。
+- [`pb`](https://github.com/AstralSightStudios/AstroBox-NG-Module-Pb) 由 AstralSight Studios 开发，固定版本的 `LICENSE` 为 AGPL-3.0。
+- [`vivo_msgpack`](https://github.com/AstralSightStudios/AstroBox-NG-Module-Vivo-MsgPack) 和 [`inappbrowser`](https://github.com/AstralSightStudios/AstroBox-NG-Plugin-InAppBrowser) 的作者为 AstralSight Studios。在本项目固定的两个版本中未发现独立许可声明，授权范围尚待上游确认，此处不对其许可类型作推定。
 
-- 以 Cargo 路径依赖方式链接其公开模块 `core`（corelib）、`pb`、`account`、`bluetooth`、`plugins/inappbrowser`
-- 上游提交（本项目验证通过）：`4735de617785701985b4bc99fc5842bf71730bd3`（对应 AstroBox-NG 2.2.0）
+[上游初始化脚本](./scripts/init-upstream.sh)固定了主仓和各模块版本，应用[本地补丁](./docs/patches/)，并以 [netcfg 占位实现](./vendor/netcfg/)替代上游私有模块。插件接口、脚本运行时、Wry 和字体的版权及许可见[第三方许可](./THIRD_PARTY_LICENSES.md)。
 
-**上游额外署名要求**（AGPL-3.0 所述可选附加条款，以中文版为准）：
-> 根据 AGPL 3.0 所述可选附加条款，本项目额外附加署名要求，使用此项目需在遵守 AGPL 3.0 条款后额外为此项目添加署名，署名包括但不限于本项目仓库地址，作者名等。
+获取对应源码时，请同时保留本仓库中的初始化脚本、补丁、锁文件及其指定的上游版本。独立的在线授权服务不随客户端源码提供。
 
-本项目已按该要求保留署名 —— **仓库地址与作者名同时出现在本 README、`app/README.md`、以及 App 内「关于盘坊 → 开源许可与致谢」页面**：
-
-- 本仓库：<https://github.com/Hobjl-lian/panfang>
-- 作者：Hobjl（盘坊）
-
-AGPL-3.0 合规说明：
-
-- 本项目向任何获得二进制副本的人提供**完整对应源码**（本仓库 + `scripts/init-upstream.sh` 所指的上游公开模块），且不附加任何额外限制；你可以自由再分发。
-- 本项目**不**包含任何私钥、授权服务凭据或第三方素材；商业化（授权/兑换码/加密分发）依赖的授权服务是**独立程序**，不含 AGPL 组件，也不在本公开仓库内。
-- 上游 `netcfg` 模块为**私有仓库**，本项目以自写的等价占位实现（[`vendor/netcfg/`](./vendor/netcfg)）替代，该占位代码同样以 AGPL-3.0 分发。
+客户端程序源码按 AGPL-3.0 开源；官方安装包内置的原创照片表盘试用样式素材属于作者独立版权美术资产，不包含在开源授权范围内，未随本公开仓库分发。第三方自行编译时可按需替换自有演示素材。
 
 ---
 
@@ -48,11 +34,11 @@ AGPL-3.0 合规说明：
 
 ```
 app/                         应用（Tauri 2 + React；安卓为目标平台）
-  ui-react/src/App.tsx       前端全部界面（React 源码；构建产物进 ui-react/dist）
+  ui-react/src/App.tsx       React 界面入口（Vite 输出到 ui-react/dist）
   src-tauri/src/             Rust 侧：设备桥接、.bin 编解码、编辑模型、下载解密、自更新
-  src-tauri/plugins/         自有 Tauri 插件：apkinstaller（调系统安装器）、connkeep（连接保活前台服务）
+  src-tauri/plugins/         自有 Tauri 插件：apkinstaller（调系统安装器）、connkeep（连接保活前台服务）、livephoto（实况照片配对）、matting（景深抠图）、pluginwebview（插件网页视图）
   src-tauri/gen/android/     安卓工程（含 MainActivity 定制）
-server/                      授权服务（Rust + axum + SQLite；独立程序，不随本仓库公开）
+THIRD_PARTY_LICENSES.md      第三方组件版权与许可
 vendor/netcfg/               上游私有模块的等价占位实现（必须，account 依赖）
 scripts/init-upstream.sh     拉取上游开源核心并放置占位模块
 ```
@@ -61,60 +47,48 @@ scripts/init-upstream.sh     拉取上游开源核心并放置占位模块
 
 ## 构建
 
-### 0. 准备源码
+### 准备依赖
+
+需要 Git、Python 3、Rust stable（1.90+）、Node.js 20.19+ / 22.12+（推荐 24.x）和 npm。Windows 下使用 Git Bash，并安装 Visual Studio C++ 生成工具。以下命令从仓库根目录开始执行。
 
 ```bash
-git clone <本仓库> && cd <本仓库>
-bash scripts/init-upstream.sh      # 拉 AstroBox-NG + 公开模块 + 放置 netcfg 占位
+bash scripts/init-upstream.sh
+cargo install tauri-cli --version '^2'
+cd app
+npm --prefix ui-react ci
 ```
 
-> Windows 上用 Git Bash 执行同一脚本；上游模块准备需要 `git` 与 `python`。
+初始化脚本会拉取固定版本，并自动应用补丁（含 Core 的五份拆分补丁）。上游工作目录中如有未识别的修改，脚本会中止并保留现场。
 
-### 1. 桌面（调试用）
+### 桌面调试
 
-前置：Rust（1.90+）、Node.js 20+。
+在 `app` 目录执行 `cargo tauri dev`。Tauri 会启动 Vite 开发服务器。
 
-```bash
-cd app
-npx tauri dev          # 或 npx tauri build 出桌面安装包
-```
+### Android arm64
 
-### 2. 安卓（正式交付形态）
-
-前置：
-
-| 组件 | 版本（本项目验证环境） |
-|---|---|
-| Rust + 安卓目标 | `rustup target add aarch64-linux-android` |
-| Node.js | 24.x（用 `npx tauri` 调 Tauri CLI 2.12） |
-| JDK | 17 |
-| Android SDK | build-tools 36.0.0、platform-tools |
-| Android NDK | 27.0.12077973 |
+安装 JDK 17、Android SDK Platform 37、Build-Tools 36.0.0、Platform-Tools 和 NDK 27.0.12077973。完成上述准备后，在 `app` 目录执行以下命令，将示例路径替换为本机路径。
 
 ```bash
-cd app
+rustup target add aarch64-linux-android
 export JAVA_HOME=/path/to/jdk17
 export ANDROID_HOME=/path/to/Android/Sdk
 export NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
-npx tauri android build --apk --target aarch64     # 产物在 src-tauri/gen/android/app/build/outputs/apk/
+cargo tauri android build --apk --target aarch64
 ```
 
-产物是未签名 APK。对齐 + 签名（注意 16KB 页大小）：
+若 Windows 下链接器不能处理中文路径，可将 `CARGO_TARGET_DIR` 设为纯 ASCII 路径。未签名 APK 位于 `src-tauri/gen/android/app/build/outputs/apk/` 下。
+
+先用 Android Build-Tools 做 16 KB 页对齐，再用自己的密钥签名。在未签名 APK 所在目录执行以下命令，按提示输入口令。
 
 ```bash
-# 1) 对齐（16KB 页）
-zipalign -P 16 -f 4 app-universal-release-unsigned.apk /tmp/panfang-aligned.apk
-# 2) 签名（用你自己的 keystore 与口令）
-apksigner sign --ks <你的.keystore> --ks-key-alias <别名> --out 盘坊-release.apk /tmp/panfang-aligned.apk
+zipalign -P 16 -f 4 app-universal-release-unsigned.apk aligned.apk
+apksigner sign --ks /path/to/signing.keystore --out panfang-release.apk aligned.apk
 ```
 
-签名密钥是**应用身份**：一旦丢失，将无法再对已安装的 App 做覆盖更新 —— 请单独离线备份。
-密钥与口令一律**不入库**（本项目所有敏感配置都走环境变量或仓库外的本地文件）。
-
----
+自行签名的版本无法覆盖安装官方版本，依赖官方应用身份核验的部分在线资源功能也会受限。请离线备份签名密钥，避免将密钥或口令写入仓库。
 
 ## 安全与隐私
 
-- 账号密码只用于向小米服务器登录换取服务令牌；令牌与设备 authkey 保存在应用私有目录，用于与手环建立加密通道。
-- 应用**不上传**任何用户数据到第三方；本仓库不含任何埋点与云端上报。
-- 提交代码前请确认没有把私钥、签名口令、账号凭据写进仓库（本项目所有敏感配置均走环境变量/本地文件）。
+- 使用小米账号登录时，应用向小米服务请求登录凭证。服务令牌和设备连接密钥保存在应用私有目录，用于后续登录和连接。
+- **自动诊断**。连接、安装等操作出现故障时，应用会向盘坊服务发送必要的诊断信息，包括时间、操作步骤、错误码和脱敏后的错误摘要、应用与系统版本、手机和穿戴设备型号，以及随机生成的安装标识。系统 WebView 版本过低时还会报告兼容性信息。
+- **主动反馈**。提交智能排查时，应用会附上脱敏后的近期事件、操作过程、相关运行状态、有限长度的日志片段和可用的崩溃信息。快应用运行反馈仅附上相应反馈、设备型号和应用版本。请勿在自行填写的描述中包含口令、密钥等敏感信息。

@@ -11,6 +11,7 @@ import { LEGAL_BASE, PREVIEW_MAX_H } from "../app/constants";
 import { PfButton, PfButtonGroup, PfIconButton, PfTextButton } from "../components/Button";
 import { EmptyState, LoadingState, LoadError, PreviewGrid, Reveal } from "../components/PageElements";
 import { isAlbumFace, findOwnedPaidForMarketFace } from "../app/marketUtils";
+import { evaluatePurePluginCompatibility, isPurePluginDeliveryProduct } from "../plugin";
 import { useAppCtx } from "../app/AppContext";
 
 export function PaidAndPhotoPages() {
@@ -18,6 +19,8 @@ export function PaidAndPhotoPages() {
   const {
     currentStep,
     isDeviceConnected,
+    xiaomiDeviceInfo,
+    selectedDevice,
     paidBound,
     paidAfdianBound,
     paidAfdianId,
@@ -182,16 +185,16 @@ export function PaidAndPhotoPages() {
                     </PfButtonGroup>
                   </details>
                 )}
-                {/* 取得同意的落点（付费页）：购买与使用即表示接受用户协议 */}
                 <p className="pf-meta text-center mt-4 leading-snug">
-                  购买与使用即表示同意
-                  <button
-                    type="button"
-                    onClick={(e) => { openLink(e, `${LEGAL_BASE}/terms`); }}
+                  授权、售后与退款规则见
+                  <a
+                    href={`${LEGAL_BASE}/terms#orders`}
+                    target="_blank" rel="noopener noreferrer"
+                    onClick={(e) => openLink(e, e.currentTarget.href)}
                     className="text-[var(--pf-primary)] font-medium cursor-pointer"
                   >
                     《用户协议》
-                  </button>
+                  </a>
                 </p>
               </div>
             </div>
@@ -267,22 +270,52 @@ export function PaidAndPhotoPages() {
                 const hasQuickApps = paidProducts.some(p => isPaidAppEntry(p));
                 const rows = paidProducts.filter(p => !hasQuickApps || paidFilter === "all" ||
                   isPaidAppEntry(p) === (paidFilter === "quickapp")).map(p => {
-                  const firmware = paidFirmwareMatch(p);
-                  const v = firmware ? firmware.variant : isDeviceConnected ? matchPaidVariant(p).variant : null;
-                  return { p, v, face: findMarketFaceForPaid(p, v), firmwareReason: firmware?.reason };
+                  const purePlugin = isPurePluginDeliveryProduct(p);
+                  const pureCompat = purePlugin
+                    ? evaluatePurePluginCompatibility(p.ext, {
+                        isDeviceConnected,
+                        vendor: deviceVendor(),
+                        xiaomiDeviceInfo,
+                        xiaomiSavedModel: selectedDevice?.model,
+                      })
+                    : null;
+                  const firmware = purePlugin ? null : paidFirmwareMatch(p);
+                  const v = purePlugin
+                    ? null
+                    : firmware
+                      ? firmware.variant
+                      : isDeviceConnected ? matchPaidVariant(p).variant : null;
+                  return {
+                    p,
+                    v,
+                    purePlugin,
+                    pureCompatible: pureCompat ? pureCompat.compatible : false,
+                    face: findMarketFaceForPaid(p, v),
+                    firmwareReason: purePlugin ? pureCompat?.reason : firmware?.reason,
+                  };
                 });
                 /** 当前可用：可更新的排最前，其次是未安装 / 已是最新 */
                 const supported = rows
-                  .filter(r => !linkedScreen || !!r.v || !!r.firmwareReason)
+                  .filter(r =>
+                    r.purePlugin
+                      ? (!isDeviceConnected || r.pureCompatible)
+                      : (!linkedScreen || !!r.v || !!r.firmwareReason),
+                  )
                   .sort((a, b) => Number(!!b.v?.has_update) - Number(!!a.v?.has_update));
-                const unsupported = linkedScreen ? rows.filter(r => !r.v && !r.firmwareReason) : [];
+                const unsupported = rows.filter(r =>
+                  r.purePlugin
+                    ? (isDeviceConnected && !r.pureCompatible)
+                    : (linkedScreen && !r.v && !r.firmwareReason),
+                );
                 const renderCard = (row: {
                   p: PaidProduct;
                   v: PaidVariant | null;
+                  purePlugin: boolean;
+                  pureCompatible: boolean;
                   face: MarketFace | undefined;
                   firmwareReason?: string | null;
                 }) => {
-                  const { p, v, face, firmwareReason } = row;
+                  const { p, v, purePlugin, pureCompatible, face, firmwareReason } = row;
                   const isNative = isPaidNative(p, v);
                   const isAppVisual = isPaidQuickApp(p, v ?? undefined) || isNative;
                   const creator = (v && resourceCreator(v)) || resourceCreator(p);
@@ -308,8 +341,11 @@ export function PaidAndPhotoPages() {
                         : "";
                   const preparing = installPreparing === p.product_id;
                   const status = firmwareReason || (!isDeviceConnected
-                    ? (isNative ? "原生应用" : isAppVisual ? "快应用" : "表盘")
-                    : !v ? paidScreen ? "暂不支持当前设备" : "暂时无法识别当前设备"
+                    ? (purePlugin ? "插件交付" : isNative ? "原生应用" : isAppVisual ? "快应用" : "表盘")
+                    : !v
+                      ? purePlugin
+                        ? "插件交付"
+                        : paidScreen ? "暂不支持当前设备" : "暂时无法识别当前设备"
                     : v.has_update ? versionText || "有新版本"
                     : v.installed ? "已安装" : versionText);
                   const action = v?.has_update ? "更新" : v?.installed ? "重装" : "安装";
@@ -347,9 +383,9 @@ export function PaidAndPhotoPages() {
                         {!face && creator && <p className="pf-meta pf-scroll-name no-scrollbar">作者：{creator}</p>}
                         {status && <p className="pf-meta [overflow-wrap:anywhere]">{status}</p>}
                       </div>
-                      {isDeviceConnected && !firmwareReason && v && (
+                      {isDeviceConnected && !firmwareReason && (v || (purePlugin && pureCompatible)) && (
                         <PfButton size="xs" className="z-10"
-                          variant={v.has_update || !v.installed ? "primary" : "secondary"}
+                          variant={v?.has_update || !v?.installed ? "primary" : "secondary"}
                           disabled={preparing} aria-label={`${preparing ? "准备中" : action}${p.name}`}
                           onClick={() => runPaidInstall(p, v)}>
                           {preparing ? <CircleNotch className="size-4 animate-spin" /> : action}

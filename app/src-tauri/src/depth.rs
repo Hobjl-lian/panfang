@@ -690,6 +690,13 @@ fn download_client() -> Result<reqwest::Client, String> {
                     env!("CARGO_PKG_VERSION"),
                     " (watchface-installer)"
                 ))
+                // reqwest 会在主机或端口改变时移除授权头，另禁止重定向切换协议。
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().last().is_some_and(|prev| prev.scheme() != attempt.url().scheme()) {
+                        return attempt.error("模型下载不允许切换协议");
+                    }
+                    reqwest::redirect::Policy::limited(10).redirect(attempt)
+                }))
                 .timeout(Duration::from_secs(600))
                 .build()
                 .map_err(|e| format!("创建下载客户端失败: {e}"))
@@ -881,6 +888,13 @@ pub async fn depth_model_status(
     Ok(out)
 }
 
+fn same_model_origin(base: &str, link: &str) -> bool {
+    match (url::Url::parse(base), url::Url::parse(link)) {
+        (Ok(base), Ok(link)) => base.origin() == link.origin(),
+        _ => false,
+    }
+}
+
 fn model_origin_url(base: &str, url: &str) -> Option<String> {
     let mut link = url::Url::parse(url).ok()?;
     if link.origin() != url::Url::parse(base).ok()?.origin()
@@ -1026,9 +1040,12 @@ pub async fn depth_model_download(
     let _cleanup = model_prefix::PartialFile(part_path.clone());
     let client = download_client()?;
     let token = auth_token(&state);
-    let fetch = |link| download_model_part(
-        &app, &client, link, token.as_deref(), &part_path, expected_sha.clone(), size_hint,
-    );
+    let fetch = |link| {
+        let auth = token.as_deref().filter(|_| same_model_origin(&base, link));
+        download_model_part(
+            &app, &client, link, auth, &part_path, expected_sha.clone(), size_hint,
+        )
+    };
     let (got_sha, downloaded, total, offset) = match fetch(&url).await {
         Ok(result) => result,
         Err(error) => {
@@ -1101,34 +1118,61 @@ fn template_valid(data: &[u8]) -> bool {
         && data[0x1C] > 0
 }
 
-/// 本地缓存优先；缓存不存在/校验不过时从服务端拉取并原子落盘。
+/// 清除本地景深模板缓存目录（退出登录或切换账号时调用，防止残留已购模板）。
+pub(crate) fn clear_template_cache(app_data_dir: &Path) {
+    let dir = app_data_dir.join(TEMPLATE_DIR);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 本地加密缓存优先；缓存不存在/校验不过时带设备公钥走加密通道拉取并加密落盘。
 async fn template_bytes(
     state: &AppState,
     style_id: &str,
     expect_sha: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    // 模板缓存按登录凭据隔离，退出或切换账号后不能复用上一账号的付费模板。
-    // 原作品的加密成品和素材留档独立保存，不依赖这份缓存。
+    // 模板缓存按登录凭据隔离，且使用本机设备密钥加密落盘（WFENC1），
+    // 退出登录时同步清空，避免明文模板长期滞留磁盘或跨账号复用。
     let token = auth_token(state).ok_or("请先绑定爱发电账号")?;
+    let (secret, _fp, pub_b64) =
+        crate::paid::device_identity(state).map_err(|e| format!("初始化设备密钥失败：{e}"))?;
+    let paid_dir = state
+        .app_data_dir
+        .as_deref()
+        .map(crate::paid::paid_dir)
+        .ok_or_else(|| "应用数据目录未初始化".to_string())?;
     let scope = sha256_hex(token.as_bytes());
     let dir = template_dir(state)?.join(scope);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建模板缓存失败：{e}"))?;
     let path = dir.join(format!("{style_id}.bin"));
-    if let Ok(cached) = std::fs::read(&path) {
-        if template_valid(&cached) {
-            match expect_sha.filter(|s| valid_sha256(s)) {
-                Some(sha) if !sha256_hex(&cached).eq_ignore_ascii_case(sha) => {
-                    let _ = std::fs::remove_file(&path);
+    if let Ok(raw) = std::fs::read(&path) {
+        let was_sealed = crate::paid::is_sealed(&raw);
+        if let Ok(cached) = crate::paid::open_archive_owned(&paid_dir, raw) {
+            if template_valid(&cached) {
+                let sha_ok = match expect_sha.filter(|s| valid_sha256(s)) {
+                    Some(sha) => sha256_hex(&cached).eq_ignore_ascii_case(sha),
+                    None => true,
+                };
+                if sha_ok {
+                    // 老版本留下的明文缓存顺手原地升级为加密留档
+                    if !was_sealed {
+                        if let Ok(sealed) = crate::paid::seal_archive(&paid_dir, &cached) {
+                            let _ = crate::paid::atomic_write(&path, &sealed);
+                        }
+                    }
+                    return Ok(cached);
                 }
-                _ => return Ok(cached),
             }
-        } else {
-            let _ = std::fs::remove_file(&path);
         }
+        let _ = std::fs::remove_file(&path);
     }
 
+    crate::integrity::resource_check()?;
     let url = api_url(state, &format!("/api/depth/template/{style_id}/bin"))?;
-    let req = download_client()?.get(&url).bearer_auth(token);
+    let req = download_client()?
+        .get(&url)
+        .header("X-Panfang-App-Version", env!("CARGO_PKG_VERSION"))
+        .bearer_auth(token)
+        .header("X-Device-Pubkey", &pub_b64);
     let resp = req
         .send()
         .await
@@ -1138,14 +1182,48 @@ async fn template_bytes(
         let body = resp.text().await.unwrap_or_default();
         return Err(server_error(status, &body));
     }
-    let bytes = resp
+    let encrypted = resp
+        .headers()
+        .get("x-wf-encrypted")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    let header_str = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let file_nonce = header_str("x-wf-file-nonce");
+    let key_wrap = if encrypted {
+        Some(json!({
+            "epk": header_str("x-wf-key-epk"),
+            "salt": header_str("x-wf-key-salt"),
+            "wrap_nonce": header_str("x-wf-key-wrap-nonce"),
+            "cipher": header_str("x-wf-key-wrap"),
+        }))
+    } else {
+        None
+    };
+
+    let raw_bytes = resp
         .bytes()
         .await
         .map_err(|_| "读取景深模板失败".to_string())?;
+    if raw_bytes.len() > MAX_TEMPLATE_BYTES + 64 {
+        return Err("景深模板体积异常，已拒绝使用".to_string());
+    }
+    let bytes = if let Some(wrap) = key_wrap {
+        crate::paid::unwrap_and_decrypt_owned(&secret, &wrap, &file_nonce, raw_bytes.to_vec())
+            .map_err(|e| format!("解密景深模板失败：{e}"))?
+    } else {
+        raw_bytes.to_vec()
+    };
     if bytes.len() > MAX_TEMPLATE_BYTES {
         return Err("景深模板体积异常，已拒绝使用".to_string());
     }
-    let bytes = bytes.to_vec();
     if !template_valid(&bytes) {
         return Err("模板校验失败（不是有效的表盘 .bin）".to_string());
     }
@@ -1155,7 +1233,9 @@ async fn template_bytes(
             return Err("模板校验失败（内容与服务端指纹不一致）".to_string());
         }
     }
-    crate::paid::atomic_write(&path, &bytes).map_err(|e| format!("保存模板失败: {e}"))?;
+    let sealed = crate::paid::seal_archive(&paid_dir, &bytes)
+        .map_err(|e| format!("加密保存模板失败: {e}"))?;
+    crate::paid::atomic_write(&path, &sealed).map_err(|e| format!("保存模板失败: {e}"))?;
     let _ = crate::paid::atomic_write(
         &dir.join(format!("{style_id}.sha256")),
         got.as_bytes(),
@@ -1472,36 +1552,39 @@ pub async fn depth_install_bin(
     build_id: String,
     name: Option<String>,
 ) -> Result<String, String> {
-    let built = {
-        let queue = builds().lock();
-        queue
-            .iter()
-            .find(|(id, _)| id == &build_id)
-            .map(|(_, b)| (b.bytes.clone(), b.watchface_id.clone(), b.name.clone()))
-    }
-    .ok_or_else(|| "景深成品已过期，请重新生成".to_string())?;
-    let (bytes, watchface_id, cached_name) = built;
+    crate::diag::trace::run("install_depth", json!({"source": "depth"}), async {
+        crate::diag::trace::stage("read_depth_build", Value::Null);
+        let built = {
+            let queue = builds().lock();
+            queue
+                .iter()
+                .find(|(id, _)| id == &build_id)
+                .map(|(_, b)| (b.bytes.clone(), b.watchface_id.clone(), b.name.clone()))
+        }
+        .ok_or_else(|| "景深成品已过期，请重新生成".to_string())?;
+        let (bytes, watchface_id, cached_name) = built;
 
-    crate::diag::set_context(
-        "install",
-        json!({
-            "source": "depth",
-            "build_id": &build_id,
-            "watchface_id": &watchface_id,
-            "name": name.as_deref().unwrap_or(&cached_name),
-            "bytes": bytes.len(),
-            "mb": bytes.len() / 1_048_576,
-        }),
-    );
-    crate::bridge::install_file_bytes_id(
-        &app,
-        &addr,
-        (*bytes).clone(),
-        "bin".to_string(),
-        None,
-    )
-    .await?;
-    Ok("安装完成".to_string())
+        crate::diag::set_context(
+            "install",
+            json!({
+                "source": "depth",
+                "build_id": &build_id,
+                "watchface_id": &watchface_id,
+                "name": name.as_deref().unwrap_or(&cached_name),
+                "bytes": bytes.len(),
+                "mb": bytes.len() / 1_048_576,
+            }),
+        );
+        crate::bridge::install_file_bytes_id(
+            &app,
+            &addr,
+            (*bytes).clone(),
+            "bin".to_string(),
+            None,
+        )
+        .await?;
+        Ok("安装完成".to_string())
+    }).await
 }
 
 /// 读取刚生成的景深成品明文 `.bin`（安装后同步预览组件槽位用）。
@@ -2153,38 +2236,41 @@ pub async fn depth_project_install(
     project_id: String,
     name: Option<String>,
 ) -> Result<String, String> {
-    let root = projects_root(&state)?;
-    let paid_dir = crate::paid::paid_dir(&app_data(&state)?);
-    let dir = project_dir_at(&root, &project_id)?;
-    let (bytes, watchface_id) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
-            let _guard = PROJECT_WRITE.lock();
-            let raw = read_project_bin_file(&dir)?;
-            let mut plain = crate::paid::open_archive(&paid_dir, &raw)
-                .map_err(|e| format!("成品解密失败: {e:#}"))?;
-            let meta = read_project_meta(&dir)?;
-            // 只修改要传给手表的副本，留档成品继续按模板的候选顺序解析。
-            let count = apply_depth_slot_defaults(&mut plain, &meta.params)
-                .map_err(|e| format!("准备景深组件失败: {e:#}"))?;
-            log::info!("[depth-install] 已写入亮屏组件默认项 {count} 个");
-            Ok((plain, meta.watchface_id))
-        })
-        .await
-        .map_err(|e| format!("读取成品失败: {e}"))??;
+    crate::diag::trace::run("install_depth", json!({"source": "depth_project"}), async {
+        crate::diag::trace::stage("read_depth_project", Value::Null);
+        let root = projects_root(&state)?;
+        let paid_dir = crate::paid::paid_dir(&app_data(&state)?);
+        let dir = project_dir_at(&root, &project_id)?;
+        let (bytes, watchface_id) =
+            tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
+                let _guard = PROJECT_WRITE.lock();
+                let raw = read_project_bin_file(&dir)?;
+                let mut plain = crate::paid::open_archive(&paid_dir, &raw)
+                    .map_err(|e| format!("成品解密失败: {e:#}"))?;
+                let meta = read_project_meta(&dir)?;
+                // 只修改要传给手表的副本，留档成品继续按模板的候选顺序解析。
+                let count = apply_depth_slot_defaults(&mut plain, &meta.params)
+                    .map_err(|e| format!("准备景深组件失败: {e:#}"))?;
+                log::info!("[depth-install] 已写入亮屏组件默认项 {count} 个");
+                Ok((plain, meta.watchface_id))
+            })
+            .await
+            .map_err(|e| format!("读取成品失败: {e}"))??;
 
-    crate::diag::set_context(
-        "install",
-        json!({
-            "source": "depth_project",
-            "project_id": &project_id,
-            "watchface_id": &watchface_id,
-            "name": name.as_deref().unwrap_or(""),
-            "bytes": bytes.len(),
-            "mb": bytes.len() / 1_048_576,
-        }),
-    );
-    crate::bridge::install_file_bytes_id(&app, &addr, bytes, "bin".to_string(), None).await?;
-    Ok("安装完成".to_string())
+        crate::diag::set_context(
+            "install",
+            json!({
+                "source": "depth_project",
+                "project_id": &project_id,
+                "watchface_id": &watchface_id,
+                "name": name.as_deref().unwrap_or(""),
+                "bytes": bytes.len(),
+                "mb": bytes.len() / 1_048_576,
+            }),
+        );
+        crate::bridge::install_file_bytes_id(&app, &addr, bytes, "bin".to_string(), None).await?;
+        Ok("安装完成".to_string())
+    }).await
 }
 
 /// 读取「我的作品」里留档的成品明文 `.bin`（安装后同步预览组件槽位用）。
@@ -2222,6 +2308,16 @@ pub async fn depth_project_delete(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn model_auth_requires_matching_scheme_host_and_port() {
+        let base = "https://shop.example";
+        assert!(same_model_origin(base, "https://shop.example:443/model"));
+        assert!(!same_model_origin(base, "https://mirror.example/model"));
+        assert!(!same_model_origin(base, "https://shop.example:444/model"));
+        assert!(!same_model_origin(base, "http://shop.example:443/model"));
+        assert!(!same_model_origin(base, "invalid"));
+    }
 
     #[test]
     fn model_origin_is_same_host_and_keeps_existing_query() {

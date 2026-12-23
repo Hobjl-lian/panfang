@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-post-response"
+description = "Enables the post_response command without any pre-configured scope."
+commands.allow = ["post_response"]
+
+[[permission]]
+identifier = "deny-post-response"
+description = "Denies the post_response command without any pre-configured scope."
+commands.deny = ["post_response"]

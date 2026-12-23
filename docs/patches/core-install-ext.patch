@@ -1,0 +1,2218 @@
+diff --git a/src/device/install.rs b/src/device/install.rs
+index faff2eb..e4d49ee 100644
+--- a/src/device/install.rs
++++ b/src/device/install.rs
+@@ -282,9 +282,12 @@ pub async fn install_vivo_quick_app_reader(
+         move |sys| sys.send_v1_install(app_id, file_name, file_id, version_code)
+     })
+     .await?;
+-    install_rx
+-        .await
+-        .map_err(|_| anyhow_site!("Vivo BleAppInstallReq response not received"))??;
++    match tokio::time::timeout(std::time::Duration::from_secs(30), install_rx).await {
++        Ok(Ok(Ok(()))) => {}
++        Ok(Ok(Err(err))) => return Err(err),
++        Ok(Err(_)) => bail_site!("Vivo BleAppInstallReq response not received"),
++        Err(_) => bail_site!("vivo_install:result_timeout (quickapp)"),
++    }
+ 
+     log::info!(
+         "[VivoDevice.QuickApp] local install commit accepted addr={} app_id={} file_name={} version_code={}",
+diff --git a/src/device/res_pack.rs b/src/device/res_pack.rs
+index 72ec065..a521549 100644
+--- a/src/device/res_pack.rs
++++ b/src/device/res_pack.rs
+@@ -361,13 +361,18 @@ fn is_announce(text: &str) -> bool {
+     })
+ }
+ 
++#[cfg(test)]
+ fn is_handshake_response(text: &str, request_id: &str) -> bool {
+-    parse_control(text).is_some_and(|(kind, value)| {
+-        kind == b'H'
+-            && value["version"] == 2
+-            && value["type"] == "response"
+-            && value["replyTo"] == request_id
+-    })
++    handshake_response(text, request_id).is_some()
++}
++
++fn handshake_response(text: &str, request_id: &str) -> Option<Value> {
++    let (kind, value) = parse_control(text)?;
++    (kind == b'H'
++        && value["version"] == 2
++        && value["type"] == "response"
++        && value["replyTo"] == request_id)
++        .then_some(value)
+ }
+ 
+ fn parse_handshake_limits(value: &Value) -> anyhow::Result<(usize, usize)> {
+@@ -540,8 +545,7 @@ impl Transport {
+         loop {
+             let receive_deadline = next_send.min(deadline);
+             if let Some(response) = self.receive(receive_deadline).await? {
+-                if is_handshake_response(&response, &request_id) {
+-                    let (_, value) = parse_control(&response).expect("validated control message");
++                if let Some(value) = handshake_response(&response, &request_id) {
+                     return Ok(Some(value));
+                 }
+                 if is_announce(&response) {
+diff --git a/src/device/xiaomi/components/install.rs b/src/device/xiaomi/components/install.rs
+index 912e133..0fcedc6 100644
+--- a/src/device/xiaomi/components/install.rs
++++ b/src/device/xiaomi/components/install.rs
+@@ -1,17 +1,20 @@
+ use std::convert::TryFrom;
+ use std::future::Future;
+ use std::pin::Pin;
+-use std::sync::Arc;
++use std::sync::{
++    Arc, Weak,
++    atomic::{AtomicBool, Ordering},
++};
+ 
+ use crate::{anyhow_site, bail_site};
+ use anyhow::{Context, Result};
+ use pb::xiaomi::protocol::{self, WearPacket};
+ use tokio::sync::oneshot;
+ 
+-use crate::asyncrt::{Duration, timeout, universal_block_on};
++use crate::asyncrt::{Duration, timeout};
+ use crate::device::xiaomi::components::{
+     info::InfoSystem,
+-    mass::{SendMassCallbackData, send_source},
++    mass::{SendMassCallbackData, send_source_with_ack_flag},
+     mass_source::MassSource,
+     resource::ResourceSystem,
+ };
+@@ -19,7 +22,10 @@ use crate::device::xiaomi::config::{InstallConfig, ResConfig};
+ use crate::device::xiaomi::packet::{self, mass::MassDataType};
+ use crate::device::xiaomi::system::{L2PbExt, register_xiaomi_system_ext_on_l2packet};
+ use crate::device::xiaomi::{XiaomiDevice, resutils};
+-use crate::ecs::{Component, access::with_device_component_mut};
++use crate::ecs::{
++    Component,
++    access::{with_device_component_mut, with_device_world},
++};
+ use parking_lot::Mutex;
+ 
+ #[cfg(target_arch = "wasm32")]
+@@ -34,15 +40,35 @@ pub struct InstallSystem {
+     config: InstallConfig,
+ }
+ 
++#[derive(Debug, Clone)]
++pub(in crate::device::xiaomi) enum InstallInterrupt {
++    /// 物理蓝牙/串口连接断开（由 transport `disconnect_handler` 触发）
++    PhysicalDisconnect(String),
++    /// 同一物理连接上的 L1 SAR 会话重置（重传超限、发包失败、设备发 L1StartReq 等）
++    SessionReset(String),
++}
++
++impl InstallInterrupt {
++    fn into_error(self) -> anyhow::Error {
++        match self {
++            Self::PhysicalDisconnect(reason) | Self::SessionReset(reason) => {
++                install_disconnected(reason)
++            }
++        }
++    }
++}
++
+ struct InstallWaiters {
+     data_type: MassDataType,
++    session_gen: Option<u64>,
+     prepare_tx: Option<oneshot::Sender<Result<PrepareAck>>>,
+-    result_tx: Option<oneshot::Sender<Result<InstallResultEvent>>>,
++    result_tx: Option<oneshot::Sender<std::result::Result<InstallResultEvent, InstallInterrupt>>>,
++    interrupt_tx: Option<oneshot::Sender<InstallInterrupt>>,
+ }
+ 
+ /// 设备对「准备安装」的答复：状态，外加设备顺带告诉我们的分片长度（有的话）。
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-struct PrepareAck {
++pub(in crate::device::xiaomi) struct PrepareAck {
+     status: i32,
+     expected_slice_length: Option<u32>,
+ }
+@@ -72,7 +98,61 @@ fn watchface_prepare_ack(payload: &protocol::watch_face::Payload) -> Option<Prep
+     }
+ }
+ 
+-enum InstallResultEvent {
++#[cfg(test)]
++pub(in crate::device::xiaomi) use self::test_exports::{
++    TransferOutcome as TestTransferOutcome,
++    await_install_result_phase_for_test,
++    await_transfer_phase_for_test,
++    handle_install_result_for_test,
++};
++
++#[cfg(test)]
++mod test_exports {
++    use super::*;
++
++    pub(in crate::device::xiaomi) use super::TransferOutcome;
++
++    pub(in crate::device::xiaomi) async fn await_transfer_phase_for_test(
++        data_type: MassDataType,
++        payload_acked: &Arc<AtomicBool>,
++        interrupt_rx: &mut oneshot::Receiver<InstallInterrupt>,
++        transfer: impl Future<Output = Result<()>>,
++    ) -> Result<TransferOutcome> {
++        let (_dummy_tx, dummy_rx) = oneshot::channel();
++        let rx = std::mem::replace(interrupt_rx, dummy_rx);
++        let mut interrupt = InterruptWatch::new(rx);
++        let res = await_transfer_phase(data_type, payload_acked, &mut interrupt, transfer).await;
++        if let InterruptWatch::Pending(rx) = interrupt {
++            *interrupt_rx = rx;
++        }
++        res
++    }
++
++    pub(in crate::device::xiaomi) async fn await_install_result_phase_for_test(
++        data_type: MassDataType,
++        result_timeout: Duration,
++        result_rx: oneshot::Receiver<std::result::Result<InstallResultEvent, InstallInterrupt>>,
++        interrupt_rx: oneshot::Receiver<InstallInterrupt>,
++    ) -> Result<Option<InstallResultEvent>> {
++        await_install_result_phase(
++            data_type,
++            result_timeout,
++            result_rx,
++            InterruptWatch::new(interrupt_rx),
++        )
++        .await
++    }
++
++    pub(in crate::device::xiaomi) fn handle_install_result_for_test(
++        data_type: MassDataType,
++        event: InstallResultEvent,
++    ) -> Result<()> {
++        handle_install_result(data_type, event)
++    }
++}
++
++#[derive(Debug)]
++pub(in crate::device::xiaomi) enum InstallResultEvent {
+     ThirdpartyApp(protocol::app_installer::Result),
+     Watchface(protocol::InstallResult),
+     Firmware(protocol::prepare_ota::Response),
+@@ -180,23 +260,6 @@ impl InstallSystem {
+             }
+         };
+ 
+-        with_device_component_mut::<InstallComponent, _, _>(
+-            owner.clone(),
+-            move |comp| -> Result<()> {
+-                let mut waiters = comp.waiters.lock();
+-                if waiters.is_some() {
+-                    bail_site!("install request is already in progress");
+-                }
+-                *waiters = Some(InstallWaiters {
+-                    data_type: r#type,
+-                    prepare_tx: Some(prepare_tx),
+-                    result_tx: result_tx_opt,
+-                });
+-                Ok(())
+-            },
+-        )
+-        .map_err(|err| anyhow_site!("failed to access install component: {:?}", err))??;
+-
+         let req_result: Result<WearPacket> = (|| {
+             Ok(match r#type {
+                 MassDataType::Watchface => {
+@@ -249,28 +312,42 @@ impl InstallSystem {
+             })
+         })();
+ 
+-        let req = match req_result {
+-            Ok(req) => req,
+-            Err(err) => {
+-                let owner_for_cleanup = owner.clone();
+-                universal_block_on(|| clear_install_waiters(owner_for_cleanup.clone()));
+-                return Err(err);
+-            }
+-        };
+-
+-        if let Err(err) =
+-            with_device_component_mut::<XiaomiDevice, (), _>(owner.clone(), move |dev| {
++        let req = req_result?;
++        let (interrupt_tx, interrupt_rx) = oneshot::channel();
++        let pending = with_device_world(owner.clone(), move |world, entity| {
++            Ok((|| {
++                let session_gen = {
++                    let dev = world
++                        .get::<XiaomiDevice>(entity)
++                        .context("Xiaomi device missing")?;
++                    let sar = dev.sar.lock();
++                    if sar.is_aborted() {
++                        return Err(install_disconnected("SAR link aborted"));
++                    }
++                    sar.current_generation()
++                };
++                let comp = world
++                    .get::<InstallComponent>(entity)
++                    .context("install component missing")?;
++                let pending = comp.register(InstallWaiters {
++                    data_type: r#type,
++                    session_gen: Some(session_gen),
++                    prepare_tx: Some(prepare_tx),
++                    result_tx: result_tx_opt,
++                    interrupt_tx: Some(interrupt_tx),
++                })?;
++                let mut dev = world
++                    .get_mut::<XiaomiDevice>(entity)
++                    .context("Xiaomi device missing")?;
+                 packet::cipher::enqueue_pb_packet(
+-                    dev,
++                    &mut dev,
+                     req,
+                     "InstallSystem::send_install_request_with_progress",
+                 );
+-            })
+-        {
+-            let owner_for_cleanup = owner.clone();
+-            universal_block_on(|| clear_install_waiters(owner_for_cleanup.clone()));
+-            return Err(anyhow_site!("failed to enqueue install request: {:?}", err));
+-        }
++                Ok(pending)
++            })())
++        })
++        .map_err(|err| anyhow_site!("failed to enqueue install request: {:?}", err))??;
+ 
+         let owner_for_future = owner.clone();
+         let progress_cb_future = progress_cb.clone();
+@@ -278,69 +355,88 @@ impl InstallSystem {
+         let result_timeout = Duration::from_secs(self.config.result_timeout_secs);
+ 
+         let fut = async move {
+-            let result = async {
+-                let prepare = timeout(prepare_timeout, prepare_rx)
+-                    .await
+-                    .map_err(|_| anyhow_site!("timed out waiting for install prepare response"))?
+-                    .map_err(|_| anyhow_site!("prepare response channel closed unexpectedly"))??;
+-                let prepare_status = prepare.status;
+-                log::info!(
+-                    "[Install] prepare answered: type={} status={} expected_slice_length={:?}",
+-                    u8::from(r#type),
+-                    prepare_status,
+-                    prepare.expected_slice_length
+-                );
+-
+-                let prepare_enum = protocol::PrepareStatus::try_from(prepare_status)
+-                    .map_err(|_| anyhow_site!("unknown prepare status: {prepare_status}"))?;
++            let _pending = pending;
++            let mut interrupt = InterruptWatch::new(interrupt_rx);
++            let prepare =
++                await_prepare_phase(prepare_timeout, prepare_rx, &mut interrupt).await?;
++            let prepare_status = prepare.status;
++            log::info!(
++                "[Install] prepare answered: type={} status={} expected_slice_length={:?}",
++                u8::from(r#type),
++                prepare_status,
++                prepare.expected_slice_length
++            );
++
++            let prepare_enum = protocol::PrepareStatus::try_from(prepare_status)
++                .map_err(|_| anyhow_site!("unknown prepare status: {prepare_status}"))?;
++
++            if prepare_enum != protocol::PrepareStatus::Ready {
++                bail_site!("install prepare failed with status: {:?}", prepare_enum);
++            }
+ 
+-                if prepare_enum != protocol::PrepareStatus::Ready {
+-                    bail_site!("install prepare failed with status: {:?}", prepare_enum);
++            // 传输阶段：通过独立于 ECS 实体生命周期的 `payload_acked` 原子标志追踪最后一个 MASS 分片 ACK。
++            // 即使设备在确认最后一片 ACK 后立即物理断连重启（`send_source` 异步收尾查询尚未返回），
++            // 也能识别为已确认送达后的预期重启；未收到最终 ACK 或仅发生 L1 会话重置一律报错。
++            let payload_acked = Arc::new(AtomicBool::new(false));
++            let mut result_rx_opt = result_rx_opt;
++            let transfer_outcome = match await_transfer_phase(
++                r#type,
++                &payload_acked,
++                &mut interrupt,
++                async {
++                    send_source_with_ack_flag(
++                        owner_for_future.clone(),
++                        source.unwrap_or_else(|| MassSource::bytes(file_data)),
++                        r#type,
++                        prepare.expected_slice_length.map(|len| len as usize),
++                        Some(Arc::clone(&payload_acked)),
++                        move |d| (progress_cb_future)(d),
++                    )
++                    .await
++                    .context("failed to send MASS payload")
++                },
++            )
++            .await
++            {
++                Ok(outcome) => outcome,
++                Err(transfer_err) => {
++                    // 若设备在传输收尾报错或断连前已发回显式安装结果（成功或失败），
++                    // 以设备明确给出的安装判定为准；仅在未收到显式结果时沿用传输错误。
++                    if resolve_transfer_error_with_result(r#type, transfer_err, result_rx_opt.take())?
++                    {
++                        refresh_post_install_state(owner_for_future.clone(), r#type).await;
++                        return Ok(());
++                    }
++                    unreachable!("resolve_transfer_error_with_result returns Err when no explicit result");
+                 }
+-
+-                send_source(
+-                    owner_for_future.clone(),
+-                    source.unwrap_or_else(|| MassSource::bytes(file_data)),
+-                    r#type,
+-                    prepare.expected_slice_length.map(|len| len as usize),
+-                    move |d| (progress_cb_future)(d),
+-                )
+-                .await
+-                .context("failed to send MASS payload")?;
+-
+-                if let Some(result_rx) = result_rx_opt {
+-                    let event = match timeout(result_timeout, result_rx).await {
+-                        Ok(Ok(Ok(event))) => event,
+-                        Ok(Ok(Err(err))) if matches!(r#type, MassDataType::Firmare) => {
+-                            log::info!(
+-                                "[Install] firmware payload sent; link dropped before the install result ({err:#}), the device may be rebooting"
+-                            );
+-                            return Ok(());
+-                        }
+-                        Ok(Ok(Err(err))) => return Err(err),
+-                        Ok(Err(_)) if matches!(r#type, MassDataType::Firmare) => {
+-                            log::info!(
+-                                "[Install] firmware payload sent; install result message missing because the device may be rebooting"
+-                            );
+-                            return Ok(());
++            };
++
++            if let Some(mut result_rx) = result_rx_opt {
++                match transfer_outcome {
++                    TransferOutcome::Completed => {
++                        if let Some(event) = await_install_result_phase(
++                            r#type,
++                            result_timeout,
++                            result_rx,
++                            interrupt,
++                        )
++                        .await?
++                        {
++                            handle_install_result(r#type, event)?;
++                            refresh_post_install_state(owner_for_future.clone(), r#type).await;
+                         }
+-                        Ok(Err(_)) => {
+-                            return Err(anyhow_site!("install result message missing"));
+-                        }
+-                        Err(_) => {
+-                            return Err(anyhow_site!("timed out waiting for install result"));
++                    }
++                    TransferOutcome::FirmwareRebootAfterFinalAck => {
++                        // 物理断连已在最后一片固件 ACK 入账后发生；若断连前已收到设备显式回包仍需校验，
++                        // 绝不吞掉设备显式返回的失败状态。
++                        if let Ok(Ok(event)) = result_rx.try_recv() {
++                            handle_install_result(r#type, event)?;
+                         }
+-                    };
+-                    handle_install_result(r#type, event)?;
+-                    refresh_post_install_state(owner_for_future.clone(), r#type).await;
++                    }
+                 }
+-
+-                Ok(())
+             }
+-            .await;
+ 
+-            clear_install_waiters(owner_for_future).await;
+-            result
++            Ok(())
+         };
+ 
+         Ok(Box::pin(fut))
+@@ -351,8 +447,8 @@ impl L2PbExt for InstallSystem {
+     fn on_pb_packet(&mut self, payload: protocol::WearPacket) {
+         let owner = self.owner_id.clone();
+         let _ = with_device_component_mut::<InstallComponent, _, _>(owner, move |comp| {
+-            let mut waiters_guard = comp.waiters.lock();
+-            if let Some(waiters) = waiters_guard.as_mut() {
++            let mut state = comp.state.lock();
++            if let Some(waiters) = state.waiters.as_mut() {
+                 match payload.payload {
+                     Some(protocol::wear_packet::Payload::WatchFace(wf)) => {
+                         if let MassDataType::Watchface = waiters.data_type {
+@@ -430,18 +526,227 @@ impl L2PbExt for InstallSystem {
+     }
+ }
+ 
+-async fn clear_install_waiters(owner: String) {
+-    let _ = crate::ecs::with_rt_mut({
+-        let owner = owner.clone();
+-        move |rt| {
+-            let _ = rt.with_device_mut(&owner, |world, entity| {
+-                if let Some(comp) = world.get_mut::<InstallComponent>(entity) {
+-                    *comp.waiters.lock() = None;
++fn install_disconnected(reason: impl std::fmt::Display) -> anyhow::Error {
++    anyhow_site!("install connection interrupted: {reason}")
++}
++
++#[cfg_attr(not(test), allow(dead_code))]
++async fn await_phase<T>(
++    interrupt_rx: &mut oneshot::Receiver<InstallInterrupt>,
++    phase: impl Future<Output = Result<T>>,
++) -> Result<T> {
++    tokio::select! {
++        biased;
++        interrupt = &mut *interrupt_rx => {
++            Err(interrupt
++                .map(InstallInterrupt::into_error)
++                .unwrap_or_else(|_| install_disconnected("channel closed")))
++        }
++        result = phase => result,
++    }
++}
++
++/// 可跨安装多阶段（prepare -> transfer -> result）安全复用的中断通道包装：
++/// 一旦底层 `oneshot::Receiver` 完成，即缓存其结果并切换为 `Resolved`，
++/// 从根源上消除跨阶段重复轮询已完成 oneshot 导致的 Tokio `called after complete` panic。
++enum InterruptWatch {
++    Pending(oneshot::Receiver<InstallInterrupt>),
++    Resolved(std::result::Result<InstallInterrupt, ()>),
++}
++
++impl InterruptWatch {
++    fn new(rx: oneshot::Receiver<InstallInterrupt>) -> Self {
++        Self::Pending(rx)
++    }
++
++    async fn recv(&mut self) -> std::result::Result<InstallInterrupt, ()> {
++        match self {
++            Self::Pending(rx) => {
++                let res = rx.await.map_err(|_| ());
++                *self = Self::Resolved(res.clone());
++                res
++            }
++            Self::Resolved(res) => res.clone(),
++        }
++    }
++
++    fn try_recv(&mut self) -> Option<std::result::Result<InstallInterrupt, ()>> {
++        match self {
++            Self::Pending(rx) => match rx.try_recv() {
++                Ok(val) => {
++                    *self = Self::Resolved(Ok(val.clone()));
++                    Some(Ok(val))
+                 }
+-            });
++                Err(oneshot::error::TryRecvError::Closed) => {
++                    *self = Self::Resolved(Err(()));
++                    Some(Err(()))
++                }
++                Err(oneshot::error::TryRecvError::Empty) => None,
++            },
++            Self::Resolved(res) => Some(res.clone()),
+         }
+-    })
+-    .await;
++    }
++}
++
++async fn await_prepare_phase(
++    prepare_timeout: Duration,
++    mut prepare_rx: oneshot::Receiver<Result<PrepareAck>>,
++    interrupt: &mut InterruptWatch,
++) -> Result<PrepareAck> {
++    let disc = {
++        let prepare_wait = timeout(prepare_timeout, &mut prepare_rx);
++        tokio::pin!(prepare_wait);
++        tokio::select! {
++            biased;
++            res = &mut prepare_wait => {
++                return res
++                    .map_err(|_| anyhow_site!("timed out waiting for install prepare response"))?
++                    .map_err(|_| anyhow_site!("prepare response channel closed unexpectedly"))?;
++            }
++            disc = interrupt.recv() => disc,
++        }
++    };
++
++    // 复查 `prepare_rx`：避免同一 poll 间隙中设备显式准备回复与断连依次到达时丢失回复。
++    // 若 `prepare_rx` 恢复了回复（如 Ready），`interrupt` 已安全缓存为 `Resolved`，后续阶段再读取不会 panic。
++    if let Ok(Ok(ack)) = prepare_rx.try_recv() {
++        return Ok(ack);
++    }
++
++    Err(disc
++        .map(InstallInterrupt::into_error)
++        .unwrap_or_else(|_| install_disconnected("channel closed")))
++}
++
++/// 传输阶段返回错误时，先检查设备是否已发回显式安装结果：
++/// - 收到显式成功结果 -> 返回 `Ok(true)`（保留设备确认的安装成功，不被传输收尾错误覆盖）；
++/// - 收到显式失败结果 -> 返回设备明确报告的失败错误；
++/// - 未收到显式结果 -> 沿用原始 `transfer_err`。
++fn resolve_transfer_error_with_result(
++    data_type: MassDataType,
++    transfer_err: anyhow::Error,
++    result_rx: Option<oneshot::Receiver<std::result::Result<InstallResultEvent, InstallInterrupt>>>,
++) -> Result<bool> {
++    if let Some(mut rx) = result_rx {
++        if let Ok(Ok(event)) = rx.try_recv() {
++            handle_install_result(data_type, event)?;
++            return Ok(true);
++        }
++    }
++    Err(transfer_err)
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(in crate::device::xiaomi) enum TransferOutcome {
++    Completed,
++    FirmwareRebootAfterFinalAck,
++}
++
++async fn await_transfer_phase(
++    data_type: MassDataType,
++    payload_acked: &Arc<AtomicBool>,
++    interrupt: &mut InterruptWatch,
++    transfer: impl Future<Output = Result<()>>,
++) -> Result<TransferOutcome> {
++    enum TransferSelect {
++        Transfer(Result<()>),
++        Interrupt(std::result::Result<InstallInterrupt, ()>),
++    }
++
++    // 若 MASS 传输在本次 poll 已返回 Ok(())，优先采纳完成并进入结果阶段；
++    // 若物理断连先到（或令 `send_source` 异步收尾查询失败），但最后一片固件 MASS 分片的 ACK
++    // 已通过独立原子标志 `payload_acked` 确认入账，仍按预期重启放行。
++    let selected = {
++        tokio::pin!(transfer);
++        tokio::select! {
++            biased;
++            result = &mut transfer => TransferSelect::Transfer(result),
++            disc = interrupt.recv() => TransferSelect::Interrupt(disc),
++        }
++    };
++
++    match selected {
++        TransferSelect::Transfer(Ok(())) => {
++            payload_acked.store(true, Ordering::Release);
++            Ok(TransferOutcome::Completed)
++        }
++        TransferSelect::Transfer(Err(err)) => {
++            if matches!(data_type, MassDataType::Firmare) && payload_acked.load(Ordering::Acquire) {
++                if let Some(Ok(InstallInterrupt::PhysicalDisconnect(reason))) =
++                    interrupt.try_recv()
++                {
++                    log::info!(
++                        "[Install] firmware final MASS ACK already recorded; physical disconnect during tail query ({reason}), treating as device reboot"
++                    );
++                    return Ok(TransferOutcome::FirmwareRebootAfterFinalAck);
++                }
++            }
++            Err(err)
++        }
++        TransferSelect::Interrupt(Ok(InstallInterrupt::PhysicalDisconnect(reason)))
++            if matches!(data_type, MassDataType::Firmare)
++                && payload_acked.load(Ordering::Acquire) =>
++        {
++            log::info!(
++                "[Install] firmware final MASS ACK already recorded before physical disconnect ({reason}), treating as device reboot"
++            );
++            Ok(TransferOutcome::FirmwareRebootAfterFinalAck)
++        }
++        TransferSelect::Interrupt(Ok(other)) => Err(other.into_error()),
++        TransferSelect::Interrupt(Err(())) => Err(install_disconnected("channel closed")),
++    }
++}
++
++async fn await_install_result_phase(
++    data_type: MassDataType,
++    result_timeout: Duration,
++    mut result_rx: oneshot::Receiver<std::result::Result<InstallResultEvent, InstallInterrupt>>,
++    mut interrupt: InterruptWatch,
++) -> Result<Option<InstallResultEvent>> {
++    // 借用 `&mut result_rx` 等待超时，并在断连/会话重置分支释放借用后用 `try_recv()` 复查：
++    // 防止同一次 poll 中 `result_wait` 刚返回 Pending、而设备显式回包与断连通知在轮询 `interrupt`
++    // 前依次送达时，断连分支直接覆盖掉已经到达的设备显式结果。
++    let disc = {
++        let result_wait = timeout(result_timeout, &mut result_rx);
++        tokio::pin!(result_wait);
++        tokio::select! {
++            biased;
++            res = &mut result_wait => {
++                return match res {
++                    Ok(Ok(Ok(event))) => Ok(Some(event)),
++                    Ok(Ok(Err(InstallInterrupt::PhysicalDisconnect(reason))))
++                        if matches!(data_type, MassDataType::Firmare) =>
++                    {
++                        log::info!(
++                            "[Install] firmware payload ACKed; physical link dropped before install result ({reason}), device is rebooting"
++                        );
++                        Ok(None)
++                    }
++                    Ok(Ok(Err(interrupt))) => Err(interrupt.into_error()),
++                    Ok(Err(_)) => Err(anyhow_site!("install result message missing")),
++                    Err(_) => Err(anyhow_site!("timed out waiting for install result")),
++                };
++            }
++            disc = interrupt.recv() => disc,
++        }
++    };
++
++    if let Ok(Ok(event)) = result_rx.try_recv() {
++        return Ok(Some(event));
++    }
++
++    match disc {
++        Ok(InstallInterrupt::PhysicalDisconnect(reason))
++            if matches!(data_type, MassDataType::Firmare) =>
++        {
++            log::info!(
++                "[Install] firmware payload ACKed; physical link disconnected before install result ({reason}), device is rebooting"
++            );
++            Ok(None)
++        }
++        Ok(interrupt) => Err(interrupt.into_error()),
++        Err(()) => Err(install_disconnected("channel closed")),
++    }
+ }
+ 
+ async fn refresh_quick_app_list(owner: String) {
+@@ -554,25 +859,142 @@ fn handle_install_result(r#type: MassDataType, event: InstallResultEvent) -> Res
+ #[derive(Component, serde::Serialize)]
+ pub struct InstallComponent {
+     #[serde(skip_serializing)]
+-    waiters: Mutex<Option<InstallWaiters>>,
++    state: Arc<Mutex<InstallState>>,
+ }
+ 
+-impl InstallComponent {
+-    pub fn new() -> Self {
+-        Self {
+-            waiters: Mutex::new(None),
++#[derive(Default)]
++struct InstallState {
++    waiters: Option<InstallWaiters>,
++    disconnect_reason: Option<String>,
++}
++
++// Keep the slot reserved until its own future completes or is dropped.
++struct PendingInstall(Weak<Mutex<InstallState>>);
++
++impl Drop for PendingInstall {
++    fn drop(&mut self) {
++        if let Some(state) = self.0.upgrade() {
++            state.lock().waiters = None;
+         }
+     }
++}
+ 
+-    /// 链路中止时让正在等 Prepare/安装结果的请求立刻带着真实原因失败，而不是干等到超时。
+-    pub fn fail_waiters(&self, err: &anyhow::Error) {
+-        if let Some(waiters) = self.waiters.lock().as_mut() {
+-            let msg = format!("{err:#}");
++impl InstallState {
++    fn notify_waiters(&mut self, interrupt: InstallInterrupt, max_gen: Option<u64>) {
++        if let Some(waiters) = self.waiters.as_mut() {
++            if let (Some(limit), Some(waiter_gen)) = (max_gen, waiters.session_gen) {
++                if waiter_gen > limit {
++                    return;
++                }
++            }
+             if let Some(tx) = waiters.prepare_tx.take() {
+-                let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
++                let _ = tx.send(Err(interrupt.clone().into_error()));
+             }
+             if let Some(tx) = waiters.result_tx.take() {
+-                let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
++                let _ = tx.send(Err(interrupt.clone()));
++            }
++            if let Some(tx) = waiters.interrupt_tx.take() {
++                let _ = tx.send(interrupt);
++            }
++        }
++    }
++
++    /// L1 会话重置或发包中止：只唤醒登记于旧代次的在途安装，不封死同一物理连接上的后续安装。
++    fn fail_active_waiters(&mut self, reason: String, max_gen: Option<u64>) {
++        self.notify_waiters(InstallInterrupt::SessionReset(reason), max_gen);
++    }
++
++    /// 物理连接永久断开：唤醒当前在途安装，并封住该连接实例不再接收新请求。
++    fn mark_disconnected(&mut self, reason: String) {
++        self.notify_waiters(InstallInterrupt::PhysicalDisconnect(reason.clone()), None);
++        self.disconnect_reason = Some(reason);
++    }
++}
++
++impl InstallComponent {
++    pub fn new() -> Self {
++        Self {
++            state: Arc::new(Mutex::new(InstallState::default())),
++        }
++    }
++
++    fn register(&self, waiters: InstallWaiters) -> Result<PendingInstall> {
++        let mut state = self.state.lock();
++        if let Some(reason) = &state.disconnect_reason {
++            return Err(install_disconnected(reason));
++        }
++        if state.waiters.is_some() {
++            bail_site!("install request is already in progress");
++        }
++        state.waiters = Some(waiters);
++        Ok(PendingInstall(Arc::downgrade(&self.state)))
++    }
++
++    /// 供 L1 会话重置唤醒在途安装任务；同一物理连接重新握手后仍可发起新安装。
++    #[cfg_attr(not(test), allow(dead_code))]
++    pub(in crate::device::xiaomi) fn fail_waiters(&self, err: &anyhow::Error) {
++        self.fail_waiters_up_to(None, err);
++    }
++
++    /// 按会话代次唤醒旧会话的在途安装任务；新会话（`session_gen > max_gen`）不受迟到清理影响。
++    pub(in crate::device::xiaomi) fn fail_waiters_up_to(
++        &self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
++        self.state
++            .lock()
++            .fail_active_waiters(format!("{err:#}"), max_gen);
++    }
++
++    #[cfg(test)]
++    pub(in crate::device::xiaomi) fn register_test_waiter_for_gen(
++        &self,
++        session_gen: u64,
++    ) -> (
++        oneshot::Receiver<Result<PrepareAck>>,
++        oneshot::Receiver<InstallInterrupt>,
++    ) {
++        let (prepare_tx, prepare_rx) = oneshot::channel();
++        let (interrupt_tx, interrupt_rx) = oneshot::channel();
++        let mut state = self.state.lock();
++        state.waiters = Some(InstallWaiters {
++            data_type: MassDataType::Watchface,
++            session_gen: Some(session_gen),
++            prepare_tx: Some(prepare_tx),
++            result_tx: None,
++            interrupt_tx: Some(interrupt_tx),
++        });
++        (prepare_rx, interrupt_rx)
++    }
++
++    #[cfg(test)]
++    pub(in crate::device::xiaomi) fn register_test_firmware_waiter(
++        &self,
++        session_gen: u64,
++    ) -> (
++        oneshot::Receiver<std::result::Result<InstallResultEvent, InstallInterrupt>>,
++        oneshot::Receiver<InstallInterrupt>,
++    ) {
++        let (result_tx, result_rx) = oneshot::channel();
++        let (interrupt_tx, interrupt_rx) = oneshot::channel();
++        let mut state = self.state.lock();
++        state.waiters = Some(InstallWaiters {
++            data_type: MassDataType::Firmare,
++            session_gen: Some(session_gen),
++            prepare_tx: None,
++            result_tx: Some(result_tx),
++            interrupt_tx: Some(interrupt_tx),
++        });
++        (result_rx, interrupt_rx)
++    }
++
++    /// Bind a transport notification to this component's connection lifetime.
++    pub fn disconnect_handler(&self) -> impl Fn(String) + Send + Sync + use<> {
++        let state = Arc::downgrade(&self.state);
++        move |reason| {
++            if let Some(state) = state.upgrade() {
++                state.lock().mark_disconnected(reason);
+             }
+         }
+     }
+@@ -691,6 +1113,387 @@ pub fn build_notification_icon_request(package_name: &str) -> protocol::WearPack
+ mod tests {
+     use super::*;
+ 
++    fn register_type_with_gen(
++        comp: &InstallComponent,
++        data_type: MassDataType,
++        session_gen: Option<u64>,
++    ) -> (
++        PendingInstall,
++        oneshot::Receiver<Result<PrepareAck>>,
++        oneshot::Receiver<std::result::Result<InstallResultEvent, InstallInterrupt>>,
++        oneshot::Receiver<InstallInterrupt>,
++    ) {
++        let (prepare_tx, prepare_rx) = oneshot::channel();
++        let (result_tx, result_rx) = oneshot::channel();
++        let (interrupt_tx, interrupt_rx) = oneshot::channel();
++        let pending = comp
++            .register(InstallWaiters {
++                data_type,
++                session_gen,
++                prepare_tx: Some(prepare_tx),
++                result_tx: Some(result_tx),
++                interrupt_tx: Some(interrupt_tx),
++            })
++            .unwrap();
++        (pending, prepare_rx, result_rx, interrupt_rx)
++    }
++
++    fn register_type(
++        comp: &InstallComponent,
++        data_type: MassDataType,
++    ) -> (
++        PendingInstall,
++        oneshot::Receiver<Result<PrepareAck>>,
++        oneshot::Receiver<std::result::Result<InstallResultEvent, InstallInterrupt>>,
++        oneshot::Receiver<InstallInterrupt>,
++    ) {
++        register_type_with_gen(comp, data_type, Some(1))
++    }
++
++    fn register_watchface(
++        comp: &InstallComponent,
++    ) -> (
++        PendingInstall,
++        oneshot::Receiver<Result<PrepareAck>>,
++        oneshot::Receiver<std::result::Result<InstallResultEvent, InstallInterrupt>>,
++        oneshot::Receiver<InstallInterrupt>,
++    ) {
++        register_type(comp, MassDataType::Watchface)
++    }
++
++    #[tokio::test]
++    async fn session_reset_wakes_old_install_and_allows_retry_on_same_connection() {
++        let comp = InstallComponent::new();
++        let (pending, prepare_rx, _, mut disconnect_rx) = register_watchface(&comp);
++        let install = async {
++            await_phase(&mut disconnect_rx, async {
++                let _ = prepare_rx.await??;
++                Ok(())
++            })
++            .await
++        };
++        tokio::pin!(install);
++        assert!(
++            std::future::poll_fn(|cx| std::task::Poll::Ready(install.as_mut().poll(cx)))
++                .await
++                .is_pending()
++        );
++
++        // L1 会话重置：中止旧任务，但不能封死同一物理连接上的后续安装
++        comp.fail_waiters(&anyhow_site!("SAR session restarted"));
++        let err = tokio::time::timeout(Duration::from_millis(100), install)
++            .await
++            .unwrap()
++            .unwrap_err();
++        assert!(
++            err.to_string()
++                .contains("install connection interrupted: SAR session restarted")
++        );
++        drop(pending);
++
++        // 同一连接重新握手后可以继续注册并完成新安装
++        let (_pending2, prepare_rx2, _, mut disconnect_rx2) = register_watchface(&comp);
++        comp.state
++            .lock()
++            .waiters
++            .as_mut()
++            .unwrap()
++            .prepare_tx
++            .take()
++            .unwrap()
++            .send(Ok(PrepareAck::status_only(
++                protocol::PrepareStatus::Ready as i32,
++            )))
++            .unwrap();
++        await_phase(&mut disconnect_rx2, async {
++            assert_eq!(
++                prepare_rx2.await??.status,
++                protocol::PrepareStatus::Ready as i32
++            );
++            Ok(())
++        })
++        .await
++        .unwrap();
++    }
++
++    #[tokio::test]
++    async fn physical_disconnect_blocks_future_installs_and_isolates_reconnected_component() {
++        let comp = InstallComponent::new();
++        let (pending, prepare_rx, _, mut disconnect_rx) = register_watchface(&comp);
++        let install = async {
++            await_phase(&mut disconnect_rx, async {
++                let _ = prepare_rx.await??;
++                Ok(())
++            })
++            .await
++        };
++        tokio::pin!(install);
++        assert!(
++            std::future::poll_fn(|cx| std::task::Poll::Ready(install.as_mut().poll(cx)))
++                .await
++                .is_pending()
++        );
++
++        let old_disconnect = comp.disconnect_handler();
++        old_disconnect("test link loss".into());
++        let err = tokio::time::timeout(Duration::from_millis(100), install)
++            .await
++            .unwrap()
++            .unwrap_err();
++        assert!(
++            err.to_string()
++                .contains("install connection interrupted: test link loss")
++        );
++        drop(pending);
++
++        // 物理连接断开后，原组件必须永久拒绝新注册
++        let err = comp
++            .register(InstallWaiters {
++                data_type: MassDataType::Watchface,
++                session_gen: Some(2),
++                prepare_tx: None,
++                result_tx: None,
++                interrupt_tx: None,
++            })
++            .err()
++            .unwrap();
++        assert!(err.to_string().contains("install connection interrupted"));
++
++        // 重连后的新组件不受旧连接迟到回调影响
++        let reconnected = InstallComponent::new();
++        let (_pending, prepare_rx, _, mut disconnect_rx) = register_watchface(&reconnected);
++        old_disconnect("late notification".into());
++        reconnected
++            .state
++            .lock()
++            .waiters
++            .as_mut()
++            .unwrap()
++            .prepare_tx
++            .take()
++            .unwrap()
++            .send(Ok(PrepareAck::status_only(
++                protocol::PrepareStatus::Ready as i32,
++            )))
++            .unwrap();
++        await_phase(&mut disconnect_rx, async {
++            assert_eq!(
++                prepare_rx.await??.status,
++                protocol::PrepareStatus::Ready as i32
++            );
++            Ok(())
++        })
++        .await
++        .unwrap();
++    }
++
++    #[tokio::test]
++    async fn disconnect_before_poll_wakes_result() {
++        let comp = InstallComponent::new();
++        let (_pending, _, result_rx, disconnect_rx) = register_watchface(&comp);
++        comp.disconnect_handler()("notification channel closed".into());
++        let err = tokio::time::timeout(
++            Duration::from_millis(100),
++            await_install_result_phase(
++                MassDataType::Watchface,
++                Duration::from_secs(5),
++                result_rx,
++                InterruptWatch::new(disconnect_rx),
++            ),
++        )
++        .await
++        .unwrap()
++        .unwrap_err();
++        assert!(err.to_string().contains("notification channel closed"));
++    }
++
++    #[tokio::test]
++    async fn firmware_disconnect_during_transfer_fails() {
++        let comp = InstallComponent::new();
++        let (_pending, _, _, interrupt_rx) = register_type(&comp, MassDataType::Firmare);
++        let mut interrupt = InterruptWatch::new(interrupt_rx);
++        let payload_acked = Arc::new(AtomicBool::new(false));
++        comp.disconnect_handler()("ble dropped mid-transfer".into());
++        let err = await_transfer_phase(
++            MassDataType::Firmare,
++            &payload_acked,
++            &mut interrupt,
++            async { std::future::pending::<Result<()>>().await },
++        )
++        .await
++        .unwrap_err();
++        assert!(err.to_string().contains("ble dropped mid-transfer"));
++    }
++
++    #[tokio::test]
++    async fn firmware_disconnect_after_payload_sent_is_treated_as_reboot_success() {
++        let comp = InstallComponent::new();
++        let (_pending, _, result_rx, interrupt_rx) = register_type(&comp, MassDataType::Firmare);
++        // 物理断连同时触发 result_tx 和 interrupt_tx，固件应按设备重启放行
++        comp.disconnect_handler()("device rebooted after payload".into());
++        let event = tokio::time::timeout(
++            Duration::from_millis(100),
++            await_install_result_phase(
++                MassDataType::Firmare,
++                Duration::from_secs(5),
++                result_rx,
++                InterruptWatch::new(interrupt_rx),
++            ),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++        assert!(event.is_none());
++    }
++
++    #[tokio::test]
++    async fn firmware_session_reset_after_payload_sent_still_fails() {
++        let comp = InstallComponent::new();
++        let (_pending, _, result_rx, interrupt_rx) = register_type(&comp, MassDataType::Firmare);
++        // 传完 payload 后仅发生 L1 会话重置（并非物理断连重启），绝不能误报成功
++        comp.fail_waiters(&anyhow_site!("SAR L1 reset"));
++        let err = tokio::time::timeout(
++            Duration::from_millis(100),
++            await_install_result_phase(
++                MassDataType::Firmare,
++                Duration::from_secs(5),
++                result_rx,
++                InterruptWatch::new(interrupt_rx),
++            ),
++        )
++        .await
++        .unwrap()
++        .unwrap_err();
++        assert!(err.to_string().contains("SAR L1 reset"));
++    }
++
++    #[tokio::test]
++    async fn firmware_transfer_ready_and_physical_disconnect_in_same_poll_succeeds() {
++        let comp = InstallComponent::new();
++        let (_pending, _, result_rx, interrupt_rx) = register_type(&comp, MassDataType::Firmare);
++        let mut interrupt = InterruptWatch::new(interrupt_rx);
++        let payload_acked = Arc::new(AtomicBool::new(false));
++        // 模拟最后一片 MASS ACK 已确认（transfer Ready(Ok(()))）与物理断连在同一次 poll 就绪
++        comp.disconnect_handler()("device rebooted immediately".into());
++        let outcome = await_transfer_phase(
++            MassDataType::Firmare,
++            &payload_acked,
++            &mut interrupt,
++            std::future::ready(Ok(())),
++        )
++        .await
++        .unwrap();
++        assert_eq!(outcome, TransferOutcome::Completed);
++        let event = await_install_result_phase(
++            MassDataType::Firmare,
++            Duration::from_secs(5),
++            result_rx,
++            interrupt,
++        )
++        .await
++        .unwrap();
++        assert!(event.is_none());
++    }
++
++    #[tokio::test]
++    async fn firmware_final_ack_recorded_before_query_completes_treats_physical_disconnect_as_reboot_success() {
++        let comp = InstallComponent::new();
++        let (_pending, _, mut result_rx, interrupt_rx) =
++            register_type(&comp, MassDataType::Firmare);
++        let mut interrupt = InterruptWatch::new(interrupt_rx);
++        let payload_acked = Arc::new(AtomicBool::new(false));
++
++        // 模拟真实 SAR 收到最后一片固件分片 ACK 时同步置位独立原子标志，
++        // 而 `send_source` 的异步 ECS ACK 查询仍在 Pending 尚未返回
++        let sender: crate::device::xiaomi::SendFn = Arc::new(|_| Box::pin(async { Ok(()) }));
++        let mut sar = crate::device::xiaomi::sar::SarController::new(
++            tokio::runtime::Handle::current(),
++            sender,
++            "fw_final_ack_test".into(),
++            crate::device::xiaomi::transport_profiler::TransportProfilerHandle::new(),
++            crate::device::xiaomi::config::SarConfig::default(),
++            crate::device::xiaomi::sar::SarLinkParams::SPP,
++        );
++        let last_seq = sar.enqueue(vec![
++            crate::device::xiaomi::packet::v2::layer2::L2Channel::Mass as u8,
++            0x01,
++        ]);
++        sar.watch_seq_ack(sar.session_epoch(), last_seq, Arc::clone(&payload_acked));
++        sar.on_l1_packet(&crate::device::xiaomi::packet::v2::layer1::L1Packet::new(
++            crate::device::xiaomi::packet::v2::layer1::L1DataType::Ack,
++            false,
++            last_seq,
++            vec![],
++        ));
++        assert!(payload_acked.load(Ordering::Acquire));
++
++        // 紧接着设备立即重启触发物理断连，此时异步查询 future 仍在 Pending
++        comp.disconnect_handler()("device rebooted right after final ACK".into());
++        let outcome = await_transfer_phase(
++            MassDataType::Firmare,
++            &payload_acked,
++            &mut interrupt,
++            async { std::future::pending::<Result<()>>().await },
++        )
++        .await
++        .unwrap();
++        assert_eq!(outcome, TransferOutcome::FirmwareRebootAfterFinalAck);
++        assert!(matches!(
++            result_rx.try_recv(),
++            Ok(Err(InstallInterrupt::PhysicalDisconnect(_)))
++        ));
++    }
++
++    #[tokio::test]
++    async fn firmware_final_ack_recorded_with_session_reset_still_fails() {
++        let comp = InstallComponent::new();
++        let (_pending, _, _, interrupt_rx) = register_type(&comp, MassDataType::Firmare);
++        let mut interrupt = InterruptWatch::new(interrupt_rx);
++        let payload_acked = Arc::new(AtomicBool::new(true));
++        // 即使最终 ACK 已入账，若发生的是 L1 会话重置而非物理断连，依然必须报错
++        comp.fail_waiters(&anyhow_site!("SAR L1 reset after ack"));
++        let err = await_transfer_phase(
++            MassDataType::Firmare,
++            &payload_acked,
++            &mut interrupt,
++            async { std::future::pending::<Result<()>>().await },
++        )
++        .await
++        .unwrap_err();
++        assert!(err.to_string().contains("SAR L1 reset after ack"));
++    }
++
++    #[tokio::test]
++    async fn firmware_closed_result_channel_without_physical_disconnect_fails() {
++        let comp = InstallComponent::new();
++        let (_pending, _, result_rx, interrupt_rx) = register_type(&comp, MassDataType::Firmare);
++        comp.state.lock().waiters.as_mut().unwrap().result_tx.take();
++        let err = await_install_result_phase(
++            MassDataType::Firmare,
++            Duration::from_secs(5),
++            result_rx,
++            InterruptWatch::new(interrupt_rx),
++        )
++        .await
++        .unwrap_err();
++        assert!(err.to_string().contains("install result message missing"));
++    }
++
++    #[tokio::test]
++    async fn stale_generation_cleanup_does_not_abort_new_session_install() {
++        let comp = InstallComponent::new();
++        let (_pending, mut prepare_rx, _, mut interrupt_rx) =
++            register_type_with_gen(&comp, MassDataType::Watchface, Some(2));
++        // 投递来自旧会话 gen=1 的迟到清理：不得影响 gen=2 的新安装
++        comp.fail_waiters_up_to(Some(1), &anyhow_site!("stale gen 1 reset"));
++        assert!(prepare_rx.try_recv().is_err());
++        assert!(interrupt_rx.try_recv().is_err());
++        // 投递当前会话 gen=2 的清理：立即唤醒
++        comp.fail_waiters_up_to(Some(2), &anyhow_site!("gen 2 reset"));
++        let err = prepare_rx.await.unwrap().unwrap_err();
++        assert!(err.to_string().contains("gen 2 reset"));
++    }
++
+     #[test]
+     fn explicit_watchface_install_id_is_used_verbatim() {
+         let config = ResConfig {
+@@ -793,4 +1596,246 @@ mod tests {
+             })
+         );
+     }
++
++    /// 构造在第 `target_clone` 次 `waker.clone()` 时触发回调的测试 Waker：
++    /// Tokio `timeout(..., &mut rx)` 的第 1 次 clone 在 `oneshot::Receiver::poll` 内（随后还会复查），
++    /// 第 2 次 clone 在内部定时器 `Sleep::poll` 注册 waker 时——此时 `rx` 已彻底返回 `Pending`，
++    /// 随后同一次 `select!` 轮询 `interrupt` 分支，可稳定区分是否具备 `try_recv()` 复查。
++    fn waker_firing_on_nth_clone(
++        target_clone: usize,
++        on_target_clone: impl FnOnce() + Send + 'static,
++    ) -> std::task::Waker {
++        use std::sync::{
++            Mutex as StdMutex,
++            atomic::AtomicUsize,
++        };
++        use std::task::{RawWaker, RawWakerVTable, Waker};
++
++        struct State {
++            target: usize,
++            count: AtomicUsize,
++            hook: StdMutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
++        }
++
++        unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
++            let arc = unsafe { Arc::from_raw(ptr as *const State) };
++            let cloned = Arc::clone(&arc);
++            let _ = Arc::into_raw(arc);
++            let n = cloned.count.fetch_add(1, Ordering::SeqCst) + 1;
++            if n == cloned.target {
++                let cb = cloned.hook.lock().unwrap().take();
++                if let Some(cb) = cb {
++                    cb();
++                }
++            }
++            RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
++        }
++        unsafe fn wake_fn(ptr: *const ()) {
++            unsafe { drop(Arc::from_raw(ptr as *const State)) };
++        }
++        unsafe fn wake_by_ref_fn(_ptr: *const ()) {}
++        unsafe fn drop_fn(ptr: *const ()) {
++            unsafe { drop(Arc::from_raw(ptr as *const State)) };
++        }
++
++        static VTABLE: RawWakerVTable =
++            RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
++
++        let state = Arc::new(State {
++            target: target_clone,
++            count: AtomicUsize::new(0),
++            hook: StdMutex::new(Some(Box::new(on_target_clone))),
++        });
++        unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(state) as *const (), &VTABLE)) }
++    }
++
++    #[tokio::test]
++    async fn result_phase_rechecks_explicit_firmware_busy_in_same_poll_gap() {
++        use std::task::{Context, Poll};
++
++        let (result_tx, result_rx) = oneshot::channel();
++        let (interrupt_tx, interrupt_rx) = oneshot::channel();
++        let mut fut = Box::pin(await_install_result_phase(
++            MassDataType::Firmare,
++            Duration::from_secs(5),
++            result_rx,
++            InterruptWatch::new(interrupt_rx),
++        ));
++
++        // 第 2 次 waker clone 发生在 timeout 的 Sleep 注册 waker 时（result_rx 已返回 Pending）
++        let waker = waker_firing_on_nth_clone(2, move || {
++            let _ = result_tx.send(Ok(InstallResultEvent::Firmware(
++                protocol::prepare_ota::Response {
++                    prepare_status: protocol::PrepareStatus::Busy as i32,
++                    expected_slice_length: None,
++                    min_battery: None,
++                    progress: None,
++                },
++            )));
++            let _ = interrupt_tx.send(InstallInterrupt::PhysicalDisconnect(
++                "device disconnected right after Busy".into(),
++            ));
++        });
++        let mut cx = Context::from_waker(&waker);
++
++        let Poll::Ready(res) = fut.as_mut().poll(&mut cx) else {
++            panic!("expected single-poll resolution via interrupt branch + result_rx recheck");
++        };
++        let event = res
++            .unwrap()
++            .expect("explicit firmware Busy response must not be turned into Ok(None)");
++        let err = handle_install_result(MassDataType::Firmare, event).unwrap_err();
++        assert!(
++            err.to_string().contains("firmware install reported status: Busy"),
++            "unexpected error: {err:#}"
++        );
++    }
++
++    #[tokio::test]
++    async fn result_phase_rechecks_explicit_watchface_verify_failed_in_same_poll_gap() {
++        use std::task::{Context, Poll};
++
++        let (result_tx, result_rx) = oneshot::channel();
++        let (interrupt_tx, interrupt_rx) = oneshot::channel();
++        let mut fut = Box::pin(await_install_result_phase(
++            MassDataType::Watchface,
++            Duration::from_secs(5),
++            result_rx,
++            InterruptWatch::new(interrupt_rx),
++        ));
++
++        let waker = waker_firing_on_nth_clone(2, move || {
++            let _ = result_tx.send(Ok(InstallResultEvent::Watchface(protocol::InstallResult {
++                id: "wf-1".into(),
++                code: protocol::install_result::Code::VerifyFailed as i32,
++                ..Default::default()
++            })));
++            let _ = interrupt_tx.send(InstallInterrupt::PhysicalDisconnect(
++                "link dropped after VerifyFailed".into(),
++            ));
++        });
++        let mut cx = Context::from_waker(&waker);
++
++        let Poll::Ready(res) = fut.as_mut().poll(&mut cx) else {
++            panic!("expected single-poll resolution via interrupt branch + result_rx recheck");
++        };
++        let event = res
++            .unwrap()
++            .expect("explicit watchface VerifyFailed response must not be masked by disconnect");
++        let err = handle_install_result(MassDataType::Watchface, event).unwrap_err();
++        assert!(
++            err.to_string().contains("watchface install failed: VerifyFailed"),
++            "unexpected error: {err:#}"
++        );
++    }
++
++    #[tokio::test]
++    async fn prepare_ready_then_disconnect_in_same_poll_does_not_panic_in_transfer_phase() {
++        use std::task::{Context, Poll};
++
++        let (prepare_tx, prepare_rx) = oneshot::channel();
++        let (interrupt_tx, interrupt_rx) = oneshot::channel();
++        let mut interrupt = InterruptWatch::new(interrupt_rx);
++
++        // 1) 准备阶段单次 poll 间隙内：先收到 Ready、紧接着物理断连；
++        //    await_prepare_phase 会消费 interrupt 并通过 prepare_rx.try_recv() 恢复 Ready。
++        let ack = {
++            let mut fut = Box::pin(await_prepare_phase(
++                Duration::from_secs(5),
++                prepare_rx,
++                &mut interrupt,
++            ));
++            let waker = waker_firing_on_nth_clone(2, move || {
++                let _ = prepare_tx.send(Ok(PrepareAck::status_only(
++                    protocol::PrepareStatus::Ready as i32,
++                )));
++                let _ = interrupt_tx.send(InstallInterrupt::PhysicalDisconnect(
++                    "ble dropped right after prepare Ready".into(),
++                ));
++            });
++            let mut cx = Context::from_waker(&waker);
++            let Poll::Ready(res) = fut.as_mut().poll(&mut cx) else {
++                panic!("expected single-poll prepare resolution");
++            };
++            res.expect("prepare Ready must be recovered")
++        };
++        assert_eq!(ack.status, protocol::PrepareStatus::Ready as i32);
++
++        // 2) 进入传输阶段且 transfer 首次 poll 返回 Pending：
++        //    复用同一个 interrupt 不得触发 Tokio `called after complete` panic，而应干净返回断连错误。
++        let payload_acked = Arc::new(AtomicBool::new(false));
++        let err = await_transfer_phase(
++            MassDataType::Watchface,
++            &payload_acked,
++            &mut interrupt,
++            async { std::future::pending::<Result<()>>().await },
++        )
++        .await
++        .unwrap_err();
++        assert!(
++            err.to_string().contains("ble dropped right after prepare Ready"),
++            "unexpected error: {err:#}"
++        );
++    }
++
++    #[test]
++    fn transfer_error_preserves_explicit_install_success_and_failure() {
++        // 1) 表盘已明确返回 InstallSuccess，传输收尾报错不得覆盖设备确认的成功
++        let (tx, rx) = oneshot::channel();
++        let _ = tx.send(Ok(InstallResultEvent::Watchface(protocol::InstallResult {
++            id: "wf-ok".into(),
++            code: protocol::install_result::Code::InstallSuccess as i32,
++            ..Default::default()
++        })));
++        let resolved = resolve_transfer_error_with_result(
++            MassDataType::Watchface,
++            anyhow_site!("failed to send MASS payload"),
++            Some(rx),
++        )
++        .expect("explicit InstallSuccess must prevail over tail transfer error");
++        assert!(resolved);
++
++        // 2) 表盘已明确返回 VerifyFailed，返回设备显式失败而非笼统传输错误
++        let (tx, rx) = oneshot::channel();
++        let _ = tx.send(Ok(InstallResultEvent::Watchface(protocol::InstallResult {
++            id: "wf-bad".into(),
++            code: protocol::install_result::Code::VerifyFailed as i32,
++            ..Default::default()
++        })));
++        let err = resolve_transfer_error_with_result(
++            MassDataType::Watchface,
++            anyhow_site!("failed to send MASS payload"),
++            Some(rx),
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("watchface install failed: VerifyFailed"));
++
++        // 3) 固件已明确返回 Busy，返回设备显式失败
++        let (tx, rx) = oneshot::channel();
++        let _ = tx.send(Ok(InstallResultEvent::Firmware(
++            protocol::prepare_ota::Response {
++                prepare_status: protocol::PrepareStatus::Busy as i32,
++                expected_slice_length: None,
++                min_battery: None,
++                progress: None,
++            },
++        )));
++        let err = resolve_transfer_error_with_result(
++            MassDataType::Firmare,
++            anyhow_site!("failed to send MASS payload"),
++            Some(rx),
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("firmware install reported status: Busy"));
++
++        // 4) 未收到任何显式结果时沿用原始传输错误
++        let (_tx, rx) = oneshot::channel();
++        let err = resolve_transfer_error_with_result(
++            MassDataType::Watchface,
++            anyhow_site!("tail mass transfer failed"),
++            Some(rx),
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("tail mass transfer failed"));
++    }
+ }
+diff --git a/src/device/xiaomi/components/mass.rs b/src/device/xiaomi/components/mass.rs
+index 437c92d..19c7a9f 100644
+--- a/src/device/xiaomi/components/mass.rs
++++ b/src/device/xiaomi/components/mass.rs
+@@ -1,7 +1,6 @@
+ use crate::asyncrt::{Duration, timeout};
+ use crate::bail_site;
+ use anyhow::{Context, Result};
+-use byteorder::{LittleEndian, WriteBytesExt};
+ use pb::xiaomi::protocol;
+ use prost::Message;
+ use serde::Serialize;
+@@ -20,7 +19,7 @@ use crate::device::xiaomi::XiaomiDevice;
+ use crate::device::xiaomi::config::MassConfig;
+ use crate::device::xiaomi::packet::{
+     self,
+-    mass::{MassDataType, ReverseMassPacket},
++    mass::{MassDataType, MassPacket, ReverseMassPacket},
+     v2::layer2::{L2Channel, L2OpCode, L2Packet},
+ };
+ use crate::device::xiaomi::system::{XiaomiSystemExt, register_xiaomi_system_ext_on_l2packet};
+@@ -60,6 +59,7 @@ struct ReverseMassWaiter {
+     /// 这样可以确保只有第一个完成的通道会发送结果，其余通道的发送操作都no-op
+     tx: Arc<parking_lot::Mutex<Option<oneshot::Sender<Result<ReverseMassReceiveResult>>>>>,
+     siblings: Vec<u8>,
++    session_gen: Option<u64>,
+ }
+ 
+ /// 记录已经等待确认的 MASS 分片，用于推进进度与续传。
+@@ -165,6 +165,8 @@ impl MassSystem {
+         let (tx, rx) = oneshot::channel();
+         let shared_tx = Arc::new(parking_lot::Mutex::new(Some(tx)));
+         let siblings: Vec<u8> = channels.iter().map(|c| *c as u8).collect();
++        // 使用无锁原子会话代次表读取当前代次，避免在已持有 &mut MassSystem 的 ECS 回调中重入 Runtime
++        let session_gen = crate::device::xiaomi::current_session_generation(&self.owner_id);
+ 
+         for channel in channels {
+             let key = *channel as u8;
+@@ -176,6 +178,7 @@ impl MassSystem {
+                     progress_cb: progress_cb.clone(),
+                     tx: shared_tx.clone(),
+                     siblings: other_siblings,
++                    session_gen,
+                 },
+             );
+         }
+@@ -198,12 +201,48 @@ impl MassSystem {
+     fn handle_prepare_response(&mut self, resp: protocol::PrepareResponse) {
+         let owner = self.owner_id.clone();
+         let _ = with_device_component_mut::<MassComponent, _, _>(owner, move |comp| {
+-            if let Some(tx) = comp.prepare_wait.lock().take() {
+-                let _ = tx.send(resp);
++            if let Some((_, tx)) = comp.prepare_wait.lock().take() {
++                let _ = tx.send(Ok(resp));
+             }
+         });
+     }
+ 
++    /// 仅清理本系统持有的旧会话 reverse MASS 等待者（不在 ECS 回调内重入访问 MassComponent）。
++    pub(in crate::device::xiaomi) fn fail_reverse_waiters_up_to(
++        &mut self,
++        max_gen: Option<u64>,
++        err: &anyhow::Error,
++    ) {
++        let mut stale_keys = Vec::new();
++        for (&key, waiter) in &self.reverse_mass_waits {
++            let matches = match (max_gen, waiter.session_gen) {
++                (Some(limit), Some(waiter_gen)) => waiter_gen <= limit,
++                _ => true,
++            };
++            if matches {
++                stale_keys.push(key);
++            }
++        }
++        for key in stale_keys {
++            if let Some(waiter) = self.reverse_mass_waits.remove(&key) {
++                if let Some(tx) = waiter.tx.lock().take() {
++                    let _ = tx.send(Err(crate::anyhow_site!("Reverse MASS interrupted: {err:#}")));
++                }
++            }
++        }
++    }
++
++    /// 链路死掉时把还在等 PrepareResponse 与 reverse MASS 的调用方立刻唤醒（外部直接调用入口）。
++    #[cfg_attr(not(test), allow(dead_code))]
++    pub fn fail_waiters(&mut self, err: &anyhow::Error) {
++        self.fail_reverse_waiters_up_to(None, err);
++        let owner = self.owner_id.clone();
++        let msg = format!("{err:#}");
++        let _ = with_device_component_mut::<MassComponent, _, _>(owner, move |comp| {
++            comp.fail_waiters_up_to_with_err(None, &msg);
++        });
++    }
++
+     fn handle_reverse_mass_payload(&mut self, channel: L2Channel, payload: &[u8]) {
+         let channel_key = channel as u8;
+         let mut progress_cb = None;
+@@ -314,7 +353,8 @@ impl XiaomiSystemExt for MassSystem {
+ #[derive(Component, serde::Serialize)]
+ pub struct MassComponent {
+     #[serde(skip_serializing)]
+-    prepare_wait: Mutex<Option<oneshot::Sender<protocol::PrepareResponse>>>, // 等 Prepare 回包的单次通道
++    // 等 Prepare 回包的单次通道（带登记时的 SAR 会话代次）；`Err` = 链路已中止（由 MassSystem::fail_waiters 唤醒）
++    prepare_wait: Mutex<Option<(Option<u64>, oneshot::Sender<Result<protocol::PrepareResponse>>)>>,
+ }
+ 
+ impl MassComponent {
+@@ -325,8 +365,49 @@ impl MassComponent {
+     }
+ 
+     /// 链路中止时丢掉 Prepare 等待者，发送方立刻失败而不是一直挂着。
++    #[cfg_attr(not(test), allow(dead_code))]
+     pub fn fail_waiters(&self) {
+-        self.prepare_wait.lock().take();
++        self.fail_waiters_up_to(None);
++    }
++
++    pub(in crate::device::xiaomi) fn fail_waiters_up_to(&self, max_gen: Option<u64>) {
++        let mut slot = self.prepare_wait.lock();
++        if let Some((waiter_gen, _)) = slot.as_ref() {
++            if let (Some(limit), Some(g)) = (max_gen, *waiter_gen) {
++                if g > limit {
++                    return;
++                }
++            }
++        }
++        slot.take();
++    }
++
++    pub(in crate::device::xiaomi) fn fail_waiters_up_to_with_err(
++        &self,
++        max_gen: Option<u64>,
++        msg: &str,
++    ) {
++        let mut slot = self.prepare_wait.lock();
++        if let Some((waiter_gen, _)) = slot.as_ref() {
++            if let (Some(limit), Some(g)) = (max_gen, *waiter_gen) {
++                if g > limit {
++                    return;
++                }
++            }
++        }
++        if let Some((_, tx)) = slot.take() {
++            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
++        }
++    }
++
++    #[cfg(test)]
++    pub(in crate::device::xiaomi) fn register_test_prepare_waiter_for_gen(
++        &self,
++        session_gen: u64,
++    ) -> oneshot::Receiver<Result<protocol::PrepareResponse>> {
++        let (tx, rx) = oneshot::channel();
++        *self.prepare_wait.lock() = Some((Some(session_gen), tx));
++        rx
+     }
+ }
+ 
+@@ -334,16 +415,89 @@ fn looks_like_reverse_mass_packet(payload: &[u8]) -> bool {
+     payload.len() >= 12 && payload.first().copied() == Some(0)
+ }
+ 
++fn mass_file_length(file_data: &[u8]) -> Result<u32> {
++    if file_data.is_empty() {
++        bail_site!("MASS file is empty");
++    }
++    u32::try_from(file_data.len()).context("MASS file length exceeds the protocol limit")
++}
++
++fn prepare_mass_fragments(
++    file_data: Vec<u8>,
++    data_type: MassDataType,
++    expected_slice_length: usize,
++    sent_length: usize,
++) -> Result<(Vec<u8>, usize, u16)> {
++    let file_len = mass_file_length(&file_data)? as usize;
++    if sent_length > file_len {
++        bail_site!("MASS resume offset {sent_length} exceeds file length {file_len}");
++    }
++
++    // L1 payload limit, then subtract the L2 channel/opcode and the two MASS u16 fields.
++    let max_body_len = expected_slice_length.min(usize::from(u16::MAX));
++    let fragment_len = max_body_len
++        .checked_sub(1 + 1 + 2 + 2)
++        .filter(|&len| len > 0)
++        .with_context(|| {
++            format!("MASS expected_slice_length {expected_slice_length} is too small")
++        })?;
++    let packet = MassPacket::build(file_data, data_type)?;
++    // A fully retained file still sends the MASS header and CRC for the empty suffix.
++    let payload = packet.encode_with_crc32_from(sent_length);
++    let count = u16::try_from(payload.len().div_ceil(fragment_len))
++        .context("MASS fragment count exceeds the protocol limit")?;
++    Ok((payload, fragment_len, count))
++}
++
++#[cfg(test)]
++mod fragment_tests {
++    use super::*;
++
++    #[test]
++    fn resume_at_eof_keeps_header_and_crc_and_past_eof_is_rejected() {
++        let file_len = 1_203_669;
++        let (payload, fragment_len, count) =
++            prepare_mass_fragments(vec![0; file_len], MassDataType::Watchface, 16, file_len)
++                .unwrap();
++        assert_eq!(payload.len(), 26);
++        assert_eq!(payload.get(18..22), Some(&0u32.to_le_bytes()[..]));
++        assert_eq!(count, 3);
++        assert_eq!(
++            payload.chunks(fragment_len).map(<[u8]>::len).sum::<usize>(),
++            26
++        );
++
++        let error =
++            prepare_mass_fragments(vec![0; file_len], MassDataType::Watchface, 16, file_len + 1)
++                .unwrap_err();
++        assert!(error.to_string().contains("resume offset"));
++    }
++
++    #[test]
++    fn rejects_empty_file_zero_slice_and_fragment_count_overflow() {
++        let prepare = |file, slice_len| {
++            prepare_mass_fragments(file, MassDataType::ThirdPartyApp, slice_len, 0)
++                .unwrap_err()
++                .to_string()
++        };
++        assert!(prepare(Vec::new(), 256).contains("file is empty"));
++        for slice_len in [0, 6] {
++            assert!(prepare(vec![0], slice_len).contains("expected_slice_length"));
++        }
++        assert!(prepare(vec![0; usize::from(u16::MAX)], 7).contains("fragment count"));
++    }
++}
++
+ /// 构造 Prepare 请求（问设备：你能吃多大一口？）
+ fn build_mass_prepare_request(
+     data_type: MassDataType,
+-    file_md5: &Vec<u8>,
+-    file_length: usize,
++    file_md5: &[u8],
++    file_length: u32,
+ ) -> protocol::WearPacket {
+     let mass_payload = protocol::PrepareRequest {
+         data_type: data_type as u32,
+         data_id: file_md5.to_vec(),
+-        data_length: file_length as u32,
++        data_length: file_length,
+         support_compress_mode: None,
+     };
+ 
+@@ -415,22 +569,45 @@ pub(super) async fn send_source<F>(
+     slice_length_hint: Option<usize>,
+     progress_cb: F,
+ ) -> Result<()>
++where
++    F: Fn(SendMassCallbackData) + Send + Sync,
++{
++    send_source_with_ack_flag(owner_id, file_data, data_type, slice_length_hint, None, progress_cb)
++        .await
++}
++
++pub(super) async fn send_source_with_ack_flag<F>(
++    owner_id: String,
++    file_data: super::mass_source::MassSource,
++    data_type: MassDataType,
++    slice_length_hint: Option<usize>,
++    payload_acked: Option<Arc<std::sync::atomic::AtomicBool>>,
++    progress_cb: F,
++) -> Result<()>
+ where
+     F: Fn(SendMassCallbackData) + Send + Sync,
+ {
+     let file_md5 = file_data.md5.clone();
+     let file_len = file_data.len;
++    if file_len == 0 {
++        bail_site!("Cannot send empty file via MASS");
++    }
++    let file_len_u32 =
++        u32::try_from(file_len).context("MASS file length exceeds the protocol limit")?;
+     let profiler = get_transport_profiler(&owner_id).await;
+     log::info!("Building MASS Prepare response listener...");
+ 
+-    // 1) 建立一次性通道，等设备的 PrepareResponse
++    // 1) 建立一次性通道，等设备的 PrepareResponse，同时记录登记时的 SAR 会话代次
+     let (tx, rx) = oneshot::channel();
+     crate::ecs::with_rt_mut({
+         let owner = owner_id.clone();
+         move |rt| {
+             let _ = rt.with_device_mut(&owner, |world, entity| {
++                let session_gen = world
++                    .get::<XiaomiDevice>(entity)
++                    .map(|dev| dev.sar.lock().current_generation());
+                 if let Some(comp) = world.get_mut::<MassComponent>(entity) {
+-                    *comp.prepare_wait.lock() = Some(tx);
++                    *comp.prepare_wait.lock() = Some((session_gen, tx));
+                 }
+             });
+         }
+@@ -447,7 +624,7 @@ where
+             let _ = rt.with_device_mut(&owner, |world, entity| {
+                 if let Some(mut dev) = world.get_mut::<XiaomiDevice>(entity) {
+                     let prepare_pkt =
+-                        build_mass_prepare_request(data_type, &file_md5_clone, file_len);
++                        build_mass_prepare_request(data_type, &file_md5_clone, file_len_u32);
+                     packet::cipher::enqueue_pb_packet(
+                         dev.as_mut(),
+                         prepare_pkt,
+@@ -478,20 +655,26 @@ where
+         .await
+         .map(|config| config.prepare_timeout_secs)
+         .unwrap_or(MassConfig::default().prepare_timeout_secs);
+-    let prepare_resp = timeout(Duration::from_secs(prepare_timeout), rx)
+-        .await
+-        .map_err(|_| crate::anyhow_site!("timed out waiting for MASS prepare response"))?
+-        .context("Mass prepare response not received")?;
+-    if prepare_resp.prepare_status != protocol::PrepareStatus::Ready as i32 {
+-        // 带上设备给的状态名（LowStorage / ExceedQuantityLimit …），前端据此给出
+-        // 具体原因；不带的话一律落到笼统的“设备拒绝”。
+-        match protocol::PrepareStatus::try_from(prepare_resp.prepare_status) {
+-            Ok(status) => bail_site!("Mass data prepare was not READY (status: {:?})", status),
+-            Err(_) => bail_site!(
+-                "Mass data prepare was not READY (status: {})",
+-                prepare_resp.prepare_status
+-            ),
+-        }
++    // 链路死掉时 MassSystem::fail_waiters 会立刻回 Err；超时兜底避免永挂。
++    let prepare_resp = match timeout(Duration::from_secs(prepare_timeout), rx).await {
++        Ok(Ok(Ok(resp))) => resp,
++        Ok(Ok(Err(e))) => return Err(e),
++        Ok(Err(e)) => return Err(anyhow::anyhow!("Mass prepare response channel closed: {e}")),
++        Err(_) => bail_site!("timed out waiting for MASS prepare response"),
++    };
++    let prepare_code = prepare_resp.prepare_status;
++    let prepare_status = protocol::PrepareStatus::try_from(prepare_code);
++    if prepare_status != Ok(protocol::PrepareStatus::Ready) {
++        let status = match prepare_status {
++            Ok(status) => format!("{status:?}"),
++            Err(_) => "Unknown".to_string(),
++        };
++        log::warn!(
++            "Mass data prepare was not READY ({status}, code={prepare_code}), remained_data_length={}, expected_slice_length={}",
++            prepare_resp.remained_data_length(),
++            prepare_resp.expected_slice_length(),
++        );
++        bail_site!("Mass data prepare was not READY ({status}, code={prepare_code})");
+     }
+     if let Some(profiler) = profiler.as_ref() {
+         profiler.record(
+@@ -533,20 +716,14 @@ where
+         );
+     }
+ 
+-    let sent_length = (prepare_resp.remained_data_length() as usize).min(file_len);
+-    if sent_length > 0 {
+-        log::info!(
+-            "[Mass] device retained {} / {} bytes from a previous transfer, resuming from there",
+-            sent_length,
+-            file_len
+-        );
+-    }
++    let sent_length = prepare_resp.remained_data_length() as usize;
+     send_file_for_owner_with_slice_length(
+         owner_id,
+         file_data,
+         data_type,
+         expected_slice_length,
+         sent_length,
++        payload_acked,
+         progress_cb,
+     )
+     .await
+@@ -568,6 +745,7 @@ where
+         data_type,
+         expected_slice_length,
+         0,
++        None,
+         progress_cb,
+     )
+     .await
+@@ -579,6 +757,7 @@ async fn send_file_for_owner_with_slice_length<F>(
+     data_type: MassDataType,
+     expected_slice_length: usize,
+     sent_length: usize,
++    payload_acked: Option<Arc<std::sync::atomic::AtomicBool>>,
+     progress_cb: F,
+ ) -> Result<()>
+ where
+@@ -592,6 +771,11 @@ where
+ 
+     let file_len = file_data.len;
+     let sent_length = sent_length.min(file_len);
++    if sent_length > 0 {
++        log::info!(
++            "[Mass] device retained {sent_length} / {file_len} bytes from a previous transfer, resuming from there"
++        );
++    }
+ 
+     let progress_base = if file_len == 0 {
+         0.0
+@@ -690,12 +874,8 @@ where
+ 
+         // MASS 片内的实际负载：总片数(2B) + 当前片号(2B) + 数据片
+         let mut actual_data_payload = Vec::with_capacity(4 + fragment_len);
+-        actual_data_payload
+-            .write_u16::<LittleEndian>(total_parts)
+-            .unwrap();
+-        actual_data_payload
+-            .write_u16::<LittleEndian>(current_part_num)
+-            .unwrap();
++        actual_data_payload.extend_from_slice(&total_parts.to_le_bytes());
++        actual_data_payload.extend_from_slice(&current_part_num.to_le_bytes());
+         frame.append(&mut actual_data_payload, fragment_len)?;
+ 
+         // 打成 L2 包（Mass 写操作）
+@@ -707,6 +887,11 @@ where
+         // 批攒够了就立刻下发，并根据 ACK 调整节奏
+         if batch_payloads.len() >= batch_limit {
+             flush_count += 1;
++            let watch_final = if current_part_num == total_parts {
++                payload_acked.clone()
++            } else {
++                None
++            };
+             flush_mass_batch(
+                 &owner_id,
+                 &mut batch_payloads,
+@@ -714,6 +899,7 @@ where
+                 &mut pending_parts,
+                 flush_count,
+                 profiler.as_ref(),
++                watch_final,
+             )
+             .await?;
+             enforce_flow_control(
+@@ -735,6 +921,11 @@ where
+     // 把尾巴再送出去
+     if !batch_payloads.is_empty() {
+         flush_count += 1;
++        let watch_final = if batch_meta.last().is_some_and(|(part_num, _)| *part_num == total_parts) {
++            payload_acked.clone()
++        } else {
++            None
++        };
+         flush_mass_batch(
+             &owner_id,
+             &mut batch_payloads,
+@@ -742,6 +933,7 @@ where
+             &mut pending_parts,
+             flush_count,
+             profiler.as_ref(),
++            watch_final,
+         )
+         .await?;
+     }
+@@ -785,6 +977,7 @@ async fn flush_mass_batch(
+     pending_parts: &mut VecDeque<PendingMassPart>,
+     flush_round: usize,
+     profiler: Option<&TransportProfilerHandle>,
++    watch_last_ack: Option<Arc<std::sync::atomic::AtomicBool>>,
+ ) -> Result<()> {
+     if batch_payloads.is_empty() {
+         return Ok(());
+@@ -794,7 +987,7 @@ async fn flush_mass_batch(
+     let meta = mem::take(batch_meta);
+     let meta_len = meta.len();
+ 
+-    let (seqs, epoch) = enqueue_mass_batch(owner_id, payloads).await?;
++    let (seqs, epoch) = enqueue_mass_batch(owner_id, payloads, watch_last_ack).await?;
+     if seqs.len() != meta_len {
+         bail_site!(
+             "enqueue_batch returned {} seqs but {} payloads were submitted",
+@@ -948,8 +1141,13 @@ async fn get_transport_profiler(owner_id: &str) -> Option<TransportProfilerHandl
+     .await
+ }
+ 
+-/// 真正把批量包入队（交给 SAR），拿回每个包对应的 seq 以及入队时的会话代号
+-async fn enqueue_mass_batch(owner_id: &str, payloads: Vec<Vec<u8>>) -> Result<(Vec<u8>, u32)> {
++/// 真正把批量包入队（交给 SAR），拿回每个包对应的 seq 以及入队时的会话代号；
++/// 若包含最后一片，则在同锁内登记独立的最终 ACK 原子标志。
++async fn enqueue_mass_batch(
++    owner_id: &str,
++    payloads: Vec<Vec<u8>>,
++    watch_last_ack: Option<Arc<std::sync::atomic::AtomicBool>>,
++) -> Result<(Vec<u8>, u32)> {
+     if payloads.is_empty() {
+         return Ok((Vec::new(), 0));
+     }
+@@ -961,7 +1159,11 @@ async fn enqueue_mass_batch(owner_id: &str, payloads: Vec<Vec<u8>>) -> Result<(V
+                 if let Some(dev) = world.get_mut::<XiaomiDevice>(entity) {
+                     let mut sar = dev.sar.lock();
+                     let seqs = sar.enqueue_batch(payloads);
+-                    Ok((seqs, sar.session_epoch()))
++                    let epoch = sar.session_epoch();
++                    if let (Some(flag), Some(&last_seq)) = (watch_last_ack, seqs.last()) {
++                        sar.watch_seq_ack(epoch, last_seq, flag);
++                    }
++                    Ok((seqs, epoch))
+                 } else {
+                     bail_site!("Device {} not found when enqueueing MASS batch", owner)
+                 }
+@@ -1056,7 +1258,24 @@ async fn wait_for_seq_ack(owner_id: &str, seq: u8, epoch: u32, config: &MassConf
+             let notified = ack_notifier.notified();
+             match query_seq_ack(&owner, seq, epoch, false).await {
+                 Some(true) => return Ok(()),
+-                Some(false) => notified.await,
++                Some(false) => {
++                    let owner_clone = owner.clone();
++                    let aborted = crate::ecs::with_rt_mut(move |rt| {
++                        rt.with_device_mut(&owner_clone, |world, entity| {
++                            world
++                                .get::<XiaomiDevice>(entity)
++                                .map(|dev| dev.sar.lock().is_aborted())
++                                .unwrap_or(true)
++                        })
++                        .unwrap_or(true)
++                    })
++                    .await;
++                    if aborted {
++                        return Err(anyhow::anyhow!("连接已断开，传输中止"));
++                    }
++                    // 用短超时兜住 notify_waiters 与注册之间的竞态
++                    let _ = timeout(Duration::from_millis(50), notified).await;
++                }
+                 None => {
+                     return Err(crate::anyhow_site!(
+                         "SAR session was reset while waiting for MASS ACK (seq {seq})"
+diff --git a/src/device/xiaomi/packet/mass.rs b/src/device/xiaomi/packet/mass.rs
+index 5a5b69b..17fa188 100644
+--- a/src/device/xiaomi/packet/mass.rs
++++ b/src/device/xiaomi/packet/mass.rs
+@@ -1,7 +1,6 @@
+ use std::collections::HashMap;
+ 
+ use anyhow::Result;
+-use byteorder::{LittleEndian, WriteBytesExt};
+ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
+ 
+ use crate::anyhow_site;
+@@ -96,15 +95,11 @@ impl MassPacket {
+         crc_payload_buf.push(0x00);
+         crc_payload_buf.push(self.data_type as u8);
+         crc_payload_buf.extend_from_slice(&self.md5);
+-        crc_payload_buf
+-            .write_u32::<LittleEndian>(remaining.len() as u32)
+-            .unwrap();
++        crc_payload_buf.extend_from_slice(&(remaining.len() as u32).to_le_bytes());
+         crc_payload_buf.extend_from_slice(remaining);
+ 
+         let crc32_val = u32::from_be_bytes(calc_crc32_bytes(&crc_payload_buf));
+-        crc_payload_buf
+-            .write_u32::<LittleEndian>(crc32_val)
+-            .unwrap();
++        crc_payload_buf.extend_from_slice(&crc32_val.to_le_bytes());
+ 
+         crc_payload_buf
+     }
+@@ -147,13 +142,26 @@ impl ReverseMassPacket {
+             return Err(anyhow_site!("Invalid packet version"));
+         }
+ 
+-        let total = u16::from_le_bytes(packet[2..4].try_into().unwrap());
+-        let cur = u16::from_le_bytes(packet[4..6].try_into().unwrap());
++        let total = u16::from_le_bytes([packet[2], packet[3]]);
++        let cur = u16::from_le_bytes([packet[4], packet[5]]);
+ 
++        if cur == 0 || cur > total {
++            self.error = true;
++            return Err(anyhow_site!("Invalid reverse MASS part {cur}/{total}"));
++        }
++        let data_end = if cur == total {
++            packet.len() - 4
++        } else {
++            packet.len()
++        };
+         let skip_offset: usize;
+ 
+         if self.total_part == 0 {
+             let len = packet[6] as usize;
++            if 7 + len + 5 > data_end {
++                self.error = true;
++                return Err(anyhow_site!("Truncated reverse MASS header"));
++            }
+             let file_name = String::from_utf8(packet[7..7 + len].to_vec())?;
+             self.file_name = file_name;
+             self.header = packet[6..7 + len + 5].to_vec();
+@@ -170,15 +178,20 @@ impl ReverseMassPacket {
+             skip_offset = 6;
+         }
+ 
++        self.total_part = total as u32;
+         if cur == total {
+             self.file
+-                .insert(cur as u32, packet[skip_offset..packet.len() - 4].to_vec());
++                .insert(cur as u32, packet[skip_offset..data_end].to_vec());
+ 
+             let mut check_data: Vec<u8> = Vec::new();
+             check_data.extend(self.header.clone());
+             check_data.extend(self.file(true)?);
+ 
+-            let crc32 = u32::from_le_bytes(packet[packet.len() - 4..].try_into().unwrap());
++            let crc32 = u32::from_le_bytes(
++                packet[data_end..]
++                    .try_into()
++                    .map_err(|_| anyhow_site!("Invalid reverse MASS CRC length"))?,
++            );
+             let data_crc32 = u32::from_be_bytes(calc_crc32_bytes(&check_data));
+ 
+             if crc32 != data_crc32 {
+@@ -193,8 +206,7 @@ impl ReverseMassPacket {
+             self.file.insert(cur as u32, packet[skip_offset..].to_vec());
+         }
+ 
+-        self.total_part = total as u32;
+-        self.cur_part += 1;
++        self.cur_part = self.file.len() as u32;
+         Ok(())
+     }
+ 
+@@ -238,3 +250,44 @@ impl ReverseMassPacket {
+         self.file_name.clone()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn reverse_mass_rejects_truncated_header_and_crc_overlap() {
++        let mut oversized_name = vec![0; 12];
++        oversized_name[2] = 2;
++        oversized_name[4] = 1;
++        oversized_name[6] = 255;
++        assert!(
++            ReverseMassPacket::new()
++                .handle_packet(oversized_name)
++                .is_err()
++        );
++
++        let mut overlapping_crc = vec![0; 15];
++        overlapping_crc[2] = 1;
++        overlapping_crc[4] = 1;
++        assert!(
++            ReverseMassPacket::new()
++                .handle_packet(overlapping_crc)
++                .is_err()
++        );
++    }
++
++    #[test]
++    fn reverse_mass_checks_single_part_crc_and_payload() {
++        let header = [1, b'x', 0, 0, 0, 0, 0];
++        let data = [1, 2, 3];
++        let mut frame = vec![0, 0, 1, 0, 1, 0];
++        frame.extend_from_slice(&header);
++        frame.extend_from_slice(&data);
++        let crc = u32::from_be_bytes(calc_crc32_bytes(&frame[6..]));
++        frame.extend_from_slice(&crc.to_le_bytes());
++        let mut packet = ReverseMassPacket::new();
++        assert!(packet.handle_packet(frame).is_ok());
++        assert_eq!(packet.file(false).ok().as_deref(), Some(data.as_slice()));
++    }
++}
+diff --git a/src/device/xiaomi/resutils.rs b/src/device/xiaomi/resutils.rs
+index c0bd77c..186a1ca 100644
+--- a/src/device/xiaomi/resutils.rs
++++ b/src/device/xiaomi/resutils.rs
+@@ -74,14 +74,10 @@ pub fn get_watchface_id(data: &[u8], config: &ResConfig) -> Option<String> {
+ 
+ fn get_bin_watchface_id(data: &[u8], config: &ResConfig) -> Option<String> {
+     let offset = config.watchface_id_offset;
+-    let field_len = config.watchface_id_field_len;
+-    if data.len() < offset + field_len {
+-        return None;
+-    }
+-    let field = &data[offset..offset + field_len];
++    let field = data.get(offset..offset.checked_add(config.watchface_id_field_len)?)?;
+ 
+     let range = find_bin_watchface_id_range(field)?;
+-    String::from_utf8(field[range].to_vec()).ok()
++    String::from_utf8(field.get(range)?.to_vec()).ok()
+ }
+ 
+ fn find_bin_watchface_id_range(field: &[u8]) -> Option<std::ops::Range<usize>> {
+@@ -223,11 +219,9 @@ fn set_bin_watchface_id(data: &mut [u8], config: &ResConfig, new_id: &str) -> Re
+         .checked_add(field_len)
+         .ok_or("Watchface ID field range overflow")?;
+ 
+-    if data.len() < field_end {
+-        return Err("Data too short to contain watchface ID field".to_string());
+-    }
+-
+-    let field = &data[offset..field_end];
++    let field = data
++        .get_mut(offset..field_end)
++        .ok_or("Data too short to contain watchface ID field")?;
+     let start = match find_bin_watchface_id_range(field) {
+         Some(range) => range.start,
+         None => {
+@@ -244,18 +238,12 @@ fn set_bin_watchface_id(data: &mut [u8], config: &ResConfig, new_id: &str) -> Re
+         }
+     };
+ 
+-    if start + new_id.len() > field_len {
+-        return Err(format!(
+-            "Watchface ID field is too short for {} bytes",
+-            new_id.len()
+-        ));
+-    }
+-
+-    let id_start = offset + start;
+-    let id_bytes = new_id.as_bytes();
+-    let id_end = id_start + id_bytes.len();
+-    data[id_start..id_end].copy_from_slice(id_bytes);
+-    data[id_end..field_end].fill(0);
++    let (id, tail) = field
++        .get_mut(start..)
++        .and_then(|remaining| remaining.split_at_mut_checked(new_id.len()))
++        .ok_or_else(|| format!("Watchface ID field is too short for {} bytes", new_id.len()))?;
++    id.copy_from_slice(new_id.as_bytes());
++    tail.fill(0);
+ 
+     Ok(())
+ }
+@@ -496,6 +484,24 @@ fn count_subsequence(haystack: &[u8], needle: &[u8]) -> usize {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn bin_id_field_handles_eof_truncation_and_overflow() {
++        let mut config = ResConfig {
++            watchface_id_offset: 1,
++            watchface_id_field_len: 9,
++        };
++        let mut data = *b"\0ABC123456";
++        assert_eq!(get_watchface_id(&data, &config).as_deref(), Some("ABC123456"));
++        assert!(get_watchface_id(&data[..9], &config).is_none());
++        assert!(set_watchface_id(&mut data[..9], &config, "DEF123456").is_err());
++        assert!(get_watchface_id(&[], &config).is_none());
++
++        config.watchface_id_offset = usize::MAX;
++        assert!(get_watchface_id(&data, &config).is_none());
++        assert!(set_watchface_id(&mut data, &config, "DEF123456").is_err());
++        assert_eq!(&data, b"\0ABC123456");
++    }
+     use std::io::{Cursor, Write};
+ 
+     fn test_config() -> ResConfig {

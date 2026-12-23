@@ -1,0 +1,72 @@
+import { useRef, useState } from "react";
+import { fetchInstalledPlugins } from "./frontbridge";
+import { evaluateInstalledPluginsKillSwitch } from "./killSwitchSync";
+import { installPluginFromUrl, requestPluginDownloadManifest } from "./pluginMarketApi";
+import { matchingPlugin, validateDownload, type PluginLink } from "./requiredPlugin";
+import type { PluginKillSwitchRule, RequiredPlugin } from "./types";
+
+type Prompt = { name: string; plugin: RequiredPlugin; busy?: boolean; error?: string; accept: () => void };
+
+export function useRequiredPlugin(rules: () => PluginKillSwitchRule[], connected: (addr: string) => boolean) {
+  const [prompt, setPrompt] = useState<Prompt | null>(null);
+  const pending = useRef<((link: PluginLink | null) => void) | null>(null);
+  const executing = useRef(false);
+  function close(link: PluginLink | null = null) {
+    if (executing.current) return;
+    const resolve = pending.current;
+    pending.current = null;
+    setPrompt(null);
+    resolve?.(link);
+  }
+  function prepare(plugin: RequiredPlugin, name: string, addr: string): Promise<PluginLink | null> {
+    if (pending.current) return Promise.resolve(null);
+    return new Promise(resolve => {
+      pending.current = resolve;
+      const find = async () => {
+        const list = await fetchInstalledPlugins();
+        return matchingPlugin(plugin, list, evaluateInstalledPluginsKillSwitch(list, rules()).blockedPluginIds);
+      };
+      const accept = async () => {
+        if (executing.current || pending.current !== resolve) return;
+        executing.current = true;
+        setPrompt({ name, plugin, accept, busy: true });
+        try {
+          const checkDevice = () => {
+            if (!connected(addr)) throw new Error("设备连接已变更，请返回作品重新安装");
+          };
+          checkDevice();
+          let local = await find();
+          if (!local) {
+            const response = await requestPluginDownloadManifest(plugin.versionId);
+            if (response.status !== "ok") throw new Error(response.message || "配套插件暂时无法下载");
+            const manifest = response.data;
+            validateDownload(plugin, manifest);
+            checkDevice();
+            const result = await installPluginFromUrl({
+              pluginId: plugin.pluginId, versionId: plugin.versionId,
+              downloadUrl: manifest.downloadUrl, fallbackUrl: manifest.fallbackUrl,
+              sha256Plain: plugin.sha256Plain, fileName: "companion-" + plugin.sha256Plain + ".abp",
+            });
+            if (!result.ok) throw new Error(result.message);
+            local = await find();
+          }
+          if (!local) throw new Error("未能确认配套插件的安装结果，请重试");
+          checkDevice();
+          executing.current = false;
+          close({ localId: local.pluginId, marketId: plugin.pluginId, digest: plugin.sha256Plain });
+        } catch (error) {
+          executing.current = false;
+          setPrompt({ name, plugin, accept, error: error instanceof Error ? error.message : String(error) });
+        }
+      };
+      // 相同发布包已经安装且可用时，无须再让用户确认一次。
+      void find().then(local => {
+        if (pending.current !== resolve) return;
+        if (local && connected(addr)) {
+          close({ localId: local.pluginId, marketId: plugin.pluginId, digest: plugin.sha256Plain });
+        } else setPrompt({ name, plugin, accept });
+      }).catch(error => setPrompt({ name, plugin, accept, error: error instanceof Error ? error.message : String(error) }));
+    });
+  }
+  return { prepare, prompt, close };
+}

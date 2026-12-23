@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -22,6 +23,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : TauriActivity() {
   private external fun setNativeActivityAvailable(available: Boolean)
+  private external fun receiveExternalFile(uri: String, fileName: String)
+  private external fun receiveDeepLink(url: String)
   /** 本进程读到的系统 WebView UA（onCreate 早期取一次，Rust 侧启动时也要用）。 */
   private var webViewUa: String? = null
   private var activeWebView: WebView? = null
@@ -63,7 +66,36 @@ class MainActivity : TauriActivity() {
     webViewUa?.let { writeWebViewProbe(it) }
     super.onCreate(savedInstanceState)
     setNativeActivityAvailable(true)
+    if (savedInstanceState == null) {
+      forwardExternalFile(intent)
+      forwardDeepLink(intent)
+    }
     warnIfWebViewTooOld(webViewUa ?: runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull())
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    forwardExternalFile(intent)
+    forwardDeepLink(intent)
+  }
+
+  private fun forwardDeepLink(intent: Intent) {
+    if (intent.action != Intent.ACTION_VIEW) return
+    val uri = intent.data ?: return
+    val scheme = uri.scheme?.lowercase() ?: return
+    if (scheme != "panfang" && scheme != "astrobox") return
+    receiveDeepLink(uri.toString())
+  }
+
+  private fun forwardExternalFile(intent: Intent) {
+    if (intent.action != Intent.ACTION_VIEW) return
+    val uri = intent.data ?: return
+    if (uri.scheme != "content") return
+    val fileName = runCatching {
+      contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }.getOrNull() ?: return
+    receiveExternalFile(uri.toString(), fileName)
   }
 
   override fun onDestroy() {

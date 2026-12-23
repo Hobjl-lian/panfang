@@ -28,6 +28,16 @@ pub struct ApkStatus {
     pub can_install: bool,
 }
 
+/// Only for the native resource gate. Never forward package details to the WebView.
+#[cfg(target_os = "android")]
+#[derive(Deserialize)]
+pub struct InstalledIdentity {
+    pub package_name: String,
+    pub version_name: String,
+    pub signers: Vec<String>,
+    pub debug_observed: bool,
+}
+
 #[derive(Debug, Serialize)]
 struct InstallArg<'a> {
     path: &'a str,
@@ -64,6 +74,12 @@ pub struct ApkInstaller<R: Runtime> {
 /// 与单元测试都要在主机上编这个 crate。
 #[cfg(target_os = "android")]
 impl<R: Runtime> ApkInstaller<R> {
+    pub fn installed_identity(&self) -> Result<InstalledIdentity, String> {
+        self.handle
+            .run_mobile_plugin::<InstalledIdentity>("installedIdentity", ())
+            .map_err(|_| "暂时无法核实盘坊安装信息，请稍后重试".to_owned())
+    }
+
     /// 自己的 versionCode（拿不到算 0）+ 未知来源授权状态。
     pub fn status(&self) -> Result<ApkStatus, String> {
         self.handle

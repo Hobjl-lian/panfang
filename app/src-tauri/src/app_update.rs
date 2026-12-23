@@ -1,13 +1,4 @@
-//! App 自身更新（安卓自更新通道）：检查 → 下载（校验 sha256）→ 调系统安装器。
-//!
-//! 为什么不走 Tauri 官方 updater：它的平台表里 **Android = ✗**（Play 政策禁止自更新），
-//! 安卓只能自研「下载 APK + 调系统安装器」这两步；调安装器必须过 Kotlin，见
-//! `plugins/apkinstaller`（未知来源授权 + FileProvider + ACTION_VIEW）。
-//!
-//! 服务端侧：`GET /v1/app/latest` 给版本信息，`/app/<file>` 直发 APK，
-//! `/app/latest.apk` 是永久链接（爱发电商品详情里贴的那条）。
-//!
-//! 界面按顺序调三个命令：`app_update_check` → `app_update_download` → `app_update_install`。
+//! 安卓更新界面只使用检查结果中的夸克分享地址，不向界面提供 APK 直链。
 
 use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
@@ -105,6 +96,8 @@ fn http_download() -> Result<reqwest::Client, String> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(concat!("Panfang/", env!("CARGO_PKG_VERSION"), " (watchface-installer)"))
+                // reqwest 对初始请求和每次重定向都执行 HTTPS 限制。
+                .https_only(!cfg!(debug_assertions))
                 .timeout(std::time::Duration::from_secs(600))
                 .build()
                 .map_err(|e| format!("创建下载客户端失败：{e}"))
@@ -136,7 +129,7 @@ pub async fn app_update_check(
     state: tauri::State<'_, AppState>,
 ) -> Result<Value, String> {
     let base = crate::paid::service_base(&state)?;
-    let st = local_status(&app).unwrap_or_default();
+    let st = local_status(&app)?;
     let mut out = json!({
         "current": LOCAL_VERSION,
         "current_code": st.version_code,
@@ -148,12 +141,11 @@ pub async fn app_update_check(
         out["no_release"] = json!(true);
         return Ok(out);
     };
-    let remote_name = d["version_name"].as_str().unwrap_or("").to_string();
-    let remote_code = d["version_code"].as_i64().unwrap_or(0);
-    let min_code = d["min_version_code"].as_i64().unwrap_or(0);
+    let (remote_name, remote_code, min_code) = release_info(&d)
+        .ok_or_else(|| "更新信息不完整，请稍后重试".to_string())?;
     // 兜底防「永远提示有新版本」：名字与本机相同就当已是最新（哪怕服务端 version_code 填错了）
     let same_name = remote_name == LOCAL_VERSION;
-    let available = !same_name && (remote_code > st.version_code || semver_gt(&remote_name, LOCAL_VERSION));
+    let available = !same_name && (remote_code > st.version_code || semver_gt(remote_name, LOCAL_VERSION));
     out["available"] = json!(available);
     out["mandatory"] = json!(available && min_code > st.version_code);
     out["version_name"] = d["version_name"].clone();
@@ -166,6 +158,15 @@ pub async fn app_update_check(
         out["quark_share_url"] = json!(url);
     }
     Ok(out)
+}
+
+// 异常响应不能被解释成「已是最新」，否则会清除本地强更状态。
+fn release_info(d: &Value) -> Option<(&str, i64, i64)> {
+    let name = d["version_name"].as_str()?;
+    let code = d["version_code"].as_i64()?;
+    let min = d["min_version_code"].as_i64()?;
+    (parse_semver(name).is_some() && code > 0 && (0..=code).contains(&min))
+        .then_some((name, code, min))
 }
 
 fn valid_quark_share_url(url: &str) -> bool {
@@ -234,12 +235,22 @@ async fn fetch_apk_to(
         return Err(format!("下载安装包失败（HTTP {}）", status.as_u16()));
     }
 
+    const MAX_APK_BYTES: u64 = 256 * 1024 * 1024;
+    const TOO_LARGE: &str = "安装包超过 256 MiB，已停止下载";
+    if resp.content_length().is_some_and(|len| len > MAX_APK_BYTES) {
+        return Err(TOO_LARGE.into());
+    }
     let mut file = std::fs::File::create(dst).map_err(|e| format!("创建临时包失败：{e}"))?;
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
+                if chunk.len() as u64 > MAX_APK_BYTES - received {
+                    drop(file);
+                    let _ = std::fs::remove_file(dst);
+                    return Err(TOO_LARGE.into());
+                }
                 if let Err(e) = file.write_all(&chunk) {
                     let _ = std::fs::remove_file(dst);
                     return Err(format!("写入安装包失败：{e}"));
@@ -387,9 +398,21 @@ pub async fn app_update_install(app: tauri::AppHandle, path: String) -> Result<V
 
 #[cfg(test)]
 mod tests {
-    use super::apk_url_candidates;
+    use super::{apk_url_candidates, release_info};
 
     const BASE: &str = "https://shop.example.com";
+
+    #[test]
+    fn incomplete_release_cannot_clear_a_mandatory_update() {
+        let mut d = serde_json::json!({"version_name":"0.6.1","version_code":6001});
+        assert_eq!(release_info(&d), None);
+        d["min_version_code"] = 6002.into();
+        assert_eq!(release_info(&d), None);
+        d["min_version_code"] = 6001.into();
+        assert_eq!(release_info(&d), Some(("0.6.1", 6001, 6001)));
+        d["min_version_code"] = 0.into();
+        assert_eq!(release_info(&d), Some(("0.6.1", 6001, 0)));
+    }
 
     #[test]
     fn primary_first_then_permanent_link() {
