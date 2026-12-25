@@ -10,12 +10,14 @@ import type { PaidVariant, PaidProduct, InstalledDial } from "../app/types";
 import { LEGAL_BASE, PREVIEW_MAX_H } from "../app/constants";
 import { PfButton, PfButtonGroup, PfIconButton, PfTextButton } from "../components/Button";
 import { EmptyState, LoadingState, LoadError, PreviewGrid, Reveal } from "../components/PageElements";
-import { isAlbumFace, findOwnedPaidForMarketFace } from "../app/marketUtils";
+import { resourcePurposeLabels, type ResourcePurpose } from "../app/resourceProfile";
+import { paidPurpose, isAlbumFace, findOwnedPaidForMarketFace } from "../app/marketUtils";
 import { evaluatePurePluginCompatibility, isPurePluginDeliveryProduct } from "../plugin";
+import { HistoryPreview } from "../components/ResourceHistory";
 import { useAppCtx } from "../app/AppContext";
 
 export function PaidAndPhotoPages() {
-  const [paidFilter, setPaidFilter] = React.useState<"all" | "watchface" | "quickapp">("all");
+  const [paidFilter, setPaidFilter] = React.useState<"all" | ResourcePurpose>("all");
   const {
     currentStep,
     isDeviceConnected,
@@ -40,6 +42,7 @@ export function PaidAndPhotoPages() {
     paidChecking, openOrderActivation,
     installPreparing,
     marketFaces,
+    marketApps,
     marketLoading,
     marketError,
     marketScreen,
@@ -71,11 +74,11 @@ export function PaidAndPhotoPages() {
     loadPaidList,
     loadMarket,
     openMarketFace,
+    openResourceHistory,
     openPhotoTrial,
     deviceVendor,
     variantMatchesVendor,
-    matchPaidVariant,
-    isPaidQuickApp,
+    paidResources,
     paidFirmwareMatch,
     findMarketFaceForPaid,
     runPaidInstall,
@@ -261,15 +264,19 @@ export function PaidAndPhotoPages() {
                 </EmptyState>
               ) : null}
               {!paidError && paidLoaded && paidProducts.length > 0 && (() => {
-                const isPaidNative = (p: PaidProduct, v?: PaidVariant | null) =>
-                  v ? isFirmwareBound(v) : (isFirmwareBound(p) || p.variants.some(isFirmwareBound));
-                const isPaidAppEntry = (p: PaidProduct, v?: PaidVariant | null) =>
-                  isPaidQuickApp(p, v ?? undefined) || isPaidNative(p, v);
                 /** 只有「已连接且认得出屏幕」时才谈适配：没连设备就把已购资源全部正常列出 */
                 const linkedScreen = isDeviceConnected && !!paidScreen;
-                const hasQuickApps = paidProducts.some(p => isPaidAppEntry(p));
-                const rows = paidProducts.filter(p => !hasQuickApps || paidFilter === "all" ||
-                  isPaidAppEntry(p) === (paidFilter === "quickapp")).map(p => {
+                const catalogue = paidResources.rows.map(row => ({ ...row, purpose: paidPurpose(row.p, row.v) }));
+                const isVivo = deviceVendor() === "vivo";
+                const categories: ("all" | ResourcePurpose)[] = isVivo
+                  ? ["all", "watchface", "app"]
+                  : ["all", "watchface", "app", "extension", "resource_pack"];
+                const filters = categories.filter(key => key === "all" || catalogue.some(row => row.purpose === key));
+                const selected = filters.includes(paidFilter) ? paidFilter : "all";
+                const appUpdates = new Map(marketApps.filter(a => a.paidProductId && a.latestChangelog)
+                  .map(a => [a.paidProductId, a.latestChangelog]));
+                const rows = catalogue.filter(row => selected === "all" || row.purpose === selected).map(row => {
+                  const { p, v } = row;
                   const purePlugin = isPurePluginDeliveryProduct(p);
                   const pureCompat = purePlugin
                     ? evaluatePurePluginCompatibility(p.ext, {
@@ -279,19 +286,12 @@ export function PaidAndPhotoPages() {
                         xiaomiSavedModel: selectedDevice?.model,
                       })
                     : null;
-                  const firmware = purePlugin ? null : paidFirmwareMatch(p);
-                  const v = purePlugin
-                    ? null
-                    : firmware
-                      ? firmware.variant
-                      : isDeviceConnected ? matchPaidVariant(p).variant : null;
                   return {
-                    p,
-                    v,
+                    ...row,
                     purePlugin,
                     pureCompatible: pureCompat ? pureCompat.compatible : false,
                     face: findMarketFaceForPaid(p, v),
-                    firmwareReason: purePlugin ? pureCompat?.reason : firmware?.reason,
+                    firmwareReason: purePlugin ? pureCompat?.reason : row.firmwareReason,
                   };
                 });
                 /** 当前可用：可更新的排最前，其次是未安装 / 已是最新 */
@@ -301,23 +301,15 @@ export function PaidAndPhotoPages() {
                       ? (!isDeviceConnected || r.pureCompatible)
                       : (!linkedScreen || !!r.v || !!r.firmwareReason),
                   )
-                  .sort((a, b) => Number(!!b.v?.has_update) - Number(!!a.v?.has_update));
+                  .sort((a, b) => Number(b.hasUpdate) - Number(a.hasUpdate));
                 const unsupported = rows.filter(r =>
                   r.purePlugin
                     ? (isDeviceConnected && !r.pureCompatible)
                     : (linkedScreen && !r.v && !r.firmwareReason),
                 );
-                const renderCard = (row: {
-                  p: PaidProduct;
-                  v: PaidVariant | null;
-                  purePlugin: boolean;
-                  pureCompatible: boolean;
-                  face: MarketFace | undefined;
-                  firmwareReason?: string | null;
-                }) => {
-                  const { p, v, purePlugin, pureCompatible, face, firmwareReason } = row;
-                  const isNative = isPaidNative(p, v);
-                  const isAppVisual = isPaidQuickApp(p, v ?? undefined) || isNative;
+                const renderCard = (row: (typeof rows)[number]) => {
+                  const { p, v, purePlugin, pureCompatible, face, firmwareReason, hasUpdate, purpose } = row;
+                  const isAppVisual = purpose !== "watchface";
                   const creator = (v && resourceCreator(v)) || resourceCreator(p);
                   const fallback = p.variants.find(variant => variant.screen?.[0] && variant.screen?.[1]);
                   const variantCover = v?.coverUrl || v?.cover_url;
@@ -340,19 +332,22 @@ export function PaidAndPhotoPages() {
                         ? `v${v.latest_version}`
                         : "";
                   const preparing = installPreparing === p.product_id;
+                  const latest = p.latestChangelog ?? face?.latestChangelog ?? appUpdates.get(p.product_id);
                   const status = firmwareReason || (!isDeviceConnected
-                    ? (purePlugin ? "插件交付" : isNative ? "原生应用" : isAppVisual ? "快应用" : "表盘")
+                    ? (resourcePurposeLabels[purpose])
                     : !v
                       ? purePlugin
-                        ? "插件交付"
+                        ? "通过插件安装"
                         : paidScreen ? "暂不支持当前设备" : "暂时无法识别当前设备"
-                    : v.has_update ? versionText || "有新版本"
-                    : v.installed ? "已安装" : versionText);
-                  const action = v?.has_update ? "更新" : v?.installed ? "重装" : "安装";
+                    : hasUpdate ? "可更新" + (versionText ? "　" + versionText : "")
+                    : v.installed ? (purpose === "resource_pack" ? "已导入" : "已安装") : versionText || "可安装");
+                  const action = hasUpdate ? "更新" : purpose === "resource_pack" ? (v?.installed ? "重新导入" : "导入") : v?.installed ? "重新安装" : "安装";
                   return (
-                    <div key={p.product_id} className="relative mb-3 flex items-center gap-3 max-[359px]:gap-2 rounded-[20px] bg-[var(--pf-card)] pf-card-border p-3">
+                    <div key={p.product_id} className="relative mb-3 flex flex-wrap items-center gap-x-3 max-[359px]:gap-x-2 rounded-[20px] bg-[var(--pf-card)] pf-card-border p-3">
                       <div className="flex w-14 shrink-0 items-center justify-center">
-                        {cover && isAppVisual ? (
+                        {cover && purpose === "resource_pack" ? (
+                          <img src={cover} alt="" className="w-14 h-14 object-contain" />
+                        ) : cover && isAppVisual ? (
                           <AppIconFrame src={cover} size={56} />
                         ) : cover && screen ? (
                           <DialPreviewFrame screen={screen} width={thumbW} height={thumbH}>
@@ -380,16 +375,19 @@ export function PaidAndPhotoPages() {
                             <span className="relative z-[1] block pf-scroll-name no-scrollbar">{p.name}</span>
                           </button>
                         ) : <h3 className="pf-fs-16 font-semibold leading-snug pf-scroll-name no-scrollbar">{p.name}</h3>}
-                        {!face && creator && <p className="pf-meta pf-scroll-name no-scrollbar">作者：{creator}</p>}
-                        {status && <p className="pf-meta [overflow-wrap:anywhere]">{status}</p>}
+                        <p className="pf-meta [overflow-wrap:anywhere]">{status || "可安装"}</p>
                       </div>
                       {isDeviceConnected && !firmwareReason && (v || (purePlugin && pureCompatible)) && (
                         <PfButton size="xs" className="z-10"
-                          variant={v?.has_update || !v?.installed ? "primary" : "secondary"}
+                          variant={hasUpdate ? "update" : v?.installed ? "secondary" : "primary"}
                           disabled={preparing} aria-label={`${preparing ? "准备中" : action}${p.name}`}
                           onClick={() => runPaidInstall(p, v)}>
                           {preparing ? <CircleNotch className="size-4 animate-spin" /> : action}
                         </PfButton>
+                      )}
+                      {!face && latest && (
+                        <HistoryPreview compact latest={latest}
+                          onOpen={() => openResourceHistory("products", p.product_id, p.name)} />
                       )}
                     </div>
                   );
@@ -403,22 +401,29 @@ export function PaidAndPhotoPages() {
                         <PfButton aria-label="连接设备" size="sm" className="shrink-0" onClick={openDeviceDrawer}>连接</PfButton>
                       </div>
                     )}
-                    {hasQuickApps && (
-                      <div aria-label="已购资源分类" role="group" className="pf-segments mb-3 grid grid-cols-3 gap-1 rounded-full border border-[var(--pf-control-bd)] bg-[var(--pf-seg-bg)] p-1">
-                        {(["all", "watchface", "quickapp"] as const).map((filter, i) => (
-                          <button key={filter} type="button" aria-pressed={paidFilter === filter} onClick={() => setPaidFilter(filter)}
-                            className={`rounded-full min-h-9 py-1.5 pf-fs-14 font-medium transition-colors cursor-pointer ${paidFilter === filter ? "bg-[var(--pf-card)] text-[var(--pf-ink)]" : "text-[var(--pf-i-60)]"}`}>
-                            {["全部", "表盘", "快应用"][i]}
+                    {filters.length > 2 && (
+                      <div aria-label="已购资源分类" role="group" style={{ gridTemplateColumns: filters.map(key => key === "resource_pack" ? "1.4fr" : "1fr").join(" ") }} className="pf-segments mb-3 grid gap-1 rounded-full border border-[var(--pf-control-bd)] bg-[var(--pf-seg-bg)] p-1">
+                        {filters.map(filter => (
+                          <button key={filter} type="button" aria-pressed={selected === filter} onClick={() => setPaidFilter(filter)}
+                            className={`rounded-full min-h-9 py-1.5 pf-fs-14 font-medium transition-colors cursor-pointer ${selected === filter ? "bg-[var(--pf-card)] text-[var(--pf-ink)]" : "text-[var(--pf-i-60)]"}`}>
+                            <span className="relative">
+                              {filter === "all" ? "全部" : resourcePurposeLabels[filter]}
+                              {catalogue.some(item => item.hasUpdate && (filter === "all" || item.purpose === filter)) && (
+                                <span className="absolute -right-2 top-0 size-1.5 rounded-full bg-[var(--pf-amber-solid)]">
+                                  <span className="sr-only">有可更新资源</span>
+                                </span>
+                              )}
+                            </span>
                           </button>
                         ))}
                       </div>
                     )}
                     {rows.length === 0 && (
                       <p className="py-6 text-center pf-fs-13 text-[var(--pf-muted)]">
-                        {paidFilter === "quickapp" ? "暂无已购快应用" : paidFilter === "watchface" ? "暂无已购表盘" : "暂无已购资源"}
+                        暂无已购资源
                       </p>
                     )}
-                    <div key={paidFilter} data-tab-list="" ref={motionList}>{supported.map(row => renderCard(row))}</div>
+                    <div key={selected} data-tab-list="" ref={motionList}>{supported.map(row => renderCard(row))}</div>
 
                     {unsupported.length > 0 && (
                       <div className="mt-1">
@@ -647,7 +652,7 @@ export function PaidAndPhotoPages() {
                               </span>
                             ) : item.state === "reinstall" ? (
                               <span className="pf-fs-12 font-medium text-[var(--pf-primary)]">
-                                需重装
+                                需重新安装
                               </span>
                             ) : item.state === "install" ? (
                               <span className={`pf-fs-12 font-medium ${isDeviceConnected ? "text-[var(--pf-muted)]" : "text-[var(--pf-primary)]"}`}>

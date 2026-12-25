@@ -1,4 +1,5 @@
 ﻿import type { FirmwareResource, MarketFace } from "../tauri";
+import type { PaidProduct, PaidVariant } from "./types";
 
 export interface XiaomiDeviceInfo {
   model: string;
@@ -8,7 +9,7 @@ export interface XiaomiDeviceInfo {
 }
 
 export const resourceKind = (resource: FirmwareResource) =>
-  resource.resourceKind ?? resource.resource_kind ?? resource.kind;
+  resource.resourceKind ?? resource.resource_kind ?? (resource as Partial<MarketFace>).restype ?? resource.kind;
 
 export const resourceDeviceCode = (resource: FirmwareResource) =>
   resource.deviceCode?.trim() || resource.device_code?.trim() || null;
@@ -30,9 +31,27 @@ export function parseVersionCode(value: unknown): number | undefined {
 export const resourceVersionCode = (resource: FirmwareResource) =>
   parseVersionCode(resource.versionCode ?? resource.version_code);
 
+// 包内编号用来判断设备兼容性。编号相同时，沿用当前设备、当前正式包的内容比对结果。
+export function paidQuickAppStatus(hit: PaidVariant, latest: number | undefined, live?: { versionCode?: number }) {
+  const code = live?.versionCode;
+  const known = latest !== undefined && code !== undefined;
+  const localChange = hit.installed === true && hit.has_update === true;
+  const hasUpdate = known && (latest > code || (latest === code && localChange));
+  return {
+    ...hit,
+    installed: !!live,
+    installed_version: !live ? null : hit.installed && hit.installed_version
+      ? hit.installed_version : code?.toString() ?? null,
+    latest_version: hit.latest_version || latest?.toString() || null,
+    has_update: hasUpdate,
+  };
+}
+
 export const isFirmwareBound = (resource: FirmwareResource) =>
   resourceKind(resource) === "native_bin" || resourceKind(resource) === "canopus_module" ||
-  !!resource.firmware_version;
+  resourceKind(resource) === "resource_pack" || !!resource.firmware_version;
+
+export const isResourcePack = (resource: FirmwareResource) => resourceKind(resource) === "resource_pack";
 
 export const isNativeBin = (resource: FirmwareResource) =>
   resourceKind(resource) === "native_bin";
@@ -203,6 +222,66 @@ export function matchesXiaomiDeviceCode(
   );
 }
 
+export function isPaidQuickApp(product: PaidProduct, variant?: PaidVariant): boolean {
+  if (variant) return (resourceKind(variant) ?? resourceKind(product)) === "quickapp";
+  return resourceKind(product) === "quickapp" || product.variants.some(v => resourceKind(v) === "quickapp");
+}
+
+export function variantMatchesVendor(v: PaidVariant, vendor: "xiaomi" | "vivo", product?: PaidProduct): boolean {
+  if (isResourcePack(v) || (product && isResourcePack(product))) return vendor === "xiaomi" && (!v.vendor || v.vendor === vendor);
+  if (v.vendor) return v.vendor === vendor;
+  // 两家快应用都是 .rpk。缺品牌的旧快应用只兼容小米，表盘才按后缀推断。
+  if (product ? isPaidQuickApp(product, v) : resourceKind(v) === "quickapp") return vendor === "xiaomi";
+  const first = (v.packages?.[0]?.file_name || "").toLowerCase();
+  if (first.endsWith(".rpk")) return vendor === "vivo";
+  if (first.endsWith(".bin") || first.endsWith(".mwz")) return vendor === "xiaomi";
+  return true;
+}
+
+export function selectPaidVariant(
+  product: PaidProduct,
+  screen: [number, number],
+  vendor: "xiaomi" | "vivo",
+  device: XiaomiDeviceInfo | null,
+  savedModel?: string,
+): PaidVariant | null {
+  const codeFor = (v: PaidVariant) => resourceDeviceCode(v) ?? resourceDeviceCode(product);
+  const candidates = product.variants.filter(v => {
+    if (!variantMatchesVendor(v, vendor, product)) return false;
+    const code = codeFor(v);
+    if (vendor === "xiaomi" && code && !matchesXiaomiDeviceCode(device, code, true, savedModel)) return false;
+    if (v.screen?.[0] === screen[0] && v.screen?.[1] === screen[1]) return true;
+    // 只有已核对小米机型的规格才能省略屏幕，或兼容 S3/S4 的两种画布标法。
+    if (vendor !== "xiaomi" || !code) return false;
+    if (isPaidQuickApp(product, v) && !v.screen?.[0] && !v.screen?.[1]) return true;
+    return equivalentS3S4Canvas(getXiaomiDeviceCode(device, savedModel), screen, v.screen);
+  });
+  const precise = candidates.filter(codeFor);
+  return precise.find(v => v.screen?.[0] === screen[0]) ?? precise[0] ?? candidates[0] ?? null;
+}
+
+/** 首页、分类提示和卡片共用同一份设备匹配结果。每件作品最多计一次。 */
+export function resolvePaidResources(
+  products: PaidProduct[],
+  connected: boolean,
+  match: (p: PaidProduct) => { variant: PaidVariant | null; reason?: string | null },
+) {
+  const updates = { all: 0, watchface: 0, quickapp: 0 };
+  const rows = products.map(p => {
+    const { variant: v, reason: firmwareReason } = connected ? match(p) : { variant: null };
+    const isNative = v ? isFirmwareBound(v) : isFirmwareBound(p) || p.variants.some(isFirmwareBound);
+    const isApp = isNative || isPaidQuickApp(p, v ?? undefined);
+    const category = isApp ? "quickapp" as const : "watchface" as const;
+    const hasUpdate = !!v?.has_update && !firmwareReason;
+    if (hasUpdate) {
+      updates.all++;
+      updates[category]++;
+    }
+    return { p, v, firmwareReason, isNative, category, hasUpdate };
+  });
+  return { rows, updates };
+}
+
 export function selectFirmwareVariant<T extends FirmwareResource>(
   resource: FirmwareResource,
   variants: readonly T[],
@@ -245,14 +324,20 @@ export function selectFirmwareVariant<T extends FirmwareResource>(
   if (!codes.size) return blocked("尚未读到设备型号");
   const currentCode = getXiaomiDeviceCode(device, savedModel);
   if (!currentCode) return blocked("暂不支持当前设备型号");
-  if (!isCanopus && !isNativeBinSupportedDevice(currentCode)) {
+  const pack = isResourcePack(resource) || (variants.length > 0 && variants.every(isResourcePack));
+  if (!isCanopus && !pack && !isNativeBinSupportedDevice(currentCode)) {
     return blocked("当前机型暂未开放原生应用安装");
   }
 
   const hits = (() => {
+    if (pack) {
+      // 资源包只采信设备行自身核验过的精确版本，不借用其他机型的兼容列表。
+      return modelVariants.filter(v => isResourcePack(v) && v.firmware_version === device.firmwareVersion &&
+        (!v.ext?.exactFirmwares?.length || v.ext.exactFirmwares.includes(device.firmwareVersion)));
+    }
     if (!isCanopus) {
       return modelVariants.filter(
-        v => resourceKind(v) !== "canopus_module" && v.firmware_version === device.firmwareVersion,
+        v => !isResourcePack(v) && resourceKind(v) !== "canopus_module" && v.firmware_version === device.firmwareVersion,
       );
     }
     const canopusModelVariants = modelVariants.filter(isCanopusModule);

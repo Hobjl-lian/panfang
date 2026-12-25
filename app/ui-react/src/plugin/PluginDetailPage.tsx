@@ -23,6 +23,7 @@ import {
 import { PfButton, PfButtonGroup, PfIconButton, PfTextButton } from "../components/Button";
 import { ActionSheet, ConfirmDialog, type ActionSheetAction } from "../components/ModalSheet";
 import { BoundedScroll, EmptyState, LoadError, LoadingState } from "../components/PageElements";
+import { affectedWorksForPlugin } from "../app/resourceRecords";
 import { withLocalFallback } from "./pluginDetailLoader";
 import { formatBytes, hasTauri } from "../tauri";
 import {
@@ -77,10 +78,10 @@ export interface PluginDetailPageProps {
   onUninstalled: () => void;
   onOpenExternalUrl: (url: string) => Promise<void>;
   backGuardRef: RefObject<(() => boolean) | null>;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, kind?: "success" | "info" | "error") => void;
 }
 
-type ModalState = "menu" | "revoke-all" | "uninstall" | null;
+type ModalState = "menu" | "revoke-all" | "disable" | "uninstall" | null;
 
 // 仅淡出滑到标题下的插件正文，避免居中的大字与导航标题重叠。
 const detailFade = `linear-gradient(to bottom, transparent, rgba(0,0,0,.12) calc(${TOPBAR_H} - 17px), #000 calc(${TOPBAR_H} + 8px))`;
@@ -193,6 +194,10 @@ export function PluginDetailPage({
   }, [loadData]);
 
   // 合并本机与市场元数据
+  useEffect(() => {
+    if (marketError) onToast?.(marketError, "error");
+  }, [marketError, onToast]);
+
   const displayName = localPlugin?.name || marketDetail?.displayName || "";
   const authorName =
     localPlugin?.manifest.author?.trim() || marketDetail?.authorAlias?.trim() || "未署名";
@@ -326,7 +331,7 @@ export function PluginDetailPage({
   // ---------------------------------------------------------------- 操作回调
 
   const openExternalSafely = (url: string) => {
-    void onOpenExternalUrl(url).catch(() => onToast?.("无法打开链接，请稍后重试"));
+    void onOpenExternalUrl(url).catch(() => onToast?.("无法打开链接，请稍后重试", "error"));
   };
 
   const handleOpenPlugin = () => {
@@ -338,7 +343,7 @@ export function PluginDetailPage({
   const handleInstallOrUpdate = async (overrideVersionId?: string | null) => {
     const targetMarketId = resolvedMarketId;
     if (!targetMarketId || busy) {
-      if (!targetMarketId) onToast?.("暂未获取到该插件的在线安装包信息");
+      if (!targetMarketId) onToast?.("暂未获取到该插件的在线安装包信息", "error");
       return;
     }
     setBusy(true);
@@ -364,7 +369,7 @@ export function PluginDetailPage({
       await loadData();
       onToast?.(next ? `已启用「${localPlugin.name}」` : `已停用「${localPlugin.name}」`);
     } catch {
-      onToast?.("未能更改插件状态，请重试");
+      onToast?.("未能更改插件状态，请重试", "error");
     } finally {
       setBusy(false);
     }
@@ -384,7 +389,7 @@ export function PluginDetailPage({
       const rule = resolvePermissionRule(grant.permission);
       onToast?.(`已撤销「${rule.name_zh}」权限`);
     } catch {
-      onToast?.("未能撤销授权，请重试");
+      onToast?.("未能撤销授权，请重试", "error");
     } finally {
       setBusy(false);
     }
@@ -399,7 +404,7 @@ export function PluginDetailPage({
       await loadData();
       onToast?.(`已撤销「${localPlugin.name}」的全部授权`);
     } catch {
-      onToast?.("未能撤销授权，请重试");
+      onToast?.("未能撤销授权，请重试", "error");
     } finally {
       setBusy(false);
     }
@@ -414,11 +419,24 @@ export function PluginDetailPage({
       onToast?.(`已卸载插件「${localPlugin.name}」`);
       onUninstalled();
     } catch {
-      onToast?.("未能卸载插件，请重试");
+      onToast?.("未能卸载插件，请重试", "error");
     } finally {
       setBusy(false);
     }
   };
+
+  const affectedWorks = useMemo(
+    () => (localPlugin
+      ? affectedWorksForPlugin(
+          localPlugin.pluginId,
+          localPlugin.manifest?.id,
+          resolvedMarketId,
+          marketId,
+          marketDetail?.id,
+        )
+      : []),
+    [localPlugin, resolvedMarketId, marketId, marketDetail?.id],
+  );
 
   // 底栏负责启用、打开和更新。已停用时底栏只显示启用，仍可从菜单更新。
   const moreActions: ActionSheetAction[] = [];
@@ -427,7 +445,10 @@ export function PluginDetailPage({
       moreActions.push({
         key: "disable",
         label: "停用插件",
-        onClick: () => void handleToggleEnabled(false),
+        onClick: () => {
+          if (affectedWorks.length > 0) setModal("disable");
+          else void handleToggleEnabled(false);
+        },
       });
     }
     if (hasUpdate && !localPlugin.enabled && resolvedMarketId) {
@@ -567,7 +588,7 @@ export function PluginDetailPage({
                 src={localPlugin?.iconUrl || marketDetail?.iconUrl}
                 size={72}
               />
-              <h1 className="mt-3.5 pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight leading-snug max-w-full">
+              <h1 className="mt-3.5 pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight leading-snug max-w-full [overflow-wrap:anywhere]">
                 {displayName}
               </h1>
               <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 pf-note">
@@ -959,12 +980,36 @@ export function PluginDetailPage({
         onConfirm={() => void handleRevokeAll()}
       />
 
+      {/* 停用共享插件二次确认 */}
+      <ConfirmDialog
+        open={modal === "disable"}
+        title="停用共享插件？"
+        itemName={displayName}
+        description={
+          affectedWorks.length > 0
+            ? `停用后可能影响「${affectedWorks.join("」「")}」的正常使用或补传功能，默认建议保留启用。`
+            : "停用后插件将暂停运行，可随时重新启用。"
+        }
+        cancelLabel="保留启用"
+        confirmLabel="仍要停用"
+        danger="soft"
+        onCancel={() => setModal(null)}
+        onConfirm={() => {
+          setModal(null);
+          void handleToggleEnabled(false);
+        }}
+      />
+
       {/* 卸载二次确认 */}
       <ConfirmDialog
         open={modal === "uninstall"}
         title="卸载插件？"
         itemName={displayName}
-        description="卸载后将从盘坊移除此插件并清除已授权记录，后续可随时重新安装。"
+        description={
+          affectedWorks.length > 0
+            ? `卸载后可能影响「${affectedWorks.join("」「")}」的正常使用或补传功能，并清除已授权记录，后续可随时重新安装。`
+            : "卸载后将从盘坊移除此插件并清除已授权记录，后续可随时重新安装。"
+        }
         cancelLabel="取消"
         confirmLabel="卸载"
         danger

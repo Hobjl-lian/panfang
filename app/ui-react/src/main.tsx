@@ -36,8 +36,8 @@ applyFontSize(readFontSizeMode())
  * 渲染期异常兜底：React 会卸载整棵树 → 买家只看到白屏，只能杀进程。
  * 这里给一个能照做的出口（重新打开 = 重载页面，页面栈会退回安全位置）。
  */
-class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err: Error | null }> {
-  state = { err: null as Error | null }
+class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err: Error | null; exportFailed: boolean }> {
+  state = { err: null as Error | null, exportFailed: false }
   private capture: Promise<unknown> = Promise.resolve()
   private exporting = false
   static getDerivedStateFromError(err: Error) {
@@ -78,23 +78,25 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err
         >
           重载
         </button>
-        {invokeNative && (
-          <button aria-label="导出诊断包" className="w-full max-w-xs min-h-11 rounded-full bg-[var(--pf-bg-5)] pf-fs-16 font-semibold" onClick={async () => {
+        {invokeNative && <>
+          {this.state.exportFailed && <p role="alert" className="pf-note">导出失败，请检查可用空间后重新导出。</p>}
+          <button aria-label={this.state.exportFailed ? "重新导出" : "导出诊断包"} className="w-full max-w-xs min-h-11 rounded-full bg-[var(--pf-bg-5)] pf-fs-16 font-semibold" onClick={async () => {
             if (this.exporting) return
             this.exporting = true
+            this.setState({ exportFailed: false })
             try {
               await this.capture
               const { path } = await invokeNative('diag_export', { extra: { scene: 'crash' } })
               await invokeNative('diag_share', { path })
             } catch {
-              window.alert('诊断包导出失败，请重新打开盘坊后再试。')
+              this.setState({ exportFailed: true })
             } finally {
               this.exporting = false
             }
           }}>
-            导出
+            {this.state.exportFailed ? '重新导出' : '导出'}
           </button>
-        )}
+        </>}
       </div>
     )
   }

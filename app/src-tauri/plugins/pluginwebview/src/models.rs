@@ -186,7 +186,7 @@ impl PostWebResponseRequest {
     }
 }
 
-/// 宿主向插件推送事件的请求参数（`safe-area` / `back-progress` / `back` / `navigate-back` / `host-event`）。
+/// 宿主向容器推送事件的请求参数（host-close-state 只供原生容器消费）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostWebEventRequest {
@@ -218,6 +218,13 @@ pub struct ConfirmPermissionRequest {
     pub permission_name: String,
     pub permission_desc: String,
     pub can_remember: bool,
+    /// 主窗口根据实际授权范围提供。旧版请求缺失时只提供已知安全的选项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_risk: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -235,6 +242,18 @@ impl PostWebEventRequest {
         validate_identifier(&self.session_id, "session_id")?;
 
         match self.event_type.as_str() {
+            "host-close-state" => {
+                #[derive(Deserialize, Serialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct CloseState {
+                    host_needs_close_confirmation: bool,
+                }
+                validate_payload_size(&self.payload)?;
+                let state: CloseState = serde_json::from_str(&self.payload)
+                    .map_err(|e| Error::InvalidArgument(format!("invalid host-close-state: {e}")))?;
+                self.payload = serde_json::to_string(&state)
+                    .map_err(|e| Error::InvalidJsonPayload(e.to_string()))?;
+            }
             "safe-area" => {
                 validate_json_payload(&self.payload)?;
                 let parsed: serde_json::Value = serde_json::from_str(&self.payload)

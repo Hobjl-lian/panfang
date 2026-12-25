@@ -2647,7 +2647,8 @@ export default function VideoWatchface({
           "error"
         );
       } catch (err) {
-        showToast(String(err), "error");
+        showToast(/权限|denied|permission/i.test(String(err)) ? "无法读取视频，请重新选择并允许访问。" :
+          "无法导入视频，请确认文件可播放，或换一个视频再试。", "error");
       } finally {
         setBusy("");
       }
@@ -4547,9 +4548,9 @@ export default function VideoWatchface({
               data-video-completion-job={unreadCompletion ? completionJob : undefined}
               className="mt-1.5 flex w-full flex-col items-center gap-0.5 text-center"
             >
-              <span className={`pf-fs-11 font-semibold leading-tight ${status.tone}`}>{status.title}</span>
+              <span className={`pf-fs-12 font-semibold leading-tight ${status.tone}`}>{status.title}</span>
               {status.detail && (
-                <span className="pf-fs-10 leading-tight text-[var(--pf-muted)]">{status.detail}</span>
+                <span className="pf-fs-12 leading-tight text-[var(--pf-muted)]">{status.detail}</span>
               )}
             </div>
           )}

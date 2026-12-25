@@ -5,7 +5,7 @@ import { installPluginFromUrl, requestPluginDownloadManifest } from "./pluginMar
 import { matchingPlugin, validateDownload, type PluginLink } from "./requiredPlugin";
 import type { PluginKillSwitchRule, RequiredPlugin } from "./types";
 
-type Prompt = { name: string; plugin: RequiredPlugin; busy?: boolean; error?: string; accept: () => void };
+type Prompt = { opensPlugin: boolean; name: string; plugin: RequiredPlugin; busy?: boolean; error?: string; accept: () => void };
 
 export function useRequiredPlugin(rules: () => PluginKillSwitchRule[], connected: (addr: string) => boolean) {
   const [prompt, setPrompt] = useState<Prompt | null>(null);
@@ -18,7 +18,7 @@ export function useRequiredPlugin(rules: () => PluginKillSwitchRule[], connected
     setPrompt(null);
     resolve?.(link);
   }
-  function prepare(plugin: RequiredPlugin, name: string, addr: string): Promise<PluginLink | null> {
+  function prepare(plugin: RequiredPlugin, name: string, addr: string, opensPlugin = false): Promise<PluginLink | null> {
     if (pending.current) return Promise.resolve(null);
     return new Promise(resolve => {
       pending.current = resolve;
@@ -29,7 +29,7 @@ export function useRequiredPlugin(rules: () => PluginKillSwitchRule[], connected
       const accept = async () => {
         if (executing.current || pending.current !== resolve) return;
         executing.current = true;
-        setPrompt({ name, plugin, accept, busy: true });
+        setPrompt({ opensPlugin, name, plugin, accept, busy: true });
         try {
           const checkDevice = () => {
             if (!connected(addr)) throw new Error("设备连接已变更，请返回作品重新安装");
@@ -56,7 +56,7 @@ export function useRequiredPlugin(rules: () => PluginKillSwitchRule[], connected
           close({ localId: local.pluginId, marketId: plugin.pluginId, digest: plugin.sha256Plain });
         } catch (error) {
           executing.current = false;
-          setPrompt({ name, plugin, accept, error: error instanceof Error ? error.message : String(error) });
+          setPrompt({ opensPlugin, name, plugin, accept, error: error instanceof Error ? error.message : String(error) });
         }
       };
       // 相同发布包已经安装且可用时，无须再让用户确认一次。
@@ -64,8 +64,8 @@ export function useRequiredPlugin(rules: () => PluginKillSwitchRule[], connected
         if (pending.current !== resolve) return;
         if (local && connected(addr)) {
           close({ localId: local.pluginId, marketId: plugin.pluginId, digest: plugin.sha256Plain });
-        } else setPrompt({ name, plugin, accept });
-      }).catch(error => setPrompt({ name, plugin, accept, error: error instanceof Error ? error.message : String(error) }));
+        } else setPrompt({ opensPlugin, name, plugin, accept });
+      }).catch(error => setPrompt({ opensPlugin, name, plugin, accept, error: error instanceof Error ? error.message : String(error) }));
     });
   }
   return { prepare, prompt, close };

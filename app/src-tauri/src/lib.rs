@@ -15,6 +15,7 @@ pub mod market;
 pub mod mi_log;
 pub mod paid;
 pub mod plugin;
+mod resource_pack;
 pub mod video;
 pub mod watchface_bin;
 pub mod watchface_edit;
@@ -67,6 +68,11 @@ pub fn run() {
         .plugin(matting::init())
         .plugin(connkeep::init())
         .plugin(pluginwebview::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                plugin::clear_high_risk_confirmations();
+            }
+        })
         .setup(|app| {
             use tauri::{Listener, Manager};
 
@@ -78,6 +84,20 @@ pub fn run() {
 
             diag::init_logger(app_data_dir.clone());
             log::info!("[setup] logger ready");
+
+            // Android 12 及以下的默认临时目录可能不可写。脚本插件启动时会
+            // 用 tempfile 解包运行环境，须在加载任何插件前指定应用内部缓存。
+            #[cfg(target_os = "android")]
+            match app.path().app_cache_dir() {
+                Ok(cache) => {
+                    if std::fs::create_dir_all(&cache).is_err()
+                        || tempfile::env::override_temp_dir(&cache).is_err_and(|old| old != cache)
+                    {
+                        log::warn!("[setup] 无法设置应用临时目录");
+                    }
+                }
+                Err(_) => log::warn!("[setup] 无法获取应用缓存目录"),
+            }
 
             if let Some(dir) = &app_data_dir {
                 if let Err(err) = pluginsystem::v5::set_runtime_assets_dir(dir.join("runtime-assets")) {
@@ -198,6 +218,7 @@ pub fn run() {
             paid::paid_bind_oauth_poll,
             paid::paid_claim_order,
             paid::paid_wearables,
+            paid::paid_plugin_authorize,
             paid::paid_unbind,
             paid::paid_list,
             paid::paid_installs_get,
@@ -207,8 +228,10 @@ pub fn run() {
             paid::cancel_paid_install,
             market::growth_pulse,
             market::market_list,
+            market::resource_changelogs,
             market::market_install,
-            market::market_preview_install,
+            market::market_trial_manifest,
+            market::market_trial_install,
             market::market_uninstall,
             bridge::device_install_payload,
             bridge::local_payload_probe,
@@ -323,11 +346,19 @@ pub fn run() {
             plugin::plugin_list_cards,
             plugin::plugin_stop_execution,
             plugin::plugin_cancel_queue_task,
+            plugin::plugin_queue_task_status,
             plugin::plugin_apply_kill_switch,
             plugin::plugin_install_from_url,
             plugin::plugin_install_from_market,
             plugin::plugin_dispatch_resource_install,
+            plugin::transfer_scheduler::issue_high_risk_write_approval,
+            plugin::transfer_scheduler::respond_high_risk_write_confirm,
             plugin::plugin_enqueue_canopus_install,
+            plugin::inspect_resource_pack,
+            plugin::inspect_canopus_module,
+            plugin::resource_runtime,
+            plugin::resource_packs,
+            plugin::resource_module_action,
             plugin::plugin_stage_external_file,
             plugin::plugin_cleanup_staged_file,
             plugin::plugin_dispatch_deeplink,

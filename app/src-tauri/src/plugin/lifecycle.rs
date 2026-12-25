@@ -395,7 +395,9 @@ fn firmware_check(
             .filter(|v| !v.is_empty())
             .ok_or("设备未返回固件版本")?
             .to_owned();
-        super::transfer_scheduler::confirm_firmware(app, &plugin, addr, &version).await?;
+        super::transfer_scheduler::confirm_high_risk_write(
+            app, &plugin, "firmware", "设备固件", &link, &version, None,
+        ).await?;
         let after = super::transfer_scheduler::firmware(addr).await?;
         super::transfer_scheduler::exact_firmware(
             after["firmwareVersion"].as_str().unwrap_or_default(),
@@ -547,6 +549,7 @@ pub async fn plugin_frontend_ready(
         })?;
     if changed {
         if had_generation {
+            super::clear_high_risk_confirmations();
             frontbridge::cancel_all_pending("frontend_generation_changed");
         }
         app.emit(
@@ -586,6 +589,7 @@ pub async fn plugin_cancel_all_pending(window: super::MainWindow, reason: String
         reason.as_str(),
         "webview_reloaded" | "page_unloaded" | "app_shutdown"
     ) {
+        super::clear_high_risk_confirmations();
         subsystem.reset_frontend();
         #[cfg(target_os = "android")]
         super::external_files::frontend_ready(false);
@@ -1093,6 +1097,15 @@ pub(super) async fn dispatch_deeplink_to_plugin(
         }
     }
     Ok(delivered)
+}
+
+pub(super) fn confirmation_source(plugin: &str) -> String {
+    if plugin.is_empty() {
+        return "盘坊".into();
+    }
+    subsystem().and_then(|sub| find_installed(sub, plugin))
+        .map(|(_, manifest)| manifest.name)
+        .unwrap_or_else(|_| plugin.to_owned())
 }
 
 pub(super) async fn queue_plugin_generation(id: &str) -> Result<Option<u64>, String> {

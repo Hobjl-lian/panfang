@@ -327,6 +327,14 @@ impl<R: Runtime> PluginWebView<R> {
         })
     }
 
+    // 仅供宿主内部调用，不注册为网页可调用的插件命令。
+    // 调用方在独立阻塞任务里等待完整回执，不能在 UI 线程调用。
+    pub fn show_host_confirmation(&self, id: &str, active: bool) -> Result<()> {
+        self.handle.run_mobile_plugin(
+            "showHostConfirmation", serde_json::json!({ "requestId": id, "active": active }),
+        ).map_err(|_| Error::MobilePlugin("无法切换到盘坊确认窗口".into()))
+    }
+
     pub async fn confirm_permission(
         &self,
         request: ConfirmPermissionRequest,

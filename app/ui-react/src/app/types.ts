@@ -1,5 +1,5 @@
 import type { DiagScene, DiagTicket } from "../smartDiag";
-import type { FirmwareResource, MarketFace } from "../tauri";
+import type { FirmwareResource, LatestChangelog, MarketFace } from "../tauri";
 
 export type SmartDiagRequest = {
   scene: DiagScene;
@@ -46,6 +46,7 @@ export interface PaidVariant extends FirmwareResource {
   has_update?: boolean;
 }
 export interface PaidProduct extends FirmwareResource {
+  latestChangelog?: LatestChangelog | null;
   product_id: string;
   name: string;
   description?: string | null;
@@ -90,6 +91,9 @@ export interface PaidListResponse {
 
 /** 一个版本里的包体（`paid_latest_file` 的 files 项；勾选安装用 file_id） */
 export interface PaidFile {
+  displayName?: string;
+  display_name?: string;
+  name?: string;
   file_id: string;
   file_name?: string;
   size?: number;

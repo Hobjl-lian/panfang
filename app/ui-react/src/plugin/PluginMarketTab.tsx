@@ -46,7 +46,7 @@ export interface PluginMarketTabProps {
   onOpenManage: () => void;
   onOpenPluginDetail: (pluginId: string) => void;
   onOpenPluginRun: (pluginId: string) => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, kind?: "success" | "info" | "error") => void;
   /** 点击发现列表插件卡片时打开统一全屏详情（marketId 为市场 ID，已装时同时附带本机 localId） */
   onOpenMarketDetail?: (marketId: string, localId?: string) => void;
 }
@@ -115,7 +115,7 @@ export function PluginMarketTab({
         if (page === 1) res.data.items.slice(0, 3).forEach(item => pluginDetails.preload(item.id));
         setMarketState("ok");
       } else if (page > 1) {
-        onToast?.("加载失败，请重试");
+        onToast?.("加载失败，请重试", "error");
       } else {
         setItems([]);
         setMarketState(res.status);
@@ -414,15 +414,17 @@ export function PluginMarketTab({
                   >
                     <PluginIconFrame src={localMatch?.iconUrl || item.iconUrl} size={48} />
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div>
                         <button
                           type="button"
                           onPointerDown={() => pluginDetails.preload(item.id)}
                           onClick={() => handleOpenMarketCard(item, localMatch)}
-                          className="block min-w-0 text-left pf-fs-16 font-semibold truncate after:absolute after:inset-0 cursor-pointer"
+                          className="block max-w-full min-w-0 text-left pf-fs-16 font-semibold truncate after:absolute after:inset-0 cursor-pointer"
                         >
                           {item.displayName}
                         </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 empty:hidden mt-1">
                         {hasUpdate && (
                           <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-[var(--pf-amber-10)] text-[var(--pf-amber)] pf-fs-11 font-medium">
                             可更新

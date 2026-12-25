@@ -1,9 +1,9 @@
 import { createContext, forwardRef, useContext, type ReactNode } from "react"
-import type { ButtonHTMLAttributes } from "react"
-import { DotsThree, FlipHorizontal, FlipVertical, X } from "@phosphor-icons/react"
+import type { ButtonHTMLAttributes, InputHTMLAttributes } from "react"
+import { Check, DotsThree, FlipHorizontal, FlipVertical, X } from "@phosphor-icons/react"
 
 /** 块级按钮的视觉层级 */
-export type PfButtonVariant = "owned" | "primary" | "secondary" | "danger" | "danger-soft" | "primary-soft" | "gold-soft" | "inverse"
+export type PfButtonVariant = "owned" | "primary" | "update" | "secondary" | "danger" | "danger-soft" | "primary-soft" | "gold-soft" | "inverse"
 
 /** lg 用于底部主操作，md 用于常规操作，card 用于卡内操作，media 与素材缩略图等高，sm 用于紧凑操作，xs 用于列表行和卡片标题操作 */
 export type PfButtonSize = "lg" | "md" | "card" | "sm" | "xs" | "media"
@@ -58,6 +58,27 @@ export function PfTextButton({ type = "button", tone = "primary", className = ""
   return <button type={type} className={`pf-press inline-flex min-h-11 items-center justify-center gap-1.5 px-2 pf-fs-14 font-medium ${toneClass} active:opacity-60 disabled:opacity-50 cursor-pointer ${className}`} {...props} />
 }
 
+export function PfCheckbox({ children, style, className = "", ...input }: Omit<InputHTMLAttributes<HTMLInputElement>, "type">) {
+  return (
+    <label style={style} className={"flex min-h-12 items-center gap-3 leading-relaxed [overflow-wrap:anywhere] " +
+      (input.disabled ? "opacity-50 cursor-default " : "cursor-pointer ") + className}>
+      <input {...input} type="checkbox" className="sr-only peer" />
+      <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center rounded-[6px] border border-[var(--pf-i-35)] bg-[var(--pf-card)] text-white transition-colors peer-checked:border-[var(--pf-primary)] peer-checked:bg-[var(--pf-primary)] peer-checked:[&>svg]:visible peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--pf-primary)] peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-[var(--pf-card)]">
+        <Check weight="bold" className="invisible size-3.5" />
+      </span>
+      {children}
+    </label>
+  )
+}
+
+export function PfSwitchTrack({ checked }: { checked: boolean }) {
+  return (
+      <span aria-hidden="true" className={`flex w-[52px] h-[30px] rounded-full p-1 transition-colors ${checked ? "bg-[var(--pf-ok-solid)]" : "bg-[var(--pf-bg-10)]"}`}>
+        <span className={`size-[22px] rounded-full bg-white shadow-xs transition-transform ${checked ? "translate-x-[22px]" : ""}`} />
+      </span>
+  )
+}
+
 /** 轨道保持 52×30，按钮本身提供 44px 的触控高度。 */
 export function PfSwitch({ label, checked, disabled, onChange }: {
   label: string
@@ -69,9 +90,7 @@ export function PfSwitch({ label, checked, disabled, onChange }: {
     <button type="button" role="switch" aria-label={label} aria-checked={checked}
       disabled={disabled} onClick={() => onChange(!checked)}
       className="inline-flex items-center shrink-0 min-h-11 rounded-full disabled:opacity-40">
-      <span className={`flex w-[52px] h-[30px] rounded-full p-1 transition-colors ${checked ? "bg-[var(--pf-ok-solid)]" : "bg-[var(--pf-bg-10)]"}`}>
-        <span className={`size-[22px] rounded-full bg-white shadow-xs transition-transform ${checked ? "translate-x-[22px]" : ""}`} />
-      </span>
+      <PfSwitchTrack checked={checked} />
     </button>
   )
 }
@@ -79,6 +98,7 @@ export function PfSwitch({ label, checked, disabled, onChange }: {
 const VARIANT_CLASS: Record<PfButtonVariant, string> = {
   owned: "bg-[#08765a] text-white",
   primary: "bg-[var(--pf-primary-solid)] text-white",
+  update: "bg-[var(--pf-update-bg)] text-[var(--pf-update-ink)]",
   secondary:
     "bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] hover:bg-[var(--pf-bg-10)]",
   danger: "bg-[var(--pf-danger-solid)] text-white",
@@ -123,7 +143,7 @@ export const PfButton = forwardRef<HTMLButtonElement, PfButtonProps>(
   },
 )
 
-export type PfListActionVariant = "owned" | "primary" | "secondary" | "danger-soft" | "primary-soft" | "gold-soft"
+export type PfListActionVariant = "owned" | "primary" | "update" | "secondary" | "danger-soft" | "primary-soft" | "gold-soft"
 
 /** 列表行右侧操作区：仅允许 xs 文字按钮与可选「⋯」图标，禁止外部混拼其他尺寸。 */
 export function PfListActions({

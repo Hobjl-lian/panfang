@@ -8,9 +8,9 @@
  * 4. 桥接独立无 IPC WebView 的 `pluginwebview://rpc-request` 与 `pluginwebview://lifecycle` 事件。
  */
 
-import { hasTauri, invoke, listen } from "../tauri";
-import { API5_RPC_TIMEOUT_MS, api5HostController } from "./api5Runtime";
-import { permissionRequestQueue, requestRuntimePermission } from "./permissions";
+import { hasTauri, invoke, listen } from "../tauri.ts";
+import { API5_RPC_TIMEOUT_MS, api5HostController } from "./api5Runtime.ts";
+import { permissionRequestQueue, requestRuntimePermission } from "./permissions.ts";
 import type {
   CleanupStagedAbpResult,
   FileAddToQueuePayload,
@@ -1252,7 +1252,7 @@ export {
   installPluginFromUrl,
   type InstallPluginFromUrlRequest,
   type InstallPluginFromUrlResult,
-} from "./pluginMarketApi";
+} from "./pluginMarketApi.ts";
 
 export async function stageAbpUri(uri: string): Promise<StagedAbpFile> {
   if (!invoke) throw new Error("当前环境未连接 Tauri 原生宿主");
@@ -1357,6 +1357,19 @@ export async function updatePluginWebViewSafeArea(
   return (await invoke("plugin:pluginwebview|update_safe_area", {
     request: { sessionId, safeArea },
   })) as PluginWebViewStatus;
+}
+
+// 同一窗口按顺序发送，防止旧的空闲回执晚于新任务到达。
+const closeStateUpdates = new Map<string, Promise<unknown>>();
+export async function syncPluginNavigation(sessionId: string, hostNeedsCloseConfirmation: boolean) {
+  const send = () => postPluginWebViewEvent(sessionId, "host-close-state", JSON.stringify({ hostNeedsCloseConfirmation }));
+  const update = closeStateUpdates.get(sessionId)?.then(send, send) ?? send();
+  closeStateUpdates.set(sessionId, update);
+  try {
+    await update;
+  } finally {
+    if (closeStateUpdates.get(sessionId) === update) closeStateUpdates.delete(sessionId);
+  }
 }
 
 export async function postPluginWebViewEvent(

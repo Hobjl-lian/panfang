@@ -14,6 +14,8 @@ export type MarketFacesCacheEntry = {
 };
 
 export type MarketAppsCacheEntry = {
+  hasCanopusModules?: boolean;
+  hasResourcePacks?: boolean;
   apps: MarketFace[];
   screen: [number, number] | null;
   updatedAt: number;
@@ -27,13 +29,17 @@ type CacheStore<T> = {
 export function marketCacheBucketKey(params: {
   vendor: string;
   deviceId?: string | null;
+  deviceCode?: string | null;
   model?: string | null;
+  firmware?: string | null;
 }): string {
-  return [
-    params.vendor || "xiaomi",
-    (params.deviceId || "").trim().toLowerCase() || "-",
-    (params.model || "").trim().toLowerCase() || "-",
-  ].join("|");
+  // 旧键不含固件，不能判断适用范围。首次未命中时正常刷新，由原有容量上限淘汰旧条目。
+  return JSON.stringify([
+    params.vendor.trim().toLowerCase() || "xiaomi",
+    (params.deviceId?.trim() || params.deviceCode?.trim() || "").toLowerCase(),
+    params.model?.trim().toLowerCase() || "",
+    params.firmware?.trim() || "",
+  ]);
 }
 
 function readStore<T>(storageKey: string): CacheStore<T> {

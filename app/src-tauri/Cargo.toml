@@ -1,6 +1,6 @@
 [package]
 name = "wf_installer"
-version = "0.6.1"
+version = "0.6.2"
 description = "小米 Vela 设备表盘安装工具（个人/私域使用）"
 edition = "2024"
 default-run = "wf_installer"
@@ -45,6 +45,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
 hex = "0.4"
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+tar = { version = "0.4", default-features = false }
 
 corelib = { path = "../../repos/AstroBox-NG/src-tauri/modules/core", default-features = false }
 pb = { path = "../../repos/AstroBox-NG/src-tauri/modules/pb" }
@@ -69,8 +70,10 @@ pluginwebview = { path = "plugins/pluginwebview" }
 btclassic-spp = { path = "../../repos/AstroBox-NG/src-tauri/plugins/btclassic-spp" }
 
 [target.'cfg(target_os = "android")'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 android_logger = "0.14"
 jni = "0.21"
+tempfile = "3.27.0"
 
 [patch.crates-io]
 # 安卓页面销毁后仍须完成后台插件回调，避免直接退出进程。

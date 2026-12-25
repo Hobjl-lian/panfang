@@ -10,6 +10,7 @@
  * 5. 执行引擎支持逐项状态回传与失败回退（`required` 失败中止主资源并触发已暂存项回滚，`recommend` 失败不阻断主资源）。
  */
 
+import { meetsVersion } from "../app/resourceRequirements.ts";
 import type {
   BundledResourceMode,
   BundledResourceSpec,
@@ -121,8 +122,8 @@ export function buildBundledResourcesPlan(
       if (!existing.pluginId && spec.pluginId) existing.pluginId = spec.pluginId;
       if (!existing.manifestId && spec.manifestId) existing.manifestId = spec.manifestId;
       if (!existing.manifestName && spec.manifestName) existing.manifestName = spec.manifestName;
-      if (!existing.minVersion && spec.minVersion) existing.minVersion = spec.minVersion;
-      if (existing.versionCode === null && typeof spec.versionCode === "number") {
+      if (spec.minVersion && !meetsVersion(existing.minVersion, spec.minVersion)) existing.minVersion = spec.minVersion;
+      if (typeof spec.versionCode === "number" && (existing.versionCode === null || existing.versionCode < spec.versionCode)) {
         existing.versionCode = spec.versionCode;
       }
       return existing;
@@ -310,28 +311,6 @@ export function buildBundledResourcesPlan(
   };
 }
 
-/** 轻量比较版本号字符串（尽量兼容非严格 SemVer，无法数值比较时返回 0 不误阻断） */
-function compareVersionRough(current: string, minRequired: string): number {
-  const parse = (v: string) =>
-    v
-      .trim()
-      .replace(/^[vV]/, "")
-      .split(/[.\-_+]/)
-      .map((part) => (/^\d+$/.test(part) ? Number(part) : null));
-  const a = parse(current);
-  const b = parse(minRequired);
-  const len = Math.max(a.length, b.length);
-  for (let i = 0; i < len; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (x === null || y === null) return 0;
-    const xv = x ?? 0;
-    const yv = y ?? 0;
-    if (xv !== yv) return xv > yv ? 1 : -1;
-  }
-  return 0;
-}
-
 /**
  * 校验捆绑依赖中的插件健康与版本兼容性：
  * - 检查插件是否被 Kill Switch 封禁 / 用户停用 / 版本过低；
@@ -393,7 +372,7 @@ export function validateBundledPluginHealth(
       continue;
     }
 
-    if (node.minVersion && compareVersionRough(match.version, node.minVersion) < 0) {
+    if (!meetsVersion(match.version, node.minVersion)) {
       issues.push({
         id: node.id,
         name: node.name,
@@ -410,6 +389,8 @@ export function validateBundledPluginHealth(
 type BundledRollback = () => Promise<void | string>;
 
 export interface BundledInstallNodeResult {
+  /** 手环要求先重启或状态待核实时，保留此前已装好的资源，不再执行后续步骤。 */
+  pause?: string;
   ok: boolean;
   detail?: string;
   error?: string;
@@ -564,7 +545,7 @@ export function validateSelectedBundledDependencies(
     return {
       ok: false,
       missingDependencies,
-      error: `缺少硬依赖「${first.missingDepName}」（被「${first.dependentName}」依赖），不可跳过并已阻断安装`,
+      error: `缺少必要组件「${first.missingDepName}」（「${first.dependentName}」需要此组件），请先安装`,
     };
   }
 
@@ -602,8 +583,8 @@ export async function executeBundledInstallPlan(
       mode: node.mode,
       status: "skipped",
       detail: depCheck.missingDependencies.some((m) => m.missingDepId === node.id)
-        ? "缺少该硬依赖，已阻断安装"
-        : "硬依赖校验未通过",
+        ? "缺少必要组件，无法继续"
+        : "必要组件不完整",
     }));
     onProgress?.(blockedItems.map((s) => ({ ...s })));
     return {
@@ -611,7 +592,7 @@ export async function executeBundledInstallPlan(
       abortedBeforeRoot: true,
       items: blockedItems,
       rolledBackIds: [],
-      error: depCheck.error ?? "缺少必要硬依赖，已阻断安装",
+      error: depCheck.error ?? "缺少必要组件，无法继续",
     };
   }
 
@@ -648,7 +629,7 @@ export async function executeBundledInstallPlan(
       states[i] = {
         ...states[i],
         status: "failed",
-        error: `前置硬依赖「${depName}」未安装成功，已跳过本项`,
+        error: `配套组件「${depName}」未安装成功，已跳过本项`,
       };
       notify();
       if (node.isRequired) {
@@ -657,7 +638,7 @@ export async function executeBundledInstallPlan(
           abortedBeforeRoot: true,
           items: states,
           rolledBackIds,
-          error: `必选依赖「${node.name}」的前置依赖「${depName}」未就绪，已中止主资源安装`,
+          error: `必要组件「${node.name}」的前置依赖「${depName}」未就绪，已中止主资源安装`,
         };
       }
       continue;
@@ -671,6 +652,15 @@ export async function executeBundledInstallPlan(
       res = await installNode(node);
     } catch (err) {
       res = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+
+    if (res.pause) {
+      states[i] = { ...states[i], status: res.ok ? "succeeded" : "retained", detail: res.pause };
+      for (let j = i + 1; j < states.length; j++) {
+        states[j] = { ...states[j], status: "skipped", detail: "已暂停安装" };
+      }
+      notify();
+      return { ok: false, abortedBeforeRoot: true, items: states, rolledBackIds, error: res.pause };
     }
 
     if (res.ok) {
@@ -691,7 +681,7 @@ export async function executeBundledInstallPlan(
     if (node.isRequired) {
       // 将剩余未执行项标记为 skipped
       for (let j = i + 1; j < states.length; j++) {
-        states[j] = { ...states[j], status: "skipped", detail: "前置必选依赖失败已跳过" };
+        states[j] = { ...states[j], status: "skipped", detail: "必要组件未装好，已跳过" };
       }
 
       // 逆序回退已成功项（若提供回退钩子）
@@ -706,7 +696,7 @@ export async function executeBundledInstallPlan(
           states[index] = { ...states[index], status: "retained", detail: retainedReason };
         } else {
           rolledBackIds.push(states[index].id);
-          states[index] = { ...states[index], status: "rolled_back", detail: "已回退清理" };
+          states[index] = { ...states[index], status: "rolled_back", detail: "已撤销安装" };
         }
       }
       notify();
@@ -716,7 +706,7 @@ export async function executeBundledInstallPlan(
         abortedBeforeRoot: true,
         items: states,
         rolledBackIds,
-        error: `必选依赖「${node.name}」安装失败：${res.error || "未知错误"}，已中止主资源安装`,
+        error: `必要组件「${node.name}」安装失败：${res.error || "未知错误"}，已中止主资源安装`,
       };
     }
   }

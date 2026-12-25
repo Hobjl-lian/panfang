@@ -1,4 +1,6 @@
 import type { InstalledDial, InstalledQuickApp } from "./types";
+import { forgetDeviceSection, parseDeviceRuntime, parseDevicePacks, type DeviceRuntime, type DevicePack } from "./deviceSections";
+import { clearResourceRecords } from "./resourceRecords";
 
 const STORAGE_KEY = "panfang:device-snapshots";
 const VERSION = 1;
@@ -10,6 +12,10 @@ export interface DeviceSnapshot {
   luaIds: Record<string, boolean>;
   nativeIds: Record<string, boolean>;
   quickApps: InstalledQuickApp[];
+  runtime?: DeviceRuntime;
+  runtimeAt?: number;
+  packs?: DevicePack[];
+  packsAt?: number;
   updatedAt: number;
 }
 
@@ -61,6 +67,10 @@ function load() {
         archivedIds: readFlags(saved.archivedIds),
         luaIds: readFlags(saved.luaIds),
         nativeIds: readFlags(saved.nativeIds),
+        runtime: parseDeviceRuntime(saved.runtime),
+        runtimeAt: saved.runtimeAt,
+        packs: parseDevicePacks(saved.packs),
+        packsAt: saved.packsAt,
         updatedAt: saved.updatedAt
       });
     }
@@ -113,6 +123,16 @@ export function updateDeviceSnapshot(
 
 export function forgetDeviceSnapshots(addresses: string[]) {
   load();
-  for (const addr of addresses) snapshots.delete(normalizeMac(addr));
+  for (const addr of addresses) {
+    snapshots.delete(normalizeMac(addr));
+    forgetDeviceSection(addr);
+    clearResourceRecords(addr);
+  }
   persist();
+}
+
+/** 模块和主题各自保留读取时间，不能把旧表盘或快应用快照标为刚刚同步。 */
+export function saveDeviceResources(addr: string, patch: Pick<DeviceSnapshot, "runtime" | "runtimeAt" | "packs" | "packsAt">) {
+  const key = normalizeMac(addr);
+  if (key) save(key, { ...(readDeviceSnapshot(key) ?? emptyDeviceSnapshot()), ...patch });
 }

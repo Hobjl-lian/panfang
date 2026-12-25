@@ -1,9 +1,10 @@
 {
   "name": "figma-make-app",
   "private": true,
-  "version": "0.6.1",
+  "version": "0.6.2",
   "type": "module",
   "scripts": {
+    "test": "node --experimental-transform-types --test \"src/**/*.test.ts\" \"src/**/*.test.mjs\"",
     "dev": "vite",
     "build": "vite build",
     "build:ab": "tsc -p tsconfig.ab.json && vite build --config vite.ab.config.ts",

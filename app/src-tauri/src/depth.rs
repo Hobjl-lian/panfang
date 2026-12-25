@@ -7,8 +7,7 @@
 //! 追加到模板末尾，再回填对应记录的 `(data_offset, data_len)`、预览偏移、
 //! `watchface_id` 与 `name`，原有数据块一个字节都不移动。
 //!
-//! 算法与 `D:\wfbuild\depth-poc\repack_depth_bin.py`（已真机验收：0 像素误差）
-//! 以及 `watchface_bin::uncompress_rle_v10` 严格同口径。
+//! 重打包使用与 `watchface_bin::uncompress_rle_v10` 对应的编码规则。
 //!
 //! ## 服务端接口（下一阶段随 server 一起上线）
 //! - `GET /api/depth/model-info`：模型文件名 / 大小 / sha256 / 下载地址

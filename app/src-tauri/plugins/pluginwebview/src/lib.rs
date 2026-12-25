@@ -137,6 +137,29 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_close_state_accepts_only_the_host_boolean() {
+        let event = |kind: &str, payload: &str| super::PostWebEventRequest {
+            session_id: "sess-1".into(),
+            event_type: kind.into(),
+            payload: payload.into(),
+        }.validate_and_normalize();
+        for busy in [true, false] {
+            let payload = serde_json::json!({"hostNeedsCloseConfirmation": busy}).to_string();
+            let request = event("host-close-state", &payload).unwrap();
+            assert_eq!(request.event_type, "host-close-state");
+            assert_eq!(request.payload, payload);
+        }
+        for invalid in [
+            "{}", r#"{"needsCloseConfirmation":false}"#,
+            r#"{"hostNeedsCloseConfirmation":"false"}"#,
+            r#"{"hostNeedsCloseConfirmation":true,"needsCloseConfirmation":false}"#,
+        ] {
+            assert!(event("host-close-state", invalid).is_err());
+        }
+        assert!(event("navigation-state", r#"{"hostNeedsCloseConfirmation":false}"#).is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -98,3 +98,18 @@ it("预授权只列出声明过、受支持且未记住的常规项", () => {
   saved.failClosed = true;
   assert.deepEqual(pending(), []);
 });
+
+it("网页插件确认展示真实授权范围、目标设备与高风险标记", async () => {
+  const { host } = setup();
+  const actual: unknown[] = [];
+  host.confirm = async request => {
+    actual.push([request.grantScope, request.targetName, request.highRisk]);
+    return { supported: true, granted: false };
+  };
+  for (const operation of ["interconnect", "network", "mass"]) {
+    await requestRuntimePermission({ operation, params: { plugin: "示例", addr: "AA:BB", deviceName: "测试手环" }, generation: 1 }, host);
+  }
+  assert.deepEqual(actual, [
+    ["remembered", "测试手环", false], ["scoped:aa:bb", "测试手环", false], [undefined, "测试手环", true],
+  ]);
+});

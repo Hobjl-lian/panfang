@@ -47,6 +47,8 @@ import {
   fetchPluginWebEntry,
   setPluginPermission,
 } from "./frontbridge";
+import { syncPluginNavigation } from "./frontbridge";
+import { pluginQueueBusy, subscribeStandalonePluginQueueState } from "./resourceInstallBridge";
 import { pendingApi5Permissions } from "./permissions";
 import type {
   CardRegistration,
@@ -64,7 +66,7 @@ export interface PluginRunPageProps {
   onOpenDetail: (pluginId: string) => void;
   /** 注册 Android 系统返回键拦截器（返回 true 表示已拦截并消化此次返回） */
   backGuardRef?: React.MutableRefObject<(() => boolean) | null>;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, kind?: "success" | "info" | "error") => void;
 }
 
 export function PluginRunPage({
@@ -241,6 +243,12 @@ export function PluginRunPage({
   // 只消费本次打开的窗口。上一个插件残留的 closed 快照不能让新页面自动返回。
   const currentSession = sessionId !== null && sessionId === api5State.sessionId && plugin?.pluginId === api5State.pluginId;
   const phase = currentSession ? api5State.phase : "idle";
+  const queueBusy = useSyncExternalStore(subscribeStandalonePluginQueueState,
+    () => plugin !== null && pluginQueueBusy(plugin.pluginId, plugin.name));
+  const needsCloseConfirmation = api5State.inFlightRpcCount > 0 || api5State.queuedRpcCount > 0 || queueBusy;
+  useEffect(() => {
+    if (sessionId && phase === "ready") void syncPluginNavigation(sessionId, needsCloseConfirmation).catch(() => {});
+  }, [sessionId, phase, needsCloseConfirmation]);
   useEffect(() => {
     if (phase !== "closed" || leavingRef.current || !mountedRef.current || launchFailed) return;
     leavingRef.current = true;
@@ -480,7 +488,7 @@ export function PluginRunPage({
         payload,
       }).then((res) => {
         if (!res.ok && res.error) {
-          onToast?.("操作未完成，请稍后重试");
+          onToast?.("操作未完成，请稍后重试", "error");
         }
       });
     },

@@ -174,13 +174,13 @@ export interface LocalPayloadProbe {
   kind: "watchface" | "quickapp" | "unknown";
   watchfaceId?: string | null;
   size: number;
-  /** vivo 快应用才有的展示信息（从 rpk 的 manifest.json 读） */
+  /** 小米与 vivo 快应用的展示信息（从 rpk 的 manifest.json 读） */
   appName?: string | null;
   appPackage?: string | null;
   appVersion?: string | null;
   /** 表盘载体原生应用（Lua 加载原生程序注册启动器条目） */
   isNativeApp?: boolean;
-  /** `.bin` 头部表盘名 */
+  /** 小米或 vivo 表盘名 */
   watchfaceName?: string | null;
 }
 
@@ -679,17 +679,46 @@ export async function appUpdateCheck(): Promise<AppUpdateCheck> {
 
 // ---------------------------------------------------------------- 集市（免费表盘）
 
-export interface MarketPreviewPackage {
+export interface MarketTrialFile {
+  idRelation?: string;
   id: string;
   name: string;
-  version: string;
+  origFilename: string;
   size: number;
   watchfaceId: string;
+  appPackage: string;
+  appVersion: string;
+  binVersion: string;
+  moduleId: string;
   sha: string;
+  installed: boolean;
+  hasUpdate: boolean;
+}
+
+export interface MarketTrialManifest {
+  formalVariantId?: string;
+  ext?: ResourcePluginExt | null;
+  productId: string;
+  trialVariantId: string;
+  packageKind: ResourceKind;
+  brand: "xiaomi" | "vivo";
+  deviceCode: string | null;
+  firmwareVersion?: string | null;
+  version: string;
+  updatedAt: number;
+  latestChangelog?: LatestChangelog | null;
+  latestSha: string;
+  files: MarketTrialFile[];
+}
+
+export interface TrialSelection {
+  face: MarketFace;
+  addr: string;
+  manifest: MarketTrialManifest;
 }
 
 /** `market_list` 返回的一个表盘 */
-export type ResourceKind = "watchface" | "quickapp" | "native_bin" | "canopus_module";
+export type ResourceKind = "watchface" | "quickapp" | "native_bin" | "canopus_module" | "resource_pack";
 
 export interface FirmwareResource {
   kind?: ResourceKind | "free" | "paid" | null;
@@ -715,7 +744,77 @@ export interface MarketGalleryItem {
   h: number;
 }
 
+export interface LatestChangelog {
+  version: string;
+  summary: string;
+  publishedAt: number;
+}
+
+export interface ResourceChangelogItem {
+  id: number;
+  batchId: string | null;
+  version: string;
+  versionCode: number | null;
+  notes: string;
+  publishedAt: number;
+  eventKind: "publish" | "update" | "rollback" | "ext_sync" | "beta_promote";
+  targets: {
+    variantId: string;
+    deviceCode: string;
+    deviceName: string;
+    firmwareVersion: string | null;
+    version: string;
+    versionCode: number | null;
+    targetNote: string;
+  }[];
+}
+
+export interface ResourceChangelogResponse {
+  collection: "market" | "products";
+  productId: string;
+  channel: "release" | "trial";
+  total: number;
+  hasMore: boolean;
+  items: ResourceChangelogItem[];
+}
+
+export interface ResourceChangelogQuery {
+  collection: ResourceChangelogResponse["collection"];
+  productId: string;
+  channel?: "release" | "trial";
+  deviceCode?: string | null;
+  firmwareVersion?: string | null;
+  w?: number;
+  h?: number;
+  model?: string | null;
+  vendor?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function fetchResourceChangelogs(query: ResourceChangelogQuery): Promise<ResourceChangelogResponse> {
+  const { collection, productId } = query;
+  if (!invoke) return { collection, productId, channel: query.channel ?? "release", total: 0, hasMore: false, items: [] };
+  const page = await invoke("resource_changelogs", { channel: "release", ...query });
+  if (!Array.isArray(page?.items)) throw new Error("更新历史格式异常");
+  return page;
+}
+
 export interface MarketFace extends FirmwareResource {
+  officialComponent?: {
+    component: "canopus" | "corona";
+    managerVersion?: string;
+    hardwareModels?: string[];
+    managerRuntime?: { frameworkRevision: number; targetId: string };
+    version: string;
+    author: string;
+    license: string;
+    homepage: string;
+    sourceUrl: string;
+    buildNotes: string;
+    changes: string;
+  };
+  latestChangelog?: LatestChangelog | null;
   cataloguePage?: number;
   supportsDepth?: boolean;
   videoTemplateId?: string;
@@ -740,8 +839,8 @@ export interface MarketFace extends FirmwareResource {
   watchfaceId?: string;
   /** 内容指纹（sha256），与本地安装记录比较判断可更新 */
   sha?: string;
-  /** 资源类型：watchface（缺省）/ quickapp / native_bin / canopus_module（集市分类） */
-  restype?: "watchface" | "quickapp" | "native_bin" | "canopus_module";
+  /** 安装文件类型，集市主栏另按作品用途选择。 */
+  restype?: ResourceKind;
   /** 资源作者，缺省时可从创作者名称或来源署名获取 */
   author?: string | null;
   /** 快应用包名 / 版本（当前设备那一份的） */
@@ -755,7 +854,17 @@ export interface MarketFace extends FirmwareResource {
   buyUrl?: string | null;
   /** kind=paid 时对应的付费资源 id（与 paid_list 的 product_id 对上 = 已购买） */
   paidProductId?: string | null;
-  previewPackages?: MarketPreviewPackage[];
+  hasTrial?: boolean;
+  trialUpdate?: boolean;
+  trialNeedsCheck?: boolean;
+  trialSummary?: {
+    trialVariantId: string;
+    version: string;
+    fileCount: number;
+    totalSize: number;
+    updatedAt: number;
+    latestSha: string;
+  };
   /** 卡片名称下的价格：免费固定显示「免费」；付费显示 `¥{price}`，没填就显示「付费」。
    *  会员登录时这里是服务端算好的会员价（¥1 / 尊享表盘 ¥0）。 */
   price?: string | null;
@@ -795,6 +904,8 @@ export interface MarketBanner {
 }
 
 export interface MarketList {
+  hasCanopusModules?: boolean;
+  hasResourcePacks?: boolean;
   offset?: number;
   nextOffset?: number | null;
   snapshot?: string;

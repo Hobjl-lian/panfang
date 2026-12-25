@@ -113,7 +113,10 @@ export function OrderClaimSheet({
       await onSuccess(res);
       onClose();
     } catch (err) {
-      setError(String(err).replace(/^Error:\s*/, "") || "激活失败，请核对订单号后重试");
+      const reason = String(err);
+      setError(/timeout|network|connect|网络|超时/i.test(reason) ? "暂时无法连接，请检查网络后重试。" :
+        /已绑定|已关联|已使用|claimed/i.test(reason) ? "订单已关联账号，请登录购买时使用的爱发电账号。" :
+        /频繁|too many|429/i.test(reason) ? "尝试次数较多，请稍后再试。" : "激活失败，请核对爱发电订单号后重试。");
     } finally {
       inFlightRef.current = false;
       setBusy(false);

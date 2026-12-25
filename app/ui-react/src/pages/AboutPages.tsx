@@ -156,14 +156,14 @@ export function AboutPages() {
                 <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl overflow-hidden shadow-[0_1px_3px_rgba(0,0,0,0.02)] divide-y divide-[var(--pf-bd-5)]">
                   <SettingsRow icon={<ArrowClockwise size={20} />} title="检查更新"
                     highlighted={!!appUpdateKnown}
-                    detail={appUpdateKnown ? `有新版本 v${appUpdateKnown}` : `当前版本 v${appVersion ?? "0.6.1"}`}
+                    detail={appUpdateKnown ? `有新版本 v${appUpdateKnown}` : `当前版本 v${appVersion ?? "0.6.2"}`}
                     onClick={() => void runAppUpdateCheck("manual")} />
                   <SettingsRow avatar icon={<img src={developerAvatar} alt="" className="size-9 object-cover" />}
                     title="关于开发者" detail="Hobjl，独立设计与开发" onClick={() => pushRoute("about/developer")} />
                   <SettingsRow icon={<FileText size={20} />} title="开源许可与致谢"
                     detail="AGPL-3.0 与 AstroBox-NG" onClick={() => pushRoute("about/licenses")} />
                   <SettingsRow icon={<ShieldCheck size={20}/>} title="分享使用统计"
-                    detail={statsOptIn ? "已开启 · 点击关闭" : "已关闭 · 点击开启"} onClick={()=>chooseStats(!statsOptIn)}/>
+                    checked={statsOptIn} detail="帮助改进盘坊的使用体验" onClick={()=>chooseStats(!statsOptIn)}/>
                   <SettingsRow external icon={<ShieldCheck size={20} />} title="隐私政策"
                     detail="数据怎么处理" onClick={e => openLink(e, `${LEGAL_BASE}/privacy`)} />
                   <SettingsRow external icon={<Scroll size={20} />} title="用户协议"

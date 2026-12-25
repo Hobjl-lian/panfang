@@ -90,7 +90,7 @@ export function OnboardingGuideWizard({
   const steps: WizardStep[] = [
     {
       title: `关掉${appName}`,
-      desc: "先点「强行停止」，再关闭「自启动」",
+      desc: "在手机应用设置里强行停止，如有自启动选项请关闭",
       done: fitness.stopped || isDeviceConnected,
     },
     {

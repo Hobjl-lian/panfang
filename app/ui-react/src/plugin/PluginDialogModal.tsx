@@ -81,7 +81,7 @@ function DialogPromptCard({
               onChange={(event) => setInputValue(event.target.value)}
               placeholder="请输入内容"
               autoFocus
-              className="w-full rounded-2xl bg-[var(--pf-control-bg)] border border-[var(--pf-bd-10)] px-3.5 py-2.5 pf-fs-15 text-[var(--pf-ink)] placeholder:text-[var(--pf-i-35)] focus:outline-none focus:border-[var(--pf-primary)]"
+              className="w-full rounded-2xl bg-[var(--pf-control-bg)] border border-[var(--pf-bd-10)] px-3.5 py-2.5 pf-fs-15 text-[var(--pf-ink)] placeholder:text-[var(--pf-muted)] focus:outline-none focus:border-[var(--pf-primary)]"
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                   event.preventDefault();

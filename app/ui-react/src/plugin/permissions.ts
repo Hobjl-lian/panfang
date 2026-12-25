@@ -266,6 +266,19 @@ export function extractPermissionContextDetails(
 // ---------------------------------------------------------------- 权限请求队列管理器
 
 /** 排队中的单条权限确认请求 */
+export function permissionTarget(params: Record<string, unknown>) {
+  for (const key of ["deviceName", "module", "name", "host"]) {
+    const value = params[key];
+    if (typeof value === "string" && value.trim()) return value.trim().slice(0, 100);
+  }
+  const addr = extractDeviceScopeFromParams(params);
+  if (addr) return "设备尾号 " + addr.replace(/[:-]/g, "").slice(-4).toUpperCase();
+  if (typeof params.url === "string") {
+    try { return new URL(params.url).hostname || "网络服务"; } catch { return "网络服务"; }
+  }
+  return params.filePath ? "所选文件" : "当前插件";
+}
+
 export interface QueuedPermissionPrompt {
   id: string;
   plugin: string;
@@ -513,6 +526,7 @@ export function requestRuntimePermission(
     confirm: (request: {
       sessionId: string; pluginName: string; permissionName: string;
       permissionDesc: string; canRemember: boolean;
+      grantScope?: string; targetName: string; highRisk: boolean;
     }) => Promise<NativePermissionResult>;
     save: (args: { pluginId: string; permission: string; scope: string; granted: true }) => Promise<void>;
   },
@@ -554,6 +568,7 @@ export function requestRuntimePermission(
     const canRemember = rule.risk !== "high_risk" && scope !== null;
     const result = await host.confirm({
       sessionId, pluginName, permissionName: rule.name_zh, permissionDesc: rule.description_zh, canRemember,
+      grantScope: canRemember ? scope ?? undefined : undefined, targetName: permissionTarget(params), highRisk: rule.risk === "high_risk",
     });
     if (!current()) return false;
     if (result.supported === false) return fallback(pluginId, current);

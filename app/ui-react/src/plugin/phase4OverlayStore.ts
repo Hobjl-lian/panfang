@@ -44,6 +44,7 @@ export interface BundledConfirmPrompt {
 interface InternalBundledEntry {
   prompt: BundledConfirmPrompt;
   resolved: boolean;
+  resolvePartial?: (proceed: boolean) => void;
   resolve: (result: { confirmed: boolean; selectedRecommendIds: string[] }) => void;
 }
 
@@ -142,6 +143,7 @@ export class Phase4InstallOverlayStore {
     plan: BundledPlanResult;
     healthIssues: BundledNodeHealthIssue[];
   }): Promise<{ confirmed: boolean; selectedRecommendIds: string[] }> {
+    this.bundledEntry?.resolvePartial?.(false);
     if (this.bundledEntry && !this.bundledEntry.resolved) {
       this.bundledEntry.resolved = true;
       this.bundledEntry.resolve({ confirmed: false, selectedRecommendIds: [] });
@@ -194,6 +196,7 @@ export class Phase4InstallOverlayStore {
     if (!entry) return;
 
     if (!confirmed) {
+      entry.resolvePartial?.(false);
       this.bundledEntry = null;
       this.emit();
       if (!entry.resolved) {
@@ -228,10 +231,18 @@ export class Phase4InstallOverlayStore {
     entry.resolve({ confirmed: true, selectedRecommendIds });
   }
 
-  /** 主动关闭捆绑进度弹层（用于执行完成后收起或失败后用户手动关闭） */
-  closeBundledSheet(): void {
+  waitForPartialDecision(): Promise<boolean> {
+    const entry = this.bundledEntry;
+    if (!entry?.resolved || entry.prompt.executing || entry.prompt.executionError || entry.resolvePartial) {
+      return Promise.resolve(false);
+    }
+    return new Promise(resolve => { entry.resolvePartial = resolve; });
+  }
+
+  closeBundledSheet(proceed = false): void {
     const entry = this.bundledEntry;
     if (!entry) return;
+    entry.resolvePartial?.(proceed);
     this.bundledEntry = null;
     this.emit();
     if (!entry.resolved) {
@@ -242,6 +253,7 @@ export class Phase4InstallOverlayStore {
 
   /** 清理全部未决浮层（卸载/重置兜底） */
   resetAll(): void {
+    this.bundledEntry?.resolvePartial?.(false);
     if (this.bundledEntry && !this.bundledEntry.resolved) {
       this.bundledEntry.resolved = true;
       this.bundledEntry.resolve({ confirmed: false, selectedRecommendIds: [] });

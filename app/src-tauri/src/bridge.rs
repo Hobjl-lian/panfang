@@ -2325,7 +2325,9 @@ const MAX_LOCAL_INSTALL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LOCAL_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 
 fn check_local_install_size(size: usize) -> Result<(), String> {
-    if size > MAX_LOCAL_INSTALL_BYTES {
+    if size == 0 {
+        Err("本地安装文件为空".into())
+    } else if size > MAX_LOCAL_INSTALL_BYTES {
         Err("本地安装文件不能超过 64 MB".into())
     } else {
         Ok(())
@@ -2338,16 +2340,26 @@ fn validate_local_install_package(bytes: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("读取安装压缩包失败: {e}"))?;
+        .map_err(|_| "安装压缩包损坏，无法读取")?;
     let mut remaining = MAX_LOCAL_ZIP_BYTES;
+    let mut paths = std::collections::HashSet::new();
     for index in 0..zip.len() {
-        let entry = zip.by_index(index).map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+        let entry = zip.by_index(index).map_err(|_| "压缩包文件损坏或已加密，无法读取")?;
+        let name = entry.name().trim_end_matches('/');
+        if name.is_empty() || name.starts_with('/') || name.contains(['\\', ':'])
+            || name.split('/').any(|part| part == "..") || name.chars().any(char::is_control)
+        {
+            return Err("压缩包文件路径非法或越界".into());
+        }
+        if !paths.insert(name.to_owned()) {
+            return Err("压缩包文件路径重复或文件与目录同名".into());
+        }
         let size = entry.size();
         if size > remaining || size > MAX_LOCAL_INSTALL_BYTES as u64 {
             return Err("安装压缩包解压后太大".into());
         }
         if std::io::copy(&mut entry.take(size + 1), &mut std::io::sink())
-            .map_err(|e| format!("校验安装压缩包失败: {e}"))? != size
+            .map_err(|_| "安装压缩包损坏，校验失败")? != size
         {
             return Err("安装压缩包条目大小不正确".into());
         }
@@ -2363,7 +2375,7 @@ fn decode_local_install_payload(data_b64: &str) -> Result<Vec<u8>, String> {
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_b64)
-        .map_err(|e| format!("安装数据解码失败: {e}"))?;
+        .map_err(|_| "安装文件数据不完整，无法解码")?;
     validate_local_install_package(&bytes)?;
     Ok(bytes)
 }
@@ -2397,12 +2409,78 @@ pub(crate) fn extract_install_watchface_bin(data: &[u8]) -> Option<Vec<u8>> {
     (out.len() as u64 == size).then_some(out)
 }
 
+const INVALID_WATCHFACE_ARCHIVE: &str = "表盘压缩包内编号不一致或缺少有效表盘文件，已停止安装";
+
+struct ArchivedWatchface {
+    id: String,
+    name: String,
+    native: bool,
+}
+
+// MWZ 可能已经被识别为 WatchFace。预览、卸载前检查与改号后检查都以实际 bin 为准。
+fn archived_watchface(
+    bytes: &[u8],
+    ext: &str,
+    kind: FileType,
+) -> Result<Option<ArchivedWatchface>, String> {
+    let required = ext.eq_ignore_ascii_case("mwz")
+        || (kind == FileType::WatchFace && bytes.starts_with(b"PK"));
+    if !required && kind != FileType::Zip {
+        return Ok(None);
+    }
+    let Some(bin) = extract_install_watchface_bin(bytes) else {
+        return if required { Err(INVALID_WATCHFACE_ARCHIVE.into()) } else { Ok(None) };
+    };
+    let header = crate::watchface_bin::parse_header(&bin).map_err(|_| INVALID_WATCHFACE_ARCHIVE)?;
+    let config = corelib::device::xiaomi::config::ResConfig::default();
+    let read_id = |data: &[u8]| corelib::device::xiaomi::resutils::get_watchface_id(data, &config);
+    let id = read_id(&bin).ok_or(INVALID_WATCHFACE_ARCHIVE)?;
+    if read_id(bytes).as_ref() != Some(&id) {
+        return Err(INVALID_WATCHFACE_ARCHIVE.into());
+    }
+    Ok(Some(ArchivedWatchface {
+        id,
+        name: header.name,
+        native: crate::watchface_bin::is_native_app_bin(&bin),
+    }))
+}
+
 /// 从快应用 .rpk（ZIP）里的 manifest.json 读出包名。
 pub(crate) fn rpk_package_name(data: &[u8]) -> Option<String> {
     match rpk_package_name_from_reader(std::io::Cursor::new(data)) {
         RpkPackageLookup::Found(package) => Some(package),
         _ => None,
     }
+}
+
+/// 已购包在进入通用安装入口前先确认类型，避免同为 .rpk 的表盘进入替换流程。
+pub(crate) fn paid_quick_app_package(
+    data: &[u8],
+    is_vivo: bool,
+    manifest_package: Option<&str>,
+    selected_package: Option<&str>,
+) -> Result<String, String> {
+    if crate::vivo::is_dial_rpk(data) {
+        return Err("这是 vivo 表盘，不能作为快应用安装".into());
+    }
+    if crate::vivo::has_vru_entry(data) != is_vivo {
+        return Err("该快应用与当前设备品牌不匹配".into());
+    }
+    let package = if is_vivo {
+        crate::vivo::inspect_quick_app(data)
+            .map_err(|_| "不是有效的 vivo 快应用包")?
+            .package
+    } else {
+        rpk_package_name(data).ok_or("快应用安装包的包名无效")?
+    };
+    if [manifest_package, selected_package]
+        .into_iter()
+        .flatten()
+        .any(|name| name != package)
+    {
+        return Err("快应用安装包的包名不匹配".into());
+    }
+    Ok(package)
 }
 
 pub(crate) enum RpkPackageLookup {
@@ -2416,13 +2494,29 @@ pub(crate) fn rpk_package_name_from_reader(
     reader: impl std::io::Read + std::io::Seek,
 ) -> RpkPackageLookup {
     use self::RpkPackageLookup::*;
+    let manifest = match read_rpk_manifest(reader) {
+        Ok(manifest) => manifest,
+        Err(error) => return error,
+    };
+    match manifest.get("package").and_then(|value| value.as_str()).map(str::trim) {
+        Some(package) if pluginsystem::device_transfer::valid_quickapp_package_name(package) => {
+            Found(package.to_owned())
+        }
+        _ => InvalidManifest("无法识别小米快应用，请重新下载安装包".into()),
+    }
+}
+
+fn read_rpk_manifest(
+    reader: impl std::io::Read + std::io::Seek,
+) -> Result<serde_json::Value, RpkPackageLookup> {
+    use self::RpkPackageLookup::*;
     use std::io::Read;
 
     const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-    let invalid_archive = |error| InvalidArchive(format!("小米快应用 ZIP 无法读取：{error}"));
+    let invalid_archive = || InvalidArchive("快应用压缩包损坏，无法读取".into());
     let mut archive = match zip::ZipArchive::new(reader) {
         Ok(archive) => archive,
-        Err(error) => return invalid_archive(error),
+        Err(_) => return Err(invalid_archive()),
     };
     let mut root = None;
     let mut nested = None;
@@ -2430,7 +2524,7 @@ pub(crate) fn rpk_package_name_from_reader(
         // Validate each local header without decompressing unrelated entries.
         let file = match archive.by_index_raw(i) {
             Ok(file) => file,
-            Err(error) => return invalid_archive(error),
+            Err(_) => return Err(invalid_archive()),
         };
         let name = file.name();
         if name.eq_ignore_ascii_case("manifest.json") {
@@ -2442,35 +2536,33 @@ pub(crate) fn rpk_package_name_from_reader(
         }
     }
     let Some(index) = root.or(nested) else {
-        return MissingManifest;
+        return Err(MissingManifest);
     };
     let file = match archive.by_index(index) {
         Ok(file) => file,
-        Err(error) => return InvalidManifest(format!("小米快应用的 manifest.json 无法读取：{error}")),
+        Err(_) => return Err(InvalidManifest("无法读取快应用清单".into())),
     };
-    let too_large = || InvalidManifest("小米快应用的 manifest.json 超过 1 MiB".into());
+    let too_large = || InvalidManifest("快应用清单超过 1 MiB".into());
     if file.size() > MAX_MANIFEST_BYTES {
-        return too_large();
+        return Err(too_large());
     }
     let mut buf = Vec::new();
-    if let Err(error) = file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf) {
-        return InvalidManifest(format!("小米快应用的 manifest.json 无法读取：{error}"));
+    if file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return Err(InvalidManifest("快应用清单损坏，无法读取".into()));
     }
     if buf.len() as u64 > MAX_MANIFEST_BYTES {
-        return too_large();
+        return Err(too_large());
     }
     // 导出工具偶尔带 BOM，serde_json 不认。
     let body = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf);
-    let manifest = match serde_json::from_slice::<serde_json::Value>(body) {
-        Ok(manifest) => manifest,
-        Err(error) => return InvalidManifest(format!("小米快应用的 manifest.json 无法解析：{error}")),
-    };
-    match manifest.get("package").and_then(|value| value.as_str()).map(str::trim) {
-        Some(package) if pluginsystem::device_transfer::valid_quickapp_package_name(package) => {
-            Found(package.to_owned())
-        }
-        _ => InvalidManifest("小米快应用的 manifest.json 缺少有效的 package".into()),
-    }
+    serde_json::from_slice(body)
+        .map_err(|_| InvalidManifest("快应用清单格式错误".into()))
+}
+
+fn rpk_label(value: &serde_json::Value) -> Option<String> {
+    value.as_str().map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+        .map(str::to_owned)
 }
 
 async fn resolve_watchface_id(addr: &str, file_data: &[u8]) -> Option<String> {
@@ -2490,9 +2582,32 @@ pub(crate) async fn install_file_bytes(
     file_data: Vec<u8>,
     ext: String,
 ) -> Result<String, String> {
-    install_file_bytes_id(app, addr, file_data, ext, None)
+    install_local_bytes(app, addr, file_data, ext, None)
         .await
         .map(|_| "安装完成".to_string())
+}
+
+// 外部文件的来源未知。只有传输成功后才撤销相同目标的旧渠道归属。
+async fn install_local_bytes(
+    app: &tauri::AppHandle,
+    addr: &str,
+    bytes: Vec<u8>,
+    ext: String,
+    rewrite: Option<String>,
+) -> Result<Option<String>, String> {
+    use tauri::Manager;
+    let package = if ext.eq_ignore_ascii_case("rpk") && !crate::vivo::is_dial_rpk(&bytes) {
+        rpk_package_name(&bytes)
+    } else { None };
+    let id = install_file_bytes_id(app, addr, bytes, ext, rewrite).await?;
+    if let Some(package) = package {
+        if let Some(state) = app.try_state::<AppState>() {
+            crate::market::forget_package(&state, addr, &package);
+        }
+    } else if let Some(wid) = id.as_deref() {
+        crate::market::forget_install_by_watchface_id(app, addr, wid);
+    }
+    Ok(id)
 }
 
 /// 复写表盘 ID 的合法形态：与 AstroBox 的 `is_valid_watchface_id_str` 完全一致
@@ -2588,14 +2703,14 @@ fn vivo_stage_sink(
 
 /// 把 core 的稳定错误前缀翻成买家能照着做的一句话。
 fn humanize_vivo_install_error(err: &str) -> String {
-    if let Some(rest) = err.split("vivo_install:watch_rejected code=").nth(1) {
-        let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let code = if code.is_empty() { "?" } else { code.as_str() };
-        return if code == "5" {
-            "手表拒绝安装：可能空间不足或签名不一致。请先卸载同 ID 表盘或清理空间后重试"
-                .to_string()
+    if err.contains("vivo quick-app v1 install rejected by watch") {
+        return "手表拒绝安装，请检查剩余空间，并确认这款快应用支持当前手表".into();
+    }
+    if let Some((_, rest)) = err.split_once("vivo_install:watch_rejected") {
+        return if rest.split_whitespace().next() == Some("code=5") {
+            "手表拒绝安装，可能是空间不足或与已装表盘冲突。请先清理空间，若已装过这款表盘，可先卸载旧版再试".into()
         } else {
-            format!("手表拒绝安装（code={code}）")
+            "手表拒绝安装，请检查剩余空间，并确认安装包支持这款手表".into()
         };
     }
     if err.contains("vivo_install:ack_timeout") {
@@ -2606,10 +2721,13 @@ fn humanize_vivo_install_error(err: &str) -> String {
         } else {
             "传输阶段"
         };
-        return format!("传输中断：手表没有确认数据（{stage}）。请重连后重试");
+        return format!("传输中断，手表在{stage}没有回复。请重新连接手表后重试");
     }
     if err.contains("vivo_install:result_timeout") {
-        return "安装未确认：手表没有在 30 秒内回结果。请先重启手表，暂时不要切换表盘，确认表盘列表稳定后再重试"
+        if err.contains("(quickapp)") {
+            return "安装未确认，手表没有及时回复。请先查看手表上的应用列表，确认没装上再重试".into();
+        }
+        return "安装未确认，手表没有及时回复。请先重启手表，暂时不要切换表盘，确认表盘列表稳定后再重试"
             .to_string();
     }
     if err.contains("response not received")
@@ -2619,12 +2737,10 @@ fn humanize_vivo_install_error(err: &str) -> String {
     {
         return "连接断开，安装没有完成。请重连后重试".to_string();
     }
-    let short: String = err.chars().take(160).collect();
-    if err.chars().count() > 160 {
-        format!("{short}…")
-    } else {
-        err.to_string()
+    if err.contains("manifest") || err.contains("dial_id resolved to 0") {
+        return "无法识别安装包，请重新下载适配这款手表的版本".into();
     }
+    "安装失败，请检查手表连接和剩余空间后重试".into()
 }
 
 /// 安装失败的机器可读分类。
@@ -2809,7 +2925,7 @@ pub(crate) async fn install_file_bytes_with_recovery(
     rewrite_watchface_id: Option<String>,
     protect_previous: bool,
 ) -> Result<Option<String>, String> {
-    install_file_bytes_inner(app, addr, file_data, ext, rewrite_watchface_id, protect_previous, None, None).await
+    install_file_bytes_inner(app, addr, file_data, ext, rewrite_watchface_id, protect_previous, None, None, None).await
 }
 
 pub(crate) async fn install_native_bin(
@@ -2818,7 +2934,7 @@ pub(crate) async fn install_native_bin(
     file_data: Vec<u8>,
     target: &FirmwareTarget,
 ) -> Result<Option<String>, String> {
-    install_file_bytes_inner(app, addr, file_data, "bin".into(), None, false, Some(target), None).await
+    install_file_bytes_inner(app, addr, file_data, "bin".into(), None, false, Some(target), None, None).await
 }
 
 pub(crate) async fn install_paid_bytes(
@@ -2831,7 +2947,7 @@ pub(crate) async fn install_paid_bytes(
     generation: u64,
     target: crate::paid::PaidTarget<'_>,
 ) -> Result<Option<String>, String> {
-    install_file_bytes_inner(app, addr, file_data, ext, None, false, firmware_target, Some((control, generation, target))).await
+    install_file_bytes_inner(app, addr, file_data, ext, None, false, firmware_target, Some((control, generation, target)), None).await
 }
 
 const INSTALL_SESSION_NOT_READY: &str = "install_session_not_ready: 设备会话未就绪，请重新连接后再安装";
@@ -2869,6 +2985,17 @@ fn submit_install_write<T>(
     }
 }
 
+pub(crate) async fn install_trial_bytes(
+    app: &tauri::AppHandle,
+    addr: &str,
+    bytes: Vec<u8>,
+    ext: &str,
+    target: Option<&FirmwareTarget>,
+    generation: u64,
+) -> Result<Option<String>, String> {
+    install_file_bytes_inner(app, addr, bytes, ext.into(), None, false, target, None, Some(generation)).await
+}
+
 async fn install_file_bytes_inner(
     app: &tauri::AppHandle,
     addr: &str,
@@ -2878,11 +3005,12 @@ async fn install_file_bytes_inner(
     protect_previous: bool,
     firmware_target: Option<&FirmwareTarget>,
     paid: Option<(&crate::paid::PaidInstallControl, u64, crate::paid::PaidTarget<'_>)>,
+    trial_generation: Option<u64>,
 ) -> Result<Option<String>, String> {
     static INSTALL_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     crate::diag::trace::stage("wait_install_lock", serde_json::Value::Null);
     let supervisor = crate::conn::get();
-    let generation = paid.map(|(_, generation, _)| generation).or_else(|| {
+    let generation = paid.map(|(_, generation, _)| generation).or(trial_generation).or_else(|| {
         supervisor.as_ref().and_then(|sup| sup.install_generation(addr))
     });
     let control = paid.map(|(control, _, _)| control);
@@ -2926,6 +3054,12 @@ async fn install_file_bytes_inner(
         if !crate::vivo::is_handshake_ok(addr).await {
             return Err(INSTALL_SESSION_NOT_READY.into());
         }
+        if let Some(session) = trial_generation {
+            if let Ok((id, _, _, _)) = crate::vivo::inspect_dial(&file_data) {
+                if id == 0 { return Err("表盘编号无效".into()); }
+                crate::paid::prepare_vivo_trial(app, addr, &id.to_string(), file_data.len() as u64, session).await?;
+            }
+        }
         submit_install_write(addr, generation, control, || Ok(()))?;
         return install_vivo_payload(app, addr, file_data, &ext, rewrite_watchface_id).await;
     }
@@ -2943,14 +3077,18 @@ async fn install_file_bytes_inner(
     // .rpk = 快应用：内容特征（toolkit / manifest-watch.json）不总命中，按扩展名兜底，
     // 否则会落到「普通 zip」被 MassDataType 判成非法类型。
     let mut file_type = get_file_type(&file_data);
+    if ext.eq_ignore_ascii_case("canopus") || file_type == FileType::Canopus {
+        return Err("请通过模块入口安装，先在手环激活 Canopus".into());
+    }
+    if ext.eq_ignore_ascii_case("crpack") || file_type == FileType::ResourcePack {
+        return Err("请通过资源包入口导入，先在手环启用 Corona".into());
+    }
     if ext.eq_ignore_ascii_case("rpk") {
         file_type = FileType::ThirdPartyApp;
-    } else if file_type == FileType::Zip {
-        if ext.eq_ignore_ascii_case("mwz") {
-            file_type = FileType::WatchFace;
-        } else if extract_install_watchface_bin(&file_data).is_some() {
-            file_type = FileType::WatchFace;
-        }
+    }
+    let archived = archived_watchface(&file_data, &ext, file_type)?;
+    if archived.is_some() {
+        file_type = FileType::WatchFace;
     }
     log::info!("[install] detected type={file_type:?}");
     let data_type = MassDataType::try_from(file_type as u8).map_err(|e| e.to_string())?;
@@ -2966,7 +3104,9 @@ async fn install_file_bytes_inner(
     if let Some(pkg) = package_name.as_deref() {
         log::info!("[install] quickapp package={pkg}");
     }
-    let original_id = if matches!(data_type, MassDataType::Watchface) {
+    let original_id = if let Some(face) = &archived {
+        Some(face.id.clone())
+    } else if matches!(data_type, MassDataType::Watchface) {
         resolve_watchface_id(addr, &file_data).await
     } else {
         None
@@ -2999,6 +3139,11 @@ async fn install_file_bytes_inner(
                     new_id,
                 )
                 .map_err(|e| format!("invalid_watchface_id: 复写表盘 ID 失败：{e}"))?;
+                if archived.is_some()
+                    && !archived_watchface(&file_data, &ext, file_type)?.is_some_and(|f| f.id == new_id)
+                {
+                    return Err(INVALID_WATCHFACE_ARCHIVE.into());
+                }
                 log::info!(
                     "[install] 表盘 ID 复写：{:?} → {new_id}",
                     original_id.as_deref().unwrap_or("(读不出来)")
@@ -3052,6 +3197,39 @@ async fn install_file_bytes_inner(
     );
 
     crate::diag::trace::stage("device_space", serde_json::json!({"free_bytes": free_before}));
+    // 本地导入表盘原生应用：即使未经过线上规格匹配，也必须核对精确机型、可读固件、电量与剩余空间，防止错装。
+    let local_native_bin = is_watchface
+        && firmware_target.is_none()
+        && archived.as_ref().map_or_else(
+            || crate::watchface_bin::is_native_app_bin(&file_data), |face| face.native,
+        );
+    if local_native_bin {
+        let info = device_get_data(addr.to_owned(), "info".into())
+            .await
+            .map_err(|_| "暂时无法读取手环硬件型号和固件，请重连后再安装本地原生应用".to_string())?;
+        let model = info["model"].as_str().unwrap_or_default();
+        let product = info["productDevice"]
+            .as_str()
+            .or_else(|| info["product_device"].as_str())
+            .unwrap_or_default();
+        let fw = info["firmwareVersion"]
+            .as_str()
+            .or_else(|| info["firmware_version"].as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        let code = xiaomi_hardware_device_code(model, product);
+        let native_supported = matches!(
+            code,
+            Some("xmb9" | "xmb9p" | "xmb10" | "xmb10p" | "xmb11" | "xmrw5" | "xmrw5xring" | "xmrw6")
+        );
+        if !native_supported || fw.is_empty() {
+            return Err(
+                "当前设备暂不支持表盘原生应用，或未能读取精确型号与固件，已暂停本地安装".to_string(),
+            );
+        }
+        check_native_battery_ready(addr).await?;
+        check_native_storage(free_before, install_bytes)?;
+    }
     // 留档：安装成功后把 .bin 存到 <data>/watchface_archive/<MAC>/<id>.bin
     // （编辑「已装表盘」的唯一数据源：设备上的表盘无法回读，必须安装时留档）
     // **必须在复写 ID 之后取**：留档要与真正装上去的那份字节一致。
@@ -3346,7 +3524,8 @@ async fn install_file_bytes_inner(
                 }
             }
         }
-        if let (Some(bytes), Some(id)) = (archive_copy, resolved_id.as_deref()) {
+        // 试用包只在内存中传输，不写入可编辑的表盘留档。
+        if let (Some(bytes), Some(id)) = (archive_copy.filter(|_| trial_generation.is_none()), resolved_id.as_deref()) {
             let is_native = firmware_target.is_some()
                 || crate::watchface_bin::is_native_app_bin(&bytes)
                 || (bytes.starts_with(b"PK\x03\x04")
@@ -3485,6 +3664,23 @@ fn prepare_retry_delays(reason: &str) -> &'static [u64] {
 #[cfg(test)]
 mod install_error_tests {
     use super::{install_prepare_busy, install_transfer_lost, mass_prepare_can_retry, prepare_retry_delays};
+
+    #[test]
+    fn vivo_messages_keep_recovery_hints_and_error_categories() {
+        for (raw, kind, hint) in [
+            ("vivo_install:watch_rejected code=5 (dial)", "watch_rejected", "清理空间"),
+            ("vivo_install:watch_rejected code=51", "watch_rejected", "安装包"),
+            ("vivo quick-app v1 install rejected by watch: code=5", "watch_rejected", "快应用"),
+            ("vivo_install:ack_timeout stage=end", "ack_timeout", "重新连接"),
+            ("vivo_install:result_timeout", "result_timeout", "暂时不要切换表盘"),
+            ("vivo_install:result_timeout (quickapp)", "result_timeout", "应用列表"),
+            ("Disconnected", "disconnected", "重连"),
+        ] {
+            let message = super::humanize_vivo_install_error(raw);
+            assert!(message.contains(hint) && !message.contains("code") && !message.contains("ID"));
+            assert_eq!(super::vivo_install_error_kind(&message), Some(kind));
+        }
+    }
 
     #[test]
     fn identifies_transfer_loss_without_treating_prepare_rejections_as_disconnects() {
@@ -3690,7 +3886,7 @@ async fn device_quick_apps(addr: &str) -> anyhow::Result<Vec<pb::xiaomi::protoco
 /// 只进诊断、不拦安装：给「手环回了 InstallFailed」留一份空间快照，
 /// 否则只能靠买家描述去猜是空间满了还是包不适配。超时压到 4 秒，
 /// 不能让一次设备查询把已经失败的安装再拖长。
-async fn device_free_bytes(addr: &str) -> Option<u64> {
+pub(crate) async fn device_free_bytes(addr: &str) -> Option<u64> {
     use corelib::device::xiaomi::components::info::InfoSystem;
     let rx = with_device_system::<InfoSystem, _, _>(addr, |sys| sys.request_device_storage())
         .await
@@ -4477,7 +4673,7 @@ pub async fn device_install_payload(
             "install",
             serde_json::json!({ "source": "local", "ext": &ext }),
         );
-        let watchface_id = install_file_bytes_id(&app, &addr, bytes, ext, rewrite_watchface_id).await?;
+        let watchface_id = install_local_bytes(&app, &addr, bytes, ext, rewrite_watchface_id).await?;
         Ok(serde_json::json!({
             "message": "安装完成",
             "watchfaceId": watchface_id,
@@ -4490,17 +4686,17 @@ pub async fn device_install_payload(
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalPayloadProbe {
-    /// watchface / quickapp / unknown
+    /// watchface / quickapp / canopus_module / resource_pack / unknown
     pub kind: String,
     pub watchface_id: Option<String>,
     pub size: usize,
-    /// 快应用才有的展示信息（vivo 取 manifest；小米 rpk 不填）
+    /// 快应用、设备模块和资源包的清单展示信息
     pub app_name: Option<String>,
     pub app_package: Option<String>,
     pub app_version: Option<String>,
     /// 是否为表盘载体原生应用（如 Lua 加载原生 ELF 注册启动器条目）
     pub is_native_app: bool,
-    /// 从 `.bin` 头部读出的表盘名
+    /// 从小米表盘头部或 vivo 清单读出的表盘名
     pub watchface_name: Option<String>,
 }
 
@@ -4508,73 +4704,90 @@ pub struct LocalPayloadProbe {
 pub fn local_payload_probe(data_b64: String, ext: String) -> Result<LocalPayloadProbe, String> {
     let bytes = decode_local_install_payload(&data_b64)?;
     let file_type = get_file_type(&bytes);
-    // vivo 表盘也是 .rpk：先按内容认（manifest 里有 router.watchfaces），再走小米那套判型
-    if ext.eq_ignore_ascii_case("rpk") && crate::vivo::is_dial_rpk(&bytes) {
-        let watchface_id = crate::vivo::inspect_dial(&bytes)
-            .ok()
-            .map(|(id, _, _, _)| id.to_string());
+    if (ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("mwz"))
+        && !bytes.starts_with(b"PK") && file_type != FileType::WatchFace
+    {
+        return Err("安装压缩包损坏或格式错误".into());
+    }
+    if ext.eq_ignore_ascii_case("canopus") || file_type == FileType::Canopus {
+        let module = crate::plugin::inspect_module_bytes(&bytes)?;
         return Ok(LocalPayloadProbe {
-            kind: "watchface".to_string(),
-            watchface_id,
+            kind: "canopus_module".into(),
+            watchface_id: None,
             size: bytes.len(),
-            app_name: None,
-            app_package: None,
-            app_version: None,
+            app_name: Some(module.name),
+            app_package: Some(module.module_id),
+            app_version: Some(module.version).filter(|s| !s.is_empty()),
             is_native_app: false,
             watchface_name: None,
         });
     }
-    // vivo 快应用：同样是 rpk，靠包里的 `<包名>.vru` 认出来，再读 manifest 给确认页看
-    if ext.eq_ignore_ascii_case("rpk") && crate::vivo::is_quick_app_rpk(&bytes) {
-        let manifest = crate::vivo::inspect_quick_app(&bytes).ok();
+    if ext.eq_ignore_ascii_case("crpack") || file_type == FileType::ResourcePack {
+        let pack = crate::resource_pack::inspect(&bytes)?;
         return Ok(LocalPayloadProbe {
-            kind: "quickapp".to_string(),
+            kind: "resource_pack".into(),
             watchface_id: None,
             size: bytes.len(),
-            app_name: manifest.as_ref().map(|m| m.name.clone()),
-            app_package: manifest.as_ref().map(|m| m.package.clone()),
-            app_version: manifest.as_ref().map(|m| m.version_name.clone()),
+            app_name: Some(pack.name),
+            app_package: Some(pack.theme_id),
+            app_version: Some(pack.version).filter(|s| !s.is_empty()),
             is_native_app: false,
             watchface_name: None,
         });
     }
     let is_quickapp = ext.eq_ignore_ascii_case("rpk") || file_type == FileType::ThirdPartyApp;
-    let is_watchface = if is_quickapp {
-        false
-    } else if file_type == FileType::Zip {
-        ext.eq_ignore_ascii_case("mwz") || extract_install_watchface_bin(&bytes).is_some()
-    } else {
-        file_type == FileType::WatchFace
-    };
-    let watchface_id = if is_watchface {
-        corelib::device::xiaomi::resutils::get_watchface_id(
-            &bytes,
-            &corelib::device::xiaomi::config::ResConfig::default(),
-        )
-    } else {
-        None
-    };
-    let extracted_bin = if is_watchface && file_type == FileType::Zip {
-        extract_install_watchface_bin(&bytes)
-    } else {
-        None
-    };
-    let (is_native_app, watchface_name) = if is_watchface {
-        let bin_slice = extracted_bin.as_deref().unwrap_or(&bytes);
+    if is_quickapp {
+        let manifest = read_rpk_manifest(std::io::Cursor::new(&bytes)).map_err(|err| match err {
+            RpkPackageLookup::InvalidArchive(reason) | RpkPackageLookup::InvalidManifest(reason) => reason,
+            _ => "快应用缺少 manifest.json 清单".into(),
+        })?;
+        let dial = ext.eq_ignore_ascii_case("rpk") && crate::vivo::is_dial_rpk(&bytes);
+        if dial {
+            let watchface_id = crate::vivo::inspect_dial(&bytes).ok().map(|m| m.0.to_string());
+            let watchface_name = rpk_label(&manifest["name"]).or_else(|| {
+                let face = manifest["router"]["watchfaces"].as_object()?.values().next()?;
+                rpk_label(&face["name"])
+            });
+            return Ok(LocalPayloadProbe {
+                kind: "watchface".into(), watchface_id, size: bytes.len(),
+                app_name: None, app_package: None, app_version: None,
+                is_native_app: false, watchface_name,
+            });
+        }
+        let vivo = ext.eq_ignore_ascii_case("rpk") && crate::vivo::has_vru_entry(&bytes);
+        let (app_name, app_package, app_version) = if vivo {
+            let m = crate::vivo::inspect_quick_app(&bytes)
+                .map_err(|_| "vivo 快应用清单格式错误")?;
+            (Some(m.name), Some(m.package), Some(m.version_name))
+        } else {
+            (rpk_label(&manifest["name"]), rpk_label(&manifest["package"]),
+                rpk_label(&manifest["versionName"]))
+        };
+        return Ok(LocalPayloadProbe {
+            kind: "quickapp".into(), watchface_id: None, size: bytes.len(),
+            app_name, app_package, app_version, is_native_app: false, watchface_name: None,
+        });
+    }
+    let archived = archived_watchface(&bytes, &ext, file_type)?;
+    let is_watchface = archived.is_some() || file_type == FileType::WatchFace;
+    let (watchface_id, is_native_app, watchface_name) = if let Some(face) = archived {
+        (Some(face.id), face.native, Some(face.name).filter(|s| !s.is_empty()))
+    } else if is_watchface {
         (
-            crate::watchface_bin::is_native_app_bin(bin_slice),
-            crate::watchface_bin::parse_header(bin_slice)
+            corelib::device::xiaomi::resutils::get_watchface_id(
+                &bytes, &corelib::device::xiaomi::config::ResConfig::default(),
+            ),
+            crate::watchface_bin::is_native_app_bin(&bytes),
+            crate::watchface_bin::parse_header(&bytes)
                 .ok()
                 .map(|h| h.name)
                 .filter(|s| !s.is_empty()),
         )
     } else {
-        (false, None)
+        (None, false, None)
     };
     Ok(LocalPayloadProbe {
-        kind: if is_quickapp {
-            "quickapp"
-        } else if is_watchface {
+        kind: if is_watchface {
             "watchface"
         } else {
             "unknown"
@@ -4644,7 +4857,7 @@ pub async fn watchface_uninstall(
         crate::vivo::uninstall(&addr, &watchface_id)
             .await
             .map_err(|e| e.to_string())?;
-        crate::market::forget_install_by_watchface_id(&app, &watchface_id);
+        crate::market::forget_install_by_watchface_id(&app, &addr, &watchface_id);
         return Ok(());
     }
     if !safe_face_id(&watchface_id) {
@@ -4662,7 +4875,7 @@ pub async fn watchface_uninstall(
     if let Ok(dir) = archive_dir(&app, &addr) {
         let _ = std::fs::remove_file(dir.join(format!("{watchface_id}.native")));
     }
-    crate::market::forget_install_by_watchface_id(&app, &watchface_id);
+    crate::market::forget_install_by_watchface_id(&app, &addr, &watchface_id);
     Ok(())
 }
 
@@ -4754,8 +4967,6 @@ pub(crate) async fn quickapp_uninstall_checked(
         async {
             crate::diag::trace::stage("refresh_device_list", serde_json::Value::Null);
             let installed = installed_quickapp_packages(&addr).await;
-            let already_absent =
-                quickapp_already_absent_from_snapshot(installed.as_ref().ok(), &pkg);
             crate::diag::trace::stage(
                 "refresh_device_list_result",
                 serde_json::json!({
@@ -4764,6 +4975,11 @@ pub(crate) async fn quickapp_uninstall_checked(
                     "present": installed.as_ref().ok().map(|pkgs| pkgs.contains(&pkg)),
                 }),
             );
+            let installed_set = installed.map_err(|_| {
+                "暂时无法核对设备上的应用清单，已暂停卸载，请重新连接后再试".to_string()
+            })?;
+            let already_absent =
+                quickapp_already_absent_from_snapshot(Some(&installed_set), &pkg);
             if already_absent {
                 crate::diag::trace::stage(
                     "device_uninstall_already_absent",
@@ -4784,10 +5000,12 @@ pub(crate) async fn quickapp_uninstall_checked(
 /// 卸载快应用（管理页/集市共用）：先按手表实装清单确认，已不存在时返回 alreadyAbsent=true。
 #[tauri::command]
 pub async fn quickapp_uninstall(
+    state: tauri::State<'_, AppState>,
     addr: String,
     package_name: String,
 ) -> Result<serde_json::Value, String> {
-    let outcome = quickapp_uninstall_checked(addr, package_name).await?;
+    let outcome = quickapp_uninstall_checked(addr.clone(), package_name.clone()).await?;
+    crate::market::forget_package(&state, &addr, &package_name);
     let already_absent = outcome == QuickAppUninstallOutcome::AlreadyAbsent;
     Ok(serde_json::json!({
         "status": if already_absent { "already_absent" } else { "removed" },
@@ -6038,17 +6256,98 @@ mod rpk_tests {
     use std::io::Write;
     /// 造一个最小 rpk（zip）：entry_name 写入 manifest 内容
     fn make_rpk(entries: &[(&str, &str)]) -> Vec<u8> {
+        make_archive(&entries.iter().map(|(name, body)| (*name, body.as_bytes())).collect::<Vec<_>>())
+    }
+
+    fn make_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Vec::new();
         {
             let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
             let opts = zip::write::FileOptions::default();
             for (name, body) in entries {
                 writer.start_file(*name, opts).unwrap();
-                writer.write_all(body.as_bytes()).unwrap();
+                writer.write_all(body).unwrap();
             }
             writer.finish().unwrap();
         }
         buf
+    }
+
+    fn native_dial() -> Vec<u8> {
+        let mut bin = vec![0u8; 0x200];
+        bin[..4].copy_from_slice(&crate::watchface_bin::MAGIC_BIN.to_le_bytes());
+        bin[0x28..0x31].copy_from_slice(b"123456789");
+        bin[0x68..0x6e].copy_from_slice("计时".as_bytes());
+        bin.extend_from_slice(b"lua/main.lua /goi-canopus/install");
+        bin
+    }
+
+    #[test]
+    fn preview_and_install_reject_mismatched_missing_or_invalid_mwz_bin() {
+        use base64::Engine;
+        let manifest = ("description.xml", b"<_id>987654321</_id>".as_slice());
+        for bytes in [
+            make_archive(&[manifest, ("dial.bin", &native_dial())]),
+            make_archive(&[manifest]),
+            make_archive(&[manifest, ("dial.bin", b"invalid")]),
+        ] {
+            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            for ext in ["mwz", "zip"] {
+                let probe = super::local_payload_probe(data.clone(), ext.into());
+                let install = super::archived_watchface(&bytes, ext, super::get_file_type(&bytes));
+                assert_eq!(probe.err().as_deref(), Some(super::INVALID_WATCHFACE_ARCHIVE));
+                assert_eq!(install.err().as_deref(), Some(super::INVALID_WATCHFACE_ARCHIVE));
+            }
+        }
+    }
+
+    #[test]
+    fn preview_reads_native_app_from_mwz_and_zip() {
+        use base64::Engine;
+        let bin = native_dial();
+        for bytes in [
+            make_archive(&[("description.xml", b"<_id>123456789</_id>"), ("dial.bin", &bin)]),
+            make_archive(&[("nested/dial.bin", &bin)]),
+        ] {
+            for ext in ["mwz", "zip"] {
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let probe = super::local_payload_probe(data, ext.into()).unwrap();
+                assert!(probe.is_native_app);
+                assert_eq!(probe.watchface_name.as_deref(), Some("计时"));
+                assert_eq!(probe.watchface_id.as_deref(), Some("123456789"));
+            }
+        }
+    }
+
+    fn preview(entries: &[(&str, &str)]) -> Result<super::LocalPayloadProbe, String> {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(make_rpk(entries));
+        super::local_payload_probe(data, "rpk".into())
+    }
+
+    #[test]
+    fn local_preview_reads_nested_xiaomi_app_and_vivo_dial_names() {
+        let app = preview(&[("demo/manifest.json",
+            r#"{"package":"com.demo.app","name":"计时器","versionName":"1.2"}"#)]).unwrap();
+        assert_eq!(app.app_name.as_deref(), Some("计时器"));
+        assert_eq!(app.app_version.as_deref(), Some("1.2"));
+        assert_eq!(app.app_package.as_deref(), Some("com.demo.app"));
+        let dial = preview(&[("manifest.json",
+            r#"{"name":"晚霞","router":{"watchfaces":{"watchface":{"id":"107475"}}}}"#)]).unwrap();
+        assert_eq!(dial.watchface_name.as_deref(), Some("晚霞"));
+        assert_eq!(dial.watchface_id.as_deref(), Some("107475"));
+    }
+
+    #[test]
+    fn local_preview_limits_manifest_and_distinguishes_bad_archives() {
+        let large = " ".repeat(1024 * 1024 + 1);
+        assert!(preview(&[("manifest.json", &large)]).err().unwrap().contains("超过"));
+        assert!(preview(&[("demo", "")]).err().unwrap().contains("缺少"));
+        assert!(preview(&[("manifest.json", "{")]).err().unwrap().contains("格式错误"));
+        assert!(preview(&[("../private", "")]).err().unwrap().contains("越界"));
+        assert!(preview(&[("same", ""), ("same", "")]).err().unwrap().contains("重复"));
+        assert!(validate_local_install_package(b"PKbroken").unwrap_err().contains("损坏"));
+        assert!(validate_local_install_package(b"").unwrap_err().contains("为空"));
     }
 
     #[test]
@@ -6060,6 +6359,39 @@ mod rpk_tests {
         archive[central + 24..central + 28].copy_from_slice(&(70u32 * 1024 * 1024).to_le_bytes());
         assert!(validate_local_install_package(&archive).is_err());
         assert!(extract_install_watchface_bin(&archive).is_none());
+    }
+
+    #[test]
+    fn paid_quick_apps_check_brand_and_package_before_install() {
+        let name = "com.wristry.demo";
+        let manifest = ("manifest.json", r#"{"package":"com.wristry.demo","versionCode":1}"#);
+        let vivo = make_rpk(&[manifest, ("com.wristry.demo.vru", "vivo union file")]);
+        let xiaomi = make_rpk(&[manifest, ("app.js", "")]);
+        let dial = make_rpk(&[(
+            "manifest.json",
+            r#"{"package":"com.wristry.demo","router":{"watchfaces":[]}}"#,
+        )]);
+        let check = |data: &[u8], is_vivo| {
+            super::paid_quick_app_package(data, is_vivo, Some(name), Some(name))
+        };
+        assert_eq!(check(&vivo, true).unwrap(), name);
+        assert!(crate::vivo::is_quick_app_rpk(&vivo));
+        // vivo 允许带连字符的包名，不能套用小米的包名规则。
+        let hyphen = make_rpk(&[
+            ("manifest.json", r#"{"package":"com.wristry.vivo-demo","versionCode":1}"#),
+            ("com.wristry.vivo-demo.vru", "vivo union file"),
+        ]);
+        let expected = "com.wristry.vivo-demo";
+        assert_eq!(super::paid_quick_app_package(&hyphen, true, Some(expected), None).unwrap(), expected);
+        assert_eq!(check(&xiaomi, false).unwrap(), name);
+        assert!(check(&vivo, false).is_err());
+        assert!(check(&xiaomi, true).is_err());
+        for is_vivo in [true, false] {
+            assert!(check(&dial, is_vivo).is_err());
+            assert!(check(b"invalid", is_vivo).is_err());
+        }
+        assert!(super::paid_quick_app_package(&vivo, true, Some("other"), Some(name)).is_err());
+        assert!(super::paid_quick_app_package(&vivo, true, Some(name), Some("other")).is_err());
     }
 
     #[test]

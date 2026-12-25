@@ -520,26 +520,28 @@ body {
   backdrop-filter: none;
 }
 
-/* 底部 Tab 栏（第四轮：再往下沉一点——手势区只避让 70%，视觉上离手势条更近，
-   但不至于被压住；4px 是基础留缝） */
+/* 部分 WebView 不上报系统按键高度。取较大值避免重复留白，手势区沿用原有比例。 */
+:root {
+  --pf-bottom-inset: max(var(--pf-nav-h, 0px), env(safe-area-inset-bottom, 0px));
+}
 .safe-bottom {
-  padding-bottom: calc(4px + env(safe-area-inset-bottom, 0px) * 0.7);
+  padding-bottom: calc(4px + max(var(--pf-tab-inset, 0px), env(safe-area-inset-bottom, 0px) * 0.7));
 }
 
 /* 编辑页底部固定操作栏（第三轮：10px + 手势条安全区） */
 .safe-bottom-bar {
-  padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(10px + var(--pf-bottom-inset));
 }
 
 /* 裁剪页底部控制面板（第三轮：14px + 手势条安全区） */
 .safe-bottom-panel {
-  padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(14px + var(--pf-bottom-inset));
 }
 
 /* 底部弹层外层：safe-bottom 只给 Tab 栏留 4px 贴底缝，
    弹层需要 20px 起步的悬浮底距，再叠加手势条安全区（必须写在 .safe-bottom 之后覆盖它）。 */
 .pf-sheet-layer {
-  padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(20px + var(--pf-bottom-inset));
 }
 
 /* 顶栏 = 半透明 + 渐进模糊（.pf-topbar-blur）；底部 Tab 栏 = 半透明底 + 均匀模糊 + 0.5px 发丝线 */
@@ -627,15 +629,25 @@ body {
   :root { --pf-gutter: 16px; }
 }
 .pf-gutter { padding-left: var(--pf-gutter); padding-right: var(--pf-gutter); }
-/* 静止时提示后面还有内容，横向滑动可读到末尾。 */
+/* 列表显示两行，弹层标题完整换行。 */
 .pf-scroll-name {
   min-width: 0;
-  overflow-x: auto;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-/* WebView 会把省略号之后的字形一并裁掉，横滑后改用普通裁切。 */
-.pf-scroll-name[data-scrolled] { text-overflow: clip; }
+[role="dialog"] .pf-scroll-name, .pf-sheet-in .pf-scroll-name {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+.pf-segments button[aria-pressed="true"] {
+  color: var(--pf-primary);
+  box-shadow: inset 0 0 0 1px var(--pf-primary-25), 0 1px 3px var(--pf-bd-8);
+}
 .pf-panel {
   padding: 16px;
   border-radius: 20px;

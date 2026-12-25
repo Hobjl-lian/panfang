@@ -10122,7 +10122,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wf_installer"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "account",
  "aes-gcm",
@@ -10154,16 +10154,19 @@ dependencies = [
  "rc4",
  "reqwest 0.12.28",
  "reqwest_cookie_store",
+ "rustix",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-dialog",
  "tauri-plugin-fs",
  "tauri-plugin-opener",
+ "tempfile",
  "tokio",
  "url",
  "uuid",

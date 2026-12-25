@@ -67,7 +67,7 @@ mod intents {
             return;
         };
         let file_name = String::from(file_name);
-        let Ok(extension) = extension(&file_name) else {
+        let Ok(extension) = incoming_extension(&file_name) else {
             return;
         };
         let uri = String::from(uri);
@@ -331,6 +331,16 @@ pub struct CleanupResult {
 }
 
 pub(super) fn extension(name: &str) -> Result<String, String> {
+    checked_extension(name, false)
+}
+
+// 模块与资源包只转交盘坊主窗口，插件的注册、暂存与接管权限不变。
+#[cfg(any(target_os = "android", test))]
+fn incoming_extension(name: &str) -> Result<String, String> {
+    checked_extension(name, true)
+}
+
+fn checked_extension(name: &str, host: bool) -> Result<String, String> {
     if name.len() > 255
         || name.starts_with('.')
         || name.contains(['/', '\\', ':'])
@@ -346,7 +356,8 @@ pub(super) fn extension(name: &str) -> Result<String, String> {
         .to_ascii_lowercase();
     if extension.is_empty()
         || extension.len() > 32
-        || RESERVED.contains(&extension.as_str())
+        || (RESERVED.contains(&extension.as_str())
+            && !(host && matches!(extension.as_str(), "crpack" | "canopus")))
         || !extension
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
@@ -413,7 +424,7 @@ fn cleanup(dir: &Path, path: &Path) -> Result<CleanupResult, String> {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn android_content_uri(uri: &str) -> Result<reqwest::Url, String> {
+pub(super) fn android_content_uri(uri: &str) -> Result<reqwest::Url, String> {
     reqwest::Url::parse(uri).ok()
         .filter(|url| uri.starts_with("content://") && url.scheme() == "content" && url.has_host())
         .ok_or_else(|| "Android 外部文件必须使用系统授权的 content:// URI".into())
@@ -519,6 +530,16 @@ mod tests {
         for suffix in ["apk", "tar", "gz", "js", "wasm", "exe"] {
             assert_eq!(extension(&format!("example.{suffix}")).as_deref(), Ok(suffix));
         }
+    }
+
+    #[test]
+    fn external_pack_is_reserved_for_the_app() {
+        assert_eq!(incoming_extension("图标.CRPACK").as_deref(), Ok("crpack"));
+        assert!(extension("图标.crpack").is_err());
+        assert!(incoming_extension("../unsafe.crpack").is_err());
+        assert_eq!(incoming_extension("module.canopus").as_deref(), Ok("canopus"));
+        assert!(extension("module.canopus").is_err());
+        assert!(incoming_extension("archive.abp").is_err());
     }
 
     #[test]

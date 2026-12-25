@@ -7,7 +7,6 @@ import { DIAG_FEEDBACK_NOTE_MAX_LENGTH, getDiagTicket, sendDiagFeedback, type Di
 import { PfButton, PfIconButton, SheetCloseButton } from "./Button"
 import { BottomSheet } from "./ModalSheet"
 
-const PROGRESS_STEPS = ["正在检查设备状态", "正在分析失败原因", "正在生成解决步骤"]
 const TICKET_STATUSES = {
   waiting_human: { label: "系统正在跟进", Icon: Clock },
   human_replied: { label: "有新的处理进展", Icon: ChatCircleText },
@@ -65,7 +64,6 @@ export default function SmartDiagSheet({
   const copyOfflineButton = useRef<HTMLButtonElement>(null)
   const isOpen = useRef(false)
   const [loading, setLoading] = useState(initialTicket === undefined)
-  const [progress, setProgress] = useState(0)
   const [canSwitchOffline, setCanSwitchOffline] = useState(false)
   const [offline, setOffline] = useState(false)
   const [ticket, setTicket] = useState<DiagTicket | null>(initialTicket ?? null)
@@ -97,12 +95,8 @@ export default function SmartDiagSheet({
     if (!open || !loading || offline) return
     const elapsed = Date.now() - startedAt
     const escape = window.setTimeout(() => setCanSwitchOffline(true), Math.max(0, 6000 - elapsed))
-    const analysis = window.setTimeout(() => setProgress(1), Math.max(0, 1500 - elapsed))
-    const steps = window.setTimeout(() => setProgress(2), Math.max(0, 6500 - elapsed))
     return () => {
       window.clearTimeout(escape)
-      window.clearTimeout(analysis)
-      window.clearTimeout(steps)
     }
   }, [open, loading, offline, startedAt])
 
@@ -255,27 +249,14 @@ export default function SmartDiagSheet({
               </p>
             ) : (
               <>
-                <p role="status" className="sr-only">{PROGRESS_STEPS[progress]}</p>
+                <p role="status" className="sr-only">正在分析，请稍候</p>
                 <div className="flex flex-col items-center px-2 py-3 text-center">
                   <span aria-hidden="true" className="grid size-12 place-items-center rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)]">
                     <CircleNotch className="size-5 motion-safe:animate-spin" weight="bold" />
                   </span>
                   <p className="mt-3 pf-fs-15 font-semibold leading-snug text-[var(--pf-ink)]">
-                    {PROGRESS_STEPS[progress]}
+                    正在分析，请稍候
                   </p>
-                  <ol role="list" className="mt-4 flex w-full list-none flex-col items-center gap-2">
-                    {PROGRESS_STEPS.map((step, index) => (
-                      <li key={step} aria-current={index === progress ? "step" : undefined}
-                        className={`inline-flex items-center justify-center gap-2 pf-fs-13 leading-snug ${index === progress ? "font-medium text-[var(--pf-ink)]" : index < progress ? "text-[var(--pf-primary)]" : "text-[var(--pf-i-60)]"}`}>
-                        <span aria-hidden="true" className={`grid size-5 shrink-0 place-items-center rounded-full pf-fs-11 font-semibold tabular-nums ${index <= progress ? "bg-[var(--pf-primary-10)] text-[var(--pf-primary)]" : "bg-[var(--pf-card)] text-[var(--pf-i-60)]"}`}>
-                          {index < progress ? <Check className="size-3" weight="bold" />
-                            : index === progress ? <CircleNotch className="size-3 motion-safe:animate-spin" weight="bold" />
-                            : index + 1}
-                        </span>
-                        <span>{step}</span>
-                      </li>
-                    ))}
-                  </ol>
                 </div>
                 <p className="mt-3 text-center pf-fs-12 text-[var(--pf-i-60)] text-balance">
                   仅上传已脱敏的运行日志用于排查，不包含照片与账号密码

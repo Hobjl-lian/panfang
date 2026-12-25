@@ -34,5 +34,3 @@ cargo tauri android build --apk --target aarch64
 ## 许可
 
 客户端采用 [AGPL-3.0](./LICENSE)。上游署名和第三方许可见 [README](./README.md) 与 [第三方许可清单](./THIRD_PARTY_LICENSES.md)。
-
-项目主页 <https://github.com/Hobjl-lian/panfang>

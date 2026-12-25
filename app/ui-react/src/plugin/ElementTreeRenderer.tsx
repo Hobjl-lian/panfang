@@ -1,3 +1,4 @@
+import { PfCheckbox } from "../components/Button";
 /**
  * 盘坊创作者插件系统 — API 2–4 白名单元素树安全渲染器
  *
@@ -487,7 +488,7 @@ function PluginNodeView({ node }: { node: SanitizedElementNode }) {
           aria-label={node.props["aria-label"]}
           className={
             useDefaultStyle
-              ? "inline-flex items-center justify-center gap-1.5 min-h-10 px-4 py-2 rounded-2xl bg-[var(--pf-primary)] text-white pf-fs-14 font-semibold disabled:opacity-45 cursor-pointer pf-press"
+              ? "inline-flex items-center justify-center gap-1.5 min-h-11 px-4 py-2 rounded-2xl bg-[var(--pf-primary-solid)] text-white pf-fs-14 font-semibold disabled:opacity-45 cursor-pointer pf-press"
               : undefined
           }
           {...handlers}
@@ -538,7 +539,6 @@ function PluginNodeView({ node }: { node: SanitizedElementNode }) {
           node={node}
           style={style}
           isDisabled={isDisabled}
-          useDefaultStyle={useDefaultStyle}
           handlers={handlers}
           fire={fire}
         />
@@ -905,7 +905,7 @@ function PluginInputNode({
       style={style}
       className={
         useDefaultStyle
-          ? "w-full rounded-2xl bg-[var(--pf-control-bg)] border border-[var(--pf-bd-10)] px-3.5 py-2 pf-fs-14 text-[var(--pf-ink)] placeholder:text-[var(--pf-i-35)] focus:outline-none focus:border-[var(--pf-primary)]"
+          ? "w-full rounded-2xl bg-[var(--pf-control-bg)] border border-[var(--pf-bd-10)] px-3.5 py-2 pf-fs-14 text-[var(--pf-ink)] placeholder:text-[var(--pf-muted)] focus:outline-none focus:border-[var(--pf-primary)]"
           : undefined
       }
       {...handlers}
@@ -950,7 +950,7 @@ function PluginTextareaNode({
       style={style}
       className={
         useDefaultStyle
-          ? "w-full rounded-2xl bg-[var(--pf-control-bg)] border border-[var(--pf-bd-10)] px-3.5 py-2 pf-fs-14 text-[var(--pf-ink)] placeholder:text-[var(--pf-i-35)] focus:outline-none focus:border-[var(--pf-primary)] resize-y"
+          ? "w-full rounded-2xl bg-[var(--pf-control-bg)] border border-[var(--pf-bd-10)] px-3.5 py-2 pf-fs-14 text-[var(--pf-ink)] placeholder:text-[var(--pf-muted)] focus:outline-none focus:border-[var(--pf-primary)] resize-y"
           : undefined
       }
       {...handlers}
@@ -989,13 +989,14 @@ function PluginSwitchNode({
     <button
       type="button"
       role="switch"
+      aria-label={node.props["aria-label"] || node.props.label || "开关"}
       aria-checked={checked}
       disabled={isDisabled}
       style={style}
       className={
         useDefaultStyle
-          ? `inline-flex items-center w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer disabled:opacity-45 ${
-              checked ? "bg-[var(--pf-primary)]" : "bg-[var(--pf-bg-10)]"
+          ? `relative inline-flex items-center w-11 h-6 rounded-full p-0.5 after:absolute after:inset-x-0 after:-inset-y-2.5 transition-colors cursor-pointer disabled:opacity-45 ${
+              checked ? "bg-[var(--pf-primary-solid)]" : "bg-[var(--pf-i-35)]"
             }`
           : undefined
       }
@@ -1021,14 +1022,12 @@ function PluginCheckboxNode({
   node,
   style,
   isDisabled,
-  useDefaultStyle,
   handlers,
   fire,
 }: {
   node: SanitizedElementNode;
   style: CSSProperties;
   isDisabled: boolean;
-  useDefaultStyle: boolean;
   handlers: Record<string, (ev: unknown) => void>;
   fire: (t: PluginUiEventType, p?: string) => void;
 }) {
@@ -1039,21 +1038,15 @@ function PluginCheckboxNode({
   }, [node.props.checked]);
 
   return (
-    <label className="inline-flex items-center gap-2 cursor-pointer" style={style}>
-      <input
-        type="checkbox"
-        checked={checked}
-        disabled={isDisabled}
-        className={useDefaultStyle ? "size-4 accent-[var(--pf-primary)]" : undefined}
-        {...handlers}
-        onChange={(e) => {
-          const next = e.target.checked;
-          setChecked(next);
-          fire("CHANGE", String(next));
-        }}
-      />
+    <PfCheckbox style={style} checked={checked} disabled={isDisabled} {...handlers}
+      aria-label={node.content ? undefined : "插件选项"}
+      onChange={(e) => {
+        const next = e.target.checked;
+        setChecked(next);
+        fire("CHANGE", String(next));
+      }}>
       {node.content && <span className="pf-fs-14 text-[var(--pf-ink)]">{node.content}</span>}
-    </label>
+    </PfCheckbox>
   );
 }
 

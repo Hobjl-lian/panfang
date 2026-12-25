@@ -1,3 +1,5 @@
+import { resourcePurpose, type ResourcePurpose } from "./app/resourceProfile";
+import { marketUsesDial, paidPurpose } from "./app/marketUtils";
 import {useMarketPager} from "./app/useMarketPager";
 import { useGrowth } from "./app/useGrowth";
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useId, useMemo, lazy, Suspense } from "react";
@@ -12,6 +14,11 @@ import {
   matchesBlockedModel,
   matchesXiaomiDeviceCode,
   isPaidMarketFace,
+  isPaidQuickApp,
+  paidQuickAppStatus,
+  resolvePaidResources,
+  selectPaidVariant,
+  variantMatchesVendor,
   selectFirmwareVariant,
   parseVersionCode,
   resourceDeviceCode,
@@ -58,11 +65,12 @@ import {
   resolveCtl,
   rotateVec,
   randomWatchfaceId,
-  isValidWatchfaceId,
   formatBytes,
   type LocalPayloadProbe,
   type MarketFace,
-  type MarketPreviewPackage,
+  type MarketTrialManifest,
+  type MarketTrialFile,
+  type TrialSelection,
   type MarketBanner,
   type MarketList
 } from "./tauri";
@@ -73,7 +81,6 @@ import { PF_LARGE_ACTION_CLASS } from "./components/Button";
 import type { InstallRecoveryAction } from "./components/InstallSheet";
 import { FlapRescueSheet } from "./components/FlapRescueSheet";
 import MarketFilterPopover from "./components/MarketFilterPopover";
-import { MarketPreviewPicker } from "./components/MarketPreviewPicker";
 import { OrderClaimSheet, type OrderClaimResult } from "./components/OrderClaimSheet";
 import { MiLogConnectSheet } from "./components/MiLogConnectSheet";
 import {
@@ -209,6 +216,7 @@ import {
   marketInstallState,
   isMarketQuickAppInstalled,
 } from "./app/marketUtils";
+import { createPaidInstallReader } from "./app/paidInstalls";
 import { scrollBehavior, transitionPage, usePageMotion, useTabMotion } from "./hooks/usePageMotion";
 import { useRubberBand } from "./hooks/useRubberBand";
 import {
@@ -227,7 +235,7 @@ import {
   deviceDialKey, emptyDeviceSnapshot, forgetDeviceSnapshots, normalizeMac,
   readDeviceSnapshot, updateDeviceSnapshot, type DeviceSnapshot
 } from "./app/deviceStore";
-import { paidAccountKey, readPaidDisplay, writePaidDisplay } from "./app/paidCache";
+import { paidAccountKey, paidCacheBucketKey, readPaidDisplay, writePaidDisplay } from "./app/paidCache";
 import {
   marketCacheBucketKey,
   readMarketAppsCache,
@@ -235,13 +243,25 @@ import {
   writeMarketAppsCache,
   writeMarketFacesCache,
 } from "./app/marketCache";
-import { isCanopusModule, resourceCreator } from "./app/firmwareResources";
+import { isCanopusModule, isResourcePack, resourceCreator } from "./app/firmwareResources";
+import { packReloadGuide, packUpdateGuide, resourceProfile } from "./app/resourceProfile";
+import { meetsVersion, missingRequirement, officialHardwareMatches, verifiedManager } from "./app/resourceRequirements";
+import { parseDeviceRuntime } from "./app/deviceSections";
+import { sameInstalledApp, sameInstalledDial, sameSession, type RemovalSession } from "./app/deviceRemoval";
+import { readResourceRecords, recordResource, completeSupplement, supplementReady, forgetInstalledResource, pruneResourceRecords } from "./app/resourceRecords";
+import { grantRequirement, verifiedInstaller, type PaidPluginGrant } from "./plugin/paidAuthorization";
+import { selectDeviceSection } from "./app/deviceSections";
 import { MainTabsView } from "./pages/MainTabsView";
 import { SettingsSubPages } from "./pages/SettingsSubPages";
 import { PaidAndPhotoPages } from "./pages/PaidAndPhotoPages";
 import { MarketDetailPage } from "./pages/MarketDetailPage";
 import { AboutPages } from "./pages/AboutPages";
+import { localCheckState, localTitle, freeDialId } from "./app/localInstall";
+import { checkLocalTargets, moduleName } from "./app/localTargets";
+import { installIssue, missingPurchase, purchaseIssue, rebootNotice, translatedInstallMessage, unknownInstall } from "./app/installIssues";
+import { useHighRiskConfirmation } from "./app/useHighRiskConfirmation";
 import { AppOverlays } from "./components/AppOverlays";
+import { ResourceHistorySheet, type HistoryRequest } from "./components/ResourceHistory";
 import { AppUpdateSheet } from "./components/AppUpdateSheet";
 import {
   buildBundledResourcesPlan,
@@ -250,6 +270,7 @@ import {
   cleanupStagedExternalFile,
   clearTwoStageProgress,
   getTwoStageInstallState,
+  subscribeTwoStageInstallState,
   completeQueuedCanopusCompanionInstall,
   clearStandalonePluginQueueState,
   dismissStandalonePluginQueueTask,
@@ -421,36 +442,25 @@ function useAppController() {
   const STATUS_PROBE_TIMEOUT_MS = 8000;
   /** 掉线后正在自动重连（Rust 接管）：设备行显示「重连中…」而不是「未连接设备」 */
   const [linkRetrying, setLinkRetrying] = useState(false);
-  /** vivo 设置页展示：绑定状态 / 上次通道 / 固件（只在 settings_device 打开时刷新） */
+  /** vivo 设置页展示：绑定状态 / 上次通道 */
   const [vivoBindState, setVivoBindState] = useState<{
     label?: string;
     channel?: string | null;
     isAuthed?: boolean | null;
   } | null>(null);
-  const [vivoDeviceInfo, setVivoDeviceInfo] = useState<{
-    model?: string;
-    firmwareVersion?: string;
-    osVersion?: string;
-  } | null>(null);
-
-  // 设置 › 设备与连接：vivo 用户打开页面时拉一次绑定状态与固件信息（失败静默）
+  // 设置 › 设备与连接：vivo 用户打开页面时拉一次绑定状态（失败静默）
   useEffect(() => {
     if ((currentStep !== "settings_device" && currentStep !== "device_detail") || deviceVendor() !== "vivo" || !isDeviceConnected) {
       setVivoBindState(null);
-      setVivoDeviceInfo(null);
       return;
     }
     const addr = selectedDevice.id;
     let alive = true;
     void (async () => {
       try {
-        const [bind, info] = await Promise.all([
-          invoke?.("vivo_binding_state", { addr }),
-          invoke?.("device_get_data", { addr, dataType: "info" }),
-        ]);
+        const bind = await invoke?.("vivo_binding_state", { addr });
         if (!alive) return;
         setVivoBindState((bind as { label?: string; channel?: string | null } | null) ?? null);
-        setVivoDeviceInfo((info as typeof vivoDeviceInfo) ?? null);
       } catch (err) {
         if (alive) console.error("[settings_device] 读取 vivo 信息失败：", err);
       }
@@ -651,6 +661,20 @@ function useAppController() {
   const [installStallCanCancel, setInstallStallCanCancel] = useState(false);
   const [installWaitStatus, setInstallWaitStatus] = useState<string | null>(null);
   const installStallCancelRef = useRef<(() => void) | null>(null);
+  const [resourceQueue, setResourceQueue] = useState<"queued" | "running" | null>(null);
+  const activeResourceTask = useRef<string | null>(null);
+  const [cancelingResource, setCancelingResource] = useState(false);
+  const cancelResource = async () => {
+    const id = activeResourceTask.current;
+    if (!invoke || !id || resourceQueue !== "queued" || cancelingResource) return;
+    setCancelingResource(true);
+    try {
+      await cancelCanopusQueueTask(id, invoke);
+    } catch {
+      // 排队与开始写入可能恰好同时发生，由状态查询校正。
+      if (activeResourceTask.current === id) setResourceQueue("running");
+    } finally { setCancelingResource(false); }
+  };
   const withStallGuard = async <T,>(promise: Promise<T>, requestCancel?: () => Promise<unknown>): Promise<T> => {
     const startedAt = Date.now();
     let cancelRequested = false;
@@ -662,10 +686,12 @@ function useAppController() {
       try {
         const accepted = await requestCancel();
         if (accepted === false && installStallCancelRef.current === cancel) {
+          cancelRequested = false;
           setInstallWaitStatus("当前无法取消，正在等待安装结果…");
         }
       } catch {
         if (installStallCancelRef.current === cancel) {
+          cancelRequested = false;
           setInstallWaitStatus("当前无法取消，正在等待安装结果…");
         }
       }
@@ -694,6 +720,12 @@ function useAppController() {
    */
   const humanize = (err: unknown, step?: string, xiaomiQuickApp = false): string => {
     const raw = String(err);
+    if (step?.startsWith("install") || step === "pick_file") {
+      const translated = purchaseIssue(err, paidAfdianBound) || translatedInstallMessage(err);
+      if (translated) return translated;
+      const issue = installIssue(err);
+      if (issue) return issue.reason;
+    }
     // HTTP 状态码只在首行报错里认：后面是调用栈，行号里也会出现 401
     const head = raw.split("\n")[0];
     if (/\bCANCELLED_BY_USER\b|(?:^|[:：])\s*cancelled\b|已取消安装/i.test(head)) {
@@ -707,7 +739,16 @@ function useAppController() {
     const authorizeFailure = /^market_download_authorize_(timeout|connect|unknown):/.exec(head);
     const batteryWarning = /手环电量较低（当前 \d+%），为避免安装中断请先充电至 \d+% 以上再试/.exec(head);
     const storageWarning = /手环剩余空间不足（约 [\d.]+ [KM]B，该原生应用需要约 [\d.]+ [KM]B），请先在管理页删除不需要的表盘再试/.exec(head);
-    if (authorizeFailure) {
+    if (head.includes("trial_quota_exceeded")) {
+      code = "trial_quota_exceeded";
+      msg = "今天的试用名额已用完，已试用的作品仍可重装";
+    } else if (head.includes("试用版已更新")) {
+      code = "trial_changed";
+      msg = "试用版已更新，请返回详情页重新选择";
+    } else if (head.includes("client_upgrade_required")) {
+      code = "client_upgrade_required";
+      msg = "请更新盘坊后再安装";
+    } else if (authorizeFailure) {
       const reason = authorizeFailure[1];
       code = `market_download_authorize_${reason}`;
       if (reason === "timeout") {
@@ -811,13 +852,9 @@ function useAppController() {
     } else if (raw.includes("device_limit")) {
       code = "device_limit";
       msg = "请更新盘坊并连接原穿戴设备，仍无法安装请联系技术支持";
-    } else if (
-      raw.includes("license_revoked") ||
-      raw.includes("没有该产品的授权") ||
-      raw.includes("授权已被回收")
-    ) {
+    } else if (purchaseIssue(raw, paidAfdianBound)) {
       code = "not_licensed";
-      msg = "这项资源不在你的授权里，请确认已用购买它的爱发电账号完成绑定";
+      msg = purchaseIssue(raw, paidAfdianBound)!;
     } else if (/\bdownload_burst_limited\b/i.test(head)) {
       code = "download_burst_limited";
       msg = "下载请求过于频繁，请等约 1 分钟再试";
@@ -1109,7 +1146,23 @@ function useAppController() {
   const paidSessionRevision = useRef(0);
   const paidUnbinding = useRef(false);
   const paidListForeground = useRef<number | null>(null);
-  const [paidSnapshot, setPaidSnapshot] = useState(readPaidDisplay);
+  const [bootBucket] = useState(() => marketCacheBucketKey({
+    vendor: selectedDevice.brand === "vivo" ? "vivo" : "xiaomi",
+    deviceId: selectedDevice.id,
+    model: selectedDevice.model,
+  }));
+  const [bootMarketCache] = useState(() => ({
+    faces: readMarketFacesCache(bootBucket),
+    apps: readMarketAppsCache(bootBucket),
+  }));
+  const [bootPaidBucket] = useState(() => {
+    const screen = bootMarketCache.faces?.screen ?? bootMarketCache.apps?.screen;
+    const code = selectedDevice.brand === "vivo" ? null : getXiaomiDeviceCode(null, selectedDevice.model);
+    return paidCacheBucketKey(bootBucket, {
+      deviceCode: code ?? bootMarketCache.faces?.deviceCode, w: screen?.[0], h: screen?.[1],
+    });
+  });
+  const [paidSnapshot, setPaidSnapshot] = useState(() => readPaidDisplay(bootPaidBucket));
   const paidAccount = useRef(paidSnapshot?.accountKey ?? null);
   const [paidSnapshotStatus, setPaidSnapshotStatus] =
     useState<"idle" | "cached" | "confirmed" | "error">(() => paidSnapshot ? "cached" : "idle");
@@ -1156,14 +1209,6 @@ function useAppController() {
     }));
     return paidSnapshotStatus === "confirmed" ? live : (paidSnapshot?.products ?? live);
   }, [paidSnapshotStatus, paidSnapshot, paidProducts]);
-  /**
-   * 有新版本的已购资源数（首页卡片角标 + 文案用）：
-   * 单位是**资源**（一个购买链接一个），行内有任一设备行可更新就算一个。
-   */
-  const paidUpdateCount = paidProducts.reduce(
-    (n, p) => n + (p.variants.some(v => v.has_update) ? 1 : 0),
-    0
-  );
   const [paidShopUrl, setPaidShopUrl] = useState<string | null>(null);
   /** 绑定方式：oauth（爱发电授权页，正式） / dev（联调） / none（未开放） */
   const [paidMode, setPaidMode] = useState<"oauth" | "dev" | "none" | null>(null);
@@ -1193,7 +1238,6 @@ function useAppController() {
     product: PaidProduct;
     variant: PaidVariant;
     fileIds: string[] | null;
-    autoSwitch?: boolean;
     companionTakeover?: ResourcePluginInstallConfig;
   } | null>(null);
   /** 多包体安装前的「勾选包体」浮层：files = 该版本全部包体（顺序即表盘1..N），picked = 勾选状态 */
@@ -1255,13 +1299,15 @@ function useAppController() {
   /** 外部模块（视频/景深等）交给浮层的安装任务：失败重试时按它重跑 */
   const customInstallTaskRef = useRef<{
     name: string;
-    kind?: "watchface" | "quickapp";
+    localFile?: boolean;
+    nativeApp?: boolean;
+    kind?: "watchface" | "quickapp" | "device" | "module" | "pack";
     run: () => Promise<void>;
     onSuccess?: () => void;
     errorMessage?: (err: unknown) => string;
   } | null>(null);
   /** 这次本地安装装的是什么：表盘有「设为当前」那一步，快应用没有 → 进度文案要分开 */
-  const installKindRef = useRef<"watchface" | "quickapp">("watchface");
+  const installKindRef = useRef<"watchface" | "quickapp" | "device" | "module" | "pack">("watchface");
   const [installProgress, setInstallProgress] = useState(0);
   /** 安装剩余时间（秒）：按最近十几秒的进度增量估；还没攒够样本时是 null */
   const [installEtaSec, setInstallEtaSec] = useState<number | null>(null);
@@ -1299,28 +1345,16 @@ function useAppController() {
   /** 本地安装的待装文件（失败重试要用同一份字节或作品 ID，不再让用户重选文件） */
   const localInstall = useRef<{
     addr: string;
+    appPackage?: string | null;
     b64?: string;
     projectId?: string;
     ext: string;
     kind?: string;
     rewriteId?: string;
     isNativeApp?: boolean;
-    autoSwitch?: boolean;
   } | null>(null);
 
   // —— 集市（免费表盘）：启动时同步恢复上次设备快照，杀后台重开点进集市秒出列表 ——
-  const [bootMarketCache] = useState(() => {
-    const key = marketCacheBucketKey({
-      vendor: boot.device?.brand === "vivo" ? "vivo" : "xiaomi",
-      deviceId: boot.device?.id ?? selectedDevice.id,
-      model: boot.device?.model ?? selectedDevice.model,
-    });
-    return {
-      key,
-      faces: readMarketFacesCache(key),
-      apps: readMarketAppsCache(key),
-    };
-  });
   const [marketFaces, setMarketFaces] = useState<MarketFace[]>(() => bootMarketCache.faces?.faces ?? []);
   const [marketBanners, setMarketBanners] = useState<MarketBanner[]>(() => bootMarketCache.faces?.banners ?? []);
   const [marketLoaded, setMarketLoaded] = useState(() => !!bootMarketCache.faces);
@@ -1362,21 +1396,28 @@ function useAppController() {
     name: string;
     deviceLabel: string;
     firmwareVersion: string;
-    autoSwitch: boolean;
-    onConfirm: (autoSwitch: boolean) => void;
+    pack?: boolean;
+    module?: boolean;
+    notice?: string;
+    onConfirm: () => void;
   } | null>(null);
   /** 「刷新授权」进行中：按钮转「刷新中…」并禁用，避免连点 */
   const [marketOwnedRefreshing, setMarketOwnedRefreshing] = useState(false);
   const marketOwnedAskTitleId = useId();
-  // —— 集市分类（表盘 / 快应用）：各自保留状态，切换时互不干扰 ——
-  const [marketMode, setMarketMode] = useState<"watchface" | "quickapp">("watchface");
+  // —— 集市按用途分栏。非表盘作品共用一份目录 ——
+  const [marketMode, setMarketMode] = useState<ResourcePurpose>("watchface");
   /** 切换分类前那一刻的滚动位置：切换后保持在这个位置（同一个页面，只是内容替换） */
   const marketSwitchScrollRef = useRef(0);
   /** 上一次的集市分类：识别「这次刷新是不是分类切换」，切换那次走静默刷新 */
-  const marketModePrevRef = useRef<"watchface" | "quickapp">("watchface");
+  const marketModePrevRef = useRef<ResourcePurpose>("watchface");
   /** 当前查看/运行的插件 ID（供 plugin/detail 与 plugin/run 页面使用） */
   const [activePluginId, setActivePluginId] = useState<string | null>(null);
   const [marketApps, setMarketApps] = useState<MarketFace[]>(() => bootMarketCache.apps?.apps ?? []);
+  // 首屏分页未必有每一类作品，栏目随目录快照更新，不能由搜索结果决定。
+  const [appCatalogue, setAppCatalogue] = useState(() => ({
+    hasCanopusModules: bootMarketCache.apps?.hasCanopusModules,
+    hasResourcePacks: bootMarketCache.apps?.hasResourcePacks,
+  }));
   const [marketAppsLoaded, setMarketAppsLoaded] = useState(() => !!bootMarketCache.apps);
   const [marketAppsLoading, setMarketAppsLoading] = useState(false);
   const [marketAppsError, setMarketAppsError] = useState<string | null>(null);
@@ -1392,12 +1433,17 @@ function useAppController() {
   const marketTarget = useRef<{
     face: MarketFace;
     addr: string;
-    autoSwitch?: boolean;
     companionTakeover?: ResourcePluginInstallConfig;
   } | null>(null);
-  const [previewPicker, setPreviewPicker] = useState<{ face: MarketFace; addr: string } | null>(null);
-  const previewResume = useRef<{ face: MarketFace; addr: string; packages: MarketPreviewPackage[] } | null>(null);
-  const previewProgressLabel = useRef("");
+  const [trialPicker, setTrialPicker] = useState<TrialSelection | null>(null);
+  const [trialLoading, setTrialLoading] = useState(false);
+  const trialRequest = useRef(0);
+  const trialProgressLabel = useRef("");
+  useEffect(() => {
+    trialRequest.current++;
+    setTrialPicker(null);
+    setTrialLoading(false);
+  }, [currentStep, marketDetail?.id, selectedDevice.id, !!(marketDetail && findOwnedPaidForMarketFace(marketDetail, paidProducts))]);
 
   const closeMarketFilters = () => {
     setMarketTagMenu(false);
@@ -1420,7 +1466,7 @@ function useAppController() {
     });
   };
 
-  /** 本地安装确认页：选完文件先停在这里（显示文件信息 + 可选的「复写表盘 ID」） */
+  /** 文件保留到确认或退出，避免二次读取。 */
   const [pendingLocal, setPendingLocal] = useState<{
     addr: string;
     b64: string;
@@ -1429,22 +1475,14 @@ function useAppController() {
     size: number;
     kind: LocalPayloadProbe["kind"];
     originalId: string | null;
-    /** vivo 快应用才有：manifest 里的应用名 / 包名 / 版本 */
-    appName: string | null;
+    /** 快应用的安装标识和版本 */
     appPackage: string | null;
     appVersion: string | null;
     isNativeApp: boolean;
-    watchfaceName: string | null;
   } | null>(null);
-  /** 本地安装原生应用时是否自动切到载体表盘（方便直接点激活按钮） */
-  const [localAutoSwitch, setLocalAutoSwitch] = useState(true);
-  /** 是否复写 ID（默认关：不改文件的行为和以前一致，用户自己选） */
+  const localCheck = useRef(0);
   const [rewriteIdOn, setRewriteIdOn] = useState(false);
-  /** 复写用的新 ID（默认随机生成，用户可改） */
-  const [rewriteId, setRewriteId] = useState("");
-  /** 手环上已有的表盘 ID（只用于确认页提前提示冲突；null = 还没取到） */
   const [deviceIdList, setDeviceIdList] = useState<string[] | null>(null);
-  /** 列表没取到（断链/超时）：确认页如实说「安装时再查一遍」，不假装已核对 */
   const [deviceIdFailed, setDeviceIdFailed] = useState(false);
 
   const [dials, setDials] = useState<InstalledDial[]>(() => boot.deviceSnapshot?.dials ?? boot.dials);
@@ -1460,7 +1498,7 @@ function useAppController() {
   const quickAppsAddr = useRef<string | null>(null);
   const [quickAppsLoading, setQuickAppsLoading] = useState(false);
   const [uninstallingQuickAppPkg, setUninstallingQuickAppPkg] = useState<string | null>(null);
-  const [uninstallConfirmApp, setUninstallConfirmApp] = useState<InstalledQuickApp | null>(null);
+  const [uninstallConfirmApp, showUninstallApp] = useState<(InstalledQuickApp & { session: RemovalSession }) | null>(null);
   /** 本地视频表盘作品：按成品表盘 ID 索引，管理页据此标「视频」并接回制作页 */
   const [videoDialProjects, setVideoDialProjects] = useState<
     Record<string, VideoDialProject>
@@ -1521,8 +1559,8 @@ function useAppController() {
   const tabMarketScroll = useScrollMemory("main/market", {
     retained: true,
     active: currentStep === "main" && activeTab === "market",
-    ready: marketMode === "quickapp" ? marketAppsLoaded : marketLoaded,
-    itemCount: marketMode === "quickapp" ? marketApps.length : marketFaces.length,
+    ready: marketMode !== "watchface" ? marketAppsLoaded : marketLoaded,
+    itemCount: marketMode !== "watchface" ? marketApps.length : marketFaces.length,
   });
   const tabPluginsScroll = useScrollMemory("main/plugins", {
     retained: true,
@@ -1609,7 +1647,7 @@ function useAppController() {
    * 会把超出卡片的浮层裁掉。这里记下按钮位置，浮层统一画在页面顶层。
    */
   const [actionSheetPos, setActionSheetPos] = useState<{ left: number; top: number } | null>(null);
-  const [uninstallConfirmDial, setUninstallConfirmDial] = useState<InstalledDial | null>(null);
+  const [uninstallConfirmDial, setUninstallConfirmDial] = useState<(InstalledDial & { session: RemovalSession }) | null>(null);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [xiaomiLoggingOut, setXiaomiLoggingOut] = useState(false);
   /** 爱发电账号的二次确认框：退出登录 / 换账号（换账号 = 退出后直接去授权页） */
@@ -1876,7 +1914,7 @@ function useAppController() {
     setMarketOwnedAsk(false);
     setNativeInstallAsk(null);
     setNativeUninstallRebootTip(null);
-    setPreviewPicker(null);
+    setTrialPicker(null);
     // 从「怎么连上手环」返回 → 把设备浮窗还回去（它才是上一级界面，用户 2026-10-07 要求）
     if (helpFromDrawer.current && step !== "connect_help") {
       helpFromDrawer.current = false;
@@ -2100,28 +2138,56 @@ function useAppController() {
     model: null,
     name: null
   });
-  const xiaomiInfoAddr = isDeviceConnected && deviceVendor() === "xiaomi" ? connected.current.addr : null;
-  const [xiaomiInfo, setXiaomiInfo] = useState<{ addr: string; info: XiaomiDeviceInfo } | null>(null);
-  const xiaomiDeviceInfo = xiaomiInfo && xiaomiInfo.addr === xiaomiInfoAddr ? xiaomiInfo.info : null;
+  const resourceVendor = deviceVendor();
+  const infoAddr = isDeviceConnected ? connected.current.addr : null;
+  const [deviceInfo, setDeviceInfo] = useState<{
+    addr: string;
+    info: XiaomiDeviceInfo & { osVersion?: string; firmware_version?: string };
+  } | null>(null);
+  const currentInfo = deviceInfo && deviceInfo.addr === infoAddr ? deviceInfo.info : null;
+  const xiaomiDeviceInfo = resourceVendor === "xiaomi" ? currentInfo : null;
+  const vivoDeviceInfo = resourceVendor === "vivo" ? currentInfo : null;
   const xiaomiSavedModel = connected.current.model || connected.current.name || undefined;
-  const xiaomiDeviceCode = xiaomiInfoAddr
+  const xiaomiDeviceCode = infoAddr && resourceVendor === "xiaomi"
     ? getXiaomiDeviceCode(xiaomiDeviceInfo, xiaomiSavedModel)
     : null;
-  const paidListArgs = () => ({
-    deviceCode: xiaomiDeviceCode,
-    deviceFirmware: xiaomiDeviceInfo?.firmwareVersion || null,
+  const resourceModel = (isDeviceConnected && connected.current.model) || selectedDevice.model || "";
+  const resourceFirmware = currentInfo?.firmwareVersion || currentInfo?.firmware_version || null;
+  const resourceCode = resourceVendor === "xiaomi" ? xiaomiDeviceCode ?? getXiaomiDeviceCode(null, resourceModel) : null;
+  const resourceBucket = marketCacheBucketKey({
+    vendor: resourceVendor,
+    deviceId: (isDeviceConnected && connected.current.addr) || selectedDevice.id,
+    deviceCode: resourceCode,
+    model: resourceModel,
+    firmware: resourceFirmware,
   });
+  const historyDeviceFilters = (currentScreen: [number, number] | null) => {
+    const screen = currentScreen && marketDetail && currentStep === "market_detail" &&
+      equivalentS3S4Canvas(resourceCode, currentScreen, marketDetail.screen) ? marketDetail.screen : currentScreen;
+    return {
+      vendor: resourceVendor, model: resourceModel || null, deviceCode: resourceCode ?? marketDeviceCode,
+      w: screen?.[0], h: screen?.[1],
+    };
+  };
+  const paidFilters = historyDeviceFilters(paidScreen ?? marketScreen);
+  const paidBucket = paidCacheBucketKey(resourceBucket, paidFilters);
+  // 启动和安装后的异步回调可能早于设备信息就绪，按发请求时的设备写回。
+  const resourceDevice = {
+    bucket: resourceBucket, paidBucket, paidArgs: { ...paidFilters, deviceFirmware: resourceFirmware, addr: connected.current.addr || selectedDevice.id },
+  };
+  const resourceDeviceRef = useRef(resourceDevice);
+  resourceDeviceRef.current = resourceDevice;
 
   useEffect(() => {
-    setXiaomiInfo(null);
+    setDeviceInfo(null);
     const inv = invoke;
-    if (!xiaomiInfoAddr || !inv) return;
+    if (!infoAddr || !inv) return;
     let cancelled = false;
     const read = async () => {
       try {
-        const info = await inv("device_get_data", { addr: xiaomiInfoAddr, dataType: "info" }) as XiaomiDeviceInfo;
-        if (!cancelled && connected.current.addr === xiaomiInfoAddr) {
-          setXiaomiInfo({ addr: xiaomiInfoAddr, info });
+        const info = await inv("device_get_data", { addr: infoAddr, dataType: "info" });
+        if (!cancelled && connected.current.addr === infoAddr && info) {
+          setDeviceInfo({ addr: infoAddr, info });
         }
       } catch {
         // 普通资源不依赖固件号；设备信息读取失败时只拦截固件绑定的资源。
@@ -2129,7 +2195,7 @@ function useAppController() {
     };
     void read();
     return () => { cancelled = true; };
-  }, [xiaomiInfoAddr]);
+  }, [infoAddr]);
 
   /** 各设备最近一次读到的电量（按 mac 缓存，刷新设备列表时不丢） */
   const batteryOf = useRef<Record<string, number>>({});
@@ -2305,7 +2371,8 @@ function useAppController() {
   /** 表盘载体原生应用安装完成后的三步激活引导卡 */
   const [installedNativeGuide, setInstalledNativeGuide] = useState<{
     name: string;
-    switched: boolean;
+    status?: string;
+    steps?: Array<{ title: string; desc: string }>;
   } | null>(null);
   /** 卸载原生应用载体表盘后的重启手环提醒 */
   const [nativeUninstallRebootTip, setNativeUninstallRebootTip] = useState<{
@@ -2397,7 +2464,7 @@ function useAppController() {
     toastTimerRef.current = window.setTimeout(() => {
       toastTimerRef.current = null;
       setToast(null);
-    }, msg.length > 20 ? 3800 : 2600);
+    }, msg.length > 20 ? Math.min(12000, 4400 + msg.length * 85) : kind === "error" ? 4400 : 2600);
   }, []);
 
   // 卸载时收掉未触发的定时器，避免回调落到已卸载的组件上
@@ -2747,6 +2814,7 @@ function useAppController() {
     activeDeviceAddr.current = addr;
     deviceViewRevision.current++;
     const restored = snapshot ?? emptyDeviceSnapshot();
+    setLiveDialsAddr(null);
     quickAppsAddr.current = null;
     wfItems.current = [];
     archivePreviewRequests.current.clear();
@@ -2820,7 +2888,7 @@ function useAppController() {
   const handleSetCurrentDial = (dial: InstalledDial) => {
     const isNativeDial = !!nativeIds.current[dial.id];
     const doneMsg = isNativeDial
-      ? `已切到「${dial.name}」载体表盘，请在手环上点击激活`
+      ? "请在设备上点击激活"
       : `已将「${dial.name}」设为当前手环表盘`;
     const addr = connected.current.addr;
     if (invoke && (!addr || !isActiveConnection(addr))) {
@@ -2847,13 +2915,36 @@ function useAppController() {
     showToast(doneMsg);
   };
 
+  // 菜单、二次确认和执行绑定同一台设备及同一次连接。旧界面的回调不能接管新连接。
+  const removalSession = (): RemovalSession => ({
+    addr: connected.current.addr || "", connection: connectToken.current, view: deviceViewRevision.current,
+  });
+  const displayedSession = removalSession();
+  const validRemovalSession = (session: RemovalSession) =>
+    sameSession(session, removalSession()) && isActiveConnection(session.addr);
+  const removalChanged = () => showToast("设备或安装清单已变化，请重新确认", "info");
+  const setUninstallConfirmApp = (app: InstalledQuickApp | null) => {
+    if (!app) { showUninstallApp(null); return; }
+    const installed = quickApps.find(item => item.packageName === app.packageName);
+    if (invoke && (!validRemovalSession(displayedSession) || quickAppsAddr.current !== displayedSession.addr || !installed)) {
+      removalChanged();
+      return;
+    }
+    showUninstallApp({ ...app, ...installed, marketApp: app.marketApp, session: displayedSession });
+  };
+
   /** 卸载入口：设备上只剩这一张当前表盘时先拦住，避免没有可用表盘 */
   const requestUninstallDial = (dial: InstalledDial) => {
     if (dial.isCurrent && dials.length <= 1) {
       showToast("请先启用其他表盘再卸载", "info");
       return;
     }
-    setUninstallConfirmDial(dial);
+    if (invoke && (!validRemovalSession(displayedSession) || liveDialsAddr !== displayedSession.addr ||
+      !sameInstalledDial(dial, dials))) {
+      removalChanged();
+      return;
+    }
+    setUninstallConfirmDial({ ...dial, session: displayedSession });
   };
 
   /** 「⋯」更多操作菜单：顶部主卡 / 画廊卡 / 紧凑行共用同一套弹层坐标 */
@@ -2913,7 +3004,12 @@ function useAppController() {
     const request = ++manageRequest.current;
     quickAppsReqSeq.current.set(key, request);
     const onScreen = () => isActiveDevice(addr) && deviceViewRevision.current === view;
-    if (onScreen()) setQuickAppsLoading(true);
+    const connection = connectToken.current;
+    const startedAt = Date.now();
+    if (onScreen()) {
+      quickAppsAddr.current = null;
+      setQuickAppsLoading(true);
+    }
     const done = Promise.resolve().then(async () => {
       try {
         const res = await inv("quickapp_get_list", { addr }) as unknown;
@@ -2932,7 +3028,7 @@ function useAppController() {
         for (const raw of arr) {
           const it = raw as Record<string, unknown> | null;
           const packageName = String(it?.packageName || it?.package_name || it?.pkg || it?.id || "").trim();
-          if (!packageName || seen.has(packageName)) continue;
+          if (!packageName || seen.has(packageName)) return;
           seen.add(packageName);
           const name = String(it?.appName || it?.app_name || it?.name || packageName).trim();
           const version = String(it?.versionName || it?.version_name || it?.version || "").trim() || undefined;
@@ -2941,7 +3037,9 @@ function useAppController() {
             versionCode: parseVersionCode(it?.versionCode ?? it?.version_code),
           });
         }
-        if (quickAppsReqSeq.current.get(key) !== request) return;
+        if (quickAppsReqSeq.current.get(key) !== request || connection !== connectToken.current ||
+          !onScreen() || !isActiveConnection(addr)) return;
+        pruneResourceRecords(addr, "appPackage", seen, startedAt);
         updateDeviceSnapshot(addr, { quickApps: list });
         if (onScreen()) {
           if (isActiveConnection(addr)) quickAppsAddr.current = connected.current.addr;
@@ -2962,6 +3060,7 @@ function useAppController() {
   };
 
   const removeDeviceQuickApp = (addr: string, packageName: string) => {
+    forgetInstalledResource(addr, "appPackage", packageName);
     writeLink(linkKey(addr, "app", packageName), null);
     const key = normalizeMac(addr);
     quickAppsReqSeq.current.set(key, ++manageRequest.current);
@@ -2976,27 +3075,38 @@ function useAppController() {
   };
 
   /** 卸载当前设备的快应用：成功后同步集市卡片的已安装状态 */
-  const handleConfirmUninstallQuickApp = async (app: InstalledQuickApp) => {
+  const handleConfirmUninstallQuickApp = async (app: InstalledQuickApp & { session: RemovalSession }) => {
     const inv = invoke;
-    const addr = connected.current.addr;
-    if (!inv || !addr || !isActiveConnection(addr)) {
-      showToast("请先连接设备", "error");
+    const { addr } = app.session;
+    const market = app.marketApp;
+    if (!inv || !validRemovalSession(app.session) || uninstallingQuickAppPkg || uninstallingId) {
+      removalChanged();
       return;
     }
     setUninstallingQuickAppPkg(app.packageName);
+    if (market) setUninstallingId(market.id);
     try {
-      const res = (await inv("quickapp_uninstall", { addr, packageName: app.packageName })) as {
+      const list = await refreshQuickApps(addr, true);
+      if (!validRemovalSession(app.session) || !sameInstalledApp(app, list)) {
+        removalChanged();
+        return;
+      }
+      const res = (await (market
+        ? inv("market_uninstall", { addr, variantId: market.variantId, packageName: app.packageName })
+        : inv("quickapp_uninstall", { addr, packageName: app.packageName }))) as {
         alreadyAbsent?: boolean;
         status?: string;
       } | null;
       const alreadyAbsent = !!res?.alreadyAbsent || res?.status === "already_absent";
       removeDeviceQuickApp(addr, app.packageName);
+      if (paidBound) void refreshPaidProductsBg();
       if (!isActiveDevice(addr)) return;
       const clear = (m: MarketFace) =>
-        resourcePackage(m) === app.packageName
+        m.id === market?.id || resourcePackage(m) === app.packageName
           ? { ...m, installed: false, has_update: false }
           : m;
       setMarketApps(prev => prev.map(clear));
+      if (market) setMarketFaces(prev => prev.map(clear));
       setMarketDetail(prev => (prev ? clear(prev) : prev));
       showToast(
         alreadyAbsent ? `手表上已无「${app.name}」，已更新列表` : `已卸载「${app.name}」`,
@@ -3006,6 +3116,7 @@ function useAppController() {
       showToast(humanize(err, "uninstall"), "error");
     } finally {
       setUninstallingQuickAppPkg(null);
+      if (market) setUninstallingId(null);
     }
   };
 
@@ -3017,6 +3128,9 @@ function useAppController() {
     dialsReqSeq.current.set(key, request);
     const view = deviceViewRevision.current;
     const onScreen = () => isActiveDevice(addr) && deviceViewRevision.current === view;
+    const connection = connectToken.current;
+    const startedAt = Date.now();
+    if (onScreen()) setLiveDialsAddr(null);
     const end = startPerf("refreshDials");
     let ok = false;
     try {
@@ -3024,8 +3138,13 @@ function useAppController() {
         invoke("watchface_get_list", { addr }),
         (invoke("watchface_archive_list", { addr }) as Promise<ArchiveEntry[] | null>).catch(() => null)
       ]);
-      if (dialsReqSeq.current.get(key) !== request) return;
+      if (dialsReqSeq.current.get(key) !== request || connection !== connectToken.current ||
+        !onScreen() || !isActiveConnection(addr)) return;
+      if (!Array.isArray(rawItems) && !Array.isArray(rawItems?.list)) return false;
       const items = normalizeWfList(rawItems);
+      if (!items.every(item => typeof item?.id === "string" && item.id) ||
+          new Set(items.map(item => item.id)).size !== items.length) return false;
+      pruneResourceRecords(addr, "watchfaceId", new Set(items.map(item => item.id)), startedAt);
       const previous = readDeviceSnapshot(addr);
       const archives = entries === null && previous ? {
         archivedIds: previous.archivedIds,
@@ -3064,6 +3183,7 @@ function useAppController() {
         void markPhotoDials(addr, ids, request, view);
       }
       ok = true;
+      return mapped;
     } catch (err) {
       console.error("[refreshDials]", err);
       return dialsReqSeq.current.get(key) !== request ? undefined : false;
@@ -3073,6 +3193,7 @@ function useAppController() {
   };
 
   const removeDeviceDial = (addr: string, id: string, nextCurrent?: string) => {
+    forgetInstalledResource(addr, "watchfaceId", id);
     writeLink(linkKey(addr, "dial", id), null);
     writeDeviceDials(addr, prev => {
       const native = { ...prev.nativeIds };
@@ -4023,10 +4144,22 @@ function useAppController() {
   const modalSentinelRef = useRef(false);
   const modalClosedByPopRef = useRef(false);
 
+  const [resourceHistory, setResourceHistory] = useState<HistoryRequest | null>(null);
+  const openResourceHistory = (collection: "market" | "products", productId: string, name: string, channel: "release" | "trial" = "release") => {
+    setResourceHistory({ name, query: {
+      collection, productId, channel, firmwareVersion: resourceFirmware,
+      ...(collection === "products" ? paidFilters : historyDeviceFilters(marketScreen)),
+    } });
+  };
   const [dismissCreatorSheet, setDismissCreatorSheet] = useState<(() => void) | null>(null);
   const requiredFlow = useRequiredPlugin(() => getPluginSyncState().killSwitch.rules, isActiveConnection);
+  const [bundleStatus, setBundleStatus] = useState<"queued" | "running" | null>(null);
+  const [bundleTaskId, setBundleTaskId] = useState<string | null>(null);
   const pluginSheet = usePluginInstallSheet(
-    installSheetPhase, requiredFlow, () => resetStackTo("main/manage"), () => closeInstallSheet(), INSTALL_STALL_MS,
+    installSheetPhase, requiredFlow, section => {
+      if (section) selectDeviceSection(selectedDevice.id, section);
+      resetStackTo("main/manage");
+    }, () => closeInstallSheet(), INSTALL_STALL_MS, bundleTaskId, bundleStatus,
   );
   const pluginInstalling = pluginSheet?.phase === "installing";
   const permissionPrompt = React.useSyncExternalStore(
@@ -4035,10 +4168,12 @@ function useAppController() {
   const otherModalOpen = !!(
     permissionPrompt ||
     (pluginSheet && !pluginInstalling) ||
+    resourceHistory ||
     dismissCreatorSheet ||
     smartDiag?.open ||
     deviceMenu ||
     uninstallConfirmDial ||
+    uninstallConfirmApp ||
     activeActionSheetDial ||
     actionMenu ||
     paidAccountConfirm ||
@@ -4050,7 +4185,7 @@ function useAppController() {
     requiredFlow.prompt ||
     nativeInstallAsk ||
     nativeUninstallRebootTip ||
-    previewPicker
+    trialPicker
   );
   // 页面被其他浮层遮挡时，引导既不抢焦点，也不计入「已看过」。
   const spotlightReady = currentStep === "main" && activeTab === "home" &&
@@ -4065,8 +4200,10 @@ function useAppController() {
     return () => window.clearTimeout(timer);
   }, [spotlightReady, spotlightSeen, spotlightOpen, isDeviceConnected, paidBound, dials.length]);
 
-  const hasModalOverlay = otherModalOpen || showSpotlight || miLogSheetOpen || orderClaimOpen || !!secondaryGuard;
+  const { request: highRisk, respond: respondHighRisk } = useHighRiskConfirmation();
+  const hasModalOverlay = !!highRisk || otherModalOpen || showSpotlight || miLogSheetOpen || orderClaimOpen || !!secondaryGuard;
   closeTopModalRef.current = () => {
+    if (highRisk) { modalClosedByPopRef.current = true; respondHighRisk(false); return true; }
     if (permissionPrompt) {
       modalClosedByPopRef.current = true;
       permissionRequestQueue.resolveCurrent(permissionPrompt.id, {
@@ -4105,6 +4242,11 @@ function useAppController() {
       setDeviceMenu(null);
       return true;
     }
+    if (uninstallConfirmApp) {
+      modalClosedByPopRef.current = true;
+      showUninstallApp(null);
+      return true;
+    }
     if (uninstallConfirmDial) {
       modalClosedByPopRef.current = true;
       setUninstallConfirmDial(null);
@@ -4123,6 +4265,11 @@ function useAppController() {
     if (paidAccountConfirm) {
       modalClosedByPopRef.current = true;
       setPaidAccountConfirm(null);
+      return true;
+    }
+    if (resourceHistory) {
+      modalClosedByPopRef.current = true;
+      setResourceHistory(null);
       return true;
     }
     if (dismissCreatorSheet) {
@@ -4150,9 +4297,9 @@ function useAppController() {
       setNativeUninstallRebootTip(null);
       return true;
     }
-    if (previewPicker) {
+    if (trialPicker) {
       modalClosedByPopRef.current = true;
-      setPreviewPicker(null);
+      setTrialPicker(null);
       return true;
     }
     if (deviceRemoveConfirm) {
@@ -4250,6 +4397,7 @@ function useAppController() {
   };
   const sectionTarget = useRef<"apps" | "dials" | null>(null);
   const goToDeviceSection = (key: "apps" | "dials") => {
+    selectDeviceSection(selectedDevice.id, key === "apps" ? "app" : "watchface");
     sectionTarget.current = key;
     goBackOr("main/manage");
   };
@@ -4277,12 +4425,20 @@ function useAppController() {
     } else if (currentStep === "main" && activeTab === "manage") {
       void refreshDials(addr);
       void refreshQuickApps(addr);
-    } else if (currentStep === "paid_dials" && deviceVendor() === "xiaomi" && hasPaidQuickApps) {
+    } else if (currentStep === "paid_dials" && hasPaidQuickApps) {
       void refreshQuickApps(addr);
     }
   }, [currentStep, activeTab, isDeviceConnected, selectedDevice.id, connected.current.addr, hasPaidQuickApps]);
   useEffect(() => {
-    if (!isDeviceConnected) { quickAppsAddr.current = null; setLiveDialsAddr(null); }
+    if (!isDeviceConnected) {
+      quickAppsAddr.current = null;
+      quickAppsPending.current.clear();
+      setActiveActionSheetDial(null);
+      setLiveDialsAddr(null);
+      setQuickAppsLoading(false);
+      setUninstallConfirmDial(null);
+      showUninstallApp(null);
+    }
   }, [isDeviceConnected]);
   /** 管理页拉一次本地视频作品，给已装表盘标类型（不联网，只读本机密文索引） */
   useEffect(() => {
@@ -4699,11 +4855,11 @@ function useAppController() {
           if (pct >= 100) {
             setInstallEtaSec(null);
             setInstallProgress(100);
-            setProgressPhase(`${previewProgressLabel.current}传输完成，等待手表确认…`);
+            setProgressPhase(`${trialProgressLabel.current}传输完成，等待手表确认…`);
             return;
           }
           setInstallProgress(pct);
-          setProgressPhase(`${previewProgressLabel.current}正在传输至手环 ${pct}%...`);
+          setProgressPhase(`${trialProgressLabel.current}正在传输至手环 ${pct}%...`);
         })
       );
       // vivo 安装阶段：push → trigger → wait → done（百分比仍由 wf-install-progress 报）
@@ -4766,14 +4922,14 @@ function useAppController() {
               const pct = typeof p.percent === "number" ? p.percent : 0;
               setInstallProgress(pct);
               // detail 里带「第 N/M 个表盘」（拆包版本依次安装），优先用它
-              setProgressPhase(`${previewProgressLabel.current}${p.detail || "正在下载表盘"} ${pct}%`);
+              setProgressPhase(`${trialProgressLabel.current}${p.detail || "正在下载表盘"} ${pct}%`);
               break;
             }
             case "decrypt":
               setProgressPhase(p.detail || "正在准备…");
               break;
             case "transfer":
-              setProgressPhase(`${previewProgressLabel.current}${p.detail || "正在传输至手环…"}`);
+              setProgressPhase(`${trialProgressLabel.current}${p.detail || "正在传输至手环…"}`);
               break;
             case "done":
               setInstallProgress(100);
@@ -4908,7 +5064,6 @@ function useAppController() {
         setPluginClientAppVersion(ver);
       }
     }).catch(() => {});
-    void refreshPaidInstalls(() => alive);
     void refreshMarketUpdatesBg(() => alive);
     // 快应用列表也在后台拉一次：集市小圆点、「我的快应用」的更新标记都靠它
     void loadMarketApps(true);
@@ -6314,7 +6469,7 @@ function useAppController() {
   const clearPaidDisplay = () => {
     paidAccount.current = null;
     setPaidSnapshot(null);
-    writePaidDisplay(null);
+    writePaidDisplay(null, paidBucket);
     setPaidSnapshotStatus("idle");
     setPaidProducts([]);
     setMemberTier(null);
@@ -6350,7 +6505,7 @@ function useAppController() {
     return st;
   };
 
-  const applyPaidProducts = (d: PaidListResponse) => {
+  const applyPaidProducts = (d: PaidListResponse, bucket: string) => {
     const afdianBound = d.afdian_bound ?? (d.auth_kind !== "order_claim");
     const account = afdianBound
       ? paidAccountKey(d.afdian?.user_id) ?? paidAccount.current
@@ -6378,7 +6533,7 @@ function useAppController() {
     applyAfdianIdentity(d);
     setPaidSnapshot(snapshot);
     setPaidSnapshotStatus("confirmed");
-    writePaidDisplay(snapshot);
+    writePaidDisplay(snapshot, bucket);
     return products;
   };
 
@@ -6533,7 +6688,8 @@ function useAppController() {
   const requestPaidProducts = async (isCurrent: () => boolean, retry = false) => {
     const inv = invoke;
     if (!inv || paidUnbinding.current || !isCurrent()) return null;
-    const request = () => inv("paid_list", paidListArgs()) as Promise<PaidListResponse | null>;
+    const { paidBucket: bucket, paidArgs } = resourceDeviceRef.current;
+    const request = () => inv("paid_list", paidArgs) as Promise<PaidListResponse | null>;
     let data: PaidListResponse | null;
     try {
       data = await request();
@@ -6546,7 +6702,8 @@ function useAppController() {
     }
     if (!isCurrent()) return null;
     if (!Array.isArray(data?.products)) throw new Error("已购资源列表格式异常");
-    return applyPaidProducts(data);
+    if (resourceDeviceRef.current.paidBucket !== bucket) return null;
+    return applyPaidProducts(data, bucket);
   };
 
   /** 拉取已购资源。设备画布由连接状态单独刷新。silent=true 且已有缓存时保持当前画面秒开、后台静默更新。 */
@@ -6644,17 +6801,14 @@ function useAppController() {
     }
   };
 
-  /** 读本机安装记录（本地文件，每次安装后都会变）—— 管理页标「可更新」靠它 */
-  const refreshPaidInstalls = async (isCurrent = () => true) => {
-    const inv = invoke;
-    if (!inv) return;
-    try {
-      const r = (await inv("paid_installs_get")) as PaidInstallRecord[] | null;
-      if (isCurrent()) setPaidInstalls(Array.isArray(r) ? r : []);
-    } catch {
-      /* 静默：读不到就当作「都没装过」，宁可不标也不乱标 */
-    }
-  };
+  const [paidInstallReader] = useState(() => createPaidInstallReader(
+    async addr => invoke?.("paid_installs_get", { addr }), setPaidInstalls,
+  ));
+  const refreshPaidInstalls = paidInstallReader.refresh;
+  // 本机记录不依赖授权或屏幕信息，切换、断开与重连都在绘制前撤下旧记录。
+  useLayoutEffect(() => {
+    if (invoke) return paidInstallReader.select(infoAddr || selectedDevice.id);
+  }, [paidInstallReader, selectedDevice.id, infoAddr, isDeviceConnected]);
 
   /**
    * 接上 / 换设备后重新认一次本机屏幕。
@@ -6662,7 +6816,7 @@ function useAppController() {
    * 手表的屏幕去配包（也和 2026-11-12 的错发同一类）。认不出型号就留空 → 列表显示
    * 「暂不支持你的设备」，不再退而求其次。
    */
-  useEffect(() => {
+  useLayoutEffect(() => {
     const inv = invoke;
     if (!inv) return;
     setPaidScreen(null);
@@ -6695,8 +6849,7 @@ function useAppController() {
   const marketAppsCacheKey = useRef("");
   const marketAppsPendingKey = useRef("");
   const marketAppsKey = (seed: number) => JSON.stringify([
-    seed, isDeviceConnected ? connected.current.addr : null, selectedDevice.id,
-    memberTier, xiaomiDeviceCode, xiaomiDeviceInfo?.firmwareVersion, deviceVendor(),
+    seed, resourceBucket, memberTier,
   ]);
 
   /**
@@ -6712,17 +6865,9 @@ function useAppController() {
       setMarketLoaded(true);
       return;
     }
-    const model =
-      (isDeviceConnected ? connected.current.model || selectedDevice.model : selectedDevice.model) ||
-      "";
-    const inflightKey = [
-      deviceVendor(),
-      isDeviceConnected ? connected.current.addr || selectedDevice.id : selectedDevice.id,
-      model,
-      xiaomiDeviceCode || "",
-      xiaomiDeviceInfo?.firmwareVersion || "",
-      memberTier || "",
-    ].join("|");
+    if (resourceDeviceRef.current.bucket !== resourceBucket) return;
+    const model = resourceModel;
+    const inflightKey = JSON.stringify([resourceBucket, memberTier]);
     if (marketInflightKeyRef.current === inflightKey) {
       // 同一设备的请求已在路上（例如冷启动后台已发起），直接等待其落地不作废重发
       if (!silent && !marketLoaded) setMarketLoading(true);
@@ -6762,9 +6907,10 @@ function useAppController() {
       // 「屏蔽小米手环 9 Pro」的资源筛掉。名字兜底给只有名字没有型号的上报路径。
       const marketDeviceName = isDeviceConnected ? connected.current.name : null;
       const marketArgs: Record<string, string | number | null> = {
-        deviceCode: deviceVendor() === "xiaomi" ? getXiaomiDeviceCode(xiaomiDeviceInfo, model) : null,
-        deviceFirmware: xiaomiDeviceInfo?.firmwareVersion || null,
+        deviceCode: resourceCode,
+        deviceFirmware: resourceFirmware,
         model: model || null,
+        addr: connected.current.addr || selectedDevice.id,
         device: marketDeviceName || null,
         // 同屏跨品牌各看各的（vivo 432 与红米 432×514 撞屏）
         vendor: deviceVendor(),
@@ -6805,11 +6951,7 @@ function useAppController() {
       ok = true;
       // 写入本设备集市快照，下次杀后台重开秒出列表
       writeMarketFacesCache(
-        marketCacheBucketKey({
-          vendor: deviceVendor(),
-          deviceId: isDeviceConnected ? connected.current.addr || selectedDevice.id : selectedDevice.id,
-          model,
-        }),
+        resourceBucket,
         { faces, banners, screen, ninePro, deviceCode: devCode, updatedAt: Date.now() }
       );
       // 换设备后原来筛的标签可能一个都没有了：留着会看到空白页，直接剔除
@@ -6852,10 +6994,11 @@ function useAppController() {
       setMarketScreen([212, 520]);
       marketAppsCacheKey.current = cacheKey;
       setMarketApps(shuffleMarketApps(DEMO_MARKET_APPS, seed));
+      setAppCatalogue({ hasCanopusModules: false, hasResourcePacks: false });
       setMarketAppsLoaded(true);
       return;
     }
-    if (marketAppsPendingKey.current === cacheKey) return;
+    if (resourceDeviceRef.current.bucket !== resourceBucket || marketAppsPendingKey.current === cacheKey) return;
     if (silent && pagedAppsKey.current === cacheKey) return;
     pagedAppsKey.current = null;
     const end = startPerf("loadMarketApps", { silent });
@@ -6866,9 +7009,7 @@ function useAppController() {
     setMarketAppsLoading(!silent || !marketAppsLoaded);
     setMarketAppsError(null);
     try {
-      const model =
-        (isDeviceConnected ? connected.current.model || selectedDevice.model : selectedDevice.model) ||
-        "";
+      const model = resourceModel;
       let screen: [number, number] | null = null;
       try {
         const s = (await inv("paid_device_screen", {
@@ -6885,9 +7026,10 @@ function useAppController() {
       if (request !== marketAppsRequest.current) return;
       const marketDeviceName = isDeviceConnected ? connected.current.name : null;
       const args: Record<string, string | number | null> = {
-        deviceCode: deviceVendor() === "xiaomi" ? getXiaomiDeviceCode(xiaomiDeviceInfo, model) : null,
-        deviceFirmware: xiaomiDeviceInfo?.firmwareVersion || null,
+        deviceCode: resourceCode,
+        deviceFirmware: resourceFirmware,
         model: model || null,
+        addr: connected.current.addr || selectedDevice.id,
         device: marketDeviceName || null,
         vendor: deviceVendor(),
         member: memberTier || null,
@@ -6903,6 +7045,8 @@ function useAppController() {
       setMarketScreen(screen);
       marketAppsCacheKey.current = cacheKey;
       setMarketApps(nextApps);
+      const sections = { hasCanopusModules: d?.hasCanopusModules, hasResourcePacks: d?.hasResourcePacks };
+      setAppCatalogue(sections);
       pagedAppsKey.current = d?.nextOffset ? cacheKey : null;
       appPager.start(d, {
         current:()=>request===marketAppsRequest.current,
@@ -6911,23 +7055,22 @@ function useAppController() {
           setMarketApps(prev=>prev.concat(shuffleMarketApps(rows,seed)));
           setMarketDetail(prev=>prev ? rows.find(f=>f.id===prev.id)??prev : prev);
         },
-        reset: page => setMarketApps(shuffleMarketApps(page.faces,seed)),
+        reset: page => {
+          setMarketApps(shuffleMarketApps(page.faces, seed));
+          setAppCatalogue({ hasCanopusModules: page.hasCanopusModules, hasResourcePacks: page.hasResourcePacks });
+        },
       });
       ok = true;
       writeMarketAppsCache(
-        marketCacheBucketKey({
-          vendor: deviceVendor(),
-          deviceId: isDeviceConnected ? connected.current.addr || selectedDevice.id : selectedDevice.id,
-          model,
-        }),
-        { apps: nextApps, screen, updatedAt: Date.now() }
+        resourceBucket,
+        { ...sections, apps: nextApps, screen, updatedAt: Date.now() }
       );
       setMarketDetail(prev => (prev ? nextApps.find(f => f.id === prev.id) ?? prev : prev));
       setMarketAppsLoaded(true);
     } catch (err) {
       if (request !== marketAppsRequest.current) return;
       console.error("[market_list/quickapp]", err);
-      if (!silent || !marketAppsLoaded) setMarketAppsError("加载失败，请检查网络后重试");
+      if (!silent || marketApps.length === 0) setMarketAppsError("加载失败，请检查网络后重试");
       setMarketAppsLoaded(true);
     } finally {
       end({ ok, stale: request !== marketAppsRequest.current });
@@ -6938,10 +7081,12 @@ function useAppController() {
     }
   };
 
-  /** 集市分类切换（表盘 / 快应用）：先记住当前滚动位置，切完恢复到目标分类上次的位置 */
-  const switchMarketMode = (mode: "watchface" | "quickapp") => {
+  /** 栏目切换时清除上个栏目的筛选条件，避免在另一栏得到空列表 */
+  const switchMarketMode = (mode: ResourcePurpose) => {
     if (mode === marketMode) return;
     closeMarketFilters();
+    setMarketAppCat(null);
+    setMarketAppQuery("");
     const el = tabMarketScroll.ref.current;
     // 页面位置保持连续：切到另一个分类时停在原来的滚动高度（内容不足时由浏览器夹到底部）
     marketSwitchScrollRef.current = el ? el.scrollTop : 0;
@@ -6957,14 +7102,15 @@ function useAppController() {
   const openRequiredAppPlugin = async (app: { packageName: string; name?: string }, req: AppRequirement) => {
     const addr = connected.current.addr;
     if (!addr || !isActiveConnection(addr)) return;
-    const link = await requiredFlow.prepare(req.plugin, app.name || req.appName, addr);
+    const link = await requiredFlow.prepare(req.plugin, app.name || req.appName, addr, true);
     if (!link || !isActiveConnection(addr)) return;
     writeLink(linkKey(addr, "app", app.packageName), link);
     openPluginRun(link.localId);
   };
   const openLinkedEditor = async (link: PluginLink) => {
     const addr = connected.current.addr;
-    const list = await fetchInstalledPlugins().catch(() => []);
+    const list = await fetchInstalledPlugins().catch(() => null);
+    if (!list) { showToast("无法读取插件列表，请稍后重试", "error"); return; }
     if (!addr || !isActiveConnection(addr)) return;
     const plugin = list.find(p => p.pluginId === link.localId);
     if (plugin?.enabled && !plugin.blocked && plugin.packageSha256?.toLowerCase() === link.digest.toLowerCase()) {
@@ -6973,35 +7119,152 @@ function useAppController() {
       openMarketPluginDetail(link.marketId, plugin?.pluginId);
     }
   };
-  const finishRequired = (addr: string, name: string, link: PluginLink) => {
+  const finishRequired = (addr: string, name: string, link: PluginLink, supplement = false) => {
     closeInstallSheet();
-    if (isActiveConnection(addr)) openMarketPluginDetail(link.marketId, link.localId, name);
+    if (supplement) {
+      showToast("本体已安装，请在配套插件中继续传入素材", "info");
+      if (isActiveConnection(addr)) void openLinkedEditor(link);
+    } else if (isActiveConnection(addr)) openMarketPluginDetail(link.marketId, link.localId, name);
     else showToast("作品已安装，可在「插件」中继续操作", "success");
   };
 
-  const enqueueWithEditor = async (addr: string, name: string, requirement: ResourcePluginExt["requiredPlugin"],
-    enqueue: () => ReturnType<typeof enqueueCanopusModuleInstall>) => {
-    if (installBusyRef.current) return;
-    installBusyRef.current = true;
-    try {
-      if (!requirement) {
-        const res = await enqueue();
-        if (!res.ok || !res.taskId) showToast(res.message, res.ok ? "info" : "error");
-        return;
-      }
-      const editor = await requiredFlow.prepare(requirement, name, addr);
-      if (!editor) return;
-      const { result, terminal } = await waitForPluginQueueTask(enqueue, res => res.ok ? res.taskId : null);
-      if (!result.ok || !terminal?.ok) {
-        showToast(terminal?.message || (!result.ok ? result.message : "未收到安装结果，请在设备上确认"), "error");
-        return;
-      }
-      if (isActiveConnection(addr)) openMarketPluginDetail(editor.marketId, editor.localId, name);
-    } catch (err) {
-      showToast(humanize(err, "install"), "error");
-    } finally {
-      installBusyRef.current = false;
+  const companionDevice = useRef<{ deviceId: string; resourceId: string } | null>(null);
+  useEffect(() => subscribeTwoStageInstallState(() => {
+    const stage = getTwoStageInstallState();
+    const pending = companionDevice.current;
+    if (pending && stage?.phase === "completed" && stage.deliveryMode === "companion" && pending.resourceId === stage.resourceId) {
+      completeSupplement(pending.deviceId, pending.resourceId);
+      companionDevice.current = null;
     }
+  }), []);
+
+  const refreshCanopusInstalls = useRef(() => {});
+  refreshCanopusInstalls.current = () => {
+    pagedAppsKey.current = null;
+    void loadMarketApps(true);
+    if (paidBound) void refreshPaidProductsBg();
+  };
+
+  const checkRuntime = async (addr: string, pack: boolean, component?: MarketFace["officialComponent"]) => {
+    const runtime = parseDeviceRuntime(await invoke?.("resource_runtime", { deviceAddr: addr }).catch(err => {
+      const message = translatedInstallMessage(err);
+      if (message) throw new Error(message);
+      return null;
+    }));
+    if (!isActiveConnection(addr)) throw new Error("请重新连接原来的设备");
+    if (!runtime) throw new Error("暂时无法确认 Canopus 状态。请切到激活表盘点 Run 后重试。若未安装，请到扩展中查看运行环境。");
+    if (runtime.safeMode || runtime.errorCode !== 0) throw new Error("Canopus 暂时不能安装，请先在手环恢复正常运行");
+    if (!verifiedManager(runtime, component)) {
+      throw new Error("当前 Canopus 与主题引擎要求的版本不匹配，请到扩展中查看运行环境。");
+    }
+    if (pack) {
+      const corona = runtime.modules.find(m => m.moduleId === "corona");
+      if (!corona) throw new Error("需要先安装 Corona 主题引擎，请到扩展中查看");
+      if (corona.activationError || corona.enabled !== true || corona.active !== true) {
+        throw new Error("请在手环的 Canopus 管理器中启用 Corona。如提示重启，请重新激活后重试。");
+      }
+    }
+    return runtime;
+  };
+
+  const nativeGuide = (name: string, profile?: ReturnType<typeof resourceProfile>) => ({
+    name,
+    steps: [
+      { title: "在手环上激活", desc: profile?.activation || "请在对应表盘上点击激活，按提示完成设置。" },
+      ...((profile?.entries?.[0] || profile?.verification) ? [{ title: "使用作品", desc: profile.entries?.[0] || profile.verification! }] : []),
+      ...(profile?.restart ? [{ title: "重启后", desc: profile.restart }] : []),
+    ],
+  });
+
+  const packNotice = (themeId?: string | null) =>
+    themeId && readDeviceSnapshot(selectedDevice.id)?.packs?.some(p => p.themeId === themeId)
+      ? "设备上已有同编号主题，导入会覆盖原有素材。" + packUpdateGuide
+      : "请确认资源包来自可信来源。";
+
+  const trialPackNotice = ({ face, manifest }: TrialSelection, files: MarketTrialFile[]) => {
+    const profile = resourceProfile(face);
+    const trialProfile = manifest.ext?.resourceProfile;
+    const themeIds = new Set(files.map(file => file.appPackage));
+    const overwrite = profile?.trialOverwrite || trialProfile?.trialOverwrite ||
+      files.some(file => file.idRelation === "same_package_overwrite" || file.idRelation === "same_id_overwrite" ||
+        file.appPackage === profile?.themeId || file.appPackage === trialProfile?.themeId || file.appPackage === resourcePackage(face)) ||
+      readDeviceSnapshot(selectedDevice.id)?.packs?.some(pack => themeIds.has(pack.themeId)) ||
+      readResourceRecords(selectedDevice.id).some(row => row.kind === "resource_pack" && row.themeId && themeIds.has(row.themeId));
+    return overwrite
+      ? "导入试用版会覆盖设备上同编号的正式主题。请先" + packUpdateGuide + "如需恢复，请重新导入正式版并重载。"
+      : "请确认资源包来自可信来源。";
+  };
+
+  const showDeviceGuide = (name: string, pack: boolean, detail?: string, reboot = false) => {
+    setInstalledNativeGuide({
+      name,
+      status: pack ? "资源包已导入" : reboot ? rebootNotice : "模块已安装",
+      steps: pack ? [
+        { title: "在手环应用主题", desc: packReloadGuide },
+      ] : [
+        reboot ? { title: "请重启手环并重新激活", desc: "切到 Canopus 表盘点 Run，重连后在设备页重新检测。" }
+          : { title: "检查模块是否启用", desc: "在手环的 Canopus 管理器查看模块。若提示重启，请重启并重新激活，再检查启用状态。" },
+        ...(!reboot && detail ? [{ title: "使用作品", desc: detail }] : []),
+      ],
+    });
+  };
+
+  const queueDeviceResource = async (
+    request: Parameters<typeof enqueueCanopusModuleInstall>[0],
+    item: Parameters<typeof recordResource>[1], required?: ResourcePluginExt["requiredPlugin"],
+  ) => {
+    const { name, deviceAddr: addr, resourceId } = request;
+    if (installBusyRef.current || !isActiveConnection(addr)) return;
+    const pack = request.packageKind === "resource_pack";
+    let confirmed = !pack;
+    let confirmedId: string | undefined;
+    let reboot = false;
+    let editor: PluginLink | null = null;
+    if (required) {
+      installBusyRef.current = true;
+      try {
+        editor = await requiredFlow.prepare(required, name, addr, resourceProfile(item)?.installMode === "supplement");
+        if (!editor || !isActiveConnection(addr)) return;
+      } catch (err) {
+        showToast(humanize(err, "install"), "error");
+        return;
+      } finally { installBusyRef.current = false; }
+    }
+    await runInstallTask({
+      name, kind: pack ? "pack" : "module", localFile: request.source === "local",
+      run: async () => {
+        if (!isActiveConnection(addr)) throw new Error("请重新连接原来的设备");
+        if (pack && !request.themeId) throw new Error("缺少主题编号，请刷新作品后重试");
+        setProgressPhase(pack ? "正在检查主题引擎…" : "正在检查 Canopus…");
+        await checkRuntime(addr, pack, item.officialComponent);
+        const { result, terminal } = await waitForPluginQueueTask(
+          () => {
+            const approved = confirmed;
+            confirmed = false;
+            return enqueueCanopusModuleInstall(request, approved);
+          }, res => res.ok ? res.taskId : null, {
+            onStatus: setResourceQueue,
+            onTask: id => { activeResourceTask.current = id; },
+            onProgress: ratio => {
+              installBeat.current = Date.now();
+              setInstallProgress(Math.round(ratio * 100));
+              setProgressPhase(pack ? "正在导入资源包…" : "正在传输模块…");
+            },
+          });
+        if (result.taskId) dismissStandalonePluginQueueTask(result.taskId);
+        if (!result.ok || !terminal?.ok) throw new Error(terminal?.message || (result.ok ? "未收到设备确认，请先查看设备上的记录" : result.message));
+        confirmedId = pack ? terminal.themeId || request.themeId : terminal.moduleId;
+        reboot = terminal.rebootRequired === true;
+      },
+      errorMessage: err => purchaseIssue(err, paidAfdianBound) || installIssue(err)?.reason || (err instanceof Error ? err.message : humanize(err, "install")),
+      onSuccess: () => {
+        recordResource(selectedDevice.id, item, resourceId, name, confirmedId);
+        showDeviceGuide(name, pack, resourceProfile(item)?.entries?.[0] || resourceProfile(item)?.verification, reboot);
+        if (!isActiveConnection(addr)) return;
+        refreshCanopusInstalls.current();
+        if (editor && !reboot) finishRequired(addr, name, editor, resourceProfile(item)?.installMode === "supplement");
+      },
+    });
   };
 
   const openPluginManage = () => {
@@ -7048,7 +7311,7 @@ function useAppController() {
     connected.current.model ?? "-",
     connected.current.name ?? "-",
     xiaomiDeviceCode ?? "-",
-    xiaomiDeviceInfo?.firmwareVersion ?? "-"
+    resourceBucket,
   ].join("|");
 
   const marketViewRequest = useRef<{ device: string; tier: typeof memberTier; seed: number } | null>(null);
@@ -7065,14 +7328,10 @@ function useAppController() {
     marketTabActiveRef.current = true;
     // 分类或会员档位变化时静默刷新已有列表，保留滚动位置。
     // 设备变化需要重新匹配画布和固件，因此走完整的加载状态。
-    const modeChanged = marketModePrevRef.current !== marketMode;
+    const modeChanged = (marketModePrevRef.current === "watchface") !== (marketMode === "watchface");
     marketModePrevRef.current = marketMode;
-    const curBucketKey = marketCacheBucketKey({
-      vendor: deviceVendor(),
-      deviceId: isDeviceConnected ? connected.current.addr || selectedDevice.id : selectedDevice.id,
-      model: (isDeviceConnected ? connected.current.model || selectedDevice.model : selectedDevice.model) || "",
-    });
-    if (marketMode === "quickapp") {
+    const curBucketKey = resourceBucket;
+    if (marketMode !== "watchface") {
       // 详情返回沿用列表；重新进入集市、跨整点或适配条件变化时重新请求，图标等资料才能及时更新。
       const key = marketAppsKey(marketRotateRefresh());
       if (enteredMarket || modeChanged || !marketAppsLoaded || marketAppsError || marketAppsCacheKey.current !== key) {
@@ -7081,12 +7340,14 @@ function useAppController() {
           const cachedApps = readMarketAppsCache(curBucketKey);
           if (cachedApps) {
             setMarketApps(cachedApps.apps);
+            setAppCatalogue({ hasCanopusModules: cachedApps.hasCanopusModules, hasResourcePacks: cachedApps.hasResourcePacks });
             if (cachedApps.screen) setMarketScreen(cachedApps.screen);
             setMarketAppsLoaded(true);
             hasCachedApps = cachedApps.apps.length > 0;
           }
         }
-        void loadMarketApps((modeChanged || hasCachedApps) && !marketAppsError);
+        // 只有已有可展示的作品才静默刷新。上次请求结束不等于拿到了列表。
+        void loadMarketApps(hasCachedApps && !marketAppsError);
       } else {
         if (marketAppsPendingKey.current && marketAppsPendingKey.current !== key) {
           // 切回缓存对应的设备后，丢弃上一台设备尚未返回的请求。
@@ -7096,6 +7357,7 @@ function useAppController() {
         }
       }
     } else {
+      if (enteredMarket && !marketAppsLoading) void loadMarketApps(true);
       const seed = marketRotateRefresh();
       const previous = marketViewRequest.current;
       const deviceChanged = previous !== null && previous.device !== paidMarketKey;
@@ -7114,7 +7376,7 @@ function useAppController() {
             hasCachedFaces = cachedFaces.faces.length > 0;
           }
         }
-        const silent = !marketError && (modeChanged || hasCachedFaces);
+        const silent = !marketError && hasCachedFaces;
         void loadMarket(silent);
       }
     }
@@ -7124,23 +7386,21 @@ function useAppController() {
   // 集市快应用列表先显示本机记录。实装状态独立查询，写入结束后也能补拉。
   useEffect(() => {
     const addr = connected.current.addr;
-    if (currentStep === "main" && activeTab === "market" && marketMode === "quickapp" &&
+    if (currentStep === "main" && activeTab === "market" && (marketMode === "app" || marketMode === "extension") &&
         isDeviceConnected && addr && !deviceBusy.current && installSheetPhase !== "installing") {
       void refreshQuickApps(addr);
+      if (liveDialsAddr !== addr) void refreshDials(addr);
     }
   }, [currentStep, activeTab, marketMode, isDeviceConnected, connected.current.addr, installSheetPhase]);
 
   // 详情页也要重取服务端为当前固件选出的设备行；快应用详情页按手表实装清单刷新已安装状态。
   useEffect(() => {
     if (currentStep !== "market_detail" || !marketDetail) return;
-    if (isFirmwareBound(marketDetail)) {
-      void loadMarketApps(true);
-      return;
-    }
+    if (isFirmwareBound(marketDetail)) void loadMarketApps(true);
     const addr = connected.current.addr;
     if (isMarketQuickApp(marketDetail) && isDeviceConnected && addr && !deviceBusy.current) {
       void refreshQuickApps(addr);
-    } else if (!isMarketQuickApp(marketDetail) && isDeviceConnected && addr && dials.length === 0 && !deviceBusy.current) {
+    } else if (marketUsesDial(marketDetail) && isDeviceConnected && addr && liveDialsAddr !== addr && !deviceBusy.current) {
       void refreshDials(addr);
     }
   }, [currentStep, marketDetail?.id, isDeviceConnected, selectedDevice.id, xiaomiDeviceInfo]);
@@ -7181,12 +7441,61 @@ function useAppController() {
     if (paidMarketBootstrapRef.current === paidMarketKey) return;
     paidMarketBootstrapRef.current = paidMarketKey;
     void loadMarket(true);
+    void loadMarketApps(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentStep, marketLoading, paidMarketKey]);
 
-  useEffect(() => {
-    if (currentStep === "paid_dials" && paidBound) void refreshPaidProductsBg();
-  }, [xiaomiDeviceCode, xiaomiDeviceInfo?.firmwareVersion, connectedId]);
+  const [marketBucket, setMarketBucket] = useState(bootBucket);
+  useLayoutEffect(() => {
+    if (!invoke || marketBucket === resourceBucket) return;
+    setMarketBucket(resourceBucket);
+    setResourceHistory(null);
+    setMarketDetail(prev => prev ? {
+      ...prev, latestChangelog: null, installed: false, has_update: false,
+      hasTrial: false, trialSummary: undefined, trialUpdate: false, trialNeedsCheck: false,
+    } : prev);
+    // 切换设备/固件时撤掉上个设备的在途请求和内存列表，避免慢响应覆盖当前设备。
+    marketListRequest.current++;
+    marketAppsRequest.current++;
+    marketInflightKeyRef.current = null;
+    marketAppsPendingKey.current = marketAppsCacheKey.current = "";
+    pagedFacesKey.current = pagedAppsKey.current = null;
+    const faces = readMarketFacesCache(resourceBucket);
+    const apps = readMarketAppsCache(resourceBucket);
+    setMarketFaces(faces?.faces ?? []);
+    setMarketBanners(faces?.banners ?? []);
+    setMarketUpdateCount(faces?.faces.filter(f => f.has_update).length ?? 0);
+    setMarketScreen(faces?.screen ?? apps?.screen ?? null);
+    setMarketNinePro(faces?.ninePro ?? false);
+    setMarketDeviceCode(faces?.deviceCode ?? resourceCode);
+    setMarketLoaded(!!faces);
+    setMarketLoading(false);
+    setMarketError(null);
+    setMarketAppsError(null);
+    setMarketApps(apps?.apps ?? []);
+    setAppCatalogue({ hasCanopusModules: apps?.hasCanopusModules, hasResourcePacks: apps?.hasResourcePacks });
+    setMarketAppsLoaded(!!apps);
+    setMarketAppsLoading(false);
+    const inMarket = currentStep === "main" && activeTab === "market";
+    if (!inMarket || marketMode !== "watchface") void loadMarket(true);
+    if (!inMarket || marketMode === "watchface") void loadMarketApps(true);
+    setMarketAppCat(null);
+    setMarketAppQuery("");
+  }, [resourceBucket]);
+
+  const lastPaidBucket = useRef(bootPaidBucket);
+  useLayoutEffect(() => {
+    // 换设备时先等集市画布和代号切换完成，避免把上一台的尺寸带入新请求。
+    if (!invoke || marketBucket !== resourceBucket || lastPaidBucket.current === paidBucket) return;
+    lastPaidBucket.current = paidBucket;
+    const snapshot = readPaidDisplay(paidBucket);
+    const products = snapshot?.accountKey === paidAccount.current ? snapshot?.fullProducts : undefined;
+    setPaidProducts(products ?? []);
+    setPaidSnapshotStatus(snapshot ? "cached" : "idle");
+    setPaidLoaded(!!products);
+    paidListGenRef.current++;
+    if (paidBoundRef.current) void loadPaidList(!!products);
+  }, [marketBucket, resourceBucket, paidBucket]);
 
   /** 照片表盘页与「我的资源」同一套设备钥匙：换设备立刻按新画布重拉集市 */
   const photoTemplatesBootstrapRef = useRef<string | null>(null);
@@ -7249,7 +7558,9 @@ function useAppController() {
    */
   const runInstallTask = async (task: {
     name: string;
-    kind?: "watchface" | "quickapp";
+    localFile?: boolean;
+    nativeApp?: boolean;
+    kind?: "watchface" | "quickapp" | "device" | "module" | "pack";
     run: () => Promise<void>;
     onSuccess?: () => void;
     errorMessage?: (err: unknown) => string;
@@ -7265,9 +7576,9 @@ function useAppController() {
     setInstalledGenPlan(null);
     setInstallStoppable(false);
     setInstallStopRequested(false);
-    setInstallProgress(2);
+    setInstallProgress(0);
     resetInstallEta();
-    setProgressPhase("正在传输到手表…");
+    setProgressPhase("正在准备安装…");
     openInstallSheet();
     deviceBusy.current = true;
     installBeat.current = Date.now();
@@ -7275,12 +7586,13 @@ function useAppController() {
       await withStallGuard(task.run());
       setInstallProgress(100);
       setProgressPhase(
-        task.kind === "quickapp" ? "已装到你的手环" : "已应用到你的手环"
+        (task.kind === "device" || task.kind === "module" || task.kind === "pack") ? "设备已接收" : task.kind === "quickapp" ? "快应用已安装" : "表盘已安装"
       );
       setInstallSheetPhase("done");
       task.onSuccess?.();
       return true;
     } catch (err) {
+      if (/已取消|用户取消|取消确认/.test(String(err))) { setInstallSheetPhase("idle"); return false; }
       setInstallError(task.errorMessage?.(err) ?? friendlyInstallError(err));
       setInstallSheetPhase("error");
       return false;
@@ -7311,7 +7623,6 @@ function useAppController() {
           paid.variant,
           paid.fileIds,
           true,
-          paid.autoSwitch ?? true,
           paid.companionTakeover,
         );
         return;
@@ -7322,7 +7633,6 @@ function useAppController() {
         startMarketInstall(
           market.face,
           true,
-          market.autoSwitch ?? true,
           true,
           market.companionTakeover,
         );
@@ -7348,27 +7658,48 @@ function useAppController() {
     if (getTwoStageInstallState()?.phase === "failed") clearTwoStageProgress();
     setInstallError(null);
     setInstalledNativeGuide(null);
+    customInstallTaskRef.current = null;
     setInstallSheetPhase("idle");
   };
   const installErrorText = installError ?? "";
   const isQuickAppLimit = installErrorText === QUICKAPP_LIMIT_TITLE;
   const installNeedsDiagnosis = /连接中断|传输中断|传输失败|连接已断开|断连|未连接|请先连接|disconnected|停滞|超时|没有及时响应|没有回复安装结果|timeout|timed out/i.test(installErrorText);
-  const installHasLocalFix = !installNeedsDiagnosis && (
-    /电量过低|下架|适配|不支持|已取消|重启手表/.test(installErrorText) ||
-    (installSource === "local" && installErrorText.includes("重新下载"))
+  const fileIssue = installIssue(installErrorText);
+  const installHasLocalFix = !!fileIssue || !installNeedsDiagnosis && (
+    /电量过低|下架|适配|不支持|已取消|重启手表|授权已撤回|这个文件仅支持|模块缺少必要的设备信息/.test(installErrorText) ||
+    (installSource === "local" && /重新下载|重新选择文件/.test(installErrorText))
   );
   const installRecovery: InstallRecoveryAction | undefined = (() => {
     if (installSheetPhase !== "error" || installErrorText === MARKET_DOWNLOAD_AUTHORIZE_UNKNOWN) return;
     const err = installErrorText;
-    if (isQuickAppLimit || (!installNeedsDiagnosis && /已满|装满|空间不足|存储不足|存储满|请先卸载|表盘数量上限|表盘已[到达]上限|在管理页|「设备管理」|切到别的表盘|删除手表上的旧表盘/.test(err))) {
-      return {
-        kind: "manage",
-        label: isQuickAppLimit ? "去管理" : "管理",
-        run: () => {
+    if (err.includes("请联系作者或客服")) return;
+    if (err.includes(missingPurchase)) {
+      return { kind: "bind", label: "切换账号", run: () => { closeInstallSheet(); setPaidAccountConfirm("switch"); },
+        retryLabel: "刷新已购", retry: async () => {
           closeInstallSheet();
-          resetStackTo("main/manage");
-        }
-      };
+          const products = await refreshPaidProductsBg();
+          showToast(products ? "已刷新已购资源" : "暂时无法刷新已购，请稍后再试", products ? "success" : "error");
+        } };
+    }
+    const manage = (section: ResourcePurpose, label = "管理"): InstallRecoveryAction => ({
+      kind: "manage", label, run: () => {
+        closeInstallSheet();
+        selectDeviceSection(selectedDevice.id, section);
+        resetStackTo("main/manage");
+      },
+    });
+    const nativeApp = installSource === "market" ? resourceKind(marketTarget.current?.face ?? {}) === "native_bin"
+      : installSource === "paid" ? resourceKind(paidTarget.current?.variant ?? {}) === "native_bin"
+      : installSource === "local" ? localInstall.current?.isNativeApp : customInstallTaskRef.current?.nativeApp;
+    const section = installKindRef.current === "pack" ? "resource_pack" : installKindRef.current === "module" ? "extension"
+      : nativeApp || installKindRef.current === "quickapp" ? "app" : "watchface";
+    if (!fileIssue && /Canopus|Corona|到扩展中查看/.test(err)) return manage("extension", "查看扩展");
+    if (fileIssue?.device || err.includes(unknownInstall)) return manage(section, section === "extension" ? "查看扩展" : "管理");
+    if ((fileIssue || /重新选择文件|这个文件不支持你的|这个文件仅支持|模块缺少必要的设备信息/.test(err)) && (installSource === "local" || (installSource === "custom" && customInstallTaskRef.current?.localFile))) {
+      return { kind: "install", label: "重新选择文件", run: () => { closeInstallSheet(); handleLocalInstall(); } };
+    }
+    if (isQuickAppLimit || (!installNeedsDiagnosis && /已满|装满|空间不足|存储不足|存储满|请先卸载|表盘数量上限|表盘已[到达]上限|在管理页|「设备管理」|切到别的表盘|删除手表上的旧表盘/.test(err))) {
+      return manage(section, isQuickAppLimit ? "去管理" : "管理");
     }
     if (!installNeedsDiagnosis && /登录(?:已)?过期|请先绑定|重新绑定|授权/.test(err)) {
       return {
@@ -7438,96 +7769,226 @@ function useAppController() {
     return () => window.clearTimeout(timer);
   }, [installSheetPhase, pluginSheet, installedGenPlan, installedFeatureAction, installedNativeGuide, installPartial]);
 
-  const installMarketPreview = (
-    face: MarketFace,
-    addr: string,
-    packages: MarketPreviewPackage[]
-  ) => {
+  const installMarketTrial = async (selection: TrialSelection, files: MarketTrialFile[], confirmed = false) => {
+    const { face, addr, manifest } = selection;
     const inv = invoke;
-    if (!inv || installBusyRef.current || !packages.length) return;
-    const requireSameWatch = () => {
-      if (!connectedStateRef.current || connected.current.addr !== addr) {
-        throw new Error("请重新连接原来的手表");
+    if (!inv || installBusyRef.current || !files.length || findOwnedPaidForMarketFace(face, paidProductsRef.current)) return;
+    const kind = manifest.packageKind;
+    const isApp = kind === "quickapp";
+    const pack = kind === "resource_pack";
+    const isCanopus = kind === "canopus_module" || pack;
+    if (pack !== isResourcePack(face) || (pack && files.some(file => !file.appPackage))) {
+      showToast("试用资源类型或主题编号不匹配，请刷新后重试", "error");
+      return;
+    }
+    const bound = kind === "native_bin" || isCanopus;
+    const trialName = kind === "canopus_module" ? moduleName(face.name, files[0]?.moduleId || resourcePackage(face)) : face.name;
+    const target = bound && xiaomiDeviceInfo && xiaomiDeviceCode ? {
+      model: xiaomiDeviceInfo.model, productDevice: xiaomiDeviceInfo.productDevice,
+      deviceCode: xiaomiDeviceCode, firmwareVersion: xiaomiDeviceInfo.firmwareVersion,
+    } : null;
+    if (!isActiveConnection(addr) || deviceVendor() !== manifest.brand) {
+      showToast("请重新连接原来的设备", "error");
+      return;
+    }
+    if (bound) {
+      if (!target || target.firmwareVersion !== manifest.firmwareVersion || target.deviceCode !== manifest.deviceCode) {
+        showToast("设备型号或固件不匹配，请刷新后再试", "error");
+        return;
       }
-    };
+      if (!confirmed) {
+        setNativeInstallAsk({
+          pack, module: isCanopus && !pack, notice: pack
+            ? trialPackNotice(selection, files)
+            : isCanopus ? "需先激活 Canopus。不兼容的模块可能导致设备反复重启。" : undefined,
+          name: `${trialName}（试用版）`, deviceLabel: deviceCodeLabel(target.deviceCode),
+          firmwareVersion: target.firmwareVersion,
+          onConfirm: () => {
+            setNativeInstallAsk(null);
+            void installMarketTrial(selection, files, true);
+          },
+        });
+        return;
+      }
+    }
+    const missing = missingRequirement(face.ext, kind);
+    if (missing) { showToast("无法核实必装组件「" + missing + "」，请刷新作品后重试", "error"); return; }
+    if (face.ext?.bundledResources?.length) {
+      const pre = await runPhase4PreInstall({
+        resourceId: manifest.productId, resourceName: face.name, resourceKind: kind, addr,
+        hasEntityPackage: true, ext: { bundledResources: face.ext.bundledResources },
+      });
+      if (!pre.proceedNative || !isActiveConnection(addr)) return;
+    }
+    const required = face.ext?.requiredPlugin;
+    let link: PluginLink | null = null;
+    if (required) {
+      installBusyRef.current = true;
+      try {
+        link = await requiredFlow.prepare(required, face.name, addr);
+        if (!link || !isActiveConnection(addr)) return;
+      } catch (err) {
+        showToast(humanize(err, "install"), "error");
+        return;
+      } finally {
+        installBusyRef.current = false;
+      }
+    }
     let completed = 0;
-    previewResume.current = { face, addr, packages };
-    void runInstallTask({
-      name: `${face.name}（预览版）`,
+    let reboot = false;
+    const refresh = () => {
+      if (!isActiveConnection(addr)) return;
+      if (isApp) void refreshQuickApps(addr, true);
+      else if (!isCanopus) void refreshDials(addr, true);
+      if (isMarketQuickApp(face) || isFirmwareBound(face)) {
+        pagedAppsKey.current = null;
+        void loadMarketApps(true);
+      } else {
+        pagedFacesKey.current = null;
+        void loadMarket(true);
+      }
+      void refreshPaidInstalls();
+      if (paidBound) void refreshPaidProductsBg();
+    };
+    let approvedBatch = confirmed;
+    const name = `${trialName}（试用版）`;
+    await runInstallTask({
+      name,
+      nativeApp: kind === "native_bin",
+      kind: isCanopus ? pack ? "pack" : "module" : isApp ? "quickapp" : "watchface",
       run: async () => {
-        completed = 0;
-        requireSameWatch();
+        const firstAttempt = approvedBatch;
+        approvedBatch = false;
+        let lastId: string | null = null;
         try {
-          const existing = normalizeWfList(await inv("watchface_get_list", { addr }));
-          const watchIds = new Set(existing.map(item => item.id));
-          let lastId = "";
-          for (const pkg of packages) {
-            requireSameWatch();
-            previewProgressLabel.current = packages.length > 1
-              ? `第 ${completed + 1}/${packages.length} 个，`
-              : "";
-            setProgressPhase(`${previewProgressLabel.current}正在准备预览版…`);
+          for (const file of files.slice(completed)) {
+            if (!isActiveConnection(addr)) throw new Error("请重新连接原来的设备");
+            if (findOwnedPaidForMarketFace(face, paidProductsRef.current)) throw new Error("已购买此作品，请安装正式版");
+            trialProgressLabel.current = files.length > 1 ? `第 ${completed + 1}/${files.length} 个，` : "";
+            setProgressPhase(`${trialProgressLabel.current}正在准备试用版…`);
             setInstallProgress(0);
             resetInstallEta();
             installBeat.current = Date.now();
-            lastId = await inv("market_preview_install", {
-              addr,
-              variantId: face.variantId,
-              package: pkg,
-              deviceModel: connected.current.model || null,
-              deviceName: connected.current.name || null,
-              alreadyOnWatch: watchIds.has(pkg.watchfaceId)
-            }) as string;
+            const trialFile = {
+              ...file, version: manifest.version, updatedAt: manifest.updatedAt,
+              ...historyDeviceFilters(marketScreen),
+              latestSha: manifest.latestSha,
+            };
+            if (isCanopus && target) {
+              await checkRuntime(addr, pack);
+              const { result, terminal } = await waitForPluginQueueTask(() => enqueueCanopusModuleInstall({
+                source: "trial", deviceAddr: addr, resourceId: manifest.productId,
+                variantId: manifest.trialVariantId, name,
+                deviceCode: target.deviceCode, firmwareVersion: target.firmwareVersion,
+                exactFirmwares: [target.firmwareVersion],
+                packageKind: pack ? "resource_pack" : "canopus_module", themeId: pack ? file.appPackage : undefined,
+                trialFile: { ...trialFile, packageKind: pack ? "resource_pack" : "canopus_module", deviceFirmware: target.firmwareVersion },
+              }, !pack && firstAttempt), queued => queued.ok ? queued.taskId : null, {
+                onStatus: setResourceQueue,
+                onTask: id => { activeResourceTask.current = id; },
+                onProgress: ratio => {
+                  installBeat.current = Date.now();
+                  setInstallProgress(Math.round(ratio * 100));
+                  setProgressPhase(`${trialProgressLabel.current}正在传输试用版…`);
+                },
+              });
+              if (!result.ok || !terminal?.ok) throw new Error(terminal?.message || result.message);
+              if (result.taskId) dismissStandalonePluginQueueTask(result.taskId);
+              reboot ||= terminal.rebootRequired === true;
+              recordResource(selectedDevice.id, { ...face, appVersion: file.appVersion, resource_kind: kind },
+                "trial:" + manifest.trialVariantId, name, pack ? terminal.themeId || file.appPackage : terminal.moduleId || file.moduleId);
+            } else {
+              lastId = await inv("market_trial_install", {
+                addr, productId: manifest.productId, trialVariantId: manifest.trialVariantId,
+                deviceCode: resourceCode ?? marketDeviceCode ?? manifest.deviceCode, deviceName: connected.current.name || null,
+                deviceModel: connected.current.model || null, firmwareTarget: target,
+                file: { ...trialFile, packageKind: kind, deviceFirmware: resourceFirmware },
+              }) as string | null;
+            }
             completed++;
+            if (reboot) break;
+            const id = isApp ? file.appPackage : lastId;
+            if (!pack && !isCanopus && id) {
+              forgetInstalledResource(addr, isApp ? "appPackage" : "watchfaceId", id);
+              writeLink(linkKey(addr, isApp ? "app" : "dial", id), link);
+              // 试用包保持不落盘留档，但为表盘原生应用单独登记设备确认后的管理身份，避免设备页应用栏找不到。
+              if (bound && !isApp) {
+                recordResource(selectedDevice.id, { ...face, appVersion: file.appVersion, resource_kind: "native_bin", watchfaceId: id },
+                  "trial:" + manifest.trialVariantId, name, id);
+              }
+            }
           }
-          requireSameWatch();
-          setProgressPhase("正在应用预览版…");
-          await inv("watchface_set_current", { addr, watchfaceId: lastId });
-          await refreshDials(addr, true);
         } finally {
-          previewProgressLabel.current = "";
+          trialProgressLabel.current = "";
+          if (completed) refresh();
         }
       },
       errorMessage: err => {
-        const raw = String(err);
-        let message = raw.includes("原来的手表") ? "请重新连接原来的手表" : friendlyInstallError(err);
-        if (raw.includes("预览包已更新")) {
-          message = "预览包已更新或下架，请刷新后再试";
-          previewResume.current = null;
-          void loadMarket(true);
-        }
-        return completed ? `已安装 ${completed}/${packages.length} 个。${message}` : message;
+        const message = friendlyInstallError(err);
+        return completed ? `已安装 ${completed}/${files.length} 个。${message}` : message;
       },
-      onSuccess: () => { previewResume.current = null; }
+      onSuccess: () => {
+        if (isCanopus) showDeviceGuide(name, pack, resourceProfile(face)?.entries?.[0], reboot);
+        else if (bound && !isApp) setInstalledNativeGuide(nativeGuide(name));
+        if (link && !reboot) finishRequired(addr, name, link);
+      },
     });
   };
 
-  const requestMarketPreview = (face: MarketFace) => {
-    if (isFirmwareBound(face)) return;
+  const readTrialManifest = async (face: MarketFace, addr: string) => {
+    if (!invoke) throw new Error("当前环境未连接客户端内核");
+    return await invoke("market_trial_manifest", {
+      ...historyDeviceFilters(marketScreen), addr, productId: face.paidProductId || face.id,
+      trialVariantId: face.trialSummary?.trialVariantId ?? null, deviceFirmware: resourceFirmware,
+    }) as MarketTrialManifest;
+  };
+
+  // 摘要只能说明整份清单变了。仅打开详情时核对已装的包，避免列表逐项请求。
+  useEffect(() => {
+    const face = marketDetail;
+    if (!invoke || currentStep !== "market_detail" || !face?.trialNeedsCheck ||
+        !face.trialSummary || findOwnedPaidForMarketFace(face, paidProductsRef.current)) return;
+    let active = true;
+    const request = trialRequest.current;
+    void readTrialManifest(face, infoAddr || selectedDevice.id).then(manifest => {
+      if (!active || request !== trialRequest.current ||
+          manifest.trialVariantId !== face.trialSummary?.trialVariantId) return;
+      const trialUpdate = manifest.files.some(file => file.hasUpdate);
+      setMarketDetail(prev => prev === face ? { ...prev, trialUpdate, trialNeedsCheck: false } : prev);
+    }).catch(() => { /* 静默核对失败时仍可点击试用版重试 */ });
+    return () => { active = false; };
+  }, [currentStep, marketDetail, infoAddr, selectedDevice.id, resourceBucket, marketScreen]);
+
+  const requestMarketTrial = async (face: MarketFace) => {
     const addr = connected.current.addr;
-    const packages = face.previewPackages;
-    if (!packages?.length || installBusyRef.current) return;
-    if (!isDeviceConnected || !addr) {
+    if (!invoke || trialLoading || installBusyRef.current || findOwnedPaidForMarketFace(face, paidProductsRef.current)) return;
+    if (!addr || !isActiveConnection(addr)) {
       showToast("请先连接设备", "info");
       openDeviceDrawer();
       return;
     }
-    if (
-      deviceVendor() !== "xiaomi" || !marketScreen ||
-      face.screen[0] !== marketScreen[0] || face.screen[1] !== marketScreen[1] ||
-      (face.block9Pro && marketNinePro) || marketBlockedForDevice(face)
-    ) {
-      showToast("预览版不适配当前设备", "error");
-      return;
-    }
-    const pending = previewResume.current;
-    if (pending?.addr === addr && pending.face.variantId === face.variantId &&
-        pending.packages.every(pkg => packages.some(current => current.id === pkg.id))) {
-      installMarketPreview(face, addr, pending.packages);
-    } else if (packages.length === 1) {
-      installMarketPreview(face, addr, packages);
-    } else {
-      setPreviewPicker({ face, addr });
+    const request = ++trialRequest.current;
+    setTrialLoading(true);
+    try {
+      const manifest = await readTrialManifest(face, addr);
+      if (request !== trialRequest.current || !isActiveConnection(addr) || findOwnedPaidForMarketFace(face, paidProductsRef.current)) return;
+      if (!manifest?.files?.length || manifest.brand !== deviceVendor()) {
+        showToast("当前设备暂无适配的试用版", "error");
+        return;
+      }
+      // 自营表盘的集市镜像有独立编号，只有直连规格才能直接核对正式包编号。
+      if ((manifest.formalVariantId && face.id.startsWith("paid-app:") && manifest.formalVariantId !== face.variantId) ||
+          (face.trialSummary?.trialVariantId && manifest.trialVariantId !== face.trialSummary.trialVariantId)) {
+        showToast("适配版本已变化，请刷新作品后重试", "error");
+        return;
+      }
+      const selection = { addr, face: manifest.formalVariantId ? { ...face, ext: manifest.ext ?? null } : face, manifest };
+      if (manifest.files.length === 1) void installMarketTrial(selection, manifest.files);
+      else setTrialPicker(selection);
+    } catch (err) {
+      if (request === trialRequest.current) showToast(humanize(err, "install"), "error");
+    } finally {
+      if (request === trialRequest.current) setTrialLoading(false);
     }
   };
 
@@ -7616,14 +8077,17 @@ function useAppController() {
             blockedPluginIds: args.blockedSet,
           }),
           ({ decision }) => decision.outcome.kind === "queued" ? decision.outcome.taskId : null,
+          { onTask: setBundleTaskId, onStatus: setBundleStatus },
         );
         if (decision.action === "queued") {
           if (decision.outcome.kind === "queued" && decision.outcome.taskId) {
             dismissStandalonePluginQueueTask(decision.outcome.taskId);
           }
           if (!terminal?.ok) {
+            if (terminal?.message === unknownInstall) return { ok: false, pause: unknownInstall };
             return { ok: false, error: terminal?.message ?? "插件入队未返回任务 ID，无法确认依赖安装结果" };
           }
+          if (terminal.rebootRequired) return { ok: true, pause: rebootNotice };
           const packageName = resourcePackage(target);
           return {
             ok: true,
@@ -7666,35 +8130,58 @@ function useAppController() {
     if (required && !editor) return { ok: false, error: "已取消配套插件安装" };
 
     // 3. 保留 Canopus 模块独立队列分流
+    if (isResourcePack(target)) return { ok: false, error: "请从作品详情单独导入资源包，确认使用范围" };
     if (isCanopusModule(target)) {
       if (!xiaomiDeviceInfo || !xiaomiDeviceCode) {
         return { ok: false, error: "尚未读取到完整设备型号或固件版本，无法安装 Canopus 依赖" };
       }
       const deviceCode = xiaomiDeviceCode;
       const { firmwareVersion } = xiaomiDeviceInfo;
+      const moduleId = resourcePackage(target);
+      const versionCode = target.appVersionCode;
+      if (!moduleId || versionCode == null) return { ok: false, error: "无法核实模块编号和版本，请刷新集市后重试" };
+      try {
+        const runtime = await checkRuntime(args.addr, false, target.officialComponent);
+        const existing = runtime.modules.find(mod => mod.moduleId === moduleId);
+        if (existing) {
+          if (existing.version < versionCode) return { ok: false, error: "请先在扩展中更新「" + target.name + "」" };
+          if (existing.active !== true || existing.enabled !== true || existing.activationError) {
+            return { ok: false, error: "请在手环启用「" + target.name + "」，如需重启请重新激活后再试" };
+          }
+          return { ok: true, detail: "已启用" };
+        }
+      } catch (e) { return { ok: false, error: e instanceof Error ? e.message : "请先激活 Canopus" }; }
       const { result: res, terminal } = await waitForPluginQueueTask(() => enqueueCanopusModuleInstall({
+        source: "free",
         deviceAddr: args.addr,
         resourceId: target.id,
         variantId: target.variantId,
-        name: target.name,
+        name: moduleName(target.name, moduleId),
         deviceCode,
         firmwareVersion,
         exactFirmwares: resolveCanopusExactFirmwares(target, target.ext),
         pluginId: null,
-      }), (queued) => queued.ok ? queued.taskId : null);
+      }), (queued) => queued.ok ? queued.taskId : null, { onTask: setBundleTaskId, onStatus: setBundleStatus });
       if (!res.ok) {
         return { ok: false, error: res.message };
       }
       const taskId = res.taskId;
       if (taskId) dismissStandalonePluginQueueTask(taskId);
       if (!taskId || !terminal?.ok) {
+        if (terminal?.message === unknownInstall) return { ok: false, pause: unknownInstall };
         return { ok: false, error: terminal?.message ?? "Canopus 入队未返回任务 ID，无法确认依赖安装结果" };
       }
-      return {
-        ok: true,
-        detail: terminal.message,
-        rollback: () => cancelCanopusQueueTask(taskId, inv),
-      };
+      if (terminal.moduleId !== moduleId) return { ok: false, error: "模块编号未确认，请在设备页重新检测" };
+      recordResource(selectedDevice.id, target, target.id, target.name, terminal.moduleId);
+      if (terminal.rebootRequired) return { ok: true, pause: rebootNotice };
+      try {
+        const runtime = await checkRuntime(args.addr, false, target.officialComponent);
+        const mod = runtime.modules.find(m => m.moduleId === moduleId);
+        if (!mod?.active || !mod.enabled || mod.activationError || mod.version < versionCode) {
+          return { ok: false, error: "请先在手环确认「" + target.name + "」已启用，再继续安装" };
+        }
+      } catch (e) { return { ok: false, error: e instanceof Error ? e.message : "请先激活 Canopus" }; }
+      return { ok: true, detail: "已启用" };
     }
 
     // 4. 机型屏蔽与屏幕适配守卫
@@ -7748,16 +8235,29 @@ function useAppController() {
     const packageName = isApp ? resourcePackage(target) ?? installedId : null;
     const actualId = isApp ? packageName : installedId;
     if (actualId) writeLink(linkKey(args.addr, isApp ? "app" : "dial", actualId), editor);
+    recordResource(selectedDevice.id, target, target.id, target.name, actualId);
+    if (target.officialComponent) return { ok: false, error: "请切到 Canopus 激活表盘，点 Run 后再继续安装" };
     const rollback = bundledDeviceInstallRollback(
       isApp ? args.installedPackages : args.installedDialIds,
       isApp ? packageName : installedId,
       async () => {
+        if (args.addr !== displayedSession.addr || !validRemovalSession(displayedSession)) {
+          throw new Error("设备已切换，未自动移除配套组件");
+        }
         if (isApp) {
+          const list = await refreshQuickApps(args.addr, true);
+          if (!packageName || !list?.some(item => item.packageName === packageName) || !validRemovalSession(displayedSession)) {
+            throw new Error("无法确认当前设备的配套应用，已保留");
+          }
           await inv("market_uninstall", { addr: args.addr, variantId: target.variantId, packageName });
           if (packageName) removeDeviceQuickApp(args.addr, packageName);
         } else {
+          const list = await refreshDials(args.addr, true);
+          if (!installedId || !list || !list.some(item => item.id === installedId && !item.isCurrent) ||
+              !validRemovalSession(displayedSession)) throw new Error("无法确认可移除的配套表盘，已保留");
           await inv("watchface_uninstall", { addr: args.addr, watchfaceId: installedId });
-          if (installedId) clearDialInstallState(installedId);
+          removeDeviceDial(args.addr, installedId);
+          if (isActiveDevice(args.addr)) clearDialInstallState(installedId);
           void refreshDials(args.addr, true);
         }
         const revert = (f: MarketFace) => f.id === target.id ? { ...f, installed: false } : f;
@@ -7781,11 +8281,17 @@ function useAppController() {
     ext?: ResourcePluginExt | null;
     isUpdate?: boolean;
     hasEntityPackage: boolean;
+    authorizedInstaller?: { authorize: () => Promise<PaidPluginGrant>; initial: PaidPluginGrant; localId: string };
     addr: string;
   }): Promise<{
     proceedNative: boolean;
     companionTakeover?: ResourcePluginInstallConfig;
   }> => {
+    const missing = missingRequirement(args.ext, args.resourceKind);
+    if (missing) {
+      showToast("无法核实必装组件「" + missing + "」，请刷新作品后重试", "error");
+      return { proceedNative: false };
+    }
     const normalized = normalizeResourcePluginExt(args.ext);
     const hasBundled = normalized.bundledResources.length > 0;
     const hasPluginTakeover = Boolean(normalized.pluginInstall);
@@ -7817,7 +8323,10 @@ function useAppController() {
 
     // 1. `ext.bundledResources` DAG 拓扑排序、去重、环检测与确认编排
     if (hasBundled) {
-      const plan = buildBundledResourcesPlan(args.resourceId, normalized.bundledResources);
+      const catalogue = new Map([...marketFaces, ...marketApps]
+        .filter(f => !isPaidMarketFace(f)).map(f => [f.id, f]));
+      const plan = buildBundledResourcesPlan(args.resourceId, normalized.bundledResources,
+        id => normalizeResourcePluginExt(catalogue.get(id)?.ext).bundledResources);
       const healthIssues = plan.ok
         ? validateBundledPluginHealth(plan.ordered, installedPlugins, blockedSet)
         : [];
@@ -7827,7 +8336,6 @@ function useAppController() {
         healthIssues,
       });
       if (!confirm.confirmed) {
-        if (!plan.ok && plan.error) showToast(plan.error, "error");
         return { proceedNative: false };
       }
 
@@ -7849,6 +8357,7 @@ function useAppController() {
           phase4InstallOverlayStore.updateBundledProgress(items, true);
         },
         installNode: async (node) => {
+          if (!isActiveConnection(args.addr)) return { ok: false, error: "请重新连接原来的设备" };
           // 若该依赖属于已安装且启用插件，直接视为就绪
           const hitPlugin = installedPlugins.find(
             (p) =>
@@ -7864,12 +8373,61 @@ function useAppController() {
             if (!hitPlugin.enabled || hitPlugin.blocked || blockedSet.has(hitPlugin.pluginId)) {
               return { ok: false, error: `依赖插件「${hitPlugin.name}」未启用或已被安全停用` };
             }
+            if (!meetsVersion(hitPlugin.version, node.minVersion)) {
+              return { ok: false, error: "请先更新插件「" + node.name + "」" };
+            }
             return { ok: true, detail: `已就绪（v${hitPlugin.version}）` };
           }
           // 走完整单资源安装入口（保留固件匹配、Canopus 分流与插件接管检查）
-          const marketHit =
-            marketApps.find((f) => f.id === node.id) ?? marketFaces.find((f) => f.id === node.id);
-          if (marketHit && !isPaidMarketFace(marketHit)) {
+          const marketHit = catalogue.get(node.id);
+          if (marketHit && node.kind !== "plugin") {
+            const childMissing = missingRequirement(marketHit.ext, resourceKind(marketHit), marketHit.officialComponent);
+            if (!officialHardwareMatches(marketHit.officialComponent, xiaomiDeviceInfo)) {
+              return { ok: false, error: "当前硬件型号尚未验证，暂不能安装此组件" };
+            }
+            if (childMissing) return { ok: false, error: "无法确认必装组件「" + childMissing + "」" };
+            if (!meetsVersion(marketHit.appVersion, node.minVersion) ||
+              (node.versionCode != null && (marketHit.appVersionCode ?? -1) < node.versionCode)) {
+              return { ok: false, error: "当前机型没有符合版本要求的「" + node.name + "」" };
+            }
+            const pkg = resourcePackage(marketHit);
+            // 补传结果只对这台设备、这个包及同一插件有效。不能将本体已装当作素材已到。
+            if (resourceProfile(marketHit)?.installMode === "supplement") {
+              const pending = { ok: false, error: "请先在「" + marketHit.name + "」完成素材补传，并在设备页确认结果" };
+              if (!supplementReady(selectedDevice.id, marketHit)) return pending;
+              if (isCanopusModule(marketHit)) {
+                const runtime = await checkRuntime(args.addr, false);
+                const mod = runtime.modules.find(m => m.moduleId === pkg);
+                if (!mod?.active || !mod.enabled || mod.activationError || mod.version !== marketHit.appVersionCode) return pending;
+              } else if (isMarketQuickApp(marketHit)) {
+                const app = apps?.find(value => value.packageName === pkg);
+                if (!app || !meetsVersion(app.version, node.minVersion) ||
+                    (marketHit.appVersionCode != null && app.versionCode !== marketHit.appVersionCode)) return pending;
+              } else if (!marketHit.watchfaceId || !installedDialIds?.has(marketHit.watchfaceId)) return pending;
+              return { ok: true, detail: "已确认补传" };
+            }
+            if (isMarketQuickApp(marketHit) && pkg && installedPackages?.has(pkg)) {
+              const app = apps?.find(value => value.packageName === pkg);
+              if (app && meetsVersion(app.version, node.minVersion) && (node.versionCode == null || (app.versionCode ?? -1) >= node.versionCode)) {
+                return { ok: true, detail: "已安装" };
+              }
+            }
+            const wid = marketHit.watchfaceId?.trim();
+            if (marketHit.officialComponent?.component === "canopus") {
+              const expected = marketHit.officialComponent.managerRuntime;
+              const runtime = parseDeviceRuntime(await invoke?.("resource_runtime", { deviceAddr: args.addr }).catch(() => null));
+              if (runtime && expected && runtime.errorCode === 0 && !runtime.safeMode && runtime.targetId === expected.targetId &&
+                  runtime.frameworkRevision === expected.frameworkRevision && isActiveConnection(args.addr)) {
+                return { ok: true, detail: "已激活" };
+              }
+              if (!installedDialIds || !wid || installedDialIds.has(wid) || runtime) {
+                return { ok: false, error: "请在手环激活匹配的 Canopus 管理器，再继续安装" };
+              }
+            }
+            if (wid && !isCanopusModule(marketHit) && !isResourcePack(marketHit) && !isMarketQuickApp(marketHit) &&
+                installedDialIds?.has(wid) && !node.minVersion && !node.versionCode) {
+              return { ok: true, detail: "已安装" };
+            }
             return installSingleBundledMarketResource({
               marketHit,
               addr: args.addr,
@@ -7885,37 +8443,84 @@ function useAppController() {
           };
         },
       });
+      const dependencyError = execResult.items.find(item => item.status === "failed" &&
+        item.error && /Canopus|Corona/.test(item.error))?.error;
+      if (execResult.error === rebootNotice || execResult.error === unknownInstall || (!execResult.ok && dependencyError)) {
+        phase4InstallOverlayStore.closeBundledSheet();
+        setDialName(args.resourceName);
+        installKindRef.current = "module";
+        if (execResult.error === rebootNotice) {
+          showDeviceGuide(args.resourceName, false, undefined, true);
+          setInstallSheetPhase("done");
+        } else {
+          setInstallError(dependencyError ? translatedInstallMessage(dependencyError) || "请在设备页检查 Canopus 和 Corona 的状态" : unknownInstall);
+          setInstallSheetPhase("error");
+        }
+        return { proceedNative: false };
+      }
       phase4InstallOverlayStore.updateBundledProgress(
         execResult.items,
         false,
         execResult.error,
       );
       if (!execResult.ok) {
-        const rollbackHint =
-          execResult.rolledBackIds.length > 0
-            ? `（已回退清理 ${execResult.rolledBackIds.length} 项前置依赖）`
-            : "";
-        if (execResult.error) showToast(`${execResult.error}${rollbackHint}`, "error");
         return { proceedNative: false };
+      }
+      if (execResult.items.some(item => item.status === "failed")) {
+        const proceed = await phase4InstallOverlayStore.waitForPartialDecision();
+        if (!proceed || !isActiveConnection(args.addr)) return { proceedNative: false };
       }
       // 全部依赖安装成功后关闭依赖清单浮层，把舞台交回主资源安装流程
       phase4InstallOverlayStore.closeBundledSheet();
     }
 
     // 2. `ext.pluginInstall` 接管与两段式模式分流
-    const pi = normalized.pluginInstall;
+    let pi = normalized.pluginInstall;
+    let available = installedPlugins;
+    if (!args.authorizedInstaller && args.ext?.installerPlugin && pi && pi.deliveryMode !== "companion") {
+      const installer = args.ext.installerPlugin;
+      const link = await requiredFlow.prepare(installer, args.resourceName, args.addr);
+      if (!link || !isActiveConnection(args.addr)) return { proceedNative: false };
+      available = (await fetchInstalledPlugins().catch(() => [])).filter(p =>
+        p.pluginId === link.localId && p.packageSha256?.toLowerCase() === installer.sha256Plain.toLowerCase());
+      if (available.length !== 1 || !isActiveConnection(args.addr)) {
+        showToast("无法核实接管插件版本，请重新安装", "error");
+        return { proceedNative: false };
+      }
+      pi = { ...pi, pluginId: link.localId };
+    }
+    if (args.authorizedInstaller) {
+      const { initial, authorize, localId } = args.authorizedInstaller;
+      // 安装依赖和等用户确认可能耗时较长，实际交付前重新核对订单及插件版本。
+      const plugin = grantRequirement(initial, args.resourceId, initial.plugin_id);
+      if (!isActiveConnection(args.addr)) throw new Error("设备已切换，请重新选择作品");
+      verifiedInstaller(initial, plugin, await fetchInstalledPlugins(), localId);
+      const grant = await authorize();
+      grantRequirement(grant, args.resourceId, plugin.pluginId);
+      if (!isActiveConnection(args.addr)) throw new Error("设备已切换，请重新选择作品");
+      const verified = verifiedInstaller(grant, plugin, await fetchInstalledPlugins(), localId);
+      available = [verified];
+      const fresh = normalizeResourcePluginExt(grant.ext);
+      if (!fresh.pluginInstall || !["plugin_authorized", "plugin_generated"].includes(fresh.pluginInstall.deliveryMode) ||
+          JSON.stringify(normalized.bundledResources) !== JSON.stringify(fresh.bundledResources) ||
+          grant.resource_kind !== initial.resource_kind || !isActiveConnection(args.addr)) {
+        throw new Error("交付要求已变更，请同步后重试");
+      }
+      pi = { ...fresh.pluginInstall, pluginId: verified.pluginId, fallbackMode: "block" };
+    }
     if (!pi) {
       return { proceedNative: true };
     }
 
     if (pi.deliveryMode === "companion") {
+      companionDevice.current = { deviceId: selectedDevice.id, resourceId: args.resourceId };
       startTwoStageProgress({
         resourceId: args.resourceId,
         resourceName: args.resourceName,
         deliveryMode: "companion",
         pluginName: pi.pluginName,
         phase: "stage1_installing",
-        detail: "正在执行第一阶段底座安装…",
+        detail: "正在安装主程序…",
       });
       return { proceedNative: true, companionTakeover: pi };
     }
@@ -7932,7 +8537,7 @@ function useAppController() {
       deviceModel: connected.current.model || selectedDevice.model || null,
       isUpdate: args.isUpdate,
       hasEntityPackage: args.hasEntityPackage,
-      installedPlugins,
+      installedPlugins: available,
       blockedPluginIds: blockedSet,
     });
 
@@ -7976,7 +8581,6 @@ function useAppController() {
   const startMarketInstall = (
     face: MarketFace,
     skipNativeConfirm = false,
-    autoSwitch = true,
     skipPhase4 = false,
     companionTakeover?: ResourcePluginInstallConfig,
   ) => {
@@ -7994,6 +8598,12 @@ function useAppController() {
       openDeviceDrawer();
       return;
     }
+    if (!officialHardwareMatches(face.officialComponent, xiaomiDeviceInfo)) {
+      showToast("当前硬件型号尚未验证，暂不能安装此组件", "error");
+      return;
+    }
+    const missing = missingRequirement(face.ext, resourceKind(face), face.officialComponent);
+    if (missing) { showToast("无法核实必装组件「" + missing + "」，请刷新作品后重试", "error"); return; }
     if (!skipPhase4 && face.ext) {
       const normalized = normalizeResourcePluginExt(face.ext);
       if (normalized.pluginInstall || normalized.bundledResources.length > 0) {
@@ -8014,7 +8624,6 @@ function useAppController() {
             startMarketInstall(
               face,
               skipNativeConfirm,
-              autoSwitch,
               true,
               pre.companionTakeover,
             );
@@ -8036,35 +8645,39 @@ function useAppController() {
       return;
     }
     // Canopus 模块走独立队列命令（精确固件校验 + 显式二次确认后入队，不走普通表盘通道）
-    if (isCanopusModule(face)) {
+    if (isCanopusModule(face) || isResourcePack(face)) {
+      const pack = isResourcePack(face);
       if (!xiaomiDeviceInfo || !xiaomiDeviceCode) {
         showToast("尚未读取到完整设备型号或固件版本，请稍后再试", "error");
         return;
       }
       if (!skipNativeConfirm) {
         setNativeInstallAsk({
-          name: face.name,
+          name: pack ? face.name : moduleName(face.name, resourcePackage(face)), pack, module: !pack,
+          notice: pack ? packNotice(resourceProfile(face)?.themeId || resourcePackage(face)) : "需先激活 Canopus。模块会改变系统行为，不兼容的版本可能导致设备反复重启。",
           deviceLabel: deviceCodeLabel(xiaomiDeviceCode),
           firmwareVersion: xiaomiDeviceInfo.firmwareVersion,
-          autoSwitch: false,
           onConfirm: () => {
             setNativeInstallAsk(null);
-            startMarketInstall(face, true, false, true, companionTakeover);
+            startMarketInstall(face, true, true, companionTakeover);
           },
         });
         return;
       }
       const { firmwareVersion } = xiaomiDeviceInfo;
-      void enqueueWithEditor(addr, face.name, face.ext?.requiredPlugin, () => enqueueCanopusModuleInstall({
+      void queueDeviceResource({
+        packageKind: pack ? "resource_pack" : "canopus_module",
+        themeId: pack ? resourceProfile(face)?.themeId || resourcePackage(face) || undefined : undefined,
+        source: "free",
         deviceAddr: addr,
         resourceId: face.id,
         variantId: face.variantId,
-        name: face.name,
+        name: pack ? face.name : moduleName(face.name, resourcePackage(face)),
         deviceCode: xiaomiDeviceCode,
         firmwareVersion,
         exactFirmwares: resolveCanopusExactFirmwares(face, face.ext),
         pluginId: null,
-      }));
+      }, face, face.ext?.requiredPlugin);
       return;
     }
     const firmwareTarget = firmwareMatch && xiaomiDeviceInfo && xiaomiDeviceCode ? {
@@ -8099,10 +8712,9 @@ function useAppController() {
         name: face.name,
         deviceLabel: deviceCodeLabel(xiaomiDeviceCode),
         firmwareVersion: xiaomiDeviceInfo.firmwareVersion,
-        autoSwitch: true,
-        onConfirm: (nextAutoSwitch) => {
+        onConfirm: () => {
           setNativeInstallAsk(null);
-          startMarketInstall(face, true, nextAutoSwitch, true, companionTakeover);
+          startMarketInstall(face, true, true, companionTakeover);
         },
       });
       return;
@@ -8111,7 +8723,7 @@ function useAppController() {
     const isNative = !!firmwareTarget;
     const isApp = !isNative && isMarketQuickApp(face);
     const xiaomiQuickApp = isApp && deviceVendor() === "xiaomi";
-    marketTarget.current = { face, addr, autoSwitch, companionTakeover };
+    marketTarget.current = { face, addr, companionTakeover };
     customInstallTaskRef.current = null;
     setInstallSource("market");
     installKindRef.current = isApp ? "quickapp" : "watchface";
@@ -8128,7 +8740,7 @@ function useAppController() {
     void (async () => {
       try {
         const required = face.ext?.requiredPlugin;
-        const link = required ? await requiredFlow.prepare(required, face.name, addr) : null;
+        const link = required ? await requiredFlow.prepare(required, face.name, addr, resourceProfile(face)?.installMode === "supplement") : null;
         if (required && !link) return;
         openInstallSheet();
         deviceBusy.current = true;
@@ -8148,16 +8760,6 @@ function useAppController() {
           })
         )) as string | null;
         setInstallProgress(100);
-        setProgressPhase(isApp ? "安装完成" : "安装完成，正在激活...");
-        let nativeSwitched = false;
-        if (!isApp && installedId && (!isNative || autoSwitch)) {
-          try {
-            await inv("watchface_set_current", { addr, watchfaceId: installedId });
-            if (isNative) nativeSwitched = true;
-          } catch {
-            /* 忽略：用户也可以在管理页手动设为当前 */
-          }
-        }
         if (!isApp) await refreshDials(addr, true);
         // 本地安装记录已在 Rust 侧写好；界面先把这张卡的状态落下去，再后台拉一次校准
         const markInstalled = (f: MarketFace) =>
@@ -8182,22 +8784,25 @@ function useAppController() {
           if (isActiveDevice(addr)) setInstalledGenPlan({ id: installedId || photoTarget, addr });
         }
         photoInstallTargetRef.current = null;
-        if (isNative) {
-          setInstalledNativeGuide({ name: face.name, switched: nativeSwitched });
+        if (paidBound) void refreshPaidProductsBg();
+        void refreshPaidInstalls();
+        if (face.officialComponent?.component === "canopus") {
+          setInstalledNativeGuide({
+            name: face.name, status: "Canopus 已安装，等待激活",
+            steps: [{ title: "请在手环点 Run", desc: "切到 Canopus 激活表盘，点 Run，再回到原作品继续安装。" }],
+          });
+        } else if (isNative) {
+          setInstalledNativeGuide(nativeGuide(face.name, resourceProfile(face)));
         }
         setInstallProgress(100);
-        setProgressPhase(
-          isNative
-            ? nativeSwitched
-              ? "已装到设备并切到载体表盘"
-              : "已装到你的手环"
-            : isApp
-              ? "已装到你的手环"
-              : "已应用到你的手环"
-        );
+        setProgressPhase(isNative ? "安装完成，请在手环上激活" : isApp ? "快应用已安装" : "表盘已安装");
         const linkedId = isApp ? resourcePackage(face) ?? installedId : installedId;
+        if (linkedId) forgetInstalledResource(addr, isApp ? "appPackage" : "watchfaceId", linkedId);
+        if (isNative || face.officialComponent || resourceProfile(face) || companionTakeover) {
+          recordResource(selectedDevice.id, face, face.id, face.name, linkedId, companionTakeover ? "supplement" : undefined);
+        }
         if (linkedId) writeLink(linkKey(addr, isApp ? "app" : "dial", linkedId), link);
-        if (link) { finishRequired(addr, face.name, link); return; }
+        if (link) { finishRequired(addr, face.name, link, resourceProfile(face)?.installMode === "supplement"); return; }
         if (companionTakeover) updateTwoStageProgress({ phase: "stage1_succeeded" });
         setInstallSheetPhase("done");
         if (companionTakeover) {
@@ -8257,52 +8862,9 @@ function useAppController() {
     });
   };
 
-  /** 卸载集市装过的快应用：按包名让手表删除，成功后把列表/详情里的「已安装」状态清掉 */
-  const uninstallMarketApp = (app: MarketFace) => {
-    const inv = invoke;
-    if (!inv || uninstallingId) return;
-    const addr = connected.current.addr;
-    if (!isDeviceConnected || !addr) {
-      showToast("请先连接设备", "error");
-      return;
-    }
-    const pkg = (resourcePackage(app) || "").trim();
-    if (!pkg) {
-      showToast("这个应用缺少包名，无法卸载", "error");
-      return;
-    }
-    setUninstallingId(app.id);
-    void (async () => {
-      try {
-        const res = (await inv("market_uninstall", {
-          addr,
-          variantId: app.variantId,
-          packageName: pkg
-        })) as { alreadyAbsent?: boolean; status?: string } | null;
-        const alreadyAbsent = !!res?.alreadyAbsent || res?.status === "already_absent";
-        removeDeviceQuickApp(addr, pkg);
-        if (!isActiveDevice(addr)) return;
-        showToast(
-          alreadyAbsent ? "手表上已无该快应用，已清理安装记录" : "已卸载",
-          alreadyAbsent ? "info" : "success"
-        );
-        const clear = (f: MarketFace) =>
-          f.id === app.id || resourcePackage(f) === pkg
-            ? { ...f, installed: false, has_update: false }
-            : f;
-        setMarketApps(prev => prev.map(clear));
-        setMarketFaces(prev => prev.map(clear));
-        setMarketDetail(prev => (prev ? clear(prev) : prev));
-      } catch (err) {
-        console.error("[market_uninstall]", err);
-        showToast(humanize(err, "uninstall"), "error");
-      } finally {
-        setUninstallingId(null);
-      }
-    })();
-  };
-
   const clearDialInstallState = (id: string) => {
+    void refreshPaidInstalls();
+    if (paidBound) void refreshPaidProductsBg();
     const clear = (f: MarketFace) =>
       (f.watchfaceId || "").trim() === id ? { ...f, installed: false, has_update: false } : f;
     setMarketFaces(prev => prev.map(clear));
@@ -8317,7 +8879,6 @@ function useAppController() {
       prev.map(pp => ({
         ...pp,
         variants: pp.variants.map(vv => {
-          if (!isFirmwareBound(vv) && !isFirmwareBound(pp)) return vv;
           const matchesPkg = (vv.packages ?? []).some(p => (p.watchface_id || "").trim() === id);
           const matchesRec = matchedKeys.has(`${pp.product_id}:${vv.variant_id}`);
           return matchesPkg || matchesRec ? { ...vv, installed: false, has_update: false } : vv;
@@ -8331,6 +8892,7 @@ function useAppController() {
     ownedPaid?: PaidProduct,
     ownedVariant?: PaidVariant | null,
   ): InstalledDial | null => {
+    if (invoke && (!validRemovalSession(displayedSession) || liveDialsAddr !== displayedSession.addr)) return null;
     const candidateIds = new Set<string>();
     const directId = (face.watchfaceId || "").trim();
     if (directId) candidateIds.add(directId);
@@ -8359,37 +8921,6 @@ function useAppController() {
     (!invoke || !!archivedIds.current[d.id] || !!videoDialProjects[d.id]);
 
   /**
-   * 「设备上的表盘」里属于**有新版本的已购资源**的那些：表盘 id → 该资源与设备行。
-   * 数据来源 = 本机安装记录（表盘 id）+ 已购列表的**逐包** has_update。
-   * 只标真正变化的那个表盘（以前是整行可更新 → 一条链接的两个包都会被标）。
-   */
-  const paidUpdateDials = (() => {
-    const map = new Map<string, { product: PaidProduct; variant: PaidVariant }>();
-    for (const p of paidProducts) {
-      for (const v of p.variants) {
-        if (!v.has_update) continue;
-        const firmwareMatch = paidFirmwareMatch(p);
-        if (firmwareMatch?.variant && firmwareMatch.variant.variant_id !== v.variant_id) continue;
-        // 需要更新的包的表盘 id；老服务端没有逐包信息时只能整行标
-        const needIds = new Set(
-          (v.packages ?? [])
-            .filter(pkg => pkg.needs_update)
-            .map(pkg => (pkg.watchface_id ?? "").trim())
-            .filter(Boolean)
-        );
-        const precise = needIds.size > 0;
-        for (const r of paidInstalls) {
-          if (r.product_id !== p.product_id || r.variant_id !== v.variant_id) continue;
-          for (const id of r.dials) {
-            if (!precise || needIds.has(id)) map.set(id, { product: p, variant: v });
-          }
-        }
-      }
-    }
-    return map;
-  })();
-
-  /**
    * 「设备上的表盘」里属于**有新版本的免费集市表盘**的那些：表盘 id → 集市条目。
    * 数据来源 = 集市列表的 has_update + 包内 watchface_id；点「可更新」直接走集市安装。
    */
@@ -8402,7 +8933,7 @@ function useAppController() {
     }
     // 免费原生应用走「快应用」分类，装到手表上也是载体表盘：同样按表盘 id 对上管理页
     for (const f of marketApps) {
-      if (!f.has_update || isPaidMarketFace(f) || !isFirmwareBound(f)) continue;
+      if (!f.has_update || isPaidMarketFace(f) || !isFirmwareBound(f) || !marketUsesDial(f)) continue;
       const wid = (f.watchfaceId ?? "").trim();
       if (wid) map.set(wid, f);
     }
@@ -8443,69 +8974,62 @@ function useAppController() {
     }
   }, [currentStep, isDeviceConnected, selectedDevice.id, selectedDevice.brand, mockDevicesList]);
 
-  /** 这个设备行是不是当前品牌的（服务端没给 vendor 时按包体扩展名兜底） */
-  function isPaidQuickApp(product: PaidProduct, variant?: PaidVariant): boolean {
-    if (variant) return (resourceKind(variant) ?? resourceKind(product)) === "quickapp";
-    return resourceKind(product) === "quickapp" || product.variants.some(v => resourceKind(v) === "quickapp");
-  }
-
-  const variantMatchesVendor = (v: PaidVariant, vendor: "xiaomi" | "vivo"): boolean => {
-    if (v.vendor === "vivo" || v.vendor === "xiaomi") return v.vendor === vendor;
-    const first = (v.packages?.[0]?.file_name || "").toLowerCase();
-    if (first.endsWith(".rpk")) return vendor === "vivo";
-    if (first.endsWith(".bin") || first.endsWith(".mwz")) return vendor === "xiaomi";
-    return true; // 老数据/认不出格式：保持旧行为
-  };
-
   /**
    * 这个资源里能装哪个设备行（按本机屏幕 + 品牌匹配）。
    * 认不出屏幕（新型号不在型号表里）时**绝不猜**：宁可显示「暂不支持你的设备」，
    * 也不能取第一行 —— 那会把别的型号的包发给用户（2026-11-12 红米手表6 活力版
    * q65acn 被发成手环 10/11，装一次失败一次）。
    */
-  function paidFirmwareMatch(p: PaidProduct) {
+  const paidFirmwareMatch = useCallback((p: PaidProduct) => {
     if (isPurePluginDeliveryProduct(p)) return null;
     if (!isFirmwareBound(p) && !p.variants.some(isFirmwareBound)) return null;
-    return selectFirmwareVariant(p, p.variants, xiaomiDeviceInfo, isDeviceConnected, deviceVendor(), xiaomiSavedModel);
-  }
+    return selectFirmwareVariant(p, p.variants, xiaomiDeviceInfo, isDeviceConnected, resourceVendor, xiaomiSavedModel);
+  }, [xiaomiDeviceInfo, isDeviceConnected, resourceVendor, xiaomiSavedModel]);
 
-  const matchPaidVariant = (p: PaidProduct): { variant: PaidVariant | null; screenKnown: boolean } => {
+  const liveQuickApps = infoAddr && quickAppsAddr.current === infoAddr ? quickApps : null;
+  const matchPaidVariant = useCallback((p: PaidProduct) => {
     const firmwareMatch = paidFirmwareMatch(p);
-    if (firmwareMatch) return { variant: firmwareMatch.variant, screenKnown: !!xiaomiDeviceInfo?.model };
-    if (!paidScreen) return { variant: null, screenKnown: false };
-    const vendor = deviceVendor();
-    const candidates = p.variants.filter(v => {
-      const code = resourceDeviceCode(v) ?? resourceDeviceCode(p);
-      if (vendor === "xiaomi" && code && !matchesXiaomiDeviceCode(xiaomiDeviceInfo, code, true, xiaomiSavedModel)) return false;
-      const isApp = isPaidQuickApp(p, v);
-      if (isApp && vendor !== "xiaomi") return false;
-      const exactScreen = v.screen?.[0] === paidScreen[0] && v.screen?.[1] === paidScreen[1];
-      if (exactScreen || (isApp && code && !v.screen?.[0] && !v.screen?.[1])) {
-        return isApp || variantMatchesVendor(v, vendor);
-      }
-      // S3/S4 有两种画布标法。仅对已精确匹配机型的包兼容这两种标法。
-      return vendor === "xiaomi" && !!code && equivalentS3S4Canvas(xiaomiDeviceCode, paidScreen, v.screen) &&
-        (isApp || variantMatchesVendor(v, vendor));
-    });
-    const precise = candidates.filter(v => resourceDeviceCode(v) ?? resourceDeviceCode(p));
-    const hit = precise.find(v => v.screen?.[0] === paidScreen[0]) ?? precise[0] ?? candidates[0];
-    if (!hit || !isPaidQuickApp(p, hit)) return { variant: hit ?? null, screenKnown: true };
+    if (firmwareMatch) return firmwareMatch;
+    if (!paidScreen) return { variant: null };
+    const hit = selectPaidVariant(p, paidScreen, resourceVendor, xiaomiDeviceInfo, xiaomiSavedModel);
+    if (!hit || !isPaidQuickApp(p, hit)) return { variant: hit };
     const pkg = resourcePackage(hit) ?? resourcePackage(p);
-    const installed = quickAppsAddr.current === connected.current.addr
-      ? quickApps.find(app => app.packageName === pkg)
-      : undefined;
+    const installed = liveQuickApps?.find(app => app.packageName === pkg);
     const latest = resourceVersionCode(hit) ?? resourceVersionCode(p) ?? parseVersionCode(hit.latest_version);
-    return {
-      screenKnown: true,
-      variant: {
-        ...hit,
-        installed: !!installed,
-        installed_version: installed?.versionCode?.toString() ?? null,
-        latest_version: latest?.toString() ?? hit.latest_version,
-        has_update: latest !== undefined && installed?.versionCode !== undefined && latest > installed.versionCode,
-      },
-    };
-  };
+    return { variant: paidQuickAppStatus(hit, latest, installed) };
+  }, [paidFirmwareMatch, paidScreen, resourceVendor, xiaomiDeviceInfo, xiaomiSavedModel, liveQuickApps]);
+
+  const paidResources = useMemo(
+    () => resolvePaidResources(paidProducts, isDeviceConnected, matchPaidVariant),
+    [paidProducts, isDeviceConnected, matchPaidVariant],
+  );
+
+  /**
+   * 「设备上的表盘」里属于**有新版本的已购资源**的那些：表盘 id → 该资源与设备行。
+   * 数据来源 = 本机安装记录（表盘 id）+ 已购列表的**逐包** has_update。
+   * 只标真正变化的那个表盘（以前是整行可更新 → 一条链接的两个包都会被标）。
+   */
+  const paidUpdateDials = (() => {
+    const map = new Map<string, { product: PaidProduct; variant: PaidVariant }>();
+    for (const { p, v, hasUpdate } of paidResources.rows) {
+      if (!hasUpdate || !v) continue;
+      // 需要更新的包的表盘 id；老服务端没有逐包信息时只能整行标
+      const needIds = new Set(
+        (v.packages ?? [])
+          .filter(pkg => pkg.needs_update)
+          .map(pkg => (pkg.watchface_id ?? "").trim())
+          .filter(Boolean)
+      );
+      const precise = needIds.size > 0;
+      for (const r of paidInstalls) {
+        if (r.product_id !== p.product_id || r.variant_id !== v.variant_id) continue;
+        for (const id of r.dials) {
+          if (!precise || needIds.has(id)) map.set(id, { product: p, variant: v });
+        }
+      }
+    }
+    return map;
+  })();
 
   /**
    * 集市「快应用」分类里「已装 + 有新版本 + 当前设备装得上」的条目（含原生应用）。
@@ -8515,6 +9039,7 @@ function useAppController() {
    */
   const marketAppUpdates = (() => {
     const byPackage = new Map<string, { face: MarketFace; paid: { product: PaidProduct; variant: PaidVariant } | null }>();
+    const purposes = new Set<ResourcePurpose>();
     let count = 0;
     const stateCtx = {
       paidProducts, paidFirmwareMatch, marketFirmwareMatch, isDeviceConnected, matchPaidVariant,
@@ -8523,7 +9048,7 @@ function useAppController() {
     };
     const liveCtx = {
       quickApps,
-      quickAppsLive: isDeviceConnected && quickAppsAddr.current === connected.current.addr,
+      quickAppsLive: isDeviceConnected && !!connected.current.addr && quickAppsAddr.current === connected.current.addr,
     };
     for (const app of marketApps) {
       const paid = isPaidMarketFace(app);
@@ -8534,21 +9059,23 @@ function useAppController() {
       if (!(paid ? st.ownedVariant?.has_update : app.has_update)) continue;
       let pkg: string | null = null;
       let installed: boolean;
-      if (isNative) {
+      if (!marketUsesDial(app) && (isNative || !isMarketQuickApp(app))) {
+        installed = !!(paid ? st.ownedVariant?.installed : app.installed);
+      } else if (isNative) {
         const installedDial = findInstalledDialForMarketFace(app, st.ownedPaid, st.ownedVariant);
         const hasKnownDialId = !!(app.watchfaceId || "").trim() ||
           (st.ownedVariant?.packages ?? []).some(p => (p.watchface_id || "").trim());
-        installed = isDeviceConnected && dials.length > 0 && hasKnownDialId
-          ? !!installedDial
-          : !!(installedDial || app.installed || st.ownedVariant?.installed);
+        installed = !!(paid ? st.ownedVariant?.installed : app.installed) &&
+          (!isDeviceConnected || !dials.length || !hasKnownDialId || !!installedDial);
       } else {
         pkg = ((paid && st.ownedPaid && st.ownedVariant
           ? (resourcePackage(st.ownedVariant) ?? resourcePackage(st.ownedPaid))
           : null) ?? resourcePackage(app)) || null;
-        installed = !!isMarketQuickAppInstalled(pkg, !!(app.installed || st.ownedVariant?.installed), liveCtx);
+        installed = !!isMarketQuickAppInstalled(pkg, !!(paid ? st.ownedVariant?.installed : app.installed), liveCtx);
       }
       if (!installed) continue;
       count += 1;
+      purposes.add(resourcePurpose(app));
       if (pkg) {
         byPackage.set(pkg, {
           face: app,
@@ -8556,7 +9083,7 @@ function useAppController() {
         });
       }
     }
-    return { count, byPackage };
+    return { count, byPackage, purposes };
   })();
 
   /**
@@ -8570,7 +9097,7 @@ function useAppController() {
     p: PaidProduct,
     variant?: PaidVariant | null
   ): MarketFace | undefined => {
-    if (isPaidQuickApp(p) || isFirmwareBound(p) || p.variants.some(isFirmwareBound)) return undefined;
+    const purpose = paidPurpose(p, variant);
     let screen: [number, number] | null = paidScreen;
     const vs = variant?.screen;
     if (vs && vs[0] && vs[1]) screen = [vs[0], vs[1]];
@@ -8586,11 +9113,13 @@ function useAppController() {
       }
       return list[0];
     };
-    const byId = marketFaces.filter(
-      f => !!f.paidProductId && f.paidProductId === p.product_id
+    const catalogue = purpose === "watchface" ? marketFaces : marketApps;
+    const byId = catalogue.filter(
+      f => !!f.paidProductId && f.paidProductId === p.product_id && resourcePurpose(f) === purpose
     );
     if (byId.length > 0) return pick(byId);
-    // 第三方已购作品没有集市付费条目，禁止与同名自营商品串图。
+    // 应用、扩展和资源包只按作品 ID 关联，不能靠同名把不同授权合并。
+    if (purpose !== "watchface") return;
     if (p.creatorName || p.creator_name || p.variants.some(v => v.creatorName || v.creator_name)) return undefined;
     // 老服务端可能没带 paidProductId：按同名兜底（只认付费条目，别误伤免费表盘）
     const name = p.name.trim();
@@ -8640,6 +9169,45 @@ function useAppController() {
    * 更新时按逐包指纹只默认勾选真正变化的包（单包变化直接装、不弹框）；
    * 全新安装仍是多包体弹「选择要安装的表盘」（默认全选）。
    */
+  const authorizePaidInstaller = async (product: PaidProduct, addr: string, pluginId: string) => {
+    if (!invoke || !pluginId || !isActiveConnection(addr) || !xiaomiDeviceCode || !xiaomiDeviceInfo?.firmwareVersion) {
+      throw new Error("请先连接适配设备并读取型号和固件");
+    }
+    const authorize = async (prepareOnly = false, deliveryPermit?: string | null) => {
+      if (!invoke || !isActiveConnection(addr)) throw new Error("请重新连接原来的设备");
+      return await invoke("paid_plugin_authorize", {
+        addr, productId: product.product_id, pluginId, prepareOnly,
+        deliveryPermit: deliveryPermit ?? null,
+        deviceCode: xiaomiDeviceCode,
+        deviceModel: xiaomiDeviceInfo.productDevice || xiaomiDeviceInfo.model, deviceFirmware: xiaomiDeviceInfo.firmwareVersion,
+      }) as PaidPluginGrant;
+    };
+    const initial = await authorize(true);
+    const required = grantRequirement(initial, product.product_id, pluginId);
+    if (!isActiveConnection(addr)) throw new Error("设备已切换，请重新选择作品");
+    const link = await requiredFlow.prepare(required, product.name, addr);
+    if (!link) return;
+    await runPhase4PreInstall({
+      resourceId: product.product_id, resourceName: product.name, resourceKind: initial.resource_kind,
+      hasEntityPackage: false, ext: initial.ext, addr,
+      authorizedInstaller: {
+        authorize: () => authorize(false, initial.delivery_permit),
+        initial,
+        localId: link.localId,
+      },
+    });
+  };
+
+  const showPaidAccessIssue = (product: PaidProduct, error: unknown) => {
+    const message = purchaseIssue(error, paidAfdianBound);
+    if (!message) return false;
+    setDialName(product.name);
+    setInstallSource("paid");
+    setInstallError(message);
+    setInstallSheetPhase("error");
+    return true;
+  };
+
   const runPaidInstall = (
     product: PaidProduct,
     variant: PaidVariant | null,
@@ -8655,8 +9223,21 @@ function useAppController() {
       openDeviceDrawer();
       return;
     }
-    const mergedExt = product.ext ?? variant?.ext;
-    if (!skipPhase4 && mergedExt) {
+    const mergedExt = { ...product.ext, ...variant?.ext };
+    const missing = missingRequirement(mergedExt, variant ? resourceKind(variant) : resourceKind(product));
+    if (missing) { showToast("无法核实必装组件「" + missing + "」，请刷新作品后重试", "error"); return; }
+    if (isPurePluginDeliveryProduct(product)) {
+      if (installBusyRef.current) return;
+      installBusyRef.current = true;
+      setInstallPreparing(product.product_id);
+      void authorizePaidInstaller(product, addr, normalizeResourcePluginExt(product.ext).pluginInstall?.pluginId || "")
+        .catch(err => {
+          if (!showPaidAccessIssue(product, err)) showToast(err instanceof Error ? err.message : humanize(err, "install"), "error");
+        })
+        .finally(() => { installBusyRef.current = false; setInstallPreparing(null); });
+      return;
+    }
+    if (!skipPhase4) {
       const normalized = normalizeResourcePluginExt(mergedExt);
       if (normalized.pluginInstall || normalized.bundledResources.length > 0) {
         if (installBusyRef.current) return;
@@ -8699,7 +9280,8 @@ function useAppController() {
         showToast(firmwareMatch.reason ?? "没有适配包", "error");
         return;
       }
-      if (isCanopusModule(firmwareMatch.variant) || isCanopusModule(product)) {
+      const pack = isResourcePack(firmwareMatch.variant) || isResourcePack(product);
+      if (isCanopusModule(firmwareMatch.variant) || isCanopusModule(product) || pack) {
         if (!xiaomiDeviceInfo || !xiaomiDeviceCode) {
           if (companionTakeover) {
             updateTwoStageProgress({
@@ -8715,10 +9297,10 @@ function useAppController() {
         const { firmwareVersion } = xiaomiDeviceInfo;
         if (!skipCanopusConfirm) {
           setNativeInstallAsk({
-            name: product.name,
+            name: pack ? product.name : moduleName(product.name, resourcePackage(matchedVariant)), pack, module: !pack,
+            notice: pack ? packNotice(mergedExt.resourceProfile?.themeId || resourcePackage(matchedVariant)) : "需先激活 Canopus。模块会改变系统行为，不兼容的版本可能导致设备反复重启。",
             deviceLabel: deviceCodeLabel(deviceCode),
             firmwareVersion,
-            autoSwitch: false,
             onConfirm: () => {
               setNativeInstallAsk(null);
               runPaidInstall(product, matchedVariant, true, companionTakeover, true);
@@ -8726,32 +9308,49 @@ function useAppController() {
           });
           return;
         }
-        const enqueue = () => enqueueCanopusModuleInstall({
+        const request: Parameters<typeof enqueueCanopusModuleInstall>[0] = {
+          packageKind: pack ? "resource_pack" : "canopus_module",
+          themeId: pack ? mergedExt.resourceProfile?.themeId || resourcePackage(matchedVariant) || undefined : undefined,
+          source: "paid",
           deviceAddr: addr,
           resourceId: product.product_id,
           variantId: matchedVariant.variant_id,
-          name: product.name,
+          name: pack ? product.name : moduleName(product.name, resourcePackage(matchedVariant)),
           deviceCode,
           firmwareVersion,
           exactFirmwares: resolveCanopusExactFirmwares(matchedVariant, mergedExt),
           pluginId: null,
-        });
+        };
         if (companionTakeover) {
           if (installBusyRef.current) return;
           installBusyRef.current = true;
+          updateTwoStageProgress({ resourceName: request.name });
           void completeQueuedCanopusCompanionInstall(
-            enqueue,
-            () => dispatchPaidCompanion(product, matchedVariant, companionTakeover, addr, deviceCode),
-          ).finally(() => {
+            async () => {
+              await checkRuntime(addr, pack);
+              return enqueueCanopusModuleInstall(request, !pack && skipCanopusConfirm);
+            },
+            () => {
+              recordResource(selectedDevice.id, { ...matchedVariant, ext: mergedExt }, product.product_id, product.name, null, "supplement");
+              return dispatchPaidCompanion(product, matchedVariant, companionTakeover, addr, deviceCode);
+            },
+          ).then(result => {
+            if (result.message === rebootNotice) {
+              recordResource(selectedDevice.id, { ...matchedVariant, ext: mergedExt }, product.product_id, request.name, null, "supplement");
+              refreshCanopusInstalls.current();
+            } else if (!result.ok && purchaseIssue(result.message, paidAfdianBound)) {
+              showPaidAccessIssue(product, result.message);
+            }
+          }).finally(() => {
             installBusyRef.current = false;
           });
         } else {
-          void enqueueWithEditor(addr, product.name, mergedExt?.requiredPlugin, enqueue);
+          void queueDeviceResource(request, { ...matchedVariant, ext: mergedExt }, mergedExt?.requiredPlugin);
         }
         return;
       }
       if (!installBusyRef.current) {
-        startPaidInstall(product, firmwareMatch.variant, null, false, true, companionTakeover);
+        startPaidInstall(product, firmwareMatch.variant, null, false, companionTakeover);
       }
       return;
     }
@@ -8764,7 +9363,7 @@ function useAppController() {
     }
     if (installBusyRef.current) return;
     if (isPaidQuickApp(product, variant)) {
-      startPaidInstall(product, variant, null, false, true, companionTakeover);
+      startPaidInstall(product, variant, null, false, companionTakeover);
       return;
     }
     installBusyRef.current = true;
@@ -8772,6 +9371,7 @@ function useAppController() {
     void (async () => {
       try {
         const info = (await inv("paid_latest_file", {
+          deviceCode: xiaomiDeviceCode,
           productId: product.product_id,
           variantId: variant.variant_id
         })) as { files?: PaidFile[] } | null;
@@ -8782,7 +9382,7 @@ function useAppController() {
         const updateMode = !!variant.has_update && updateIds.size > 0;
         if (!updateMode) {
           if (files.length === 1) {
-            startPaidInstall(product, variant, null, false, true, companionTakeover);
+            startPaidInstall(product, variant, null, false, companionTakeover);
             return;
           }
           // 全新安装：多包体弹勾选列表（默认全选）
@@ -8813,7 +9413,7 @@ function useAppController() {
         if (needCount === 1) {
           const only = files.find((_, i) => picked[i]);
           if (only) {
-            startPaidInstall(product, variant, [only.file_id], false, true, companionTakeover);
+            startPaidInstall(product, variant, [only.file_id], false, companionTakeover);
             return;
           }
         }
@@ -8836,7 +9436,7 @@ function useAppController() {
         installBusyRef.current = false;
         const error = humanize(err, "install_paid");
         if (companionTakeover) updateTwoStageProgress({ phase: "failed", error });
-        showToast(error, "error");
+        if (!showPaidAccessIssue(product, err)) showToast(error, "error");
       } finally {
         setInstallPreparing(null);
       }
@@ -8866,7 +9466,7 @@ function useAppController() {
     const ids = p.files.filter((_, i) => p.picked[i]).map(f => f.file_id);
     if (ids.length === 0) return; // 按钮置灰兜底：一个都不选不给装
     setInstallPicker(null);
-    startPaidInstall(p.product, p.variant, ids, false, true, p.companionTakeover);
+    startPaidInstall(p.product, p.variant, ids, false, p.companionTakeover);
   };
 
   /** 安装：下载 → 解密（内存）→ 传输 → 自动设为当前表盘（fileIds=null = 整组装；重试沿用上次勾的包体） */
@@ -8875,7 +9475,6 @@ function useAppController() {
     variant: PaidVariant,
     fileIds: string[] | null,
     skipNativeConfirm = false,
-    autoSwitch = true,
     companionTakeover?: ResourcePluginInstallConfig,
   ) => {
     const inv = invoke;
@@ -8936,16 +9535,15 @@ function useAppController() {
         name: product.name,
         deviceLabel: deviceCodeLabel(xiaomiDeviceCode),
         firmwareVersion: xiaomiDeviceInfo.firmwareVersion,
-        autoSwitch: true,
-        onConfirm: (nextAutoSwitch) => {
+        onConfirm: () => {
           setNativeInstallAsk(null);
-          startPaidInstall(product, variant, fileIds, true, nextAutoSwitch, companionTakeover);
+          startPaidInstall(product, variant, fileIds, true, companionTakeover);
         },
       });
       return;
     }
     installBusyRef.current = true;
-    paidTarget.current = { product, variant, fileIds, autoSwitch, companionTakeover };
+    paidTarget.current = { product, variant, fileIds, companionTakeover };
     customInstallTaskRef.current = null;
     setInstallSource("paid");
     installKindRef.current = isApp ? "quickapp" : "watchface";
@@ -8961,7 +9559,7 @@ function useAppController() {
     // 不跳全屏安装页：原地升起底部浮层（确认页先退回去）
     void (async () => {
       try {
-        const required = product.ext?.requiredPlugin ?? variant.ext?.requiredPlugin;
+        const required = variant.ext?.requiredPlugin === undefined ? product.ext?.requiredPlugin : variant.ext.requiredPlugin;
         const link = required ? await requiredFlow.prepare(required, product.name, addr) : null;
         if (required && !link) return;
         openInstallSheet();
@@ -8992,7 +9590,14 @@ function useAppController() {
         const installedId = r?.lastId ?? null;
         const linkedIds = isApp ? [resourcePackage(variant) ?? resourcePackage(product) ?? installedId] : r?.installedIds ?? [installedId];
         if (!isApp || (r?.installed ?? 0) > 0) {
-          for (const id of linkedIds) if (id) writeLink(linkKey(addr, isApp ? "app" : "dial", id), link);
+          for (const id of linkedIds) if (id) {
+            forgetInstalledResource(addr, isApp ? "appPackage" : "watchfaceId", id);
+            writeLink(linkKey(addr, isApp ? "app" : "dial", id), link);
+          }
+        }
+        if (!r?.cancelled && (r?.installed ?? 0) > 0 && (firmwareTarget || resourceProfile(variant) || resourceProfile(product) || companionTakeover)) {
+          recordResource(selectedDevice.id, { ...variant, ext: { ...product.ext, ...variant.ext } },
+            product.product_id, product.name, linkedIds[0], companionTakeover ? "supplement" : undefined);
         }
         const editor = link && !r?.cancelled && (r?.installed ?? 0) > 0 ? link : null;
         // 用户选了「装完当前就停」：成功浮层要如实说装了几个（不能假装全装完）
@@ -9005,7 +9610,7 @@ function useAppController() {
           if (r?.cancelled) {
             updateTwoStageProgress({
               phase: "failed",
-              error: "第一阶段底座安装被中途停止，已取消第二阶段插件下发",
+              error: "主程序安装已停止，配套素材未传送",
             });
             return;
           }
@@ -9016,21 +9621,12 @@ function useAppController() {
         if (isApp) {
           setProgressPhase("快应用安装完成");
           void refreshQuickApps(addr, true);
+          void refreshPaidProductsBg();
+          void refreshPaidInstalls();
           if (editor) { finishRequired(addr, product.name, editor); return; }
           setInstallSheetPhase("done");
           await dispatchPaidCompanionStage2();
           return;
-        }
-        setProgressPhase("安装完成，正在激活...");
-        // 装完自动设为当前表盘（原生应用按用户在确认弹窗勾选的开关决定；失败不打断）
-        let nativeSwitched = false;
-        if (installedId && (!firmwareTarget || autoSwitch)) {
-          try {
-            await inv("watchface_set_current", { addr, watchfaceId: installedId });
-            if (firmwareTarget) nativeSwitched = true;
-          } catch {
-            /* 忽略：用户也可以在管理页手动设为当前 */
-          }
         }
         await refreshDials(addr, true);
         // 装完后：只有把「需要更新/新增」的包都装了才清掉可更新标记；
@@ -9053,7 +9649,7 @@ function useAppController() {
               : f;
           setMarketApps(prev => prev.map(markPaidNative));
           setMarketDetail(prev => (prev ? markPaidNative(prev) : prev));
-          setInstalledNativeGuide({ name: product.name, switched: nativeSwitched });
+          setInstalledNativeGuide(nativeGuide(product.name, resourceProfile(variant) ?? resourceProfile(product)));
         }
         void refreshPaidProductsBg();
         void refreshPaidInstalls();
@@ -9087,13 +9683,7 @@ function useAppController() {
           }
         }
         setInstallProgress(100);
-        setProgressPhase(
-          firmwareTarget
-            ? nativeSwitched
-              ? "已装到设备并切到载体表盘"
-              : "已装到你的手环"
-            : "已应用到你的手环"
-        );
+        setProgressPhase(firmwareTarget ? "安装完成，请在手环上激活" : "表盘已安装");
         if (editor) { finishRequired(addr, product.name, editor); return; }
         setInstallSheetPhase("done");
         await dispatchPaidCompanionStage2();
@@ -9133,6 +9723,7 @@ function useAppController() {
    */
   const runLocalInstall = (payload: {
     addr: string;
+    appPackage?: string | null;
     b64?: string;
     projectId?: string;
     ext: string;
@@ -9142,7 +9733,6 @@ function useAppController() {
     /** 用户在确认页选的「复写表盘 ID」（不传 = 保持文件原 ID） */
     rewriteId?: string;
     isNativeApp?: boolean;
-    autoSwitch?: boolean;
   }) => {
     const inv = invoke;
     if (!inv) return;
@@ -9150,13 +9740,13 @@ function useAppController() {
     installBusyRef.current = true;
     localInstall.current = {
       addr: payload.addr,
+      appPackage: payload.appPackage,
       b64: payload.b64,
       projectId: payload.projectId,
       ext: payload.ext,
       kind: payload.kind,
       rewriteId: payload.rewriteId,
       isNativeApp: payload.isNativeApp,
-      autoSwitch: payload.autoSwitch,
     };
     customInstallTaskRef.current = null;
     setInstallSource("local");
@@ -9231,25 +9821,31 @@ function useAppController() {
         const resObj = typeof rawRes === "object" && rawRes !== null ? rawRes : null;
         const msg = typeof rawRes === "string" ? rawRes : resObj?.message ?? null;
         const finalWfId = resObj?.watchfaceId || seenWfId || "";
-        let nativeSwitched = false;
-        if (payload.isNativeApp && payload.autoSwitch && finalWfId) {
-          setProgressPhase("安装完成，正在切到载体表盘...");
-          try {
-            await inv("watchface_set_current", { addr: payload.addr, watchfaceId: finalWfId });
-            nativeSwitched = true;
-          } catch {
-            /* 忽略：用户也可以在管理页手动切换 */
-          }
+        const replacedId = isQuickApp ? payload.appPackage : finalWfId;
+        if (replacedId) {
+          forgetInstalledResource(payload.addr, isQuickApp ? "appPackage" : "watchfaceId", replacedId);
+          writeLink(linkKey(payload.addr, isQuickApp ? "app" : "dial", replacedId), null);
         }
         setInstallProgress(100);
         // 装完刷新表盘列表（首页/管理页跟着更新；新装的表盘也会有留档 → 可编辑）
         if (isQuickApp) void refreshQuickApps(payload.addr, true);
         else await refreshDials(payload.addr, true);
+        if (isActiveDevice(payload.addr)) {
+          void refreshPaidInstalls();
+          if (paidBound) void refreshPaidProductsBg();
+          if (isQuickApp || payload.isNativeApp) {
+            pagedAppsKey.current = null;
+            void loadMarketApps(true);
+          } else {
+            pagedFacesKey.current = null;
+            void loadMarket(true);
+          }
+        }
         if (payload.isNativeApp) {
-          setInstalledNativeGuide({ name: payload.name, switched: nativeSwitched });
-          setProgressPhase(nativeSwitched ? "已装到设备并切到载体表盘" : "已装到你的手环");
+          setInstalledNativeGuide(nativeGuide(payload.name));
+          setProgressPhase("安装完成，请在手环上激活");
         } else {
-          setProgressPhase(isQuickApp ? "已装到你的手环" : "已应用到你的手环");
+          setProgressPhase(isQuickApp ? "快应用已安装" : "表盘已安装");
         }
         setInstallSheetPhase("done");
         // 装完的快捷入口：这个表盘要是有壁纸方案，成功浮层就给「去做壁纸」
@@ -9270,6 +9866,67 @@ function useAppController() {
    * 首页「本地资源安装」：选 .bin / .mwz / .rpk → device_install_payload（字节直传，安卓通用）。
    * 真机走上面的安装浮层；浏览器演示没有真实链路，保持原来的提示文案。
    */
+  const localPackReading = useRef(false);
+  const localFileError = (err: unknown, reason?: string) => {
+    if (installBusyRef.current) return;
+    localInstall.current = null;
+    setInstallSource("local");
+    installKindRef.current = "device";
+    setDialName("本地文件");
+    setInstalledNativeGuide(null);
+    setInstallError(reason || installIssue(err)?.reason || "无法读取安装文件，请重新选择文件");
+    setInstallSheetPhase("error");
+  };
+  const openLocalPack = useRef<(source: { dataB64?: string; path?: string }, module?: boolean) => Promise<void>>(async () => {});
+  openLocalPack.current = async (source, module = false) => {
+    const addr = connected.current.addr;
+    const deviceCode = xiaomiDeviceCode;
+    const firmwareVersion = xiaomiDeviceInfo?.firmwareVersion;
+    if (!invoke || !addr || !isActiveConnection(addr) || deviceVendor() !== "xiaomi" || !deviceCode || !firmwareVersion) {
+      showToast("请先连接小米设备并读取完整型号和固件", "info");
+      return;
+    }
+    if (installBusyRef.current || localPackReading.current || nativeInstallAsk || installSheetPhase !== "idle") {
+      showToast("请先完成当前安装操作", "info");
+      return;
+    }
+    localPackReading.current = true;
+    try {
+      const item = await invoke(module ? "inspect_canopus_module" : "inspect_resource_pack", source) as {
+        themeId?: string; moduleId?: string; name: string; version?: string | number; versionCode?: number | null; targets?: string[]; archiveSha256: string;
+      };
+      const id = module ? item?.moduleId : item?.themeId;
+      if (!id || !item.name || !/^[0-9a-f]{64}$/i.test(item.archiveSha256) || !isActiveConnection(addr)) {
+        throw new Error("无法确认作品或目标设备，请重新选择文件");
+      }
+      const packageKind = module ? "canopus_module" : "resource_pack";
+      const resourceId = "local:" + id;
+      const deviceLabel = connected.current.name || deviceCodeLabel(deviceCode);
+      const snapshot = readDeviceSnapshot(selectedDevice.id);
+      const check = checkLocalTargets(module, item.targets ?? [], {
+        deviceCode, deviceLabel, firmwareVersion, targetId: snapshot?.runtime?.targetId,
+      });
+      if (check.error) return localFileError(null, check.error);
+      const name = module ? moduleName(item.name, id) : item.name;
+      const updating = !module && snapshot?.packs?.some(p => p.themeId === id);
+      setNativeInstallAsk({
+        name, deviceLabel, firmwareVersion, pack: !module, module,
+        notice: [check.notice, module ? "模块可能导致设备异常或反复重启。" : updating ? packNotice(id) : ""].filter(Boolean).join(" "),
+        onConfirm: () => {
+          setNativeInstallAsk(null);
+          if (!isActiveConnection(addr)) { showToast("设备已切换，请重新选择文件", "error"); return; }
+          void queueDeviceResource({
+            ...source, source: "local", resourceId, packageKind, archiveSha256: item.archiveSha256,
+            name, themeId: item.themeId, deviceAddr: addr, deviceCode, firmwareVersion,
+            exactFirmwares: [firmwareVersion],
+          }, { resource_kind: packageKind, appPackage: id, appVersion: (item.version ?? item.versionCode)?.toString() });
+        },
+      });
+    } catch (err) {
+      localFileError(err);
+    } finally { localPackReading.current = false; }
+  };
+
   const handleLocalInstall = () => {
     const inv = invoke;
     if (!inv) {
@@ -9284,7 +9941,7 @@ function useAppController() {
     }
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = ".bin,.mwz,.rpk,application/octet-stream";
+    input.accept = ".bin,.mwz,.rpk,.crpack,.canopus,application/octet-stream";
     input.style.display = "none";
     document.body.appendChild(input);
     input.addEventListener("cancel", () => input.remove());
@@ -9294,105 +9951,100 @@ function useAppController() {
       if (!file) return;
       void (async () => {
         try {
+          if (!file.size) return localFileError("空文件");
+          const ext = (file.name.split(".").pop() || "").toLowerCase();
+          if ((ext === "crpack" || ext === "canopus") && file.size > 35 * 1024 * 1024) {
+            localFileError("超过 35 MB");
+            return;
+          }
           if (file.size > 64 * 1024 * 1024) {
             showToast("本地安装文件不能超过 64 MB", "error");
             return;
           }
           const u8 = new Uint8Array(await file.arrayBuffer());
-          const ext = (file.name.split(".").pop() || "").toLowerCase();
-          // 安装浮层标题用文件名（去掉扩展名），与集市显示表盘名同一个位置
-          const name =
-            (file.name || "").replace(/\.[^.]+$/, "") ||
-            (ext === "rpk" ? "本地快应用" : "本地表盘");
+          if (!isActiveConnection(addr)) throw new Error("设备已切换，请重新选择文件");
+          if (ext === "crpack" || ext === "canopus") return openLocalPack.current({ dataB64: bytesToB64(u8) }, ext === "canopus");
           const b64 = bytesToB64(u8);
           // 先看文件本身（类型 / 表盘 ID / 大小）→ 进确认页；确认后才真正开始安装
           const probe = (await inv("local_payload_probe", {
             dataB64: b64,
             ext
           })) as LocalPayloadProbe | null;
+          if (String(probe?.kind) === "canopus_module") return openLocalPack.current({ dataB64: b64 }, true);
+          if (String(probe?.kind) === "resource_pack") return openLocalPack.current({ dataB64: b64 });
           const isNativeApp = !!probe?.isNativeApp;
           setPendingLocal({
             addr,
             b64,
             ext,
-            name,
+            name: localTitle(probe, file.name),
             size: probe?.size ?? u8.length,
             kind: probe?.kind ?? "unknown",
             originalId: probe?.watchfaceId ? String(probe.watchfaceId) : null,
-            appName: probe?.appName ?? null,
             appPackage: probe?.appPackage ?? null,
             appVersion: probe?.appVersion ?? null,
             isNativeApp,
-            watchfaceName: probe?.watchfaceName ?? null,
           });
-          setLocalAutoSwitch(true);
           setRewriteIdOn(false);
-          setRewriteId(randomWatchfaceId());
           setDeviceIdList(null);
           setDeviceIdFailed(false);
-          pushRoute("install-confirm");
-          // 后台拉一次手环上的表盘 ID：确认页提前标出「这个 ID 已经有了」
-          void (async () => {
-            try {
-              const list = normalizeWfList(await inv("watchface_get_list", { addr }));
-              setDeviceIdList(list.map(x => x.id));
-            } catch {
-              setDeviceIdFailed(true);
-              /* 取不到就不提前标；安装时 Rust 还会再查一遍 */
-            }
-          })();
+          if (currentStep !== "install_confirm") pushRoute("install-confirm");
+          if (probe?.kind === "watchface" && !isNativeApp && deviceVendor() !== "vivo") void checkLocalDials(addr);
         } catch (err) {
-          showToast(humanize(err, "pick_file"), "error");
+          localFileError(err);
         }
       })();
     });
     input.click();
   };
 
-  /** 复写 ID 的候选：随机一个、避开手环上已有的 ID 与文件自己的 ID */
-  const nextFreeRandomId = (): string => {
-    const used = new Set<string>(deviceIdList || []);
-    if (pendingLocal?.originalId) used.add(pendingLocal.originalId);
-    for (let i = 0; i < 30; i++) {
-      const id = randomWatchfaceId();
-      if (!used.has(id)) return id;
+  const checkLocalDials = async (addr: string) => {
+    const seq = ++localCheck.current;
+    setDeviceIdFailed(false);
+    setDeviceIdList(null);
+    setRewriteIdOn(false);
+    try {
+      if (!invoke || !isActiveConnection(addr)) throw new Error();
+      const raw = await invoke("watchface_get_list", { addr });
+      if (seq !== localCheck.current) return;
+      if (!isActiveConnection(addr) || !(Array.isArray(raw) || Array.isArray((raw as { list?: unknown })?.list))) throw new Error();
+      const ids = normalizeWfList(raw).map(x => x.id);
+      if (ids.some(id => typeof id !== "string" || !id)) throw new Error();
+      setDeviceIdList(ids);
+    } catch {
+      if (seq === localCheck.current) setDeviceIdFailed(true);
     }
-    return randomWatchfaceId();
   };
 
   /** 确认页「开始安装」：校验复写 ID → 进安装流程 */
   const confirmLocalInstall = () => {
     const p = pendingLocal;
-    if (!p) return;
+    if (!p || installBusyRef.current) return;
+    if (!isActiveConnection(p.addr)) { showToast("设备连接已变化，请重新选择文件", "error"); return; }
+    const state = localCheckState(p, deviceVendor() === "vivo", deviceIdList, deviceIdFailed);
+    if (state !== "ready" && state !== "conflict") return;
+    if (p.isNativeApp && !xiaomiDeviceInfo?.firmwareVersion) return;
     let rewrite: string | undefined;
-    if (p.kind === "watchface" && !p.isNativeApp && rewriteIdOn && selectedDevice.brand !== "vivo") {
-      const id = rewriteId.trim();
-      if (!isValidWatchfaceId(id)) {
-        showToast("表盘 ID 需要 9 或 12 位字母数字", "error");
-        return;
-      }
-      if (deviceIdList?.includes(id)) {
-        showToast("这个 ID 手环上已经有了，请换一个", "error");
-        return;
-      }
-      rewrite = id;
+    if (rewriteIdOn && state === "conflict" && deviceIdList) {
+      rewrite = freeDialId(deviceIdList, randomWatchfaceId);
+      if (!rewrite) { showToast("未能保留两份，请重新检查", "error"); return; }
     }
     setPendingLocal(null);
     runLocalInstall({
       addr: p.addr,
+      appPackage: p.appPackage,
       b64: p.b64,
       ext: p.ext,
-      name: p.isNativeApp && p.watchfaceName ? p.watchfaceName : p.name,
+      name: p.name,
       kind: p.kind,
       rewriteId: rewrite,
       isNativeApp: p.isNativeApp,
-      autoSwitch: p.isNativeApp ? localAutoSwitch : false,
     });
   };
 
   // 离开确认页（取消 / 已开始安装）就把待装字节释放掉（可能是几十 MB）
   useEffect(() => {
-    if (currentStep !== "install_confirm") setPendingLocal(null);
+    if (currentStep !== "install_confirm") { localCheck.current++; setPendingLocal(null); }
   }, [currentStep]);
 
   // ---------------------- 壁纸生成器：取方案 / 画布预览 / 生成进列表 ----------------------
@@ -10370,7 +11022,8 @@ function useAppController() {
     deviceStorage,
     refreshDeviceDetails,
     goToDeviceSection,
-    installStallCanCancel,
+    installStallCanCancel: !resourceQueue && installStallCanCancel,
+    resourceQueueCancel: resourceQueue === "queued" ? { pending: cancelingResource, run: cancelResource } : undefined,
     humanize,
     TOAST_GAP,
     activeTab,
@@ -10392,7 +11045,8 @@ function useAppController() {
     paidSnapshotStatus,
     marketSortRevision,
     paidMarketKey,
-    paidUpdateCount,
+    paidResources,
+    paidUpdateCount: paidResources.updates.all,
     paidShopUrl,
     paidMode,
     paidOauthUrl,
@@ -10414,7 +11068,8 @@ function useAppController() {
     installKindRef,
     installProgress,
     installEtaSec: installWaitStatus ? null : installEtaSec,
-    progressPhase: installWaitStatus ?? progressPhase,
+    progressPhase: resourceQueue === "running" ? "正在安装，请保持连接"
+      : resourceQueue === "queued" ? "正在排队…" : installWaitStatus ?? progressPhase,
     dialName,
     facePager, appPager,
     marketFaces,
@@ -10424,6 +11079,9 @@ function useAppController() {
     marketError,
     marketUpdateCount,
     marketDetail,
+    resourceHistory,
+    setResourceHistory,
+    openResourceHistory,
     marketScreen,
     marketColumns,
     marketNinePro,
@@ -10457,6 +11115,7 @@ function useAppController() {
     pluginRunBackGuardRef,
     pluginDetailBackGuardRef,
     marketApps,
+    appCatalogue,
     marketAppsLoaded,
     marketAppsLoading,
     marketAppsError,
@@ -10467,23 +11126,19 @@ function useAppController() {
     marketAppCatMenu,
     setMarketAppCatMenu,
     uninstallingId,
-    previewPicker,
-    setPreviewPicker,
+    trialPicker,
+    setTrialPicker,
     closeMarketFilters,
     toggleMarketTag,
     pendingLocal,
-    localAutoSwitch,
-    setLocalAutoSwitch,
     rewriteIdOn,
     setRewriteIdOn,
-    rewriteId,
-    setRewriteId,
-    deviceIdList,
+    deviceIdList, checkLocalDials,
     deviceIdFailed,
     dials,
     setDials,
     quickApps,
-    quickAppsLive: isDeviceConnected && quickAppsAddr.current === connected.current.addr,
+    quickAppsLive: isDeviceConnected && !!connected.current.addr && quickAppsAddr.current === connected.current.addr,
     quickAppsLoading,
     uninstallingQuickAppPkg,
     uninstallConfirmApp,
@@ -10549,7 +11204,9 @@ function useAppController() {
     failedDevice,
     showConnectHelpPrompt,
     setShowConnectHelpPrompt,
-    installErrorStatus: isQuickAppLimit ? QUICKAPP_LIMIT_TITLE : "安装没有完成",
+    installErrorStatus: isQuickAppLimit ? QUICKAPP_LIMIT_TITLE :
+      installErrorText.includes(unknownInstall) ? "请确认安装结果" :
+      installErrorText.includes("已安装并正在运行") ? "无需重复安装" : "安装没有完成",
     installError: isQuickAppLimit ? "请先卸载一些不常用的快应用或表盘，再重新安装。" : installError,
     installStoppable,
     installStopRequested,
@@ -10660,7 +11317,7 @@ function useAppController() {
     installedGenPlan,
     photoInstallAsk,
     setPhotoInstallAsk,
-    nativeInstallAsk,
+    nativeInstallAsk, highRisk, respondHighRisk,
     setNativeInstallAsk,
     photoInstallTargetRef,
     currentColorHex,
@@ -10707,7 +11364,7 @@ function useAppController() {
     clearDialInstallState,
     findInstalledDialForMarketFace,
     isDialEditableOnDevice,
-    refreshDials,
+    refreshDials, refreshQuickApps,
     openExternal,
     openMarketPurchase,
     openLink,
@@ -10812,6 +11469,7 @@ function useAppController() {
     openPhotoTrial,
     creatorCanvas,
     setDismissCreatorSheet,
+    refreshCanopusInstalls,
     refreshPaidProductsBg,
     openPhotoTemplatesFlow,
     openDepthFlow,
@@ -10836,11 +11494,12 @@ function useAppController() {
     installRecovery,
     hideInstallSmartDiag,
     openDiagSettings,
-    installMarketPreview,
-    requestMarketPreview,
+    installMarketTrial,
+    requestMarketTrial,
+    trialLoading,
     startMarketInstall,
     requestUninstallMarketApp,
-    uninstallMarketApp,
+    validRemovalSession,
     paidUpdateDials,
     marketUpdateDials,
     marketAppUpdates,
@@ -10860,8 +11519,8 @@ function useAppController() {
     cancelInstallPicker,
     confirmInstallPicker,
     requestStopPaidInstall,
+    openLocalPack,
     handleLocalInstall,
-    nextFreeRandomId,
     confirmLocalInstall,
     goMakeWallpaper,
     pickGenPhoto,
@@ -10915,7 +11574,7 @@ export default function App() {
   const tabViewport = useTabMotion(
     ctx.currentStep === "main" ? ctx.activeTab : null,
     ctx.marketMode,
-    ctx.marketMode === "quickapp" ? ctx.marketAppsLoaded : ctx.marketLoaded,
+    ctx.marketMode !== "watchface" ? ctx.marketAppsLoaded : ctx.marketLoaded,
   );
   useEffect(() => {
     const bridge = initPluginFrontBridge({
@@ -10970,8 +11629,21 @@ export default function App() {
 
     void subscribeExternalFileOpenEvents((req) => {
       if (disposed) return;
+      if (/\.(crpack|canopus)$/i.test(req.fileName)) {
+        if (/^content:\/\//i.test(req.uriOrPath)) void ctx.openLocalPack.current({ path: req.uriOrPath }, /\.canopus$/i.test(req.fileName));
+        else {
+          if (req.temporary) void cleanupStagedExternalFile(req.uriOrPath).catch(() => {});
+          ctx.showToast("请从盘坊的本地安装入口选择文件", "info");
+        }
+        return;
+      }
       void (async () => {
-        const installed = await fetchInstalledPlugins().catch(() => []);
+        const installed = await fetchInstalledPlugins().catch(() => null);
+        if (!installed) {
+          if (!disposed) ctx.showToast("无法读取插件列表，请稍后重试", "error");
+          if (req.temporary) await cleanupStagedExternalFile(req.uriOrPath).catch(() => {});
+          return;
+        }
         if (disposed) {
           if (req.temporary) await cleanupStagedExternalFile(req.uriOrPath).catch(() => {});
           return;
@@ -11022,6 +11694,7 @@ export default function App() {
       if (status === "succeeded" || status === "completed") {
         const addr = ctx.connected.current.addr || ctx.selectedDevice.id || "";
         if (addr) void ctx.refreshDials(addr, true);
+        if (!ev.plugin) ctx.refreshCanopusInstalls.current();
       }
     }).then((fn) => {
       if (disposed) fn();
@@ -11080,12 +11753,6 @@ export default function App() {
     <AppContext.Provider value={ctx}>
       <IconContext.Provider value={{ weight: "bold" }}>
         <div
-          onScrollCapture={event => {
-            const node = event.target;
-            if (node instanceof HTMLElement && node.classList.contains("pf-scroll-name")) {
-              node.toggleAttribute("data-scrolled", node.scrollLeft !== 0);
-            }
-          }}
           className={`min-h-screen bg-[var(--pf-page)] ${
             invoke ? "" : "md:bg-[#0C0D0E] md:p-6"
           } flex items-center justify-center p-0 select-none font-sans`}
@@ -11276,6 +11943,7 @@ export default function App() {
             </div>
 
             <AppOverlays />
+            <ResourceHistorySheet history={ctx.resourceHistory} onClose={() => ctx.setResourceHistory(null)} />
             <PluginHostOverlays
               onOpenPluginRun={ctx.openPluginRun}
               onToast={showToast}

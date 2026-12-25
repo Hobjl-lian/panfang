@@ -114,7 +114,7 @@ export function AppUpdateSheet() {
     return (
       <dialog ref={dialog} aria-label="版本更新" onCancel={event => event.preventDefault()}
         className="fixed inset-0 m-0 h-full w-full max-h-none max-w-none overflow-hidden border-0 bg-transparent p-0 backdrop:bg-[var(--pf-mask)]">
-        <div className="flex h-full items-end justify-center px-4 safe-top">{card}</div>
+        <div className="flex h-full items-end justify-center px-4 safe-top pf-sheet-layer" data-pf-shown="">{card}</div>
       </dialog>
     );
   }

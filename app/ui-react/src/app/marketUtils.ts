@@ -1,4 +1,6 @@
-import { isPaidMarketFace, resourceCreator, resourceKind, resourcePackage } from "./firmwareResources";
+import { resourceProfile, resourcePurpose, resourceSearchText, type ResourcePurpose } from "./resourceProfile";
+import { officialHardwareMatches } from "./resourceRequirements";
+import { isCanopusModule, isFirmwareBound, isMarketQuickApp, isPaidMarketFace, resourceCreator, resourceKind, resourcePackage } from "./firmwareResources";
 import {
   evaluatePurePluginCompatibility,
   isPlaceholderPluginVariantId,
@@ -9,7 +11,62 @@ import type { AppCtx } from "../App";
 import type { MarketFace } from "../tauri";
 import { MARKET_ROTATE_MS } from "./constants";
 import type { PaidDisplayProduct } from "./paidCache";
-import type { PaidProduct } from "./types";
+import type { PaidProduct, PaidVariant } from "./types";
+
+export const ALL_MODULES = "全部 Canopus 模块";
+
+export function paidPurpose(p: PaidProduct, v?: PaidVariant | null): ResourcePurpose {
+  // 设备版本可覆盖主用途。离线时优先沿用作品资料，旧订单再看包类型。
+  if (v && resourceProfile(v)) return resourcePurpose(v);
+  if (resourceProfile(p)) return resourcePurpose(p);
+  const typed = v && resourceKind(v) ? v : resourceKind(p) ? p : p.variants.find(resourceKind);
+  return resourcePurpose(typed ?? p);
+}
+
+/** 固件受限的作品中，只有表盘原生应用可以操作载体表盘。 */
+export function marketUsesDial(face: MarketFace): boolean {
+  if (isCanopusModule(face) || face.restype === "canopus_module" ||
+      resourceKind(face) === "resource_pack" || face.restype === "resource_pack") return false;
+  return isFirmwareBound(face) || !isMarketQuickApp(face);
+}
+
+export function marketInstallLabel(face: MarketFace): string {
+  if (isCanopusModule(face) || face.restype === "canopus_module") return "Canopus 模块";
+  if (resourceKind(face) === "resource_pack" || face.restype === "resource_pack") return "资源包";
+  if (isFirmwareBound(face) || face.restype === "native_bin") return "表盘原生应用";
+  return isMarketQuickApp(face) ? "快应用" : "表盘";
+}
+
+export function filterAppCatalogue(
+  rows: MarketFace[], purpose: ResourcePurpose, query: string, filter: string | null, vivo: boolean,
+) {
+  const q = query.trim().toLowerCase();
+  const seen = new Set<string>();
+  return rows.filter(face => {
+    const label = marketInstallLabel(face);
+    if (vivo && label !== "快应用") return false;
+    const actual = resourcePurpose(face);
+    if (filter === ALL_MODULES) {
+      if (label !== "Canopus 模块") return false;
+    } else {
+      if (purpose !== actual && (!q || filter || purpose === "resource_pack")) return false;
+      if (filter) {
+        const tags = visibleMarketTags(face);
+        const matches = ["快应用", "表盘原生应用", "Canopus 模块"].includes(filter)
+          ? label === filter
+          : tags.includes(filter) || (filter === "其他" && !tags.some(t => t === "工具" || t === "游戏"));
+        if (!matches) return false;
+      }
+    }
+    if (q && ![face.name, marketAuthorName(face), face.author, face.description,
+        ...visibleMarketTags(face), label, resourceSearchText(face)]
+        .some(s => s?.toLowerCase().includes(q))) return false;
+    const id = face.paidProductId ? "paid:" + face.paidProductId : "free:" + face.id;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
 
 let marketRotateState: { win: number; seed: number } | null = null;
 
@@ -129,7 +186,7 @@ export function isMarketQuickAppInstalled(
   recorded: boolean,
   ctx: Pick<AppCtx, "quickApps" | "quickAppsLive">
 ) {
-  return pkg && ctx.quickAppsLive ? ctx.quickApps.some(app => app.packageName === pkg) : recorded;
+  return recorded && (!pkg || !ctx.quickAppsLive || ctx.quickApps.some(app => app.packageName === pkg));
 }
 
 /** 列表与详情共用授权和适配判断，避免把已购但不适配的资源再送去购买。 */
@@ -166,7 +223,8 @@ export function marketInstallState(face: MarketFace, ctx: Pick<AppCtx,
       : ownedPaid && marketFirmware
         ? marketFirmware.reason ?? "暂无当前固件的已购安装包"
         : marketFirmware?.reason;
-  const firmwareReason = !ctx.isDeviceConnected ? null : rawFirmwareReason;
+  const hardwareOk = officialHardwareMatches(face.officialComponent, ctx.xiaomiDeviceInfo);
+  const firmwareReason = !ctx.isDeviceConnected ? null : !hardwareOk ? "当前硬件型号尚未验证" : rawFirmwareReason;
   const ownedVariant = paidFirmware
     ? (paidFirmware.variant ?? (!ctx.isDeviceConnected && ownedPaid ? (ownedPaid.variants[0] ?? null) : null))
     : (ownedPaid && !isPurePluginPaid
@@ -174,7 +232,7 @@ export function marketInstallState(face: MarketFace, ctx: Pick<AppCtx,
           ? ctx.matchPaidVariant(ownedPaid).variant
           : ownedPaid.variants.find(v =>
               v.screen?.[0] === face.screen[0] && v.screen?.[1] === face.screen[1] &&
-              ctx.variantMatchesVendor(v, ctx.deviceVendor())
+              ctx.variantMatchesVendor(v, ctx.deviceVendor(), ownedPaid)
             ) ?? null)
       : null);
   const compatible = isPurePlugin
@@ -189,7 +247,7 @@ export function marketInstallState(face: MarketFace, ctx: Pick<AppCtx,
     isPurePluginPaid,
     marketFirmware,
     firmwareReason,
-    compatible,
+    compatible: compatible && (!ctx.isDeviceConnected || hardwareOk),
     blockedHere,
     isCanopus,
   };
@@ -396,7 +454,7 @@ export function rankMarketApps(apps: MarketFace[], {
     else if (isMarketFaceOwned(app, ownedProducts)) owned.push(app);
     else if (isPaidMarketFace(app)) (isOwnMarketFace(app) ? ownPaid : creatorPaid).push(app);
     else {
-      const pkg = resourcePackage(app);
+      const pkg = marketInstallLabel(app) === "快应用" ? resourcePackage(app) : null;
       const isInstalled = pkg && installedPkgs ? installedPkgs.has(pkg) : !!app.installed;
       (isInstalled ? installed : uninstalled).push(app);
     }

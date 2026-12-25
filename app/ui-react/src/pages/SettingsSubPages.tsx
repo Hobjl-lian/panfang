@@ -35,7 +35,7 @@ function WearableManager() {
           if (!rows) void load();
           else { setRows(null); setMessage(""); }
         }}>
-        查看穿戴设备<span className="pf-note">{busy ? "处理中…" : rows ? "收起" : "查看"}</span>
+        已绑定设备<span className="pf-note">{busy ? "处理中…" : rows ? "收起" : "查看"}</span>
       </button>
       {message && <p role="status" className="pf-note mt-2">{message}</p>}
       {rows && <p className="pf-note mt-2">{rows.length
@@ -43,8 +43,8 @@ function WearableManager() {
         : "暂无绑定记录。首次获取已购资源下载授权时绑定穿戴设备，换手机无需解绑。"}</p>}
       {rows?.map(r => (
         <div className="mt-3 py-2 border-t border-[var(--pf-bd-5)]" key={r.id}>
-          <p className="pf-fs-15 font-medium">{r.name} · {r.model} #{r.id}</p>
-          <p className="pf-note">最近请求 {new Date(r.seen * 1000).toLocaleString()}</p>
+          <p className="pf-fs-15 font-medium">{r.name} · {r.model}</p>
+          <p className="pf-note">最近使用 {new Date(r.seen * 1000).toLocaleString()}</p>
         </div>
       ))}
     </div>
@@ -522,7 +522,7 @@ export function SettingsSubPages() {
               },
               {
                 title: "打开「连接新手机」",
-                desc: `在${devWord}设置中，打开「系统」或「系统操作」`
+                desc: deviceVendor() === "vivo" ? "在手表上打开设置 → 系统管理 → 连接新手机" : "在设备上打开设置 → 系统 → 连接新手机"
               },
               {
                 title: "靠近手机",
@@ -649,7 +649,7 @@ export function SettingsSubPages() {
                   vendor={guideVendor}
                   devWord={guideDevWord}
                   isDeviceConnected={isDeviceConnected}
-                  paidBound={paidBound}
+                  paidBound={paidAfdianBound}
                   hasInstalledDials={dials.length > 0}
                   onOpenDeviceDrawer={openDeviceDrawer}
                   onOpenPaidFlow={openPaidFlow}

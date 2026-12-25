@@ -6,14 +6,15 @@ const required = {pluginId: "market-a", versionId: "v2", pluginName: "星夜", v
 const plugin = {pluginId: "local-a", name: "星夜", enabled: true, blocked: false, packageSha256: "A".repeat(64)};
 const manifest = {...required, downloadUrl: "https://example.invalid/plugin", size: 64};
 
-it("按已购版本包名找回配套插件，商品声明优先且不串到其他版本", () => {
+it("按已购版本包名找回配套插件，机型审核声明优先且不串到其他版本", () => {
   const other = {...required, pluginId: "other"};
   const ext = {requiredPlugin: required};
   const index = indexAppRequirements([
-    {name: "商品", ext, variants: [{watchface_id: "a", ext: {requiredPlugin: other}}]},
+    {name: "商品", ext, variants: [{watchface_id: "a", ext: {requiredPlugin: other}}, {package_name: "optional", ext: {requiredPlugin: null}}]},
     {name: "版本", variants: [{package_name: "b", ext}, {package_name: "c"}]},
   ], [{name: "市场", packageName: "a", ext: {requiredPlugin: other}}]);
-  assert.deepEqual(index.get("a"), {plugin: required, appName: "商品"});
+  assert.deepEqual(index.get("a"), {plugin: other, appName: "商品"});
+  assert.equal(index.has("optional"), false);
   assert.deepEqual(index.get("b"), {plugin: required, appName: "版本"});
   assert.equal(index.has("c"), false);
 });

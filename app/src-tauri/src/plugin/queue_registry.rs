@@ -1,4 +1,4 @@
-use super::{download::LIMIT, transfer_scheduler as scheduler};
+use super::{download::LIMIT, resources, transfer_scheduler as scheduler};
 use frontbridge::runtime::AppHandle;
 use parking_lot::Mutex;
 use pluginsystem::device_transfer::{
@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 const EVENT: &str = "astrobox://pluginsystem/queue-task";
 const MAX_TASKS: usize = 128;
+const MAX_RESULTS: usize = 32;
 static QUEUE: OnceLock<Queue> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -29,6 +30,16 @@ enum Status {
 }
 
 impl Status {
+    fn query_status(self) -> &'static str {
+        match self {
+            Self::Pending | Self::WaitingDevice => "queued",
+            Self::Running | Self::Installing => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+        }
+    }
+
     fn allows(self, next: Self) -> bool {
         matches!(
             (self, next),
@@ -57,6 +68,37 @@ struct TaskEvent {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<f64>,
+    #[serde(flatten)]
+    receipt: Option<Receipt>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum Receipt {
+    Module { module_id: String, reboot_required: bool },
+    Pack { theme_id: String },
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueTaskStatus {
+    task_id: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(flatten)]
+    receipt: Option<Receipt>,
+}
+
+impl QueueTaskStatus {
+    fn new(id: &str, status: Option<Status>) -> Self {
+        Self {
+            task_id: id.to_owned(),
+            status: status.map_or("unknown", Status::query_status),
+            error: None,
+            receipt: None,
+        }
+    }
 }
 
 struct Task {
@@ -70,17 +112,37 @@ struct Task {
     package_name: Option<String>,
     auth: Option<WriteAuthorization>,
     generation: Option<u64>,
+    // 仅由主窗口直接入队时赋值，插件通道没有传入凭证的入口。
+    approval_token: Option<String>,
     firmware: Option<ExactTarget>,
     online: Option<OnlineCanopus>,
+    local_bytes: Option<Arc<Vec<u8>>>,
+    theme_id: Option<String>,
+    receipt: OnceLock<Receipt>,
+}
+
+impl Task {
+    fn main_approval(&self) -> Option<&str> {
+        self.approval_token.as_deref().filter(|_| {
+            self.kind == "canopus" && self.auth.is_none() && self.plugin.is_empty()
+        })
+    }
 }
 
 struct ExactTarget {
+    pack: bool,
     device_code: String,
     firmware_version: String,
     exact_firmwares: Vec<String>,
 }
 
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum CanopusSource { Free, Paid, Trial, Beta, Local }
+
 struct OnlineCanopus {
+    source: CanopusSource,
+    trial_file: Option<crate::market::TrialFile>,
     resource_id: String,
     variant_id: String,
 }
@@ -103,9 +165,32 @@ impl Record {
 struct State {
     records: HashMap<String, Record>,
     devices: HashMap<String, VecDeque<String>>,
+    results: VecDeque<QueueTaskStatus>,
 }
 
 impl State {
+    fn query(&self, id: &str) -> QueueTaskStatus {
+        if let Some(record) = self.records.get(id) {
+            return QueueTaskStatus::new(id, Some(record.status));
+        }
+        self.results.iter().rev().find(|r| r.task_id == id).cloned()
+            .unwrap_or_else(|| QueueTaskStatus::new(id, None))
+    }
+
+    // 与移除活动任务共用一把锁，只保留回执，不延长安装包或授权的生命周期。
+    fn finish(&mut self, task: &Task, status: Status, error: Option<String>) {
+        self.records.remove(&task.id);
+        if self.results.len() >= MAX_RESULTS {
+            self.results.pop_front();
+        }
+        self.results.push_back(QueueTaskStatus {
+            task_id: task.id.clone(),
+            status: status.query_status(),
+            error,
+            receipt: if status == Status::Succeeded { task.receipt.get().cloned() } else { None },
+        });
+    }
+
     fn push(&mut self, task: Arc<Task>, addr: &str) -> bool {
         let id = task.id.clone();
         self.records.insert(
@@ -151,6 +236,7 @@ impl Queue {
             detail: task.name.clone(),
             error,
             progress,
+            receipt: if status == Status::Succeeded { task.receipt.get().cloned() } else { None },
         };
         let _ = self.app.emit(EVENT, &event);
         let _ = self.events.send((event, task.generation));
@@ -162,6 +248,9 @@ impl Queue {
         let mut state = self.state.lock();
         if state.records.len() >= MAX_TASKS {
             return Err("插件安装队列已满".into());
+        }
+        if task.local_bytes.is_some() && state.records.values().any(|r| r.task.local_bytes.is_some()) {
+            return Err("已有本地文件等待安装，请稍后再试".into());
         }
         let task = Arc::new(task);
         self.event(&task, Status::Pending, None, None);
@@ -180,13 +269,14 @@ impl Queue {
         if !accepted {
             return false;
         }
-        let record = state.records.remove(id).expect("record checked under lock");
-        let addr = scheduler::normalize_device_addr(&record.task.addr);
+        let task = Arc::clone(&state.records[id].task);
+        let addr = scheduler::normalize_device_addr(&task.addr);
         if let Some(ids) = state.devices.get_mut(&addr) {
             ids.retain(|queued| queued != id);
         }
-        self.event(&record.task, Status::Canceled, None, None);
-        remove_task_file(&record.task);
+        state.finish(&task, Status::Canceled, None);
+        self.event(&task, Status::Canceled, None, None);
+        remove_task_file(&task);
         drop(state);
         scheduler::wake_queue();
         true
@@ -204,13 +294,13 @@ impl Queue {
             return false;
         }
         record.status = status;
-        self.event(task, status, error, None);
         if matches!(
             status,
             Status::Succeeded | Status::Failed | Status::Canceled
         ) {
-            state.records.remove(&task.id);
+            state.finish(task, status, error.clone());
         }
+        self.event(task, status, error, None);
         true
     }
 
@@ -262,7 +352,7 @@ impl Queue {
                     .records
                     .get(&task.id)
                     .is_some_and(|record| record.status == Status::Running);
-                if result.is_err()
+                if result.as_ref().is_err_and(|e| !scheduler::confirmation_canceled(e))
                     && before_write
                     && device_transfer::verify_link(&addr, Some(&link)).is_err()
                 {
@@ -304,37 +394,75 @@ impl Queue {
     async fn install(&'static self, task: &Arc<Task>, link: &DeviceLink) -> Result<(), String> {
         let addr = link.addr.as_str();
         let mut canopus_data = None;
+        let mut pack_data = None;
         let mut exact_version = None;
+        let mut verified_manager = None;
         if matches!(task.kind.as_str(), "canopus" | "firmware" | "res_pack") {
             let before = scheduler::firmware(addr).await?;
             let version = current_firmware(&before)?;
             if let Some(target) = &task.firmware {
                 verify_target(&before, target)?;
             }
-            if scheduler::requires_high_risk_write_confirmation(&task.kind) {
+            let main_token = task.main_approval();
+            if scheduler::requires_high_risk_write_confirmation(&task.kind) && main_token.is_none() {
                 scheduler::confirm_high_risk_write(
                     &self.app,
                     &task.plugin,
                     &task.kind,
                     &task.name,
-                    addr,
+                    link,
                     version,
+                    None,
                 )
                 .await?;
             }
             exact_version = Some(version.to_owned());
-            if task.kind == "canopus" {
-                canopus_data = Some(match &task.online {
-                    Some(online) => download_canopus(&self.app, task, online, &before).await?,
-                    None => {
-                        let path = task.path.as_ref().ok_or("缺少 Canopus 安装包")?;
-                        read_package(path).await?
+            if matches!(task.kind.as_str(), "res_pack" | "canopus") {
+                let pack = task.kind == "res_pack";
+                let (target,runtime) = resources::ready(addr, pack).await?;
+                device_transfer::verify_link(addr, Some(link))?;
+                let (bytes, record) = match (&task.local_bytes, &task.online) {
+                    (Some(bytes), None) => (Arc::clone(bytes), None),
+                    (None, Some(online)) => {
+                        if online.variant_id.starts_with("official-corona-") {
+                            if pack || !matches!(online.source, CanopusSource::Free) {
+                                return Err("请从官方组件详情安装 Corona".into());
+                            }
+                            verified_manager = Some(runtime);
+                        }
+                        let (bytes, rec) = download_canopus(&self.app, task, online, &before, verified_manager.as_ref()).await?;
+                        (Arc::new(bytes), rec)
                     }
-                });
+                    (None, None) => {
+                        let path = task.path.as_deref().ok_or("缺少安装包")?;
+                        (Arc::new(read_package(path).await?), None)
+                    }
+                    _ => return Err("安装包来源不明确".into()),
+                };
+                if pack {
+                    let source = resources::prepare_pack(bytes, task.theme_id.clone(), target, task.path.clone()).await?;
+                    if crate::bridge::device_free_bytes(addr).await.is_some_and(|free| free < source.expected_bytes) {
+                        return Err("手环剩余空间不足，请清理后重新导入".into());
+                    }
+                    pack_data = Some((source, record));
+                } else {
+                    if let Some(token) = main_token {
+                        device_transfer::verify_link(addr, Some(link))?;
+                        scheduler::confirm_high_risk_write(
+                            &self.app, &task.plugin, &task.kind, &task.name, link, version,
+                            Some((token, bytes.as_slice())),
+                        ).await?;
+                    }
+                    resources::check_module_install(addr, Arc::clone(&bytes), target).await?;
+                    canopus_data = Some((bytes, record));
+                }
             }
         }
         if let Some(version) = exact_version {
             let after = scheduler::firmware(addr).await?;
+            if let Some(target) = &task.firmware {
+                verify_target(&after, target)?;
+            }
             scheduler::exact_firmware(
                 current_firmware(&after)?,
                 &version,
@@ -355,20 +483,46 @@ impl Queue {
             }
             Ok(())
         };
-        if let Some(data) = canopus_data {
-            let task = Arc::clone(task);
-            let progress = Arc::new(move |ratio, _| self.progress(&task, f64::from(ratio)));
-            corelib::device::canopus::install_native_package_checked(addr, &data, progress, check).await?;
-        } else if task.kind == "res_pack" {
-            let path = task.path.clone().ok_or("缺少插件安装包")?;
-            let task = Arc::clone(task);
+        if let Some((data, record)) = canopus_data {
+            if let Some(expected) = verified_manager.as_ref() {
+                resources::recheck_manager(addr, expected).await?;
+                device_transfer::verify_link(addr, Some(link))?;
+            }
+            let progress_task = Arc::clone(task);
+            let progress = Arc::new(move |ratio, _| self.progress(&progress_task, f64::from(ratio)));
+            let outcome = corelib::device::canopus::install_native_package_checked(addr, &data, progress, check)
+                .await.map_err(resources::module_install_error)?;
+            device_transfer::verify_link(addr, Some(link))?;
+            let _ = task.receipt.set(Receipt::Module {
+                module_id: outcome.module_id.clone(),
+                reboot_required: outcome.reboot_required,
+            });
+            if let Some(mut rec) = record {
+                rec.module_id = outcome.module_id;
+                crate::market::installed(&self.app.state::<crate::bridge::AppState>(), addr, rec);
+            } else {
+                crate::market::mark_replaced_locally(&self.app.state::<crate::bridge::AppState>(),
+                    addr, crate::market::RuntimeKind::Module, &outcome.module_id);
+            }
+        } else if let Some((source, record)) = pack_data {
+            let progress_task = Arc::clone(task);
             corelib::device::res_pack::install_checked(
                 addr.to_owned(),
-                path,
+                source.path.clone(),
                 None,
-                move |progress| self.progress(&task, f64::from(progress.progress)),
+                move |progress| self.progress(&progress_task, f64::from(progress.progress)),
                 check,
-            ).await.map_err(|e| e.to_string())?;
+            ).await.map_err(|_| "未能确认导入结果，请检查手环连接和 Corona 是否正常运行。若正在更新使用中的主题，请先切回默认主题后重试")?;
+            device_transfer::verify_link(addr, Some(link))?;
+            let _ = task.receipt.set(Receipt::Pack { theme_id: source.theme_id.clone() });
+            if let Some(mut rec) = record {
+                rec.module_id.clear();
+                rec.theme_id = source.theme_id;
+                crate::market::installed(&self.app.state::<crate::bridge::AppState>(), addr, rec);
+            } else {
+                crate::market::mark_replaced_locally(&self.app.state::<crate::bridge::AppState>(),
+                    addr, crate::market::RuntimeKind::Theme, &source.theme_id);
+            }
         } else {
             let args = xiaomi_install_args(task, addr)?;
             // 此时已持有设备传输锁。表盘与普通安装保持一致，其他资源不走卸载。
@@ -485,7 +639,7 @@ fn xiaomi_install_args(task: &Task, addr: &str) -> Result<Value, String> {
     };
     let package_name = task.package_name.as_deref();
     if res_type == 64 && package_name.is_none() {
-        return Err("小米快应用安装缺少 packageName".into());
+        return Err("无法识别小米快应用，请重新下载安装包".into());
     }
     Ok(json!({
         "addr": addr, "path": path, "resType": res_type,
@@ -500,18 +654,18 @@ fn quickapp_package_name(
 ) -> Result<String, String> {
     use crate::bridge::RpkPackageLookup;
 
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let file = std::fs::File::open(path).map_err(|_| "无法读取快应用安装包")?;
     let name = match crate::bridge::rpk_package_name_from_reader(file) {
         RpkPackageLookup::Found(package) => explicit.unwrap_or(package),
         RpkPackageLookup::MissingManifest => explicit.or(legacy)
-            .ok_or("小米快应用的 manifest.json 缺少 package，请检查 .rpk 安装包")?,
+            .ok_or("小米快应用缺少应用信息，请重新下载安装包")?,
         RpkPackageLookup::InvalidArchive(error) | RpkPackageLookup::InvalidManifest(error) => {
             return Err(error);
         }
     };
     let name = name.trim();
     if !device_transfer::valid_quickapp_package_name(name) {
-        return Err("小米快应用 packageName 无效".into());
+        return Err("小米快应用的应用信息无效，请重新下载安装包".into());
     }
     Ok(name.to_owned())
 }
@@ -554,14 +708,17 @@ async fn read_package(path: &std::path::Path) -> Result<Vec<u8>, String> {
     use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "无法读取安装包，请重新选择文件")?;
     let mut bytes = Vec::new();
     file.take(LIMIT + 1)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|e| e.to_string())?;
-    if bytes.is_empty() || bytes.len() as u64 > LIMIT {
-        return Err("安装包大小无效".into());
+        .map_err(|_| "未能完整读取安装包")?;
+    if bytes.is_empty() {
+        return Err("安装包文件为空".into());
+    }
+    if bytes.len() as u64 > LIMIT {
+        return Err("安装包超出大小限制".into());
     }
     Ok(bytes)
 }
@@ -637,8 +794,24 @@ async fn enqueue_plugin_package(
         package_name,
         auth: Some(package.authorization),
         generation: Some(generation),
+        approval_token: None,
         firmware: None,
         online: None,
+        local_bytes: None,
+        theme_id: None,
+        receipt: OnceLock::new(),
+    })
+}
+
+#[tauri::command]
+pub fn plugin_queue_task_status(
+    window: super::MainWindow,
+    task_id: String,
+) -> Result<QueueTaskStatus, String> {
+    super::require_main(&window)?;
+    Ok(match QUEUE.get() {
+        Some(queue) => queue.state.lock().query(&task_id),
+        None => QueueTaskStatus::new(&task_id, None),
     })
 }
 
@@ -666,6 +839,8 @@ pub async fn plugin_enqueue_canopus_install(
     device_addr: String,
     resource_id: String,
     variant_id: Option<String>,
+    source: CanopusSource,
+    trial_file: Option<crate::market::TrialFile>,
     name: String,
     device_code: String,
     download_key: String,
@@ -673,10 +848,31 @@ pub async fn plugin_enqueue_canopus_install(
     path: Option<String>,
     exact_firmwares: Vec<String>,
     plugin_id: Option<String>,
+    package_kind: Option<String>,
+    theme_id: Option<String>,
+    data_b64: Option<String>,
+    archive_sha256: Option<String>,
+    approval_token: Option<String>,
 ) -> Result<CanopusQueued, String> {
     super::require_main(&window)?;
     let queue = QUEUE.get().ok_or("可信安装队列未初始化")?;
     let link = scheduler::xiaomi_link(&device_addr)?;
+    let pack = match package_kind.as_deref() {
+        None | Some("canopus_module") => false,
+        Some("resource_pack") => true,
+        _ => return Err("安装包类型不支持".into()),
+    };
+    let local = matches!(source, CanopusSource::Local);
+    if pack {
+        if plugin_id.as_deref().is_some_and(|id| !id.is_empty())
+            || local != (data_b64.is_some() || path.is_some())
+            || (local && theme_id.as_deref().is_none_or(str::is_empty))
+        {
+            return Err("请核对资源包来源和主题编号，资源包只支持直接导入".into());
+        }
+    } else if (!local && data_b64.is_some()) || theme_id.is_some() {
+        return Err("请通过资源包入口导入".into());
+    }
     if download_key.is_empty()
         || download_key.len() > 64
         || !download_key
@@ -687,6 +883,7 @@ pub async fn plugin_enqueue_canopus_install(
         return Err("Canopus 资源标识无效".into());
     }
     let target = ExactTarget {
+        pack,
         device_code,
         firmware_version,
         exact_firmwares,
@@ -704,12 +901,26 @@ pub async fn plugin_enqueue_canopus_install(
                 .ok_or("关联插件尚未运行")?,
         )
     };
-    let online = if path.is_none() {
+    let local_bytes = if local {
+        if !plugin.is_empty() || trial_file.is_some() {
+            return Err("本地文件不能关联插件或试用包".into());
+        }
+        let bytes = resources::local_resource(queue.app.clone(), data_b64, path.clone()).await?;
+        if archive_sha256.as_deref() != Some(crate::paid::sha256_hex(&bytes).as_str()) {
+            return Err("文件已变化，请重新选择并确认安装".into());
+        }
+        Some(Arc::new(bytes))
+    } else {
+        None
+    };
+    let online = if path.is_none() && !local {
         Some(OnlineCanopus {
+            source,
+            trial_file,
             resource_id,
             variant_id: variant_id
                 .filter(|id| !id.is_empty())
-                .ok_or("Canopus 资源缺少变体 ID")?,
+                .ok_or("缺少安装版本信息，请刷新作品后重试")?,
         })
     } else {
         None
@@ -719,18 +930,22 @@ pub async fn plugin_enqueue_canopus_install(
         plugin,
         addr: link.addr,
         name,
-        kind: "canopus".into(),
+        kind: if pack { "res_pack" } else { "canopus" }.into(),
         path: path.map(PathBuf::from),
         watchface_id: None,
         package_name: None,
         auth: None,
         generation,
+        approval_token: approval_token.filter(|_| !pack && generation.is_none()),
         firmware: Some(target),
         online,
+        local_bytes,
+        theme_id,
+        receipt: OnceLock::new(),
     })?;
     Ok(CanopusQueued {
         task_id,
-        message: "Canopus 模块已加入安装队列",
+        message: if pack { "资源包已加入导入队列" } else { "Canopus 模块已加入安装队列" },
     })
 }
 
@@ -746,14 +961,16 @@ fn verify_target(info: &Value, target: &ExactTarget) -> Result<(), String> {
         info["model"].as_str().unwrap_or_default(),
         info["productDevice"].as_str().unwrap_or_default(),
     );
+    let kind = if target.pack { "资源包" } else { "模块" };
     if code != Some(target.device_code.as_str()) {
-        return Err("Canopus 模块与当前设备型号不匹配".into());
+        return Err(format!("{kind}不支持当前机型"));
     }
     scheduler::exact_firmware(
         current_firmware(info)?,
         &target.firmware_version,
         &target.exact_firmwares,
     )
+    .map_err(|_| format!("{kind}不支持当前系统版本"))
 }
 
 #[cfg(test)]
@@ -818,7 +1035,7 @@ mod tests {
             let result = enqueue_plugin_package(package(None, Some("org.legacy.app".into())), |_| {
                 panic!("invalid manifest reached the queue")
             }).await;
-            assert!(result.unwrap_err().contains("package"));
+            assert_eq!(result.unwrap_err(), "无法识别小米快应用，请重新下载安装包");
         }
         write_rpk("other.json", br#"{}"#);
         enqueue_plugin_package(package(None, Some("org.legacy.app".into())), |task| check_task(task, "org.legacy.app")).await.unwrap();
@@ -830,24 +1047,95 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn high_risk_plugin_channel_cannot_consume_main_approval() {
+        let package = QueuePackage {
+            authorization: WriteAuthorization::capture("test-plugin".into(), 1, "queue", json!({})),
+            addr: "test-device".into(),
+            name: "模块".into(),
+            kind: "canopus".into(),
+            path: "test.canopus".into(),
+            watchface_id: None,
+            package_name: None,
+        };
+        enqueue_plugin_package(package, |mut task| {
+            assert!(task.main_approval().is_none());
+            task.approval_token = Some("example".into());
+            assert!(task.main_approval().is_none());
+            task.plugin.clear();
+            assert!(task.main_approval().is_none());
+            task.auth = None;
+            assert_eq!(task.main_approval(), Some("example"));
+            task.approval_token = None;
+            assert!(task.main_approval().is_none());
+            Ok(task.id)
+        }).await.unwrap();
+    }
+
+    fn make(id: &str, addr: &str) -> Arc<Task> {
+        Arc::new(Task {
+            id: id.into(),
+            addr: addr.into(),
+            plugin: "clock".into(),
+            name: id.into(),
+            kind: "watchface".into(),
+            path: None,
+            watchface_id: None,
+            package_name: None,
+            auth: None,
+            generation: None,
+            approval_token: None,
+            firmware: None,
+            online: None,
+            local_bytes: None,
+            theme_id: None,
+            receipt: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn queue_query_recovers_results_without_retaining_tasks() {
+        let mut state = State::default();
+        let task = make("module", "device");
+        assert_eq!(state.query(&task.id).status, "unknown");
+        state.push(Arc::clone(&task), "device");
+        for (status, expected) in [
+            (Status::Pending, "queued"), (Status::WaitingDevice, "queued"),
+            (Status::Running, "running"), (Status::Installing, "running"),
+        ] {
+            state.records.get_mut(&task.id).unwrap().status = status;
+            assert_eq!(state.query(&task.id).status, expected);
+        }
+        assert!(task.receipt.set(Receipt::Module {
+            module_id: "timer".into(), reboot_required: true,
+        }).is_ok());
+        state.finish(&task, Status::Succeeded, None);
+        assert!(state.records.is_empty());
+        assert_eq!(Arc::strong_count(&task), 1);
+        assert_eq!(json!(state.query(&task.id)), json!({
+            "taskId":"module", "status":"succeeded", "moduleId":"timer", "rebootRequired":true
+        }));
+        let failed = make("failure", "device");
+        state.finish(&failed, Status::Failed, Some("失败".into()));
+        assert_eq!(json!(state.query(&failed.id)), json!({
+            "taskId":"failure", "status":"failed", "error":"失败"
+        }));
+        for i in 0..MAX_RESULTS - 1 {
+            state.finish(&make(&i.to_string(), "device"), Status::Canceled, None);
+        }
+        assert_eq!(state.query("0").status, "canceled");
+        assert_eq!(state.query("module").status, "unknown");
+        assert_eq!(state.query("failure").status, "failed");
+        let pack = make("pack", "device");
+        assert!(pack.receipt.set(Receipt::Pack { theme_id: "blue".into() }).is_ok());
+        state.finish(&pack, Status::Succeeded, None);
+        assert_eq!(json!(state.query(&pack.id)), json!({
+            "taskId":"pack", "status":"succeeded", "themeId":"blue"
+        }));
+    }
+
     #[test]
     fn multiple_tasks_share_one_fifo_worker() {
-        let make = |id: &str, addr: &str| {
-            Arc::new(Task {
-                id: id.into(),
-                addr: addr.into(),
-                plugin: "clock".into(),
-                name: id.into(),
-                kind: "watchface".into(),
-                path: None,
-                watchface_id: None,
-        package_name: None,
-                auth: None,
-                generation: None,
-                firmware: None,
-                online: None,
-            })
-        };
         let mut state = State::default();
         let addr = "AB:CD:01:23:45:67";
         assert!(state.push(make("first", addr), addr));
@@ -883,6 +1171,7 @@ mod tests {
             detail: "一号任务".into(),
             error: None,
             progress: None,
+            receipt: None,
         };
         let message: Value = serde_json::from_str(&queue_task_message(&event)).unwrap();
         assert_eq!(message["eventName"], "queue.task");
@@ -898,6 +1187,24 @@ mod tests {
     }
 
     #[test]
+    fn module_and_pack_receipts_are_distinct_and_use_host_field_names() {
+        let mut event = TaskEvent {
+            task_id: "id".into(), plugin: String::new(), status: Status::Succeeded,
+            detail: String::new(), error: None, progress: None,
+            receipt: Some(Receipt::Module { module_id: "player".into(), reboot_required: true }),
+        };
+        let module = json!(event);
+        assert_eq!(module["moduleId"], "player");
+        assert_eq!(module["rebootRequired"], true);
+        assert!(module.get("themeId").is_none());
+        event.receipt = Some(Receipt::Pack { theme_id: "theme".into() });
+        let pack = json!(event);
+        assert_eq!(pack["themeId"], "theme");
+        assert!(pack.get("moduleId").is_none());
+        assert!(pack.get("rebootRequired").is_none());
+    }
+
+    #[test]
     fn one_plugins_pending_task_can_be_canceled_independently() {
         let task = Arc::new(Task {
             id: "first".into(),
@@ -910,8 +1217,12 @@ mod tests {
         package_name: None,
             auth: None,
             generation: None,
+            approval_token: None,
             firmware: None,
             online: None,
+            local_bytes: None,
+            theme_id: None,
+            receipt: OnceLock::new(),
         });
         let mut record = Record {
             task,
@@ -931,6 +1242,7 @@ mod tests {
     fn canopus_requires_exact_hardware_and_firmware() {
         let info = json!({ "model": "miwear.watch.p67cn", "firmwareVersion": "3.2.1", "productDevice": "p67" });
         let mut target = ExactTarget {
+            pack: false,
             device_code: "xmb10p".into(),
             firmware_version: "3.2.1".into(),
             exact_firmwares: vec!["3.2.1".into()],
@@ -938,9 +1250,11 @@ mod tests {
         assert!(verify_target(&info, &target).is_ok());
         target.exact_firmwares = vec!["3.2.10".into()];
         assert!(verify_target(&info, &target).is_err());
+        target.pack = true;
+        assert_eq!(verify_target(&info, &target).unwrap_err(), "资源包不支持当前系统版本");
         target.exact_firmwares = vec!["3.2.1".into()];
         target.device_code = "xmb10".into();
-        assert!(verify_target(&info, &target).is_err());
+        assert_eq!(verify_target(&info, &target).unwrap_err(), "资源包不支持当前机型");
     }
 
     #[test]
@@ -1006,7 +1320,8 @@ async fn download_canopus(
     task: &Task,
     online: &OnlineCanopus,
     info: &Value,
-) -> Result<Vec<u8>, String> {
+    runtime: Option<&corelib::device::canopus::CanopusDeviceInfo>,
+) -> Result<(Vec<u8>, Option<crate::market::MarketInstall>), String> {
     let state = app.state::<crate::bridge::AppState>();
     let target = task.firmware.as_ref().ok_or("Canopus 缺少目标固件")?;
     let target = crate::bridge::FirmwareTarget {
@@ -1018,17 +1333,30 @@ async fn download_canopus(
         device_code: target.device_code.clone(),
         firmware_version: target.firmware_version.clone(),
     };
-    match crate::market::download_canopus(&state, &online.variant_id, &target).await {
-        Ok(bytes) => Ok(bytes),
-        Err(_) => {
-            crate::paid::download_canopus(
-                &state,
-                &online.resource_id,
-                &online.variant_id,
-                &target,
-                info,
-            )
-            .await
+    let (bytes, record) = match online.source {
+        CanopusSource::Free => {
+            let bytes = crate::market::download_canopus(&state, &online.variant_id, &target, runtime).await?;
+            let rec = crate::market::MarketInstall {
+                channel: "free".into(), product_id: online.resource_id.clone(), variant_id: online.variant_id.clone(),
+                file_id: online.variant_id.clone(), sha: crate::paid::sha256_hex(&bytes), ..Default::default()
+            };
+            (bytes, rec)
         }
-    }
+        CanopusSource::Paid => crate::paid::download_canopus(
+            &state, &online.resource_id, &online.variant_id, &target, info,
+            if task.kind == "res_pack" { "resource_pack" } else { "canopus_module" },
+        ).await?,
+        CanopusSource::Trial => {
+            let expected = if task.kind == "res_pack" { "resource_pack" } else { "canopus_module" };
+            let file = online.trial_file.as_ref().filter(|f| f.package_kind == expected)
+                .ok_or("缺少匹配的试用包")?;
+            let bytes = crate::market::download_trial(&state, &online.variant_id, file, Some(&target.model),
+                None, &target.device_code, Some(&target), |_, _| {}).await?;
+            (bytes, file.record(&online.resource_id, &online.variant_id))
+        }
+        // 二期尚无内测下载协议，不能回落至其他授权通道。
+        CanopusSource::Beta => return Err("内测下载暂未开放".into()),
+        CanopusSource::Local => return Err("本地文件不能通过下载渠道安装".into()),
+    };
+    Ok((bytes, Some(record)))
 }

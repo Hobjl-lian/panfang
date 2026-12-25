@@ -1,4 +1,9 @@
-import { isMarketQuickAppInstalled } from "../app/marketUtils";
+import { PfCheckbox } from "./Button";
+import { sameInstalledDial } from "../app/deviceRemoval";
+import { confirmSupplementByUser, readResourceRecords, removalNotice, supplementStatus } from "../app/resourceRecords";
+import { readDeviceSnapshot } from "../app/deviceStore";
+import { resourcePurpose, resourcePurposeLabels } from "../app/resourceProfile";
+import { isMarketQuickAppInstalled, marketUsesDial } from "../app/marketUtils";
 import { XiaomiDeviceActions } from "./XiaomiDeviceActions";
 import { ConfirmDialog, SheetLayer, SheetPresence, UnsavedChangesSheet } from "./ModalSheet";
 import { DeviceDrawerFrame } from "./DeviceDrawerFrame";
@@ -7,7 +12,7 @@ import { invoke } from "../tauri";
 import { BottomSheet, PfButton, PfIconButton } from "./index";
 import { InstallSheet, type InstallSheetProps } from "./InstallSheet";
 import { FlapRescueSheet } from "./FlapRescueSheet";
-import { MarketPreviewPicker } from "./MarketPreviewPicker";
+import { MarketTrialPicker } from "./MarketTrialPicker";
 import SpotlightTour from "../SpotlightTour";
 import { Check, House, PuzzlePiece, Watch, X, GearSix, Info, LockSimple, Storefront, DotsThree } from "@phosphor-icons/react";
 import { DIALOG_ACTION_PAIR, SECONDARY_PAGES, SPOTLIGHT_STEPS } from "../app/constants";
@@ -23,6 +28,8 @@ const SmartDiagSheet = lazy(() => import("./SmartDiagSheet"));
 
 export function AppOverlays() {
   const ctx = useAppCtx();
+  const [accepted, setAccepted] = React.useState<typeof ctx.nativeInstallAsk>(null);
+  React.useEffect(() => { setAccepted(null); }, [ctx.nativeInstallAsk]);
   const {
     currentStep,
     userProfile,
@@ -58,8 +65,8 @@ export function AppOverlays() {
     marketOwnedAsk,
     setMarketOwnedAsk,
     marketOwnedAskTitleId,
-    previewPicker,
-    setPreviewPicker,
+    trialPicker,
+    setTrialPicker,
     dials,
     setDials,
     uninstallingId,
@@ -178,9 +185,9 @@ export function AppOverlays() {
     installRecovery,
     hideInstallSmartDiag,
     openDiagSettings,
-    installMarketPreview,
+    installMarketTrial,
     startMarketInstall,
-    uninstallMarketApp,
+    validRemovalSession,
     runPaidInstall,
     toggleInstallPick,
     toggleInstallPickAll,
@@ -207,13 +214,47 @@ export function AppOverlays() {
             **不能**放回卡片里 —— 卡片带 contain: paint，会把浮层裁成卡片大小。 */}
         {currentStep === "main" && activeActionSheetDial && actionSheetPos && (() => {
           const dial = activeActionSheetDial;
+          const paidUpdate = ctx.paidUpdateDials.get(dial.id);
+          const marketUpdate = ctx.marketUpdateDials.get(dial.id);
+          const supplement = readResourceRecords(selectedDevice.id).find(row =>
+            row.kind === "watchface" && row.watchfaceId === dial.id && row.stage === "supplement");
+          const plugin = supplement && ctx.editorFor("dial", dial.id);
+          const manual = !!supplement?.supplementConfirmedByUserAt;
           return (
             <SheetLayer label="表盘操作" className="fixed inset-0 z-[59]" onClick={() => setActiveActionSheetDial(null)}>
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="fixed w-36 bg-[var(--pf-sheet)] backdrop-blur-2xl rounded-2xl shadow-[0_8px_24px_rgba(0,0,0,0.10)] border border-[var(--pf-bd-10)] p-1.5 flex flex-col gap-0.5 pf-pop-in origin-top-right"
-                style={{ left: actionSheetPos.left, top: actionSheetPos.top }}
+                className="fixed w-36 bg-[var(--pf-card)] rounded-2xl shadow-[0_8px_24px_rgba(0,0,0,0.10)] border border-[var(--pf-bd-10)] p-1.5 flex flex-col gap-0.5 pf-pop-in origin-top-right"
+                style={{ left: actionSheetPos.left, top: supplement
+                  ? Math.max(8, Math.min(actionSheetPos.top, window.innerHeight - 292))
+                  : Math.max(8, Math.min(actionSheetPos.top, window.innerHeight - 212)), maxHeight: "calc(100% - 16px)", overflowY: "auto" }}
               >
+                {supplement && (
+                  <div className="flex flex-col border-b border-[var(--pf-bd-10)]">
+                    <p className="pf-meta text-center mt-1.5">{supplementStatus(supplement)}</p>
+                    {(plugin || supplement.pluginId) && (
+                      <button type="button" className="min-h-11 pf-fs-14 font-medium text-[var(--pf-primary)] pf-press"
+                        onClick={() => {
+                          setActiveActionSheetDial(null);
+                          if (!isActiveConnection(selectedDevice.id)) {
+                            showToast("请先连接原来的设备", "info");
+                            return;
+                          }
+                          if (plugin) void ctx.openLinkedEditor(plugin);
+                          else if (supplement.pluginId) ctx.openMarketPluginDetail(supplement.pluginId, undefined, dial.name);
+                        }}>{manual ? "打开插件" : "补传素材"}</button>
+                    )}
+                    <button type="button" className="min-h-11 pf-fs-14 font-medium text-[var(--pf-ink)] pf-press"
+                      onClick={() => {
+                        setActiveActionSheetDial(null);
+                        if (!confirmSupplementByUser(selectedDevice.id, supplement, !manual)) {
+                          showToast("记录已变化或无法保存，请重新查看", "error");
+                          return;
+                        }
+                        showToast(manual ? "已撤销确认" : "已标记为用户确认", "info");
+                      }}>{manual ? "撤销确认" : "我已完成"}</button>
+                  </div>
+                )}
                 {!dial.isCurrent && (
                   <button aria-label="设为当前"
                     type="button"
@@ -224,11 +265,16 @@ export function AppOverlays() {
                   </button>
                 )}
 
+                {(paidUpdate || marketUpdate) && <button type="button" className="min-h-11 pf-fs-14 font-medium text-[var(--pf-primary)]" onClick={() => {
+                  setActiveActionSheetDial(null);
+                  if (paidUpdate) runPaidInstall(paidUpdate.product, paidUpdate.variant);
+                  else if (marketUpdate) startMarketInstall(marketUpdate);
+                }}>更新</button>}
                 {/* vivo 表盘没有可编辑的图层模型；Lua / 原生应用 / 无留档表盘也进不了编辑器 */}
                 {selectedDevice.brand !== "vivo" &&
                   !luaIds.current[dial.id] &&
                   !nativeIds.current[dial.id] &&
-                  (!invoke || !!archivedIds.current[dial.id] || !!videoDialProjects[dial.id]) && (
+                  (!invoke || !!archivedIds.current[dial.id] || !!videoDialProjects[dial.id] || !!ctx.editorFor("dial", dial.id)) && (
                     <button aria-label="编辑表盘"
                       type="button"
                       onClick={() => {
@@ -261,12 +307,12 @@ export function AppOverlays() {
           <SheetLayer label={actionMenu.label} className="fixed inset-0 z-[59]" onClick={() => setActionMenu(null)}>
             <div
               onClick={(e) => e.stopPropagation()}
-              className="fixed w-36 bg-[var(--pf-sheet)] backdrop-blur-2xl rounded-2xl shadow-[0_8px_24px_rgba(0,0,0,0.10)] border border-[var(--pf-bd-10)] p-1.5 flex flex-col gap-0.5 pf-pop-in origin-top-right"
-              style={{ left: actionMenu.pos.left, top: actionMenu.pos.top }}
+              className="fixed w-36 bg-[var(--pf-card)] rounded-2xl shadow-[0_8px_24px_rgba(0,0,0,0.10)] border border-[var(--pf-bd-10)] p-1.5 flex flex-col gap-0.5 pf-pop-in origin-top-right"
+              style={{ left: actionMenu.pos.left, top: actionMenu.pos.top, maxHeight: window.innerHeight - actionMenu.pos.top - 12, overflowY: "auto", overflowWrap: "anywhere" }}
             >
-              {actionMenu.items.map((item) => (
+              {actionMenu.items.map((item, index) => (
                 <button
-                  key={item.label}
+                  key={index + item.label}
                   type="button"
                   aria-label={item.ariaLabel ?? item.label}
                   disabled={item.disabled}
@@ -310,7 +356,7 @@ export function AppOverlays() {
               const pkg = (isPaid && ownedPaid && ownedVariant
                 ? (resourcePackage(ownedVariant) ?? resourcePackage(ownedPaid))
                 : null) ?? resourcePackage(face);
-              const isAppInstalled = isMarketQuickAppInstalled(pkg, !!(face.installed || ownedVariant?.installed), ctx);
+              const isAppInstalled = isMarketQuickAppInstalled(pkg, !!(isPaid ? ownedVariant?.installed : face.installed), ctx);
               if (isAppInstalled) {
                 const uninstalling = uninstallingId === face.id || (!!pkg && uninstallingQuickAppPkg === pkg);
                 if (canReinstall) {
@@ -321,7 +367,7 @@ export function AppOverlays() {
                     onSelect: triggerReinstall,
                   });
                 }
-                if (pkg) {
+                if (pkg && (!invoke || ctx.quickAppsLive && ctx.quickApps.some(app => app.packageName === pkg))) {
                   detailMenuItems.push({
                     label: "卸载",
                     ariaLabel: `卸载 ${face.name}`,
@@ -331,14 +377,14 @@ export function AppOverlays() {
                   });
                 }
               }
-            } else {
+            } else if (marketUsesDial(face)) {
               const installedDial = findInstalledDialForMarketFace(face, ownedPaid, ownedVariant);
-              const isFaceInstalled = !!(installedDial || face.installed || ownedVariant?.installed);
+              const isFaceInstalled = !!(isPaid ? ownedVariant?.installed : face.installed);
               if (isFaceInstalled) {
                 if (installedDial && !installedDial.isCurrent) {
                   detailMenuItems.push({
-                    label: isNativeApp ? "切到载体表盘" : "启用",
-                    ariaLabel: `${isNativeApp ? "切到载体表盘" : "启用"} ${face.name}`,
+                    label: isNativeApp ? "去激活" : "启用",
+                    ariaLabel: `${isNativeApp ? "去激活" : "启用"} ${face.name}`,
                     onSelect: () => handleSetCurrentDial(installedDial),
                   });
                 }
@@ -384,8 +430,8 @@ export function AppOverlays() {
           return (
             <SubPageTopBar
               title={
-                currentStep === "market_detail" && marketDetail?.restype === "quickapp"
-                  ? "应用详情"
+                currentStep === "market_detail" && marketDetail
+                  ? resourcePurposeLabels[resourcePurpose(marketDetail)] + "详情"
                   : page.title
               }
               onBack={() => goBackOr(page.back)}
@@ -553,7 +599,9 @@ export function AppOverlays() {
 
         {/* 卸载表盘二次确认：底部悬浮确认弹层 */}
         {(() => {
-          const uninstallIsNative = !!(uninstallConfirmDial && nativeIds.current[uninstallConfirmDial.id]);
+          const linked = uninstallConfirmDial && readResourceRecords(selectedDevice.id).find(r => r.watchfaceId === uninstallConfirmDial.id);
+          const warning = uninstallConfirmDial && removalNotice(selectedDevice.id, "dial", uninstallConfirmDial.id, readDeviceSnapshot(selectedDevice.id));
+          const uninstallIsNative = !!(uninstallConfirmDial && (nativeIds.current[uninstallConfirmDial.id] || linked?.kind === "native_bin"));
           const uninstallNeedSwitch = !!(uninstallConfirmDial?.isCurrent && uninstallIsNative && dials.length > 1);
           return (
             <ConfirmDialog
@@ -561,13 +609,13 @@ export function AppOverlays() {
               title={uninstallIsNative ? "卸载原生应用" : "卸载表盘"}
               confirmLabel="卸载"
               danger="soft"
-              itemName={uninstallConfirmDial?.name}
+              itemName={linked?.name || uninstallConfirmDial?.name}
               description={
-                uninstallNeedSwitch
+                (warning || "") + (uninstallNeedSwitch
                   ? "将先切回其他表盘再卸载。完成后请重启手环，图标才会彻底清除。"
                   : uninstallIsNative
                     ? "卸载后请重启一次手环，应用图标才会彻底清除。"
-                    : "卸载后可随时重新安装。"
+                    : "将从当前设备移除此表盘。")
               }
               onCancel={() => setUninstallConfirmDial(null)}
               onConfirm={() => {
@@ -576,20 +624,34 @@ export function AppOverlays() {
                 const name = uninstallConfirmDial.name;
                 const wasNative = uninstallIsNative;
                 const fallback = uninstallNeedSwitch
-                  ? dials.find((d) => d.id !== id && !nativeIds.current[d.id]) ?? dials.find((d) => d.id !== id)
+                  ? dials.find((d) => d.id !== id && !nativeIds.current[d.id])
                   : undefined;
                 setUninstallConfirmDial(null);
                 // App 内：等设备真的卸载成功再移除列表项，失败则回读列表纠正显示
                 if (invoke) {
-                  const addr = connected.current.addr;
-                  if (!addr || !isActiveConnection(addr)) {
-                    showToast("请先连接设备", "error");
+                  const { session } = uninstallConfirmDial;
+                  if (!validRemovalSession(session)) {
+                    showToast("设备连接已变化，请重新确认", "info");
                     return;
                   }
+                  const { addr } = session;
                   void (async () => {
                     try {
+                      const fresh = await refreshDials(addr);
+                      const nowNative = nativeIds.current[id] || readResourceRecords(addr).some(row =>
+                        row.watchfaceId === id && row.kind === "native_bin");
+                      if (!validRemovalSession(session) || !sameInstalledDial(uninstallConfirmDial, fresh) ||
+                          wasNative !== !!nowNative || (uninstallNeedSwitch &&
+                            (!fallback || !sameInstalledDial(fallback, fresh) || nativeIds.current[fallback.id]))) {
+                        showToast("表盘或连接已变化，请先启用其他表盘再确认", "info");
+                        return;
+                      }
                       if (fallback) {
                         await invoke("watchface_set_current", { addr, watchfaceId: fallback.id });
+                        if (!validRemovalSession(session)) {
+                          showToast("设备连接已变化，请重新确认", "info");
+                          return;
+                        }
                       }
                       await invoke("watchface_uninstall", { addr, watchfaceId: id });
                       removeDeviceDial(addr, id, fallback?.id);
@@ -656,14 +718,13 @@ export function AppOverlays() {
           open={!!uninstallConfirmApp}
           title="卸载快应用" confirmLabel="卸载" danger="soft"
           itemName={uninstallConfirmApp?.name}
-          description="将从当前设备卸载此应用。"
+          description={(uninstallConfirmApp ? removalNotice(selectedDevice.id, "app", uninstallConfirmApp.packageName) : "") + "将从当前设备卸载此应用。"}
           onCancel={() => setUninstallConfirmApp(null)}
           onConfirm={() => {
             if (!uninstallConfirmApp) return;
             const app = uninstallConfirmApp;
             setUninstallConfirmApp(null);
-            if (app.marketApp) uninstallMarketApp(app.marketApp);
-            else void handleConfirmUninstallQuickApp(app);
+            void handleConfirmUninstallQuickApp(app);
           }}
         />
 
@@ -697,7 +758,7 @@ export function AppOverlays() {
                   >
                     取消
                   </PfButton>
-                  <PfButton aria-label="立即安装"
+                  <PfButton aria-label={ask.reinstall ? "重新安装" : "安装并编辑"}
                     type="button"
                     onClick={() => {
                       setPhotoInstallAsk(null);
@@ -710,7 +771,7 @@ export function AppOverlays() {
                     }}
                     size="md"
                   >
-                    安装
+                    {ask.reinstall ? "重新安装" : "安装并编辑"}
                   </PfButton>
                 </div>
               </div>
@@ -718,11 +779,29 @@ export function AppOverlays() {
           );
         })()}</SheetPresence>
 
-        {/* 原生应用安装前二次确认：展示精确设备型号与固件号 */}
+        <BottomSheet open={!!ctx.highRisk} zIndexClass="z-[250]" plainMask
+          onClose={() => ctx.respondHighRisk(false)} labelledBy="high-risk-title" cardClassName="p-5 [overflow-wrap:anywhere]">
+          {ctx.highRisk && <section key={ctx.highRisk.requestId}>
+            <p className="pf-note">等待确认</p>
+            <h3 id="high-risk-title" className="pf-fs-20 font-semibold mt-2">{ctx.highRisk.resourceName}</h3>
+            <div className="pf-fs-14 mt-4 space-y-2">
+              <p>{ctx.highRisk.isPlugin ? "发起插件" : "来源"}　{ctx.highRisk.sourceName || "盘坊"}</p>
+              <p>目标设备　{ctx.highRisk.deviceName || "当前设备"}</p>
+              <p>系统版本　{ctx.highRisk.firmware || "未读取"}</p>
+              <p className="text-[var(--pf-warn-ink)] leading-relaxed">{ctx.highRisk.kind === "firmware"
+                ? "更新固件期间请保持设备电量充足、连接稳定。中断或版本不匹配可能导致设备无法启动。"
+                : "模块可能改变系统行为，机型或固件不符可能导致反复重启。请核对来源和适配范围。"}</p>
+            </div>
+            <div className="mt-5 grid grid-cols-2 gap-3">
+              <PfButton variant="secondary" onClick={() => ctx.respondHighRisk(false)}>取消</PfButton>
+              <PfButton onClick={() => ctx.respondHighRisk(true)}>{ctx.highRisk.kind === "firmware" ? "确认更新固件" : "确认安装"}</PfButton>
+            </div>
+          </section>}
+        </BottomSheet>
         <SheetPresence>{nativeInstallAsk && (() => {
           const ask = nativeInstallAsk;
           return (
-            <SheetLayer label="安装原生应用"
+            <SheetLayer label={ask.pack ? "导入资源包" : "确认安装"}
               className="absolute inset-0 z-[110] bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 pb-5 safe-bottom pf-sheet-layer"
               onClick={() => setNativeInstallAsk(null)}
             >
@@ -730,23 +809,28 @@ export function AppOverlays() {
                 className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in p-6"
                 onClick={(e) => e.stopPropagation()}
               >
-                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug text-center">
-                  安装「{ask.name}」
+                <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug text-center [overflow-wrap:anywhere]">
+                  {ask.pack ? "导入" : "安装"}「{ask.name}」
                 </h3>
                 <div className="mt-4 rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 space-y-2 text-left">
                   <div className="flex items-center justify-between gap-3 pf-fs-13">
-                    <span className="text-[var(--pf-muted)]">目标设备</span>
-                    <span className="font-medium text-[var(--pf-ink)] truncate">{ask.deviceLabel}</span>
+                    <span className="shrink-0 text-[var(--pf-muted)]">目标设备</span>
+                    <span className="font-medium text-[var(--pf-ink)] text-right min-w-0 [overflow-wrap:anywhere]">{ask.deviceLabel}</span>
                   </div>
                   <div className="h-px bg-[var(--pf-bg-8)]" />
                   <div className="flex items-center justify-between gap-3 pf-fs-13">
-                    <span className="text-[var(--pf-muted)]">当前固件</span>
-                    <span className="font-mono font-medium text-[var(--pf-ink)]">{ask.firmwareVersion}</span>
+                    <span className="shrink-0 text-[var(--pf-muted)]">系统版本</span>
+                    <span className="font-mono font-medium text-[var(--pf-ink)] text-right min-w-0 [overflow-wrap:anywhere]">{ask.firmwareVersion}</span>
                   </div>
                 </div>
                 <p className="mt-3.5 px-0.5 pf-fs-13 text-[var(--pf-muted)] leading-relaxed text-left">
-                  安装后在手环表盘点击「安装」或「激活」即可启用；如需卸载，删除此表盘并重启手环即可。
+                  {ask.notice || "请核对机型和固件。不兼容的应用可能导致设备异常或反复重启。"}
+                  {ask.pack && " 需先激活 Canopus 并启用 Corona。导入后，请在手环重载主题。"}
                 </p>
+                {!ask.pack && <PfCheckbox className="mt-3 pf-fs-14" checked={accepted === ask}
+                  onChange={e => setAccepted(e.target.checked ? ask : null)}>
+                  {ask.module ? "我了解安装模块可能带来的风险" : "我已核对机型和系统版本，并了解安装风险"}
+                </PfCheckbox>}
                 <div className="mt-5 grid grid-cols-2 gap-3">
                   <PfButton
                     type="button"
@@ -756,12 +840,12 @@ export function AppOverlays() {
                   >
                     取消
                   </PfButton>
-                  <PfButton aria-label="确认安装"
-                    type="button"
-                    onClick={() => ask.onConfirm(true)}
+                  <PfButton aria-label={ask.pack ? "确认导入" : "确认安装"}
+                    disabled={!ask.pack && accepted !== ask} type="button"
+                    onClick={() => ask.onConfirm()}
                     size="md"
                   >
-                    确认安装
+                    {ask.pack ? "确认导入" : "确认安装"}
                   </PfButton>
                 </div>
               </div>
@@ -814,7 +898,8 @@ export function AppOverlays() {
 
         {/* 爱发电账号二次确认：退出 / 换账号 */}
         <SheetPresence>{paidAccountConfirm && (() => {
-          const description = paidAccountConfirm === "switch"
+          const temporary = !ctx.paidAfdianBound && paidAccountConfirm !== "switch";
+          const description = temporary ? "退出将清除这台手机上的临时授权。未绑定账号时，可能无法恢复已购资源，建议先绑定购买时使用的爱发电账号。" : paidAccountConfirm === "switch"
             ? `将退出「${paidAfdianName || "当前账号"}」并重新登录。`
             : "退出后需重新绑定才能同步已购资源。";
           return (
@@ -828,7 +913,7 @@ export function AppOverlays() {
             >
               <div className="pt-6 px-6 pb-5">
                 <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-                  {paidAccountConfirm === "switch" ? "换一个爱发电账号？" : "退出爱发电账号？"}
+                  {temporary ? "退出临时激活？" : paidAccountConfirm === "switch" ? "换一个爱发电账号？" : "退出爱发电账号？"}
                 </h3>
                 <p className={`pf-note font-normal mt-1.5 leading-relaxed [overflow-wrap:anywhere] ${description.length > 22 ? "text-left" : "text-center text-balance"}`}>
                   {description}
@@ -838,11 +923,11 @@ export function AppOverlays() {
               <div className={DIALOG_ACTION_PAIR}>
                 <PfButton
                   type="button"
-                  onClick={() => setPaidAccountConfirm(null)}
                   size="md"
+                  onClick={() => { setPaidAccountConfirm(null); if (temporary) ctx.goPaidBindPage(); }}
                   variant="secondary"
                 >
-                  取消
+                  {temporary ? "先绑定账号" : "取消"}
                 </PfButton>
                 <PfButton
                   type="button"
@@ -850,7 +935,7 @@ export function AppOverlays() {
                   size="md"
                   variant="danger-soft"
                 >
-                  {paidAccountConfirm === "switch" ? "继续" : "退出"}
+                  {temporary ? "仍要退出" : paidAccountConfirm === "switch" ? "继续" : "退出"}
                 </PfButton>
               </div>
             </div>
@@ -925,12 +1010,12 @@ export function AppOverlays() {
                   视频表盘使用说明
                 </h3>
                 <ol className="mt-3 rounded-2xl bg-[var(--pf-bg-4)] px-4 py-3 pl-8 list-decimal text-left space-y-1.5 pf-fs-13 text-[var(--pf-i-70)]">
-                  <li>视频不超过 3 秒</li>
+                  <li>最长支持 5 秒，建议控制在 3 秒以内，更省电</li>
                   <li>优先选择「省电」或「标准」档</li>
                   <li>播放方式选择「单次」</li>
                 </ol>
                 <p className="mt-4 pf-note text-left leading-relaxed">
-                  超出建议设置可能导致耗电加快或卡顿。偶发重启仅用于释放内存，不会损坏系统。
+                  视频过长可能加快耗电或引起卡顿。如出现重启，请先换回普通表盘。
                 </p>
               </div>
               <div className="px-5 pb-5 shrink-0">
@@ -942,35 +1027,34 @@ export function AppOverlays() {
           </SheetLayer>
         )}</SheetPresence>
 
-        {previewPicker && !appUpdate?.mandatory && (
-          <MarketPreviewPicker
-            packages={previewPicker.face.previewPackages ?? []}
-            onCancel={() => setPreviewPicker(null)}
+        {trialPicker && !appUpdate?.mandatory && (
+          <MarketTrialPicker
+            selection={trialPicker}
+            onHistory={() => ctx.openResourceHistory("products", trialPicker.manifest.productId, trialPicker.face.name, "trial")}
+            onClose={() => setTrialPicker(null)}
             onInstall={packages => {
-              setPreviewPicker(null);
-              installMarketPreview(previewPicker.face, previewPicker.addr, packages);
+              setTrialPicker(null);
+              void installMarketTrial(trialPicker, packages);
             }}
           />
         )}
 
         {/* 全站统一安装浮层：集市/付费/本地/视频/景深都走这一层，不再跳全屏安装页 */}
-        <UnifiedInstallSheet plugin={ctx.pluginSheet}
+        <UnifiedInstallSheet plugin={ctx.highRisk ? null : ctx.pluginSheet}
           phase={installSheetPhase}
           title={dialName}
           statusText={
             installSheetPhase === "done"
               ? installedNativeGuide
-                ? installedNativeGuide.switched
-                  ? "已安装到当前表盘"
-                  : "原生应用表盘已安装"
+                ? installedNativeGuide.status ?? "安装完成，请在手环上激活"
                 : installPartial
                   ? `已安装 ${installPartial.installed}/${installPartial.total} 个，其余已停止`
                   : installKindRef.current === "quickapp"
                     ? "快应用已安装"
-                    : "表盘已应用"
+                    : "表盘已安装"
               : installSheetPhase === "error"
                 ? installErrorStatus
-                : progressPhase
+                : ctx.highRisk ? "等待确认" : progressPhase
           }
           progress={installProgress}
           etaText={
@@ -981,35 +1065,21 @@ export function AppOverlays() {
           kind={installKindRef.current}
           error={installError}
           errorHint={
-            installError?.includes("安装未确认")
+            installKindRef.current === "watchface" && installError?.includes("安装未确认")
               ? "重试会先删除手表上的半成品表盘，再重新安装"
               : null
           }
           stoppable={installStoppable}
           stopRequested={installStopRequested}
           onRequestStop={requestStopPaidInstall}
+          queueCancel={ctx.resourceQueueCancel}
           canStallCancel={installStallCanCancel}
           onStallCancel={cancelStalledInstall}
           guideCard={
             installedNativeGuide
               ? {
                   confirmLabel: "知道了",
-                  steps: [
-                    {
-                      title: "点亮手环，点击「安装」或「激活」",
-                      desc: installedNativeGuide.switched
-                        ? "按表盘提示完成激活，应用会自动加入应用列表。"
-                        : `先切到「${installedNativeGuide.name}」表盘，再按提示完成激活。`,
-                    },
-                    {
-                      title: "去手环应用列表打开",
-                      desc: "激活成功后，进入应用列表点击图标即可使用。",
-                    },
-                    {
-                      title: "可随时换回常用表盘",
-                      desc: "激活后换表盘不影响使用；手环重启后切回此表盘再点一次即可。",
-                    },
-                  ],
+                  steps: installedNativeGuide.steps ?? [],
                 }
               : null
           }
@@ -1246,7 +1316,7 @@ export function AppOverlays() {
                       {allOn ? (
                         <Check className="w-3.5 h-3.5 text-white stroke-[3]" />
                       ) : someOn ? (
-                        <span className="w-2.5 h-[2px] bg-[var(--pf-card)] pf-card-border rounded-full" />
+                        <span className="w-2.5 h-[2px] bg-white rounded-full" />
                       ) : null}
                     </span>
                     <span className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
@@ -1275,7 +1345,7 @@ export function AppOverlays() {
                         </span>
                         <span className="flex-1 min-w-0 text-left">
                           <span className="block pf-fs-16 font-medium text-[var(--pf-ink)] [overflow-wrap:anywhere]">
-                              {f.file_name?.split(/[\\/]/).pop()?.replace(/\.(bin|rpk)$/i, "").trim() || `表盘 ${i + 1}`}
+                              {f.displayName?.trim() || f.display_name?.trim() || f.name?.trim() || "款式 " + (i + 1)}
                           </span>
                           <span className="mt-1 flex flex-wrap items-center justify-start gap-x-2 gap-y-0.5 pf-meta tabular-nums">
                             {installPicker.updateMode && st !== "normal" && (
@@ -1311,6 +1381,7 @@ export function AppOverlays() {
                   <PfButton
                     type="button"
                     onClick={confirmInstallPicker}
+                    variant={installPicker.updateMode ? "update" : "primary"}
                     disabled={pickedCount === 0}
                     size="md"
                   >
@@ -1428,7 +1499,7 @@ export function AppOverlays() {
               {toast.kind === "error" ? (
                 <X className="w-4 h-4 text-[var(--pf-danger)] stroke-[2.5] shrink-0" />
               ) : toast.kind === "info" ? (
-                <Info weight="fill" className="w-4 h-4 text-[var(--pf-primary)] shrink-0" />
+                <Info weight="fill" className="w-4 h-4 text-[#acc9ff] shrink-0" />
               ) : (
                 <Check className="w-4 h-4 text-[var(--pf-ok)] stroke-[2.5] shrink-0" />
               )}

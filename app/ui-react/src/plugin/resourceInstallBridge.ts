@@ -1,3 +1,4 @@
+import { installIssue, rebootNotice, unknownInstall, translatedInstallMessage } from "../app/installIssues.ts";
 /**
  * 盘坊创作者插件系统 — Phase 4 资源接管（`ext.pluginInstall`）、`download_key` 转换、
  * 两段式原生应用进度与 Canopus 模块队列桥接
@@ -658,9 +659,12 @@ export function evaluatePurePluginCompatibility(
     return { compatible: false, reason: "此插件仅支持小米穿戴设备" };
   }
   const normalized = normalizeResourcePluginExt(ext);
+  if (normalized.exactFirmwares.length && new Set(normalized.supportedModels).size !== 1) {
+    return { compatible: false, reason: "机型与固件对应关系待核实" };
+  }
   if (normalized.supportedModels.length > 0) {
     const matchedModel = normalized.supportedModels.some((code) =>
-      matchesXiaomiDeviceCode(env.xiaomiDeviceInfo, code, true, env.xiaomiSavedModel),
+      matchesXiaomiDeviceCode(env.xiaomiDeviceInfo, code, !normalized.exactFirmwares.length, env.xiaomiSavedModel),
     );
     if (!matchedModel) {
       return { compatible: false, reason: "该作品暂不支持当前设备型号" };
@@ -1113,8 +1117,8 @@ export function startTwoStageProgress(args: {
     pluginId: args.pluginId,
     pluginName: args.pluginName,
     phase: effectivePhase,
-    stage1Label: args.stage1Label ?? "第一阶段：安装底座包（含精确固件校验）",
-    stage2Label: args.stage2Label ?? `第二阶段：由插件「${args.pluginName}」下发模块与数据`,
+    stage1Label: args.stage1Label ?? "正在安装主程序",
+    stage2Label: args.stage2Label ?? "正在传送配套素材",
     taskId: normalizedTaskId,
     detail:
       effectivePhase === "stage2_handed_off" && !args.detail
@@ -1188,9 +1192,10 @@ export async function completeTwoStageCompanionInstall(options: {
   disposeCompanionQueue?.();
   updateTwoStageProgress({
     phase: "stage1_succeeded",
+    queueStatus: null,
     taskId: null,
     progress: null,
-    detail: "第一阶段底座安装完成，正在触发插件第二阶段下发…",
+    detail: "正在传送配套素材…",
   });
   updateTwoStageProgress({
     phase: "stage2_dispatching",
@@ -1202,7 +1207,9 @@ export async function completeTwoStageCompanionInstall(options: {
   let unsubscribe: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let keepListening = false;
+  let stopPolling: (() => void) | undefined;
   const dispose = () => {
+    stopPolling?.();
     if (disposeCompanionQueue === dispose) {
       disposeCompanionQueue = undefined;
       activeQueueTaskId = null;
@@ -1215,6 +1222,7 @@ export async function completeTwoStageCompanionInstall(options: {
     unsubscribe?.();
     unsubscribe = undefined;
   };
+  let armTimer: (() => void) | undefined;
   const onQueueEvent = (event: PluginQueueTaskEvent) => {
     if (disposeCompanionQueue !== dispose) return;
     if (!scope) {
@@ -1222,6 +1230,7 @@ export async function completeTwoStageCompanionInstall(options: {
       if (
         status === "running" ||
         status === "installing" ||
+        status === "waiting_device" ||
         status === "failed" ||
         status === "canceled" ||
         status === "succeeded" ||
@@ -1231,7 +1240,12 @@ export async function completeTwoStageCompanionInstall(options: {
       }
       return;
     }
-    if (applyStage2QueueTaskEvent(event, scope)) dispose();
+    if (applyStage2QueueTaskEvent(event, scope)) {
+      dispose();
+    } else if (matchesPluginQueueTask(event, scope)) {
+      // 持续收到传输进度或等待设备心跳时续期无响应计时，防止大文件慢蓝牙超过 5 分钟误报失败。
+      armTimer?.();
+    }
   };
 
   disposeCompanionQueue = dispose;
@@ -1287,23 +1301,32 @@ export async function completeTwoStageCompanionInstall(options: {
         }
       }
       keepListening = twoStageState?.phase === "stage2_running" && disposeCompanionQueue === dispose;
-      if (keepListening) {
-        timer = setTimeout(() => {
-          if (
-            disposeCompanionQueue !== dispose ||
-            twoStageState?.phase !== "stage2_running" ||
-            twoStageState.taskId !== normalizedTaskId
-          ) {
+      if (keepListening && invoke) {
+        stopPolling = pollQueue(normalizedTaskId, readQueueStatus, getTwoStageInstallState, current => {
+          trackQueueOwner(current);
+          onQueueEvent(current);
+        });
+      } else if (keepListening) {
+        armTimer = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (
+              disposeCompanionQueue !== dispose ||
+              twoStageState?.phase !== "stage2_running" ||
+              twoStageState.taskId !== normalizedTaskId
+            ) {
+              dispose();
+              return;
+            }
+            updateTwoStageProgress({
+              phase: "failed",
+              detail: null,
+              error: "等待伴侣插件队列结果超时，请在插件或手表上确认安装状态",
+            });
             dispose();
-            return;
-          }
-          updateTwoStageProgress({
-            phase: "failed",
-            detail: null,
-            error: "等待伴侣插件队列结果超时，请在插件或手表上确认安装状态",
-          });
-          dispose();
-        }, options.timeoutMs ?? DEFAULT_STAGE2_TIMEOUT_MS);
+          }, options.timeoutMs ?? DEFAULT_STAGE2_TIMEOUT_MS);
+        };
+        armTimer();
       }
       return { request, decision, state: twoStageState };
     }
@@ -1313,13 +1336,13 @@ export async function completeTwoStageCompanionInstall(options: {
     if (decision.action === "redeem") {
       state = updateTwoStageProgress({
         phase: "completed",
-        detail: "第一阶段底座已完成，请按提示在插件中完成激活",
+        detail: "主程序已安装，请按提示在插件中完成激活",
       });
       options.onRedeem?.(decision);
     } else if (decision.action === "fallback") {
       state = updateTwoStageProgress({
         phase: "completed",
-        detail: decision.message || "第一阶段底座已完成（第二阶段已交回盘坊处理）",
+        detail: decision.message || "主程序已安装，配套素材将由盘坊传送",
       });
     } else {
       state = updateTwoStageProgress({
@@ -1364,7 +1387,9 @@ export async function completeDirectTakeoverInstall(options: {
   let unsubscribe: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let keepListening = false;
+  let stopPolling: (() => void) | undefined;
   const dispose = () => {
+    stopPolling?.();
     if (disposeCompanionQueue === dispose) {
       disposeCompanionQueue = undefined;
       activeQueueTaskId = null;
@@ -1377,6 +1402,7 @@ export async function completeDirectTakeoverInstall(options: {
     unsubscribe?.();
     unsubscribe = undefined;
   };
+  let armTimer: (() => void) | undefined;
   const onQueueEvent = (event: PluginQueueTaskEvent) => {
     if (disposeCompanionQueue !== dispose) return;
     if (!scope) {
@@ -1384,6 +1410,7 @@ export async function completeDirectTakeoverInstall(options: {
       if (
         status === "running" ||
         status === "installing" ||
+        status === "waiting_device" ||
         status === "failed" ||
         status === "canceled" ||
         status === "succeeded" ||
@@ -1393,7 +1420,12 @@ export async function completeDirectTakeoverInstall(options: {
       }
       return;
     }
-    if (applyStage2QueueTaskEvent(event, scope)) dispose();
+    if (applyStage2QueueTaskEvent(event, scope)) {
+      dispose();
+    } else if (matchesPluginQueueTask(event, scope)) {
+      // 持续收到传输进度或等待设备心跳时续期无响应计时，防止大文件慢蓝牙超过 5 分钟误报失败。
+      armTimer?.();
+    }
   };
 
   disposeCompanionQueue = dispose;
@@ -1421,7 +1453,7 @@ export async function completeDirectTakeoverInstall(options: {
           phase: "stage2_handed_off",
           taskId: null,
           stage1Label: "插件正在准备安装",
-          stage2Label: `第二阶段：已交由插件「${config.pluginName}」排队处理`,
+          stage2Label: `已交由插件「${config.pluginName}」排队处理`,
           detail:
             "已交给插件安装，请在手表上查看结果",
         });
@@ -1438,7 +1470,7 @@ export async function completeDirectTakeoverInstall(options: {
           phase: "stage2_running",
           taskId: normalizedTaskId,
           stage1Label: "插件正在准备安装",
-          stage2Label: `第二阶段：插件「${config.pluginName}」正在队列中下发`,
+          stage2Label: `插件「${config.pluginName}」正在传送配套素材`,
           detail: decision.message,
         },
         { preserveQueueListener: true },
@@ -1459,23 +1491,32 @@ export async function completeDirectTakeoverInstall(options: {
         }
       }
       keepListening = twoStageState?.phase === "stage2_running" && disposeCompanionQueue === dispose;
-      if (keepListening) {
-        timer = setTimeout(() => {
-          if (
-            disposeCompanionQueue !== dispose ||
-            twoStageState?.phase !== "stage2_running" ||
-            twoStageState.taskId !== normalizedTaskId
-          ) {
+      if (keepListening && invoke) {
+        stopPolling = pollQueue(normalizedTaskId, readQueueStatus, getTwoStageInstallState, current => {
+          trackQueueOwner(current);
+          onQueueEvent(current);
+        });
+      } else if (keepListening) {
+        armTimer = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (
+              disposeCompanionQueue !== dispose ||
+              twoStageState?.phase !== "stage2_running" ||
+              twoStageState.taskId !== normalizedTaskId
+            ) {
+              dispose();
+              return;
+            }
+            updateTwoStageProgress({
+              phase: "failed",
+              detail: null,
+              error: "等待插件队列结果超时，请在插件或手表上确认安装状态",
+            });
             dispose();
-            return;
-          }
-          updateTwoStageProgress({
-            phase: "failed",
-            detail: null,
-            error: "等待插件队列结果超时，请在插件或手表上确认安装状态",
-          });
-          dispose();
-        }, options.timeoutMs ?? DEFAULT_STAGE2_TIMEOUT_MS);
+          }, options.timeoutMs ?? DEFAULT_STAGE2_TIMEOUT_MS);
+        };
+        armTimer();
       }
       return { request, decision, state: twoStageState };
     }
@@ -1488,6 +1529,9 @@ export async function completeDirectTakeoverInstall(options: {
 }
 
 interface PluginQueueTaskEvent {
+  moduleId?: string;
+  themeId?: string;
+  rebootRequired?: boolean;
   taskId?: string;
   plugin?: string;
   status?: string;
@@ -1514,47 +1558,123 @@ async function listenPluginQueueTasks(
   });
 }
 
+export interface QueueTaskStatus extends PluginQueueTaskEvent {
+  taskId: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "canceled" | "unknown";
+}
+
+export async function readQueueStatus(taskId: string): Promise<QueueTaskStatus> {
+  if (!invoke) throw new Error("无法读取安装队列");
+  return invoke("plugin_queue_task_status", { taskId });
+}
+
+// 同一时刻只查一次。查询期间若来了更新的事件，丢弃旧快照。
+function pollQueue(taskId: string, query: typeof readQueueStatus, revision: () => unknown,
+  receive: (status: QueueTaskStatus) => void, pollMs?: number) {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const check = async () => {
+    const before = revision();
+    let delay = 8000;
+    try {
+      const current = await query(taskId);
+      if (!stopped && current.taskId === taskId && before === revision()) {
+        receive(current);
+        if (current.status === "queued") delay = 1500;
+        else if (current.status !== "running") return;
+      }
+    } catch { /* 查询暂时不可用时保留监听与安装锁 */ }
+    if (!stopped) timer = setTimeout(check, pollMs ?? delay);
+  };
+  void check();
+  return () => { stopped = true; clearTimeout(timer); };
+}
+
 /** 先监听再入队，保留入队调用返回任务 ID 前已经抵达的终态。 */
+type Terminal = { ok: boolean; message: string } & Pick<PluginQueueTaskEvent, "moduleId" | "themeId" | "rebootRequired">;
 export async function waitForPluginQueueTask<T>(
   enqueue: () => Promise<T>,
   getTaskId: (result: T) => string | null | undefined,
-  options: { subscribe?: typeof listenPluginQueueTasks; timeoutMs?: number } = {},
-): Promise<{ result: T; terminal: { ok: boolean; message: string } | null }> {
-  type Terminal = { ok: boolean; message: string };
+  options: {
+    subscribe?: typeof listenPluginQueueTasks;
+    timeoutMs?: number;
+    query?: typeof readQueueStatus;
+    pollMs?: number;
+    onStatus?: (status: "queued" | "running" | null) => void;
+    onTask?: (taskId: string | null) => void;
+    onProgress?: (progress: number) => void;
+  } = {},
+): Promise<{ result: T; terminal: Terminal | null }> {
   const earlyEvents = new Map<string, Terminal>();
   let taskId: string | undefined;
   let resolveTerminal: ((result: Terminal) => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const unsubscribe = await (options.subscribe ?? listenPluginQueueTasks)((event) => {
+  let stopPolling: (() => void) | undefined;
+  let revision = 0;
+  let active: "queued" | "running" | undefined;
+  const earlyStatus = new Map<string, "queued" | "running">();
+  const receive = (event: PluginQueueTaskEvent) => {
     if (!event.taskId || (taskId && event.taskId !== taskId)) return;
     const status = event.status?.toLowerCase();
+    if (taskId) revision++;
+    const next = status === "running" || status === "installing" ? "running"
+      : status === "queued" || status === "pending" || status === "waiting_device" ? "queued" : null;
+    if (next && !taskId) earlyStatus.set(event.taskId, next);
+    if (next && taskId && active !== next) {
+      active = next;
+      options.onStatus?.(next);
+    }
+    if (taskId && status === "installing" && typeof event.progress === "number") {
+      options.onProgress?.(event.progress);
+    }
     let terminal: Terminal;
     if (status === "succeeded" || status === "completed") {
       terminal = { ok: true, message: event.detail || "队列安装已完成" };
+      if (typeof event.moduleId === "string" && event.moduleId) terminal.moduleId = event.moduleId;
+      if (typeof event.themeId === "string" && event.themeId) terminal.themeId = event.themeId;
+      if (typeof event.rebootRequired === "boolean") terminal.rebootRequired = event.rebootRequired;
+    } else if (status === "unknown") {
+      terminal = { ok: false, message: unknownInstall };
     } else if (status === "failed" || status === "canceled") {
-      terminal = { ok: false, message: event.error || event.detail ||
-        (status === "canceled" ? "队列安装已取消" : "队列安装失败") };
+      terminal = { ok: false, message: status === "canceled" ? "已取消安装" : event.error || event.detail || "队列安装失败" };
     } else {
       return;
     }
     if (taskId) resolveTerminal?.(terminal);
     else if (!earlyEvents.has(event.taskId)) earlyEvents.set(event.taskId, terminal);
-  });
+  };
+  const unsubscribe = await (options.subscribe ?? listenPluginQueueTasks)(receive);
   try {
     const result = await enqueue();
     taskId = getTaskId(result)?.trim() || undefined;
     if (!taskId) return { result, terminal: null };
+    options.onTask?.(taskId);
     const earlyTerminal = earlyEvents.get(taskId);
     if (earlyTerminal) return { result, terminal: earlyTerminal };
+    active = earlyStatus.get(taskId);
+    if (active) options.onStatus?.(active);
+    earlyStatus.clear();
     earlyEvents.clear();
+    const id = taskId;
     const terminal = await new Promise<Terminal>((resolve) => {
       resolveTerminal = resolve;
-      timer = setTimeout(() => resolve({ ok: false, message: "等待队列安装结果超时" }),
-        options.timeoutMs ?? 5 * 60_000);
+      // 首次立即确认是否仍可取消。事件比查询更晚时，丢弃过时的查询结果。
+      const query = options.query ?? (invoke ? readQueueStatus : null);
+      if (query) stopPolling = pollQueue(id, query, () => revision, current => {
+        if (current.status !== "queued" && current.status !== "running") trackQueueOwner(current);
+        if (current.status === "queued" && active === "queued") options.onStatus?.("queued");
+        receive(current);
+      }, options.pollMs);
+      if (options.timeoutMs !== undefined) {
+        timer = setTimeout(() => resolve({ ok: false, message: "等待队列安装结果超时" }), options.timeoutMs);
+      }
     });
     return { result, terminal };
   } finally {
+    stopPolling?.();
     clearTimeout(timer);
+    if (taskId) options.onStatus?.(null);
+    if (taskId) options.onTask?.(null);
     unsubscribe();
   }
 }
@@ -1562,6 +1682,7 @@ export async function waitForPluginQueueTask<T>(
 // ---------------------------------------------------------------- 独立插件安装队列全局状态与错误人性化
 
 export type StandalonePluginQueueStatus =
+  | "unknown"
   | "pending"
   | "waiting_device"
   | "running"
@@ -1585,6 +1706,32 @@ const MAX_STANDALONE_QUEUE_TASKS = 5;
 let standaloneQueueTasks: StandalonePluginQueueTask[] = [];
 const standaloneQueueListeners = new Set<() => void>();
 const twoStageOwnedTaskIds = new Set<string>();
+// 关闭保护跟随实际任务，不能被进度卡的五条上限、手动隐藏或两段式接管清除。
+const pendingQueueOwners = new Map<string, string>();
+
+export function pluginQueueBusy(pluginId: string, pluginName?: string): boolean {
+  for (const owner of pendingQueueOwners.values()) {
+    if (owner === pluginId || owner === pluginName) return true;
+  }
+  return false;
+}
+
+function trackQueueOwner(event: PluginQueueTaskEvent): void {
+  const id = event.taskId?.trim();
+  const status = normalizeQueueStatus(event.status);
+  if (!id) return;
+  if (event.status === "unknown" && pendingQueueOwners.delete(id)) notifyStandaloneQueue();
+  if (!status) return;
+  if (status === "succeeded" || status === "failed" || status === "canceled") {
+    if (pendingQueueOwners.delete(id)) notifyStandaloneQueue();
+    return;
+  }
+  const owner = event.plugin?.trim();
+  if (owner && pendingQueueOwners.get(id) !== owner) {
+    pendingQueueOwners.set(id, owner);
+    notifyStandaloneQueue();
+  }
+}
 
 function notifyStandaloneQueue(): void {
   for (const listener of standaloneQueueListeners) {
@@ -1619,12 +1766,17 @@ export function dismissStandalonePluginQueueTask(taskId: string): void {
 
 export function clearStandalonePluginQueueState(): void {
   standaloneQueueTasks = [];
+  pendingQueueOwners.clear();
   twoStageOwnedTaskIds.clear();
   notifyStandaloneQueue();
 }
 
 /** 将小米/核心安装队列原始错误翻译为可直接照做的中文说明，已有中文错误原样保留 */
 export function humanizePluginQueueError(raw?: string | null): string {
+  const translated = translatedInstallMessage(raw);
+  if (translated) return translated;
+  const issue = installIssue(raw);
+  if (issue) return issue.reason;
   const text = (raw ?? "").trim();
   if (!text) return "安装任务执行失败";
   if (text.startsWith("旧表盘已卸载")) return "旧表盘已卸载，新表盘安装未完成，请重新安装";
@@ -1663,7 +1815,8 @@ export function humanizePluginQueueError(raw?: string | null): string {
   if (/physical disconnect|session reset|disconnected/i.test(text)) {
     return "传输过程中设备连接断开，请重新连接手表后再试";
   }
-  return text;
+  return /[\r\n{}<>\\]|https?:|content:|\/data\/|\/storage\/|[a-f0-9]{24,}/i.test(text) || !/[一-龥]/.test(text)
+    ? "无法完成安装，请检查文件和设备连接。" : text;
 }
 
 /** 判断该队列错误是否需要引导用户去「设备管理」删除已有表盘或快应用 */
@@ -1675,6 +1828,9 @@ export function needsDeviceManageCleanup(message: string): boolean {
 
 function normalizeQueueStatus(raw?: string): StandalonePluginQueueStatus | null {
   switch ((raw ?? "").trim().toLowerCase()) {
+    case "unknown":
+      return "unknown";
+    case "queued":
     case "pending":
       return "pending";
     case "waiting_device":
@@ -1716,6 +1872,7 @@ function recordStandaloneQueueTaskEvent(p: PluginQueueTaskEvent): void {
     return;
   }
 
+  if (status === "canceled") { dismissStandalonePluginQueueTask(taskId); return; }
   const prev = standaloneQueueTasks.find((item) => item.taskId === taskId);
   const nextProgress =
     status === "succeeded"
@@ -1726,9 +1883,7 @@ function recordStandaloneQueueTaskEvent(p: PluginQueueTaskEvent): void {
   const nextError =
     status === "failed"
       ? humanizePluginQueueError(p.error ?? p.detail ?? "安装失败")
-      : status === "canceled"
-        ? "已取消本次安装"
-        : null;
+      : null;
   const nextItem: StandalonePluginQueueTask = {
     taskId,
     plugin,
@@ -1745,12 +1900,26 @@ function recordStandaloneQueueTaskEvent(p: PluginQueueTaskEvent): void {
   notifyStandaloneQueue();
 }
 
+export function monitorStandaloneQueue(taskId: string) {
+  if (!invoke) return;
+  const current = () => standaloneQueueTasks.find(task => task.taskId === taskId);
+  return pollQueue(taskId, readQueueStatus, current, status => {
+    const task = current();
+    if (!task || !["running", "installing", "pending", "waiting_device"].includes(task.status)) return;
+    if (status.status === "running" && task.status === "installing") return;
+    if (status.status === "queued" && task.status === "waiting_device") return;
+    trackQueueOwner(status);
+    recordStandaloneQueueTaskEvent({ ...status, plugin: task.plugin });
+  });
+}
+
 /** 订阅直接接管的队列事件。两段式底座和伴侣各自管理队列订阅。 */
 export async function subscribePluginQueueTaskEvents(
   onTaskEvent?: (payload: PluginQueueTaskEvent) => void,
   subscribe: typeof listenPluginQueueTasks = listenPluginQueueTasks,
 ): Promise<() => void> {
   return subscribe((p) => {
+    trackQueueOwner(p);
     recordRecentTaskTerminal(p);
     onTaskEvent?.(p);
     let handledByTwoStage = false;
@@ -1775,7 +1944,14 @@ function applyStage2QueueTaskEvent(p: PluginQueueTaskEvent, scope: PluginQueueTa
   if (twoStageState?.phase !== "stage2_running" || !matchesPluginQueueTask(p, scope)) return false;
   const status = p.status?.toLowerCase();
   const incomingTaskId = p.taskId?.trim() || null;
-  if (status === "running" || status === "installing") {
+  if (status === "unknown" || (p.rebootRequired && (status === "succeeded" || status === "completed"))) {
+    updateTwoStageProgress({ phase: "stage2_handed_off", taskId: null,
+      detail: status === "unknown" ? unknownInstall : rebootNotice });
+    return true;
+  }
+  if (status === "queued" || status === "pending" || status === "waiting_device") {
+    updateTwoStageProgress({ queueStatus: "queued" });
+  } else if (status === "running" || status === "installing") {
     if (!scope.taskId?.trim() && incomingTaskId) {
       scope.taskId = incomingTaskId;
     }
@@ -1786,7 +1962,8 @@ function applyStage2QueueTaskEvent(p: PluginQueueTaskEvent, scope: PluginQueueTa
     updateTwoStageProgress({
       taskId: incomingTaskId ?? twoStageState.taskId,
       progress: nextProgress,
-      detail: p.detail ?? "插件正在下发第二阶段模块…",
+      queueStatus: "running",
+      detail: p.detail ?? "正在传送配套素材…",
     });
   } else if (status === "succeeded" || status === "completed") {
     if (!scope.taskId?.trim() && incomingTaskId) {
@@ -1799,7 +1976,10 @@ function applyStage2QueueTaskEvent(p: PluginQueueTaskEvent, scope: PluginQueueTa
       detail: p.detail ?? "两段式安装已全部完成",
     });
     return true;
-  } else if (status === "failed" || status === "canceled") {
+  } else if (status === "canceled") {
+    clearTwoStageProgress();
+    return true;
+  } else if (status === "failed") {
     if (!scope.taskId?.trim() && incomingTaskId) {
       scope.taskId = incomingTaskId;
     }
@@ -1808,7 +1988,7 @@ function applyStage2QueueTaskEvent(p: PluginQueueTaskEvent, scope: PluginQueueTa
       phase: "failed",
       taskId: incomingTaskId ?? twoStageState.taskId,
       detail: null,
-      error: status === "failed" ? humanizePluginQueueError(rawErr) : rawErr,
+      error: humanizePluginQueueError(rawErr),
     });
     return true;
   }
@@ -1818,6 +1998,19 @@ function applyStage2QueueTaskEvent(p: PluginQueueTaskEvent, scope: PluginQueueTa
 // ---------------------------------------------------------------- Canopus 模块队列入队适配
 
 export interface CanopusEnqueueRequest {
+  source: "free" | "paid" | "trial" | "beta" | "local";
+  packageKind?: "canopus_module" | "resource_pack";
+  themeId?: string;
+  dataB64?: string;
+  archiveSha256?: string;
+  trialFile?: import("../tauri").MarketTrialFile & {
+    packageKind: "canopus_module" | "resource_pack";
+    vendor: string;
+    version: string;
+    updatedAt: number;
+    latestSha: string;
+    deviceFirmware: string;
+  };
   deviceAddr: string;
   resourceId: string;
   variantId?: string | null;
@@ -1859,17 +2052,32 @@ export async function completeQueuedCanopusCompanionInstall(
         updateTwoStageProgress({ taskId: queued.taskId, detail: queued.message });
       }
       return queued;
-    }, (queued) => queued.ok ? queued.taskId : null, queueOptions);
+    }, (queued) => queued.ok ? queued.taskId : null, {
+      ...queueOptions,
+      onStatus: status => {
+        queueOptions?.onStatus?.(status);
+        if (twoStageState?.phase === "stage1_installing") updateTwoStageProgress({ queueStatus: status });
+      },
+    });
     if (!result.ok) throw new Error(result.message);
-    if (!terminal) throw new Error("底座入队未返回任务 ID，无法确认第一阶段安装结果");
+    if (!terminal) throw new Error("无法确认主程序是否装好，请到设备页查看");
+    if (terminal.message === unknownInstall) {
+      updateTwoStageProgress({ phase: "stage2_handed_off", taskId: null, detail: unknownInstall });
+      return { ok: false, message: unknownInstall };
+    }
     if (!terminal.ok) throw new Error(terminal.message);
+    if (terminal.rebootRequired) {
+      updateTwoStageProgress({ phase: "stage2_handed_off", detail: rebootNotice, taskId: null });
+      return { ok: false, message: rebootNotice };
+    }
     const { decision, state } = await completeCompanion();
     return state?.phase === "failed" || decision.action === "blocked" || decision.action === "failed"
       ? { ok: false, message: state?.error || decision.message }
       : { ok: true, message: decision.message };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    updateTwoStageProgress({ phase: "failed", detail: null, error: message });
+    if (/已取消|用户取消/.test(message)) clearTwoStageProgress();
+    else updateTwoStageProgress({ phase: "failed", detail: null, error: message });
     return { ok: false, message };
   }
 }
@@ -1880,20 +2088,38 @@ export async function completeQueuedCanopusCompanionInstall(
  */
 export async function enqueueCanopusModuleInstall(
   req: CanopusEnqueueRequest,
+  confirmedInMainWindow = false,
 ): Promise<CanopusEnqueueResult> {
   const downloadKey =
     req.downloadKey?.trim() || deviceCodeToDownloadKey(req.deviceCode) || "";
+  const label = req.packageKind === "resource_pack" ? "资源包" : "Canopus 模块";
 
   if (!hasTauri || !invoke) {
     return {
       ok: false,
       supported: false,
-      message: "浏览器预览模式暂不支持安装 Canopus 模块，请在盘坊客户端内操作",
+      message: `请在盘坊客户端安装${label}`,
     };
   }
 
   try {
+    let approvalToken: string | undefined;
+    if (confirmedInMainWindow && !req.pluginId && req.packageKind !== "resource_pack") {
+      const approval = await invoke("issue_high_risk_write_approval", {
+        kind: "canopus", addr: req.deviceAddr, firmware: req.firmwareVersion,
+        resourceName: req.name, resourceSha256: req.archiveSha256 ?? null,
+      });
+      if (!approval?.approvalToken) throw new Error("安装确认已失效，请重新确认");
+      approvalToken = approval.approvalToken;
+    }
     const raw = (await invoke("plugin_enqueue_canopus_install", {
+      approvalToken,
+      source: req.source,
+      packageKind: req.packageKind ?? "canopus_module",
+      themeId: req.themeId ?? null,
+      dataB64: req.dataB64 ?? null,
+      archiveSha256: req.archiveSha256 ?? null,
+      trialFile: req.trialFile ?? null,
       deviceAddr: req.deviceAddr,
       resourceId: req.resourceId,
       variantId: req.variantId ?? null,
@@ -1913,20 +2139,20 @@ export async function enqueueCanopusModuleInstall(
       message:
         typeof raw?.message === "string" && raw.message
           ? raw.message
-          : `已将 Canopus 模块「${req.name}」加入设备安装队列`,
+          : `已将${label}「${req.name}」加入设备安装队列`,
     };
   } catch (err) {
     if (isMissingTauriCommandError(err)) {
       return {
         ok: false,
         supported: false,
-        message: "当前客户端 Rust 队列（Phase 1）尚未启用 Canopus 模块直传通道，请等待升级后重试",
+        message: `当前版本不支持安装${label}，请更新盘坊`,
       };
     }
     return {
       ok: false,
       supported: true,
-      message: `Canopus 模块入队失败：${err instanceof Error ? err.message : String(err)}`,
+      message: installIssue(err)?.reason || humanizePluginQueueError(String(err)),
     };
   }
 }

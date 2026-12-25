@@ -6,9 +6,74 @@ import {
   isNativeBinSupportedDevice,
   matchesBlockedModel,
   matchesXiaomiDeviceCode,
+  paidQuickAppStatus,
+  resolvePaidResources,
   selectFirmwareVariant,
+  selectPaidVariant,
 } from "./firmwareResources.ts"
 import { formatCleanDeviceName, inferDeviceScreen } from "./helpers.ts"
+
+const band11 = { model: "miwear.watch.q66nfccn", firmwareVersion: "1.0.2" }
+
+test("快应用保留展示版本，同编号修订仅对有本机安装记录且包已变化的设备提示", () => {
+  const row = { installed: true, installed_version: '1.2', latest_version: '1.3', has_update: true }
+  const live = { versionCode: 41 }
+  const update = paidQuickAppStatus(row, 41, live)
+  assert.equal(update.latest_version, '1.3')
+  assert.equal(update.installed_version, '1.2')
+  assert.equal(update.has_update, true)
+  assert.equal(paidQuickAppStatus({ ...row, has_update: false }, 41, live).has_update, false)
+  assert.equal(paidQuickAppStatus({ ...row, installed: false }, 41, live).has_update, false)
+  assert.equal(paidQuickAppStatus(row, 41).has_update, false)
+  assert.equal(paidQuickAppStatus(row, 40, live).has_update, false)
+  assert.equal(paidQuickAppStatus({ ...row, has_update: false }, 42, live).has_update, true)
+})
+const matchBand11 = p => ({ variant: selectPaidVariant(p, [212, 520], "xiaomi", band11) })
+
+test("手环 11 首页只计已购列表当前匹配行，同屏手环 10 和旧通用行不产生提示", () => {
+  const other = { screen: [212, 520], device_code: "xmb10", has_update: true }
+  const legacy = { screen: [212, 520], has_update: true }
+  const current = { screen: [212, 520], device_code: "xmb11", has_update: false }
+  const products = [{ variants: [other, legacy, current] }, { variants: [other] }]
+  const before = resolvePaidResources(products, true, matchBand11)
+  assert.equal(before.rows[0].v, current)
+  assert.equal(before.rows[1].v, null)
+  assert.deepEqual(before.updates, { all: 0, watchface: 0, quickapp: 0 })
+
+  current.has_update = true
+  const app = { ...current, resource_kind: "quickapp" }
+  const { rows, updates } = resolvePaidResources([...products, { variants: [app] }], true, matchBand11)
+  assert.deepEqual(rows.filter(r => r.hasUpdate).map(r => r.v), [current, app])
+  assert.deepEqual(updates, { all: 2, watchface: 1, quickapp: 1 })
+  assert.equal(updates.all, rows.filter(r => r.v?.has_update && !r.firmwareReason).length)
+})
+
+test("手环 11 的原生应用仅统计匹配固件，断连后清空首页和所有分类提示", () => {
+  const old = { resource_kind: "native_bin", device_code: "xmb11", firmware_version: "1.0.1", has_update: true }
+  const current = { ...old, firmware_version: band11.firmwareVersion }
+  const products = [{ variants: [old] }, { variants: [old, current] }]
+  const match = p => selectFirmwareVariant(p, p.variants, band11, true, "xiaomi")
+  const { rows, updates } = resolvePaidResources(products, true, match)
+  assert.ok(rows[0].firmwareReason)
+  assert.equal(rows[0].hasUpdate, false)
+  assert.equal(rows[1].v, current)
+  assert.deepEqual(updates, { all: 1, watchface: 0, quickapp: 1 })
+
+  const offline = resolvePaidResources(products, false, match)
+  assert.deepEqual(offline.updates, { all: 0, watchface: 0, quickapp: 0 })
+  assert.ok(offline.rows.every(r => !r.v && !r.hasUpdate))
+})
+
+test("已购列表按实际可安装状态计数，固件受限或本机已最新时忽略历史更新标记", () => {
+  const variant = { has_update: true, resource_kind: "quickapp" }
+  const products = [{ variants: [variant] }]
+  for (const result of [{ variant, reason: "固件不适配" }, { variant: { ...variant, has_update: false } }]) {
+    const { rows, updates } = resolvePaidResources(products, true, () => result)
+    assert.equal(rows[0].hasUpdate, false)
+    assert.equal(updates.all, 0)
+    assert.equal(updates.quickapp, 0)
+  }
+})
 
 test("getXiaomiDeviceCode covers production prefixes, band merges, Watch 5 eSIM and rejects unsupported variants", () => {
   for (const [device, expected] of [
@@ -217,4 +282,30 @@ test("P1-7: Canopus variant-level exactFirmwares is not overridden by product-le
   const hit2310 = selectFirmwareVariant(freeRow, [freeRow], dev2310, true, "xiaomi")
   assert.equal(hit2310.variant?.id, "canopus-free-row")
   assert.equal(hit2310.reason, null)
+})
+
+test("同屏已购快应用按规格品牌匹配，换表不能复用另一品牌的包", () => {
+  const screen = [432, 514]
+  const vivo = { vendor: "vivo", screen, packages: [{ file_name: "app.rpk" }] }
+  const xiaomi = { ...vivo, vendor: "xiaomi" }
+  const product = { resource_kind: "quickapp", variants: [xiaomi, vivo] }
+  assert.equal(selectPaidVariant(product, screen, "vivo", null), vivo)
+  assert.equal(selectPaidVariant(product, screen, "xiaomi", null), xiaomi)
+  assert.equal(selectPaidVariant({ ...product, variants: [xiaomi] }, screen, "vivo", null), null)
+  assert.equal(selectPaidVariant({ ...product, variants: [vivo] }, screen, "xiaomi", null), null)
+  assert.equal(selectPaidVariant(product, [466, 466], "vivo", null), null)
+})
+
+test("已购快应用兼容旧小米规格，不能凭 rpk 后缀或小米机型推断为 vivo", () => {
+  const screen = [432, 514]
+  const legacy = { screen, packages: [{ file_name: "app.rpk" }] }
+  const product = { resource_kind: "quickapp", variants: [legacy] }
+  assert.equal(selectPaidVariant(product, screen, "vivo", null), null)
+  assert.equal(selectPaidVariant(product, screen, "xiaomi", null), legacy)
+  assert.equal(selectPaidVariant({ variants: [legacy] }, screen, "vivo", null), legacy)
+  const byCode = { vendor: "xiaomi", resource_kind: "quickapp", screen: [null, null], device_code: "xmrw6" }
+  const coded = { variants: [byCode] }
+  assert.equal(selectPaidVariant(coded, screen, "xiaomi", null, "xmrw6"), byCode)
+  assert.equal(selectPaidVariant(coded, screen, "xiaomi", null, "xmrw5"), null)
+  assert.equal(selectPaidVariant(coded, screen, "vivo", null), null)
 })

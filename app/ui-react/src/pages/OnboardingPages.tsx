@@ -128,10 +128,10 @@ export function OnboardingPages() {
               <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl px-5 py-5 mt-3 shadow-[0_1px_3px_rgba(0,0,0,0.02)] space-y-4 text-center">
                 <div className="space-y-1">
                   <p className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-tight">
-                    1. 退出「vivo 健康」
+                    1. 关闭「vivo 健康」
                   </p>
                   <p className="pf-note text-balance">
-                    从最近任务中划掉该应用
+                    在手机应用设置里强行停止，如有自启动选项请关闭
                   </p>
                 </div>
                 <div className="space-y-1">
@@ -139,7 +139,7 @@ export function OnboardingPages() {
                     2. 打开「连接新手机」
                   </p>
                   <p className="pf-note text-balance">
-                    在手表上进入设置 → 系统管理
+                    在手表上打开设置 → 系统管理 → 连接新手机
                   </p>
                 </div>
               </div>

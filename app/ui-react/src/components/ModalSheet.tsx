@@ -125,6 +125,7 @@ export function SheetLayer({ children, className, onClick, onEscape = onClick, e
 }
 
 export interface BottomSheetProps {
+  plainMask?: boolean
   open: boolean
   onClose: () => void
   locked?: boolean
@@ -137,6 +138,7 @@ export interface BottomSheetProps {
 
 /** 统一底部悬浮托盘，退出时保留原内容到过渡结束 */
 export function BottomSheet({
+  plainMask = false,
   open,
   onClose,
   locked = false,
@@ -150,7 +152,7 @@ export function BottomSheet({
     <SheetPresence>
       {open && (
         <SheetLayer
-          className={`fixed inset-0 ${zIndexClass} bg-[var(--pf-mask)] backdrop-blur-[2px] flex items-end justify-center px-4 safe-bottom pf-sheet-layer`}
+          className={`fixed inset-0 ${zIndexClass} bg-[var(--pf-mask)] ${plainMask ? "" : "backdrop-blur-[2px]"} flex items-end justify-center px-4 safe-bottom pf-sheet-layer`}
           onClick={locked ? undefined : onClose}
         >
           <div
@@ -193,7 +195,7 @@ export function UnsavedChangesSheet({ open, title = "保存更改？", descripti
           <X className="size-5" />
         </PfIconButton>
         <h3 className="px-8 pf-fs-17 font-semibold text-[var(--pf-ink)]">{title}</h3>
-        <p className={`pf-note mt-2 leading-relaxed ${descriptionAlignment(description)}`}>{description}</p>
+        <p className={`pf-note mt-2 leading-relaxed max-h-[38vh] overflow-y-auto overscroll-contain ${descriptionAlignment(description)}`}>{description}</p>
         <PfButtonGroup columns={2} className="mt-5">
           <PfButton variant="danger-soft" onClick={onDiscard}>放弃</PfButton>
           <PfButton onClick={onSave ?? onCancel}>{onSave ? "保存" : "继续"}</PfButton>
@@ -234,7 +236,7 @@ export function ConfirmDialog({
           {title}
         </h3>
         {itemName && <p className="mt-2 pf-scroll-name no-scrollbar pf-fs-15 font-medium text-[var(--pf-ink)]">{itemName}</p>}
-        {description && <p className={`pf-note mt-2 leading-relaxed ${descriptionAlignment(description)}`}>{description}</p>}
+        {description && <p className={`pf-note mt-2 leading-relaxed max-h-[38vh] overflow-y-auto overscroll-contain ${descriptionAlignment(description)}`}>{description}</p>}
         <PfButtonGroup columns={2} className="mt-5">
           <PfButton variant="secondary" onClick={onCancel}>
             {cancelLabel}

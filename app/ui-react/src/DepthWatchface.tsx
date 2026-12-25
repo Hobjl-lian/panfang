@@ -2698,7 +2698,7 @@ export default function DepthWatchface({
           {p.title?.trim() || "景深表盘"}
         </span>
         {!p.has_bin && (
-          <span className="mt-1 pf-fs-11 text-[var(--pf-muted)]">本地作品</span>
+          <span className="mt-1 pf-fs-12 text-[var(--pf-muted)]">本地作品</span>
         )}
       </button>
     )

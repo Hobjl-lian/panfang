@@ -88,7 +88,7 @@ function BundledConfirmCard({ prompt }: { prompt: BundledConfirmPrompt }) {
       case "failed":
         return { label: "失败", cls: "bg-[var(--pf-danger-10)] text-[var(--pf-danger)]" };
       case "rolled_back":
-        return { label: "已回退", cls: "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]" };
+        return { label: "已撤销", cls: "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]" };
       case "retained":
         return { label: "需手动核对", cls: "bg-[var(--pf-amber-10)] text-[var(--pf-amber)]" };
       case "skipped":
@@ -174,7 +174,7 @@ function BundledConfirmCard({ prompt }: { prompt: BundledConfirmPrompt }) {
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="pf-fs-14 font-medium text-[var(--pf-ink)] truncate">
+                          <span className="pf-fs-14 font-medium text-[var(--pf-ink)] [overflow-wrap:anywhere]">
                             {node.name}
                           </span>
                           <span
@@ -224,20 +224,22 @@ function BundledConfirmCard({ prompt }: { prompt: BundledConfirmPrompt }) {
               </div>
             </div>
           )}
-
-          {prompt.executionError && (
-            <div className="rounded-2xl bg-[var(--pf-danger-8)] px-3 py-2 pf-fs-12 text-[var(--pf-danger)] leading-relaxed">
-              部分配套资源未能安装，请稍后重试
-            </div>
-          )}
+          {isFinished && (prompt.executionError || prompt.executionItems.some(item => item.status === "failed")) && <div role="alert" className="rounded-2xl bg-[var(--pf-danger-8)] p-4 pf-fs-14 leading-relaxed [overflow-wrap:anywhere]">
+            {prompt.executionItems.filter(item => item.status === "failed").map(item =>
+              <p key={item.id} className="text-[var(--pf-danger)]">「{item.name}」安装失败</p>)}
+            <p>已装好　{prompt.executionItems.filter(item => item.status === "succeeded" || item.status === "retained").map(item => item.name).join("、") || "暂无"}</p>
+            <p className="pf-note mt-2">{prompt.executionError ? "请检查设备连接，补装未完成的组件后，再回到作品详情继续安装。" : "可选组件可以稍后补装。你可以继续安装作品。"}</p>
+          </div>}
 
           {isFinished ? (
             <PfButtonGroup columns={1}>
               <PfButton
                 variant="primary"
-                onClick={() => phase4InstallOverlayStore.closeBundledSheet()}
+                onClick={() => {
+                  phase4InstallOverlayStore.closeBundledSheet(!prompt.executionError);
+                }}
               >
-                关闭
+                {prompt.executionError ? "关闭" : "继续安装"}
               </PfButton>
             </PfButtonGroup>
           ) : (

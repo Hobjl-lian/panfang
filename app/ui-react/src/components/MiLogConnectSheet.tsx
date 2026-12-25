@@ -79,7 +79,7 @@ export function MiLogConnectSheet({
       await invoke("xiaomi_open_mi_fitness");
       setOpenedFitness(true);
     } catch (err) {
-      setError(String(err).replace(/^Error:\s*/, "") || "未检测到小米运动健康");
+      setError("无法打开小米运动健康，请确认已安装并允许打开。");
     }
   };
 
@@ -153,7 +153,9 @@ export function MiLogConnectSheet({
       const msg = String(err).replace(/^Error:\s*/, "") || "读取导出日志失败";
       if (!msg.includes("已取消")) {
         setCanRepickDir(true);
-        setError(msg);
+        setError(/权限|denied|permission/i.test(msg) ? "无法读取日志，请重新选择目录并允许访问。" :
+          /zip|损坏|解压|格式/i.test(msg) ? "日志文件不完整，请重新导出后再试。" :
+          "读取日志失败，请确认已导出小米运动健康日志，再重新选择目录。");
       }
     } finally {
       setReading(false);

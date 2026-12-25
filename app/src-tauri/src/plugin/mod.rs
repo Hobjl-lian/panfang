@@ -15,14 +15,17 @@ mod external_files;
 mod lifecycle;
 mod permissions;
 mod queue_registry;
+mod resources;
 mod runtime_assets;
 mod store;
-mod transfer_scheduler;
+pub(crate) mod transfer_scheduler;
 
 pub use download::*;
 pub use external_files::*;
 pub use lifecycle::*;
 pub use queue_registry::*;
+pub use resources::*;
+pub(crate) use transfer_scheduler::clear_high_risk_confirmations;
 pub use runtime_assets::*;
 #[cfg(target_os = "android")]
 pub(crate) use external_files::init as init_external_file_intents;

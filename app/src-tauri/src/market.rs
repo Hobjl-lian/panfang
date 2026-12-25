@@ -11,21 +11,37 @@ use std::path::{Path, PathBuf};
 use x25519_dalek::StaticSecret;
 
 use crate::bridge::AppState;
-use crate::paid::{self, http, sha256_hex, unwrap_and_decrypt};
+use crate::paid::{self, http, sha256_hex};
 
 /// 单包上限：正常表盘最大 20MB 左右，留足余量但别让异常响应吃光内存
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+// General device families (o66, p67, etc.) cannot distinguish hardware revisions.
+fn official_hardware(target: &crate::bridge::FirmwareTarget) -> Result<String> {
+    let mut found = None;
+    for field in [&target.model, &target.product_device] {
+        let model = field.trim().to_ascii_uppercase();
+        if matches!(model.as_bytes(), [b'M', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'B'|b'W', b'1'..=b'9']) {
+            if found.as_ref().is_some_and(|old| old != &model) {
+                bail!("手环硬件型号不一致，请重新检测");
+            }
+            found = Some(model);
+        }
+    }
+    found.ok_or_else(|| anyhow!("未读取到具体硬件型号，暂不能安装官方组件"))
+}
 
 pub(crate) async fn download_canopus(
     state: &AppState,
     variant: &str,
     target: &crate::bridge::FirmwareTarget,
+    runtime: Option<&corelib::device::canopus::CanopusDeviceInfo>,
 ) -> Result<Vec<u8>, String> {
     let base = paid::service_base(state)?;
     let (secret, fp, public) = paid::device_identity(state).map_err(|e| e.to_string())?;
     let (bytes, _) = fetch_decrypt(
         &base, &secret, &fp, &public, "盘坊 App", Some(&target.model),
-        Some(target), Some(&target.device_code), variant, None, |_, _| {},
+        Some(target), Some(&target.device_code), variant, None, runtime, |_, _| {},
     ).await.map_err(|e| e.to_string())?;
     Ok(bytes)
 }
@@ -126,26 +142,46 @@ async fn fetch_decrypt(
     firmware_target: Option<&crate::bridge::FirmwareTarget>,
     device_code: Option<&str>,
     variant_id: &str,
-    preview_id: Option<&str>,
+    trial: Option<&TrialFile>,
+    runtime: Option<&corelib::device::canopus::CanopusDeviceInfo>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(Vec<u8>, String)> {
     crate::integrity::resource_check().map_err(anyhow::Error::msg)?;
-    let route = if preview_id.is_some() { "/v1/market/preview/download" } else { "/v1/market/download" };
+    let route = if trial.is_some() { "/v1/market/trial/download" } else { "/v1/market/download" };
     let mut body = json!({
-        "variant_id": variant_id,
-        "package_id": preview_id,
         "device_fp": device_fp,
         "device_pubkey": device_pub_b64,
         "device_name": device_name,
         "device_model": device_model,
     });
-    if let Some(code) = device_code {
+    if let Some(file) = trial {
+        body["trial_variant_id"] = variant_id.into();
+        body["file_id"] = file.id.as_str().into();
+        body["device_firmware"] = file.device_firmware.clone().into();
+        body["vendor"] = file.vendor.as_str().into();
+        body["w"] = file.w.into();
+        body["h"] = file.h.into();
+    } else {
+        body["variant_id"] = variant_id.into();
+    }
+    if variant_id.starts_with("official-corona-") {
+        let info = runtime.filter(|i| !i.safe_mode && i.error_code == 0 && i.framework_revision != 0
+            && i.target_id.as_deref().is_some_and(|id| !id.is_empty()))
+            .ok_or_else(|| anyhow!("请先激活所需的 Canopus 管理器并重新检测"))?;
+        body["canopus_runtime"] = json!({"frameworkRevision":info.framework_revision,
+            "targetId":info.target_id,"safeMode":info.safe_mode,"errorCode":info.error_code});
+    }
+    if let Some(code) = device_code.filter(|s| !s.is_empty()) {
         body["device_code"] = code.into();
     }
     if let Some(target) = firmware_target {
         body["device_code"] = target.device_code.as_str().into();
         body["device_firmware"] = target.firmware_version.as_str().into();
         body["device_model"] = target.download_device_model().into();
+    }
+    if variant_id.starts_with("official-") {
+        let target = firmware_target.ok_or_else(|| anyhow!("请先连接手环并检测实际硬件型号"))?;
+        body["device_model"] = official_hardware(target)?.into();
     }
     crate::diag::trace::stage("download_authorize", json!({"route": route}));
     let r = http()
@@ -158,23 +194,48 @@ async fn fetch_decrypt(
         .send()
         .await
         .map_err(|error| download_authorize_error(route, error.without_url().into()))?;
-    let d = paid::read_download_authorization(r, route).await?;
+    let mut d = paid::read_download_authorization(r, route).await?;
+    // 兼容集市的嵌套凭证与试用版的扁平凭证，两者使用同一套设备密钥。
+    if trial.is_some() && d["url"].is_null() {
+        d["url"] = d["download_url"].clone();
+    }
     let url = paid::authorized_download_url(&d, route)?;
-    let sha_plain = d["file"]["sha256_plain"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let total = d["file"]["size"].as_u64().unwrap_or(0);
+    let meta = d.get("file").unwrap_or(&d);
+    if let Some(info) = runtime {
+        let expected = &meta["manager_runtime"];
+        if expected["frameworkRevision"] != info.framework_revision || expected["targetId"].as_str() != info.target_id.as_deref() {
+            bail!("未能核实 Corona 所需的管理器版本，请刷新详情后重试");
+        }
+    }
+    let sha_plain = meta["sha256_plain"].as_str().unwrap_or_default().to_string();
+    let total = meta["size"].as_u64().unwrap_or(0);
+    if let Some(file) = trial {
+        let kind = meta.get("package_kind").or_else(|| d.get("package_kind")).and_then(Value::as_str);
+        if file.sha.len() != 64 || file.sha != sha_plain || total == 0 || total > MAX_BYTES
+            || kind != Some(file.package_kind.as_str())
+        {
+            bail!("试用版已更新，请刷新后再试");
+        }
+    }
 
     let cipher = paid::download_cipher(&http()?, url, total, Some(MAX_BYTES), &mut on_progress).await?;
     on_progress(cipher.len() as u64, total.max(cipher.len() as u64));
 
     crate::diag::trace::stage("verify_package", json!({"cipher_bytes": cipher.len()}));
-    let plain = unwrap_and_decrypt(
+    if let Some(hash) = meta.get("sha256_cipher").unwrap_or(&d["sha256_cipher"]).as_str().filter(|hash| !hash.is_empty()) {
+        if sha256_hex(&cipher) != hash { bail!("下载文件校验失败，请重试"); }
+    }
+    let wrap = d.get("key_wrap").unwrap_or(&d["cek_wrapped"]);
+    let decoded;
+    let wrap = if let Some(raw) = wrap.as_str() {
+        decoded = serde_json::from_str(raw)?;
+        &decoded
+    } else { wrap };
+    let plain = paid::unwrap_and_decrypt_owned(
         secret,
-        &d["key_wrap"],
+        wrap,
         d["file_nonce"].as_str().unwrap_or_default(),
-        &cipher,
+        cipher,
     )?;
     if !sha_plain.is_empty() && sha256_hex(&plain) != sha_plain {
         bail!("文件校验失败（内容与服务端不一致）");
@@ -191,8 +252,22 @@ async fn fetch_decrypt(
 
 /// 一次集市安装：记住装的是哪个资源、哪个设备行、哪个内容指纹。
 /// 下次拉列表时比对服务端的 `sha`，不一致就是「可更新」。
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
 pub struct MarketInstall {
+    pub device: String,
+    pub channel: String,
+    pub file_id: String,
+    pub app_package: String,
+    pub module_id: String,
+    pub theme_id: String,
+    pub current: bool,
+    pub updated_at: i64,
+    pub version: String,
+    pub latest_sha: String,
+    // 只缓存核对结果，不覆盖被移出试用清单的历史安装版本和归属。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trial_check: Option<TrialCheck>,
     /// 资源 id（market_products.id）
     #[serde(default)]
     pub product_id: String,
@@ -223,51 +298,122 @@ fn load_installs(dir: &Path) -> Vec<MarketInstall> {
         .unwrap_or_default()
 }
 
-/// 记下/覆盖一条安装记录。失败不影响安装本身（用户已经装好了）。
-fn record_install(dir: &Path, rec: MarketInstall) {
+// 所有渠道共享当前归属，保留被覆盖的各包历史。旧记录没有设备，不能据此认定当前安装。
+static INSTALLS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) fn device_key(addr: &str) -> String {
+    sha256_hex(addr.trim().to_ascii_lowercase().as_bytes())
+}
+
+impl MarketInstall {
+    fn same_target(&self, other: &Self) -> bool {
+        (!self.watchface_id.is_empty() && self.watchface_id == other.watchface_id)
+            || (!self.app_package.is_empty() && self.app_package == other.app_package)
+            || (!self.module_id.is_empty() && self.module_id == other.module_id)
+            || (!self.theme_id.is_empty() && self.theme_id == other.theme_id)
+    }
+}
+
+fn update_installs(dir: &Path, change: impl FnOnce(&mut Vec<MarketInstall>)) -> bool {
+    let _guard = INSTALLS.lock();
     let mut all = load_installs(dir);
-    all.retain(|r| r.variant_id != rec.variant_id);
-    all.push(rec);
-    if let Ok(b) = serde_json::to_vec_pretty(&all) {
+    change(&mut all);
+    if let Ok(b) = serde_json::to_vec(&all) {
         let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(installs_path(dir), b);
+        return paid::atomic_write(&installs_path(dir), &b).is_ok();
     }
+    false
 }
 
-/// 删掉一条安装记录（卸载成功后调用，让「已安装」状态立刻消失）。
-fn forget_install(dir: &Path, variant_id: &str) {
-    let mut all = load_installs(dir);
-    let before = all.len();
-    all.retain(|r| r.variant_id != variant_id);
-    if all.len() != before {
-        if let Ok(b) = serde_json::to_vec_pretty(&all) {
-            let _ = std::fs::write(installs_path(dir), b);
+pub(crate) fn import_legacy(state: &AppState, mut imports: Vec<MarketInstall>) -> bool {
+    if imports.is_empty() { return true; }
+    imports.sort_by_key(|r| std::cmp::Reverse(r.at));
+    update_installs(&market_dir(state), |all| {
+        for rec in imports {
+            if !all.iter().any(|r| r.device == rec.device && r.same_target(&rec)) {
+                all.push(rec);
+            }
         }
-    }
+    })
 }
 
-/// 按表盘 ID 清除集市安装记录（供卸载表盘 / 表盘载体原生应用时同步清理）。
-pub(crate) fn forget_install_by_watchface_id_in(dir: &Path, watchface_id: &str) {
-    let wid = watchface_id.trim();
-    if wid.is_empty() {
-        return;
-    }
-    let mut all = load_installs(dir);
-    let before = all.len();
-    all.retain(|r| r.watchface_id.trim() != wid);
-    if all.len() != before {
-        if let Ok(b) = serde_json::to_vec_pretty(&all) {
-            let _ = std::fs::write(installs_path(dir), b);
+fn record_install(dir: &Path, mut rec: MarketInstall) {
+    rec.current = true;
+    update_installs(dir, |all| {
+        all.retain(|r| !(r.device == rec.device && r.channel == rec.channel
+            && r.variant_id == rec.variant_id && r.file_id == rec.file_id));
+        for r in all.iter_mut().filter(|r| r.device == rec.device && r.same_target(&rec)) {
+            r.current = false;
         }
-    }
+        all.push(rec);
+    });
 }
 
-pub(crate) fn forget_install_by_watchface_id(app: &tauri::AppHandle, watchface_id: &str) {
-    use tauri::Manager;
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
+pub(crate) fn installed(state: &AppState, addr: &str, mut rec: MarketInstall) {
+    rec.device = device_key(addr);
+    rec.at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or_default();
+    record_install(&market_dir(state), rec);
+}
+
+pub(crate) fn current_installs(state: &AppState, addr: &str) -> Vec<MarketInstall> {
+    let device = device_key(addr);
+    load_installs(&market_dir(state)).into_iter()
+        .filter(|r| r.current && r.device == device).collect()
+}
+
+/// 只在手环确认返回完整清单后对齐当前标记。断线、部分清单和安全模式不清除记录。
+pub(crate) fn reconcile_runtime(
+    state: &AppState, addr: &str, kind: RuntimeKind, present: std::collections::HashSet<&str>,
+) {
+    invalidate_runtime_records(&market_dir(state), addr, kind, |id| !present.contains(id));
+}
+
+pub(crate) fn mark_replaced_locally(state: &AppState, addr: &str, kind: RuntimeKind, replaced: &str) {
+    invalidate_runtime_records(&market_dir(state), addr, kind, |id| id == replaced);
+}
+
+fn invalidate_runtime_records(
+    dir: &Path, addr: &str, kind: RuntimeKind, stale: impl Fn(&str) -> bool,
+) {
+    let device = device_key(addr);
+    let absent = |r: &MarketInstall| {
+        let id = match kind {
+            RuntimeKind::Module => &r.module_id,
+            RuntimeKind::Theme => &r.theme_id,
+        };
+        r.current && r.device == device && !id.is_empty() && stale(id)
     };
-    forget_install_by_watchface_id_in(&market_dir(&state), watchface_id);
+    if load_installs(dir).iter().any(&absent) {
+        update_installs(dir, |all| {
+            for rec in all.iter_mut().filter(|r| absent(r)) {
+                rec.current = false;
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RuntimeKind { Module, Theme }
+
+fn forget_install_by_watchface_id_in(dir: &Path, addr: &str, watchface_id: &str) {
+    let wid = watchface_id.trim();
+    if wid.is_empty() { return; }
+    let device = device_key(addr);
+    update_installs(dir, |all| all.retain(|r| r.device != device || r.watchface_id.trim() != wid));
+}
+
+pub(crate) fn forget_install_by_watchface_id(app: &tauri::AppHandle, addr: &str, watchface_id: &str) {
+    use tauri::Manager;
+    if let Some(state) = app.try_state::<AppState>() {
+        forget_install_by_watchface_id_in(&market_dir(&state), addr, watchface_id);
+    }
+}
+
+pub(crate) fn forget_package(state: &AppState, addr: &str, pkg: &str) {
+    if pkg.is_empty() { return; }
+    let device = device_key(addr);
+    update_installs(&market_dir(state), |all| all.retain(|r| r.device != device || r.app_package != pkg));
 }
 
 /// 卸载集市里装的快应用：先按手表实装清单确认，已不存在则直接清理本机记录并告知前端。
@@ -282,8 +428,10 @@ pub async fn market_uninstall(
     if pkg.is_empty() {
         return Err("缺少包名，无法卸载".to_string());
     }
-    let outcome = crate::bridge::quickapp_uninstall_checked(addr, pkg).await?;
-    forget_install(&market_dir(&state), &variant_id);
+    let outcome = crate::bridge::quickapp_uninstall_checked(addr.clone(), pkg.clone()).await?;
+    let device = device_key(&addr);
+    update_installs(&market_dir(&state), |all| all.retain(|r| r.device != device
+        || !(r.app_package == pkg || (r.channel == "free" && r.variant_id == variant_id))));
     let already_absent = outcome == crate::bridge::QuickAppUninstallOutcome::AlreadyAbsent;
     Ok(json!({
         "status": if already_absent { "already_absent" } else { "removed" },
@@ -293,15 +441,19 @@ pub async fn market_uninstall(
 
 /// 给服务端列表补上 `installed` / `has_update`：UI 只读这两个字段。
 /// 列表里一条 = 一个资源 + 当前设备对应的设备行，安装记录按 `variantId` 对。
-fn annotate_installs(v: &mut Value, dir: &Path) {
-    let records = load_installs(dir);
+fn annotate_installs(v: &mut Value, records: &[MarketInstall]) {
     let Some(faces) = v["faces"].as_array_mut() else {
         return;
     };
     for f in faces.iter_mut() {
         let variant_id = f["variantId"].as_str().unwrap_or("").to_string();
         let sha = f["sha"].as_str().unwrap_or("").to_string();
-        let rec = records.iter().find(|r| r.variant_id == variant_id);
+        let rec = records.iter().find(|r| r.channel == "free" && r.variant_id == variant_id);
+        if let Some(summary) = f.get("trialSummary") {
+            let (has_update, needs_check) = trial::summary_status(summary, records);
+            f["trialUpdate"] = json!(has_update);
+            f["trialNeedsCheck"] = json!(needs_check);
+        }
         let has_update = rec
             .map(|r| !sha.is_empty() && !r.sha.is_empty() && r.sha != sha)
             .unwrap_or(false);
@@ -321,6 +473,63 @@ pub async fn growth_pulse(app: tauri::AppHandle, state: tauri::State<'_, AppStat
     Ok(())
 }
 
+/// 公开的正式版更新记录，仅供展示，与安装和下载通道独立。
+#[tauri::command]
+pub async fn resource_changelogs(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    collection: Option<String>,
+    product_id: String,
+    channel: Option<String>,
+    device_code: Option<String>,
+    firmware_version: Option<String>,
+    w: Option<u32>,
+    h: Option<u32>,
+    model: Option<String>,
+    vendor: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<Value, String> {
+    let base = paid::service_base(&state)?;
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/v1/resources/changelogs",
+        base.trim_end_matches('/')
+    ))
+    .map_err(|_| "服务地址无效".to_string())?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("product_id", product_id.trim());
+        query.append_pair("app", &app.package_info().version.to_string());
+        for (key, value) in [
+            ("collection", collection),
+            ("channel", channel),
+            ("device_code", device_code),
+            ("firmware_version", firmware_version),
+            ("model", model),
+            ("vendor", vendor),
+        ] {
+            if let Some(value) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                query.append_pair(key, value);
+            }
+        }
+        if let Some(w) = w {
+            query.append_pair("w", &w.to_string());
+        }
+        if let Some(h) = h {
+            query.append_pair("h", &h.to_string());
+        }
+        if let Some(limit) = limit {
+            query.append_pair("limit", &limit.clamp(1, 100).to_string());
+        }
+        if let Some(offset) = offset {
+            query.append_pair("offset", &offset.to_string());
+        }
+    }
+    paid::get_json_url(url.as_str(), None, "更新历史加载失败")
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn market_list(
     app: tauri::AppHandle,
@@ -337,6 +546,7 @@ pub async fn market_list(
     restype: Option<String>,
     device_code: Option<String>,
     device_firmware: Option<String>,
+    addr: Option<String>,
     market_offset: Option<usize>,
     market_snapshot: Option<String>,
 ) -> Result<Value, String> {
@@ -384,8 +594,7 @@ pub async fn market_list(
             }
         }
     }
-    let dir = market_dir(&state);
-    annotate_installs(&mut v, &dir);
+    annotate_installs(&mut v, &current_installs(&state, addr.as_deref().unwrap_or_default()));
     Ok(v)
 }
 
@@ -436,6 +645,9 @@ async fn market_install_inner(
 ) -> Result<Option<String>, String> {
     crate::diag::trace::stage("check_target", serde_json::Value::Null);
     let is_app = restype.as_deref() == Some("quickapp");
+    if matches!(restype.as_deref(), Some("resource_pack" | "canopus_module")) {
+        return Err("此作品需要通过 Canopus 安装，请返回作品详情重试".into());
+    }
     crate::diag::set_context("install", json!({
         "source": "market", "restype": if is_app { "quickapp" } else { "watchface" },
         "phase": "download", "variant_id": &variant_id,
@@ -461,6 +673,7 @@ async fn market_install_inner(
             firmware_target.as_ref(),
             device_code.as_deref(),
             &variant_id,
+            None,
             None,
             |sent, total| {
                 if sent == 0 || last_emit.elapsed().as_millis() >= 120 || sent == total {
@@ -522,6 +735,9 @@ async fn market_install_inner(
 
     // 表盘传 "bin"；快应用传 "rpk"（安装通道按扩展名走快应用分支）
     let ext = if is_app { "rpk" } else { "bin" };
+    let app_package = if is_app {
+        crate::bridge::rpk_package_name(&plain).unwrap_or_default()
+    } else { String::new() };
     let installed = match &firmware_target {
         Some(target) => crate::bridge::install_native_bin(&app, &addr, plain, target).await,
         None => crate::bridge::install_file_bytes_id(&app, &addr, plain, ext.to_string(), None).await,
@@ -533,21 +749,17 @@ async fn market_install_inner(
     })?;
 
     // 安装成功才记账：内容指纹用于「可更新」判断（与付费资源的 has_update 同一套语义）
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    record_install(
-        &market_dir(&state),
-        MarketInstall {
-            product_id: product_id.unwrap_or_default(),
-            variant_id,
-            watchface_id,
-            sha,
-            name,
-            at,
-        },
-    );
+    self::installed(&state, &addr, MarketInstall {
+        product_id: product_id.unwrap_or_default(),
+        file_id: variant_id.clone(),
+        variant_id,
+        channel: "free".into(),
+        watchface_id: id.clone().unwrap_or(watchface_id),
+        app_package,
+        sha,
+        name,
+        ..Default::default()
+    });
 
     paid::emit_progress(
         &app,
@@ -563,89 +775,26 @@ async fn market_install_inner(
     Ok(id)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PreviewPackage {
-    id: String,
-    watchface_id: String,
-    sha: String,
-}
-
-/// The list of installed IDs comes from the connected watch at the start of the batch.
-/// Trust an ID for resuming only if this app also received confirmation for the same bytes.
-#[tauri::command]
-pub async fn market_preview_install(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    addr: String,
-    variant_id: String,
-    package: PreviewPackage,
-    device_name: Option<String>,
-    device_model: Option<String>,
-    already_on_watch: bool,
-) -> Result<String, String> {
-    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = INSTALL.try_lock().map_err(|_| "上一个预览包正在结束，请稍后重试")?;
-    if package.watchface_id.len() != 12
-        || !package.watchface_id.starts_with("997")
-        || !package.watchface_id.bytes().all(|b| b.is_ascii_digit())
-        || package.sha.len() != 64
-        || !package.sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err("预览包信息无效，请返回集市刷新".into());
-    }
-    if crate::vivo::is_vivo(&addr).await {
-        return Err("预览版不适配当前设备".into());
-    }
-    let dir = market_dir(&state).join("previews").join(sha256_hex(addr.as_bytes()));
-    let record = dir.join(&package.watchface_id);
-    if already_on_watch
-        && std::fs::read_to_string(&record).ok().as_deref() == Some(package.sha.as_str())
-    {
-        return Ok(package.watchface_id);
-    }
-
-    let base = paid::service_base(&state)?;
-    let (secret, fp, pubkey) = paid::device_identity(&state).map_err(|e| e.to_string())?;
-    paid::emit_progress(&app, "download", "正在下载预览版…", Some(0), None);
-    let mut last_emit = std::time::Instant::now();
-    let (plain, sha) = fetch_decrypt(
-        &base, &secret, &fp, &pubkey, device_name.as_deref().unwrap_or("盘坊 App"),
-        device_model.as_deref(), None, None, &variant_id, Some(&package.id),
-        |sent, total| {
-            if last_emit.elapsed().as_millis() >= 120 || sent == total {
-                last_emit = std::time::Instant::now();
-                paid::emit_progress(&app, "download", "正在下载预览版…", Some(sent), Some(total));
-            }
-        },
-    ).await.map_err(|e| e.to_string())?;
-    let header = crate::watchface_bin::parse_header(&plain).map_err(|e| e.to_string())?;
-    if sha != package.sha || header.watchface_id != package.watchface_id {
-        return Err("预览包已更新，请返回集市刷新".into());
-    }
-    crate::diag::set_context("install", json!({
-        "source": "market_preview",
-        "variant_id": variant_id,
-        "file_id": package.id,
-        "watchface_id": package.watchface_id,
-        "bytes": plain.len(),
-    }));
-    paid::emit_progress(&app, "transfer", "正在传输预览版…", None, None);
-    let installed = crate::bridge::install_file_bytes_id(&app, &addr, plain, "bin".into(), None)
-        .await
-        .map_err(|e| e.to_string())?;
-    if installed.as_deref() != Some(&package.watchface_id) {
-        return Err("手表没有确认预览包的安装结果".into());
-    }
-    if let Err(error) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&record, &sha)) {
-        eprintln!("[market] 保存预览包安装记录失败：{error}");
-    }
-    Ok(package.watchface_id)
-}
+mod trial;
+pub use trial::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_hardware_preserves_original_models_and_rejects_unknown_or_conflicting_ids() {
+        let target = |model: &str, product: &str| crate::bridge::FirmwareTarget {
+            model: model.into(), product_device: product.into(),
+            firmware_version: "3.1.28".into(), device_code: "xmb10".into(),
+        };
+        for model in ["M2456B1", "M2457B1", "M2458B1", "M2459B1"] {
+            assert_eq!(official_hardware(&target(model, "o66")).unwrap(), model);
+            assert_eq!(official_hardware(&target("o66", &model.to_lowercase())).unwrap(), model);
+        }
+        assert!(official_hardware(&target("miwear.watch.o66cn", "o66")).is_err());
+        assert!(official_hardware(&target("M2456B1", "M2457B1")).is_err());
+    }
 
     fn rec(variant_id: &str, sha: &str) -> MarketInstall {
         MarketInstall {
@@ -655,7 +804,102 @@ mod tests {
             sha: sha.to_string(),
             name: "香".to_string(),
             at: 1,
+            device: device_key("a"),
+            channel: "free".into(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn overwrite_changes_current_channel_for_only_one_device_and_one_package() {
+        let dir = std::env::temp_dir().join(format!("market-channels-{}", uuid::Uuid::new_v4()));
+        for (device, channel, file, dial) in [
+            ("a", "formal", "one", "1"), ("a", "formal", "two", "2"),
+            ("b", "formal", "one", "1"), ("a", "trial", "one", "1"),
+            ("a", "trial", "one", "1"),
+        ] {
+            record_install(&dir, MarketInstall {
+                device:device_key(device), channel:channel.into(), file_id:file.into(), watchface_id:dial.into(),
+                ..rec("v", "old")
+            });
+        }
+        let rows = load_installs(&dir);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().filter(|r| r.current).count(), 3);
+        assert_eq!(rows.iter().find(|r| !r.current).unwrap().channel, "formal");
+        forget_install_by_watchface_id_in(&dir,"a","1");
+        assert!(load_installs(&dir).iter().any(|r| r.device == device_key("b") && r.current));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_overwrite_only_retires_current_flag_for_exact_device_and_kind() {
+        let dir = std::env::temp_dir().join(format!("market-themes-{}", uuid::Uuid::new_v4()));
+        for device in ["a","b"] {
+            record_install(&dir, MarketInstall {
+                device:device_key(device), channel:"formal".into(), file_id:"formal".into(),
+                theme_id:"timer".into(), ..Default::default()
+            });
+        }
+        record_install(&dir, MarketInstall {
+            device:device_key("a"), channel:"free".into(), file_id:"free".into(),
+            module_id:"timer".into(), ..Default::default()
+        });
+        invalidate_runtime_records(&dir, "a", RuntimeKind::Theme, |id| id == "timer");
+        let rows = load_installs(&dir);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().filter(|r| r.current).count(), 2);
+        assert!(rows.iter().any(|r| !r.current && r.device == device_key("a") && r.theme_id == "timer"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn theme_identity_is_separate_from_modules_and_apps_and_preserves_legacy() {
+        let theme = MarketInstall { theme_id: "music".into(), ..Default::default() };
+        let module = MarketInstall { module_id: "music".into(), ..Default::default() };
+        let app = MarketInstall { app_package: "music".into(), ..Default::default() };
+        assert!(theme.same_target(&theme));
+        assert!(!theme.same_target(&module));
+        assert!(!theme.same_target(&app));
+        let legacy: MarketInstall = serde_json::from_value(json!({"module_id":"music"})).unwrap();
+        assert!(legacy.same_target(&module));
+        assert!(!legacy.same_target(&theme));
+    }
+
+    #[test]
+    fn same_package_switches_from_trial_to_formal_without_touching_other_apps() {
+        let dir = std::env::temp_dir().join(format!("market-app-{}", uuid::Uuid::new_v4()));
+        for (device, channel, package) in [
+            ("vivo-a", "trial", "one"), ("vivo-a", "free", "two"),
+            ("vivo-b", "trial", "one"), ("vivo-a", "formal", "one"),
+        ] {
+            record_install(&dir, MarketInstall {
+                device: device_key(device), channel: channel.into(), file_id: package.into(),
+                app_package: package.into(), ..Default::default()
+            });
+        }
+        let rows = load_installs(&dir);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().filter(|r| r.current).count(), 3);
+        let replaced = rows.iter().find(|r| !r.current).unwrap();
+        assert_eq!(replaced.device, device_key("vivo-a"));
+        assert_eq!(replaced.channel, "trial");
+        assert!(rows.iter().any(|r| r.current && r.device == device_key("vivo-a")
+            && r.channel == "formal" && r.app_package == "one"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trial_update_never_sets_free_install_flag() {
+        let mut data = json!({"faces":[{"variantId":"v","trialSummary":{"trialVariantId":"v","latestSha":"new"}}]});
+        annotate_installs(&mut data, &[MarketInstall {
+            channel:"trial".into(), latest_sha:"old".into(),
+            trial_check: Some(TrialCheck { manifest_sha:"new".into(), has_update:true }),
+            ..rec("v","old")
+        }]);
+        assert_eq!(data["faces"][0]["trialUpdate"],true);
+        assert_eq!(data["faces"][0]["installed"],false);
+        assert_eq!(data["faces"][0]["has_update"],false);
     }
 
     #[test]
@@ -665,21 +909,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         record_install(&dir, rec("mv_a", "old"));
+        let latest = json!({"version": "1.2", "summary": "优化显示", "publishedAt": 123});
         let mut v = json!({
             "faces": [
-                {"id": "mkt_a", "variantId": "mv_a", "sha": "new"},
+                {"id": "mkt_a", "variantId": "mv_a", "sha": "new", "latestChangelog": latest},
                 {"id": "mkt_b", "variantId": "mv_b", "sha": "x"},
             ]
         });
-        annotate_installs(&mut v, &dir);
+        annotate_installs(&mut v, &load_installs(&dir));
         assert_eq!(v["faces"][0]["installed"], json!(true));
         assert_eq!(v["faces"][0]["has_update"], json!(true));
+        assert_eq!(v["faces"][0]["latestChangelog"], latest);
+        assert!(v["faces"][1].get("latestChangelog").is_none());
         assert_eq!(v["faces"][1]["installed"], json!(false));
         assert_eq!(v["faces"][1]["has_update"], json!(false));
 
         // 装到最新后：installed 仍为 true，has_update 变 false
         record_install(&dir, rec("mv_a", "new"));
-        annotate_installs(&mut v, &dir);
+        annotate_installs(&mut v, &load_installs(&dir));
         assert_eq!(v["faces"][0]["installed"], json!(true));
         assert_eq!(v["faces"][0]["has_update"], json!(false));
 
@@ -699,12 +946,12 @@ mod tests {
         record_install(&dir, a);
         record_install(&dir, b);
 
-        forget_install_by_watchface_id_in(&dir, " 379103301 ");
+        forget_install_by_watchface_id_in(&dir, "a", " 379103301 ");
         let left = load_installs(&dir);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].variant_id, "mv_b");
 
-        forget_install_by_watchface_id_in(&dir, "");
+        forget_install_by_watchface_id_in(&dir, "a", "");
         assert_eq!(load_installs(&dir).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);

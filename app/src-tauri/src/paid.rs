@@ -6,8 +6,7 @@
 //!   `device_fp = sha256(device_uuid)`，公钥随每次请求上报（服务端用它包裹文件钥匙）
 //! - 登录态：绑定成功后拿到 `license_token`，用**设备私钥派生**的密钥加密后存盘（`session.enc`）
 //!
-//! ⚠️ 待加固（M4）：私钥目前存应用私有目录，后续应改为 Android Keystore 托管（需 JNI 代码）。
-//! 现阶段威胁模型是「防普通用户翻文件」，明文不落盘 + 服务端设备绑定已经覆盖。
+//! 设备私钥保存在应用私有目录，文件访问由系统应用沙箱隔离。
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -267,6 +266,8 @@ pub struct InstalledPackage {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct InstallRecord {
+    #[serde(default)]
+    pub device: String,
     pub product_id: String,
     pub variant_id: String,
     pub version: String,
@@ -298,58 +299,42 @@ fn installed_package_key(p: &InstalledPackage) -> String {
     package_key(Some(&p.watchface_id), &p.file_name)
 }
 
-/// 老安装记录没有逐包快照：用本机留档（安装成功时按表盘 id 各存一份）还原
-/// 「当时装进去的内容指纹」。找不到/解不开返回 None（这个包按「需要安装」处理，
-/// 宁可多传一次也不漏更新）。
-fn installed_sha_from_archive(
-    app_data_dir: &Path,
-    paid_dir: &Path,
-    watchface_id: &str,
-) -> Option<String> {
-    let wid = watchface_id.trim();
-    if wid.is_empty() || wid == "000000000000" {
-        return None;
-    }
-    let root = app_data_dir.join("watchface_archive");
-    // 同一块表盘可能装过两台设备（留档按 MAC 分目录）：取**最近一次**安装的那份
-    let mut best: Option<(std::time::SystemTime, String)> = None;
-    for dev in std::fs::read_dir(root).ok()?.flatten() {
-        let dir = dev.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let path = e.path();
-            if !path.is_file() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().to_string();
-            // `<id>.lua` 是集市 Lua 表盘的标记文件（空），不能当留档来算哈希
-            if name.ends_with(".lua") {
-                continue;
-            }
-            if name.split('.').next() != Some(wid) {
-                continue;
-            }
-            let Ok(raw) = std::fs::read(&path) else {
-                continue;
+// 旧账没有设备标识，只接受这台设备留档与安装指纹一致的表盘。
+// 留档不会跟随卸载删除，因此每台设备只迁移一次，后续完全以分渠道记录为准。
+fn migrate_legacy_installs(state: &AppState, addr: &str) {
+    if addr.trim().is_empty() { return; }
+    let dir = dir_of(state);
+    let device = crate::market::device_key(addr);
+    let marker = dir.join(format!("migrated-{device}"));
+    if marker.exists() { return; }
+    let Some(root) = dir.parent() else { return; };
+    let mac: String = addr.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let archive = root.join("watchface_archive").join(mac);
+    let mut imported = Vec::new();
+    for rec in load_installs(&dir).into_iter().filter(|r| r.device.is_empty()) {
+        for id in &rec.dials {
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) { continue; }
+            let Ok(raw) = std::fs::read(archive.join(format!("{id}.bin"))) else { continue; };
+            let Ok(bytes) = open_archive(&dir, &raw) else { continue; };
+            let sha = sha256_hex(&bytes);
+            let package = rec.packages.iter().find(|p| p.watchface_id == *id);
+            let matches = match package {
+                Some(p) => sha == p.sha,
+                None => rec.packages.is_empty() && rec.dials.len() == 1 && sha256_hex(sha.as_bytes()) == rec.sha,
             };
-            let Ok(plain) = open_archive(paid_dir, &raw) else {
-                continue;
-            };
-            let mtime = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            let sha = hex::encode(Sha256::digest(&plain));
-            if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-                best = Some((mtime, sha));
-            }
+            if !matches { continue; }
+            imported.push(crate::market::MarketInstall {
+                channel: "formal".into(), device: device.clone(), product_id: rec.product_id.clone(),
+                variant_id: rec.variant_id.clone(), watchface_id: id.clone(), file_id: format!("legacy-{id}"),
+                name: package.map(|p| p.file_name.clone()).unwrap_or_default(),
+                version: rec.version.clone(), sha, latest_sha: rec.sha.clone(), at: rec.at,
+                current: true, ..Default::default()
+            });
         }
     }
-    best.map(|(_, sha)| sha)
+    if crate::market::import_legacy(state, imported) {
+        let _ = atomic_write(&marker, &[]);
+    }
 }
 
 /// 逐包比较：返回与 `latest` 一一对应的 `(needs_update, is_new)`。
@@ -363,6 +348,12 @@ fn package_flags(latest: &[Value], installed: &[InstalledPackage]) -> Vec<(bool,
                 p["file_name"].as_str().unwrap_or(""),
             );
             let latest_sha = p["sha256_plain"].as_str().unwrap_or("");
+            // 创作者重新上传会改变存储文件名。同一设备行的单包内容相同即已安装。
+            if latest.len() == 1 && installed.len() == 1 && !latest_sha.is_empty()
+                && installed[0].sha == latest_sha
+            {
+                return (false, false);
+            }
             match installed.iter().find(|x| installed_package_key(x) == key) {
                 Some(old) => (old.sha != latest_sha, false),
                 None => (true, true),
@@ -380,17 +371,6 @@ fn load_installs(dir: &Path) -> Vec<InstallRecord> {
         .ok()
         .and_then(|b| serde_json::from_slice::<Vec<InstallRecord>>(&b).ok())
         .unwrap_or_default()
-}
-
-/// 记下/覆盖一条安装记录（同一个设备行只留最新一次）。
-/// **失败不影响安装本身**（用户已经装好了），所以调用方忽略返回值。
-fn save_install(dir: &Path, rec: InstallRecord) {
-    let mut all = load_installs(dir);
-    all.retain(|r| !(r.product_id == rec.product_id && r.variant_id == rec.variant_id));
-    all.push(rec);
-    if let Ok(b) = serde_json::to_vec_pretty(&all) {
-        let _ = atomic_write(&installs_path(dir), &b);
-    }
 }
 
 /// 版本内容指纹：按文件顺序把各包 `sha256_plain` 用 `|` 连起来再 sha256。
@@ -524,7 +504,7 @@ pub(crate) async fn get_json_url(
     if reqwest::Url::parse(url).is_ok_and(|url| {
         matches!(
             url.path(),
-            "/v1/me" | "/v1/market/list" | "/v1/market/page" | "/v1/manifest"
+            "/v1/me" | "/v1/market/list" | "/v1/market/page" | "/v1/market/trial/manifest" | "/v1/manifest" | "/v1/resources/changelogs"
         )
     }) {
         req = req.header("X-Panfang-App-Version", PLUGIN_RESOURCE_CLIENT_VERSION);
@@ -592,6 +572,96 @@ pub async fn paid_wearables(state: tauri::State<'_, AppState>) -> Result<Value, 
     get_json(&base, "/v1/wearables", Some(&token)).await.map_err(|e| e.to_string())
 }
 
+/// 每次插件接管付费作品前在线核对。只用当前连接实际返回的设备身份和固件。
+#[tauri::command]
+pub async fn paid_plugin_authorize(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    addr: String,
+    product_id: String,
+    plugin_id: String,
+    device_code: String,
+    device_model: Option<String>,
+    device_firmware: Option<String>,
+    prepare_only: bool,
+    delivery_permit: Option<String>,
+) -> Result<Value, String> {
+    if window.label() != "main" || product_id.trim().is_empty() || plugin_id.trim().is_empty()
+        || device_code.trim().is_empty()
+    {
+        return Err("请从作品详情重新确认安装".into());
+    }
+    let observed = crate::integrity::resource_check()?;
+    let (base, token, fp) = with_ctx(&state, |c| {
+        Ok((c.base.clone(), c.token().map(str::to_owned), c.fp.clone()))
+    }).map_err(|e| e.to_string())?;
+    let token = token.ok_or("请先登录并同步已购资源")?;
+    let supervisor = crate::conn::get().ok_or("请先连接设备")?;
+    let generation = supervisor.install_generation(&addr).ok_or("请先连接设备")?;
+    let link = supervisor.install_link_started_at().ok_or("请先连接设备")?;
+    let verify = || {
+        if !supervisor.install_link_ready(&addr, generation)
+            || supervisor.install_link_started_at() != Some(link)
+        {
+            return Err("设备连接已变化，请重新确认安装".to_owned());
+        }
+        if !with_ctx(&state, |c| Ok(c.base == base && c.token() == Some(token.as_str())))
+            .map_err(|_| "无法确认登录状态")?
+        {
+            return Err("账号已变化，请重新同步已购资源".to_owned());
+        }
+        Ok(())
+    };
+    if crate::vivo::is_vivo(&addr).await {
+        return Err("当前插件安装仅支持小米设备".into());
+    }
+    let info = crate::bridge::device_get_data(addr.clone(), "info".into()).await?;
+    let model = info["model"].as_str().unwrap_or_default();
+    let product = info["productDevice"].as_str().or_else(|| info["product_device"].as_str()).unwrap_or_default();
+    let firmware = info["firmwareVersion"].as_str().or_else(|| info["firmware_version"].as_str()).unwrap_or_default();
+    if (model.is_empty() && product.is_empty()) || firmware.is_empty()
+        || device_firmware.as_deref().is_some_and(|f| !f.is_empty() && f != firmware)
+        || device_model.as_deref().is_some_and(|m| !m.is_empty() && m != model && m != product &&
+            crate::bridge::xiaomi_hardware_device_code(m, "") != Some(&device_code))
+    {
+        return Err("暂时无法确认设备型号和固件，请重连后再试".into());
+    }
+    let target = crate::bridge::FirmwareTarget {
+        device_code: device_code.clone(), model: model.into(), product_device: product.into(),
+        firmware_version: firmware.into(),
+    };
+    if crate::bridge::xiaomi_hardware_device_code(model, product) != Some(&device_code) {
+        return Err("当前设备与作品适配范围不一致，请核对机型".into());
+    }
+    let digest = wearable_id(&info, false).ok_or("无法确认穿戴设备身份，请重新连接")?;
+    verify()?;
+    const ROUTE: &str = "/v1/plugin-install/authorize";
+    let response = http().map_err(|e| e.to_string())?
+        .post(format!("{}{ROUTE}", base.trim_end_matches('/')))
+        .header("X-Panfang-App-Version", PLUGIN_RESOURCE_CLIENT_VERSION)
+        .timeout(DOWNLOAD_IDLE_LIMIT)
+        .bearer_auth(&token)
+        .json(&json!({
+            "product_id": product_id,
+            "plugin_id": plugin_id,
+            "prepare_only": prepare_only,
+            "device_code": device_code,
+            "device_model": target.download_device_model(),
+            "device_firmware": firmware,
+            "wearable_digest": digest,
+            "device_fp": fp,
+            "debugger_observed": observed,
+            "delivery_permit": delivery_permit,
+        }))
+        .send().await.map_err(|_| "无法联网核对已购权益，请稍后重试")?;
+    let permit = read_download_authorization(response, ROUTE).await.map_err(|e| e.to_string())?;
+    verify()?;
+    if permit["ok"] != true || permit["product_id"] != product_id || permit["plugin_id"] != plugin_id {
+        return Err("作品或插件授权信息已变化，请刷新后重试".into());
+    }
+    Ok(permit)
+}
+
 /// GET /v1/me —— 我买到的资源（只含有包体的设备行）
 pub async fn me(base: &str, token: &str) -> Result<Value> {
     get_json(base, "/v1/me", Some(token)).await
@@ -599,12 +669,17 @@ pub async fn me(base: &str, token: &str) -> Result<Value> {
 
 /// GET /v1/manifest —— 某设备行的版本清单
 pub async fn manifest(base: &str, token: &str, product_id: &str, variant_id: &str) -> Result<Value> {
+    manifest_for_device(base, token, product_id, variant_id, None).await
+}
+
+async fn manifest_for_device(base: &str, token: &str, product_id: &str, variant_id: &str, device: Option<&str>) -> Result<Value> {
     get_json(
         base,
         &format!(
-            "/v1/manifest?product_id={}&variant_id={}",
+            "/v1/manifest?product_id={}&variant_id={}&device_code={}",
             urlencode(product_id),
-            urlencode(variant_id)
+            urlencode(variant_id),
+            urlencode(device.unwrap_or_default())
         ),
         Some(token),
     )
@@ -617,32 +692,45 @@ pub(crate) async fn download_canopus(
     variant: &str,
     target: &crate::bridge::FirmwareTarget,
     wearable: &Value,
-) -> Result<Vec<u8>, String> {
+    expected_kind: &str,
+) -> Result<(Vec<u8>, crate::market::MarketInstall), String> {
     let (base, token) = with_ctx(state, |context| {
         Ok((context.base.clone(), context.token().map(str::to_owned)))
     }).map_err(|e| e.to_string())?;
-    let token = token.ok_or("请先登录后下载 Canopus 模块")?;
+    let token = token.ok_or("请先登录并同步已购资源")?;
     let manifest = manifest(&base, &token, resource, variant).await.map_err(|e| e.to_string())?;
-    let versions = manifest["versions"].as_array().ok_or("Canopus 模块没有可下载版本")?;
-    let version = versions.iter().find(|v| v["is_latest"] == json!(true))
-        .or_else(|| versions.first()).ok_or("Canopus 模块没有可下载版本")?;
-    let files = version["files"].as_array().filter(|files| files.len() == 1)
-        .ok_or("Canopus 版本必须对应一个安装包")?;
-    let file = &files[0];
-    if !file["size"].as_u64().is_some_and(|size| size > 0 && size <= 128 * 1024 * 1024) {
-        return Err("Canopus 安装包大小无效".into());
+    if manifest["resource_kind"].as_str() != Some(expected_kind)
+        || manifest["product_id"] != resource || manifest["variant_id"] != variant
+    {
+        return Err("作品或安装包类型已变化，请刷新后重试".into());
     }
-    let file_id = file["file_id"].as_str().ok_or("Canopus 安装包缺少文件 ID")?;
+    let versions = manifest["versions"].as_array().ok_or("当前作品没有可下载版本")?;
+    let version = versions.iter().find(|v| v["is_latest"] == json!(true))
+        .or_else(|| versions.first()).ok_or("当前作品没有可下载版本")?;
+    let files = version["files"].as_array().filter(|files| files.len() == 1)
+        .ok_or("此版本须对应一个安装包")?;
+    let file = &files[0];
+    let cap = if expected_kind == "resource_pack" { crate::resource_pack::MAX_ARCHIVE } else { 128 * 1024 * 1024 };
+    if !file["size"].as_u64().is_some_and(|size| size > 0 && size <= cap as u64) {
+        return Err("安装包大小无效".into());
+    }
+    let file_id = file["file_id"].as_str().ok_or("安装包缺少文件编号")?;
     let digest = validate_wearable_info(Ok(wearable.clone()), false)?;
     let (secret, fp, public) = device_identity(state).map_err(|e| e.to_string())?;
     let bytes = fetch_decrypt(
         &base, &token, &secret, &fp, &public, "盘坊 App", file_id, Some(target),
         Some(&target.device_code), Some(&digest), |_, _| {},
     ).await.map_err(|e| e.to_string())?;
-    if bytes.len() > 128 * 1024 * 1024 {
-        return Err("Canopus 安装包大小无效".into());
+    if bytes.len() > cap {
+        return Err("安装包大小无效".into());
     }
-    Ok(bytes)
+    let rec = crate::market::MarketInstall {
+        product_id: resource.into(), variant_id: variant.into(), channel: "formal".into(),
+        file_id: file_id.into(), name: file["file_name"].as_str().unwrap_or_default().into(),
+        sha: sha256_hex(&bytes), version: version["version"].as_str().unwrap_or_default().into(),
+        latest_sha: manifest_sha(files), ..Default::default()
+    };
+    Ok((bytes, rec))
 }
 
 fn urlencode(s: &str) -> String {
@@ -1629,13 +1717,42 @@ fn sync_identity_from_me(state: &tauri::State<'_, AppState>, token: &str, v: &Va
     });
 }
 
+// 从逐包记录还原既有已购视图。旧快照仍可读取，但没有设备归属时不作为当前安装证明。
+fn device_installs(state: &AppState, addr: &str) -> Vec<InstallRecord> {
+    migrate_legacy_installs(state, addr);
+    let device = crate::market::device_key(addr);
+    let mut result: Vec<InstallRecord> = Vec::new();
+    for r in crate::market::current_installs(state, addr).into_iter().filter(|r| r.channel == "formal") {
+        let index = result.iter().position(|p| p.variant_id == r.variant_id && p.product_id == r.product_id)
+            .unwrap_or_else(|| {
+                result.push(InstallRecord {
+                    device: device.clone(), product_id: r.product_id, variant_id: r.variant_id,
+                    version: String::new(), sha: String::new(), dials: Vec::new(), packages: Vec::new(), at: 0,
+                });
+                result.len()-1
+            });
+        let rec = &mut result[index];
+        rec.at = r.at;
+        rec.version = r.version;
+        rec.sha = r.latest_sha;
+        if !r.watchface_id.is_empty() { rec.dials.push(r.watchface_id.clone()); }
+        rec.packages.push(InstalledPackage { watchface_id: r.watchface_id, file_name: r.name, sha: r.sha });
+    }
+    result
+}
+
 /// 我买到的资源列表（App 列表页的数据源）。
 /// 顺手把**本机安装记录**贴到每个设备行上：界面据此显示「可更新 / 已装 vX」。
 #[tauri::command]
 pub async fn paid_list(
     state: tauri::State<'_, AppState>,
+    addr: Option<String>,
     device_code: Option<String>,
     device_firmware: Option<String>,
+    vendor: Option<String>,
+    w: Option<u32>,
+    h: Option<u32>,
+    model: Option<String>,
 ) -> Result<Value, String> {
     let (base, token) = with_ctx(&state, |c| {
         Ok((
@@ -1646,23 +1763,26 @@ pub async fn paid_list(
     .map_err(|e| e.to_string())?;
     let token = token.ok_or_else(|| "NOT_BOUND".to_string())?;
     let mut path = "/v1/me".to_string();
-    if let Some(code) = device_code.as_deref().filter(|s| !s.is_empty()) {
-        path.push_str(&format!("?device_code={}", urlencode(code)));
-        if let Some(firmware) = device_firmware.as_deref().filter(|s| !s.is_empty()) {
-            path.push_str(&format!("&device_firmware={}", urlencode(firmware)));
+    for (key, value) in [
+        ("device_code", device_code),
+        ("device_firmware", device_firmware),
+        ("vendor", vendor),
+        ("w", w.map(|n| n.to_string())),
+        ("h", h.map(|n| n.to_string())),
+        ("model", model),
+    ] {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            path.push(if path.contains('?') { '&' } else { '?' });
+            path.push_str(key);
+            path.push('=');
+            path.push_str(&urlencode(value));
         }
     }
     let mut v = get_json(&base, &path, Some(&token)).await.map_err(|e| e.to_string())?;
     // 顺手把「我是谁」补进本机登录态：`/v1/me` 现在带 `afdian { user_id, name }`，
     // 这样 0.3.47 之前绑定的老登录态（里面只有尾号 4 位）也能在账号页显示爱发电 ID。
     sync_identity_from_me(&state, &token, &v);
-    let records = with_ctx(&state, |c| Ok(load_installs(&c.dir))).map_err(|e| e.to_string())?;
-    let paid_dir = dir_of(&state);
-    let app_data_dir = paid_dir
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(std::env::temp_dir);
-    let mut upgraded: Vec<InstallRecord> = Vec::new();
+    let records = device_installs(&state, addr.as_deref().unwrap_or_default());
     if let Some(products) = v["products"].as_array_mut() {
         for p in products.iter_mut() {
             let pid = p["product_id"].as_str().unwrap_or("").to_string();
@@ -1677,32 +1797,9 @@ pub async fn paid_list(
                 let latest_pkgs = var["packages"].as_array().cloned().unwrap_or_default();
                 let (installed, installed_version, has_update) = match rec {
                     None => (false, Value::Null, false),
-                    Some(mut r) => {
+                    Some(r) => {
                         let latest_sha = var["latest_sha"].as_str().unwrap_or("");
                         let latest_ver = var["latest_version"].as_str().unwrap_or("");
-
-                        // 老记录没有逐包快照：先用本机留档还原「每个包当时装的内容」。
-                        // 这样升级 App 后第一次检查就能精确到包，不用把没变的包再传一遍。
-                        if r.packages.is_empty() && !latest_pkgs.is_empty() {
-                            let mut rebuilt = Vec::new();
-                            for lp in &latest_pkgs {
-                                let wid = lp["watchface_id"].as_str().unwrap_or("");
-                                let fname = lp["file_name"].as_str().unwrap_or("");
-                                if let Some(sha) =
-                                    installed_sha_from_archive(&app_data_dir, &paid_dir, wid)
-                                {
-                                    rebuilt.push(InstalledPackage {
-                                        watchface_id: wid.to_string(),
-                                        file_name: fname.to_string(),
-                                        sha,
-                                    });
-                                }
-                            }
-                            if !rebuilt.is_empty() {
-                                r.packages = rebuilt;
-                                upgraded.push(r.clone());
-                            }
-                        }
 
                         // 老口径：整行内容指纹（或版本号）比较
                         let fallback_up = || {
@@ -1774,18 +1871,14 @@ pub async fn paid_list(
             }
         }
     }
-    // 老记录还原出的逐包快照写回一次（失败不影响本次判断）
-    for r in upgraded {
-        save_install(&paid_dir, r);
-    }
     Ok(v)
 }
 
 /// 本机安装记录（**纯本地读，不联网**）。
 /// 管理页据此把「设备上的表盘」对应的资源 id / 设备行 id 对上，标记哪些表盘有新版本可更新。
 #[tauri::command]
-pub async fn paid_installs_get(state: tauri::State<'_, AppState>) -> Result<Value, String> {
-    let records = with_ctx(&state, |c| Ok(load_installs(&c.dir))).map_err(|e| e.to_string())?;
+pub async fn paid_installs_get(state: tauri::State<'_, AppState>, addr: Option<String>) -> Result<Value, String> {
+    let records = device_installs(&state, addr.as_deref().unwrap_or_default());
     serde_json::to_value(records).map_err(|e| e.to_string())
 }
 
@@ -1796,11 +1889,12 @@ pub async fn paid_latest_file(
     state: tauri::State<'_, AppState>,
     product_id: String,
     variant_id: String,
+    device_code: Option<String>,
 ) -> Result<Value, String> {
     let (base, token) = with_ctx(&state, |c| Ok((c.base.clone(), c.token().map(|t| t.to_string()))))
         .map_err(|e| e.to_string())?;
     let token = token.ok_or_else(|| "NOT_BOUND".to_string())?;
-    let m = manifest(&base, &token, &product_id, &variant_id)
+    let m = manifest_for_device(&base, &token, &product_id, &variant_id, device_code.as_deref())
         .await
         .map_err(|e| e.to_string())?;
     let latest = m["versions"]
@@ -2171,6 +2265,25 @@ fn diag_vivo_space(
     );
 }
 
+/// 已验证试用包与设备会话后，在传输锁内沿用正式版的空间预检与同号替换。
+pub(crate) async fn prepare_vivo_trial(
+    app: &tauri::AppHandle, addr: &str, dial: &str, size: u64, generation: u64,
+) -> Result<(), String> {
+    let need = vivo_install_need_bytes(size);
+    if vivo_dial_free_bytes(addr).await.is_some_and(|free| free < need) {
+        return Err("手表剩余空间不足，请先清理不用的表盘".into());
+    }
+    let dials = vivo_dial_snapshot(addr).await.ok_or("无法读取手表表盘列表，请重试")?;
+    if crate::conn::get().and_then(|s| s.install_generation(addr)) != Some(generation) {
+        return Err("设备已切换，请重新安装".into());
+    }
+    if dials.iter().any(|d| d.id == dial) {
+        vivo_remove_existing_dial(app, addr, &str::to_owned, dial, &dials).await?;
+        crate::market::forget_install_by_watchface_id(app, addr, dial);
+    }
+    Ok(())
+}
+
 /// 同 ID 旧表盘先删后装（小米那边就是这条规矩）。
 /// vivo 不允许删除当前表盘：如果目标正是当前表盘，先切到列表里另一张，再删。
 async fn vivo_remove_existing_dial<F>(
@@ -2314,6 +2427,9 @@ async fn paid_install_inner(
 ) -> Result<Value, String> {
     crate::diag::trace::stage("check_target", serde_json::Value::Null);
     let is_app = resource_kind.as_deref() == Some("quickapp");
+    if matches!(resource_kind.as_deref(), Some("canopus_module" | "resource_pack")) {
+        return Err("此作品需通过 Canopus 安装，请返回详情重试".into());
+    }
     crate::diag::set_context("install", json!({
         "source": "paid", "restype": if is_app { "quickapp" } else { "watchface" }, "phase": "authorization",
     }));
@@ -2321,8 +2437,8 @@ async fn paid_install_inner(
     let generation = supervisor.install_generation(&addr).ok_or("install_session_not_ready: 请先连接设备")?;
     let is_vivo = supervisor.desired_addr(crate::conn::DevBrand::Vivo)
         .is_some_and(|target| target.eq_ignore_ascii_case(&addr));
-    if is_app && (firmware_target.is_some() || is_vivo) {
-        return Err("该快应用仅支持适配的小米设备".to_string());
+    if is_app && firmware_target.is_some() {
+        return Err("快应用不支持固件安装".to_string());
     }
     if let Some(target) = &firmware_target {
         control.until_cancelled(target.verify(&addr)).await??;
@@ -2336,10 +2452,14 @@ async fn paid_install_inner(
 
     emit_progress(&app, "auth", "验证授权…", None, None);
     crate::diag::trace::stage("load_entitlement_manifest", Value::Null);
-    let (files, version) = {
-        let m = control.until_cancelled(manifest(&base, &token, &product_id, &variant_id))
+    let (files, version, expected_package) = {
+        let m = control.until_cancelled(manifest_for_device(&base, &token, &product_id, &variant_id, device_code.as_deref()))
             .await?
             .map_err(|e| e.to_string())?;
+        if m["resource_kind"].as_str().is_some_and(|kind| matches!(kind, "canopus_module" | "resource_pack") || (kind == "quickapp") != is_app) {
+            return Err("资源类型已变化，请刷新已购列表后再安装".into());
+        }
+        let expected_package = m["package_name"].as_str().map(str::to_owned);
         let latest = m["versions"]
             .as_array()
             .and_then(|a| a.iter().find(|v| v["is_latest"] == json!(true)))
@@ -2372,7 +2492,7 @@ async fn paid_install_inner(
             return Err("该固件应对应一个 .bin 安装包".to_string());
         }
         let version = latest["version"].as_str().unwrap_or("").to_string();
-        (files, version)
+        (files, version, expected_package)
     };
 
     // 服务端已按 sort_order（文件名自然序）返回，这里按序装。
@@ -2391,14 +2511,15 @@ async fn paid_install_inner(
         return Err("选中的表盘已不存在，请重新安装".to_string());
     }
 
+    let is_vivo_dial = is_vivo && !is_app;
     // vivo：先看一眼当前表盘列表（同 ID 先删后装要用）。
     // 剩余空间不在这里按整批算：买家经常一次只勾一个，而且每装完一个空间都会掉，
     // 整批预检算不准 —— 改成进循环后逐包检查（见下面的「逐包空间预检」）。
-    if is_vivo {
+    if is_vivo_dial {
         // 这些查询也是蓝牙往返，先喂一口进度，别让前端 35 秒停滞看门狗先开枪。
         emit_progress(&app, "auth", "检查手表表盘列表…", None, None);
     }
-    let mut vivo_dials = if is_vivo {
+    let mut vivo_dials = if is_vivo_dial {
         control.until_cancelled(vivo_dial_snapshot(&addr)).await?
     } else {
         None
@@ -2462,7 +2583,7 @@ async fn paid_install_inner(
 
         // vivo 逐包空间预检：每装一个都会再吃掉一份 rpk + 一份表盘，整批只查一次算不准。
         // 查不到（老固件/链路忙）就照常装，但要把「未知」写进诊断，别再静默跳过。
-        if is_vivo {
+        if is_vivo_dial {
             // 进批前那次列表查询可能失败（链路忙）：没有列表就没法做「同 ID 先删后装」，
             // 半成品表盘会留在手表上。装第一个包之前再补一次。
             if vivo_dials.is_none() {
@@ -2557,18 +2678,17 @@ async fn paid_install_inner(
         }
         // Includes vivo replacement, where removal precedes the transfer lock.
         control.until_cancelled(target.verify(&addr, &supervisor, generation)).await??;
-        if is_app {
+        let app_package = if is_app {
             crate::diag::trace::stage("validate_quickapp_manifest", Value::Null);
-            let actual = crate::bridge::rpk_package_name(&plain);
-            if actual.is_none()
-                || package_name.as_deref().is_some_and(|expected| actual.as_deref() != Some(expected))
-            {
-                return Err("快应用安装包的包名不匹配".to_string());
-            }
-        }
+            crate::bridge::paid_quick_app_package(
+                &plain, is_vivo, expected_package.as_deref(), package_name.as_deref(),
+            )?
+        } else {
+            String::new()
+        };
         // vivo：先看这张包的 dial_id/version，用于「同 ID 先删后装」和「超时后核实」。
         let mut vivo_expected: Option<(String, Option<u64>)> = None;
-        if is_vivo {
+        if is_vivo_dial {
             if let Ok((dial_id, _package, _version_name, version_code)) =
                 crate::vivo::inspect_dial(&plain)
             {
@@ -2643,7 +2763,7 @@ async fn paid_install_inner(
                 // 只核实 result_timeout：文件已经推完、DialInstall 也发了，手表可能只是回包丢了。
                 // ack_timeout 是传输没完成、根本没走到安装，查列表没有意义，还白等 30 秒。
                 let may_have_installed =
-                    is_vivo && matches!(kind, Some("result_timeout"));
+                    is_vivo_dial && matches!(kind, Some("result_timeout"));
                 let mut found_unconfirmed = None;
                 if may_have_installed {
                     emit_progress(&app, "install", &phase("正在确认手表状态…"), None, None);
@@ -2691,6 +2811,16 @@ async fn paid_install_inner(
                 return Err(msg);
             }
         };
+        crate::market::installed(&state, &addr, crate::market::MarketInstall {
+            product_id: product_id.clone(), variant_id: variant_id.clone(), file_id: file_id.clone(),
+            channel: "formal".into(), app_package,
+            watchface_id: if is_app { String::new() } else {
+                installed_id.clone().unwrap_or_else(|| file["watchface_id"].as_str().unwrap_or_default().into())
+            },
+            sha: file["sha256_plain"].as_str().unwrap_or_default().into(),
+            name: file["file_name"].as_str().unwrap_or_default().into(),
+            version: version.clone(), latest_sha: manifest_sha(&files), ..Default::default()
+        });
         if let Some(id) = installed_id {
             dial_ids.push(id.clone());
             last_id = Some(id);
@@ -2699,7 +2829,7 @@ async fn paid_install_inner(
         completed.push(file_id.clone());
 
         // vivo：给手表一点落盘时间，再刷新列表给下一个包用。
-        if is_vivo {
+        if is_vivo_dial {
             emit_progress(&app, "install", &phase("手表正在保存表盘…"), None, None);
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             emit_progress(&app, "install", &phase("正在刷新手表表盘列表…"), None, None);
@@ -2717,75 +2847,6 @@ async fn paid_install_inner(
         emit_progress(&app, "done", "快应用安装完成", None, None);
         return Ok(json!({ "installed": completed.len(), "doneIds": completed }));
     }
-
-    // 记账：这个设备行现在装着的是哪个版本（更新提醒靠它）。
-    // 写失败不影响安装结果（用户已经装好了），所以忽略错误。
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // 上一次的逐包快照：这次没勾选的包要保留它原来的指纹（否则会被误记成「已最新」）
-    let prev = with_ctx(&state, |c| Ok(load_installs(&c.dir)))
-        .ok()
-        .and_then(|all| {
-            all.into_iter()
-                .find(|r| r.product_id == product_id && r.variant_id == variant_id)
-        });
-    // 只把**真正装完**的包记成最新（中断时没开始的包要保留旧指纹，下次仍提示更新）
-    let installed_ids: Vec<&str> = completed.iter().map(|s| s.as_str()).collect();
-    let mut packages: Vec<InstalledPackage> = Vec::with_capacity(files.len());
-    for f in files.iter() {
-        let wid = f["watchface_id"].as_str().unwrap_or("");
-        let fname = f["file_name"].as_str().unwrap_or("");
-        let latest_sha = f["sha256_plain"].as_str().unwrap_or("");
-        let was_installed = installed_ids.contains(&f["file_id"].as_str().unwrap_or(""));
-        if was_installed {
-            packages.push(InstalledPackage {
-                watchface_id: wid.to_string(),
-                file_name: fname.to_string(),
-                sha: latest_sha.to_string(),
-            });
-            continue;
-        }
-        // 这次没装它：有上次记录就沿用上次指纹（仍会提示更新）；
-        // 上次也没有（新包）且这次没勾 → 不写进快照，下次仍当「新增」提示。
-        // 只有「首次安装 / 老记录还没还原」时退回老口径（记最新，不反复提示）。
-        match &prev {
-            Some(prev) if !prev.packages.is_empty() => {
-                let key = package_key(Some(wid), fname);
-                if let Some(old) = prev
-                    .packages
-                    .iter()
-                    .find(|p| installed_package_key(p) == key)
-                {
-                    packages.push(InstalledPackage {
-                        watchface_id: wid.to_string(),
-                        file_name: fname.to_string(),
-                        sha: old.sha.clone(),
-                    });
-                }
-            }
-            _ if control.is_cancelled() => {}
-            _ => packages.push(InstalledPackage {
-                watchface_id: wid.to_string(),
-                file_name: fname.to_string(),
-                sha: latest_sha.to_string(),
-            }),
-        }
-    }
-    let rec = InstallRecord {
-        product_id: product_id.clone(),
-        variant_id: variant_id.clone(),
-        version: version.clone(),
-        sha: manifest_sha(&files),
-        dials: dial_ids.clone(),
-        packages,
-        at,
-    };
-    let _ = with_ctx(&state, |c| {
-        save_install(&c.dir, rec);
-        Ok(())
-    });
 
     if control.is_cancelled() {
         return Err(CANCELLED_BY_USER.into());
@@ -2875,6 +2936,14 @@ mod tests {
         assert_eq!(package_key(Some("123"), "x.bin"), "id:123");
         assert_eq!(package_key(Some("000000000000"), "x.bin"), "name:x.bin");
         assert_eq!(package_key(Some("  "), "x.bin"), "name:x.bin");
+    }
+
+    #[test]
+    fn renamed_single_package_compares_content() {
+        let old = [InstalledPackage { watchface_id: String::new(), file_name: "old.rpk".into(), sha: "same".into() }];
+        let latest = |sha: &str| json!({"file_name":"new.rpk","sha256_plain":sha});
+        assert_eq!(package_flags(&[latest("same")], &old), vec![(false, false)]);
+        assert!(package_flags(&[latest("changed")], &old)[0].0);
     }
 
     /// 只更新第二个包时，只有它标「需要更新」；没变的不标，新包标 new

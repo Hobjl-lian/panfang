@@ -29,6 +29,8 @@ class MainActivity : TauriActivity() {
   private var webViewUa: String? = null
   private var activeWebView: WebView? = null
   @Volatile private var statusBarDp: Float = 0f
+  private var navigationBarPx = 0
+  private var navigationButtons = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     // App 以浅色页为主：系统栏透明（WebView 顶栏条上色）、图标强制深色，
@@ -41,11 +43,10 @@ class MainActivity : TauriActivity() {
     // 动态获取系统状态栏真实高度并注入 WebView CSS 变量 --pf-status-bar-h（替代写死的 paddingTop）
     ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
       val topPx = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-      if (topPx > 0) {
-        val dp = topPx / resources.displayMetrics.density
-        statusBarDp = dp
-        injectStatusBarInset()
-      }
+      statusBarDp = topPx.coerceAtLeast(0) / resources.displayMetrics.density
+      navigationBarPx = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+      navigationButtons = insets.getInsets(WindowInsetsCompat.Type.tappableElement()).bottom > 0
+      injectSystemInsets()
       insets
     }
     // 兼容 Android 14+ 预测性返回手势的兜底拦截（InstallBackLock）
@@ -99,6 +100,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    activeWebView = null
     setNativeActivityAvailable(false)
     super.onDestroy()
   }
@@ -106,7 +108,13 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     activeWebView = webView
-    injectStatusBarInset()
+    webView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> injectSystemInsets() }
+    injectSystemInsets(64)
+  }
+
+  override fun onResume() {
+    super.onResume()
+    injectSystemInsets(16)
   }
 
   /** 相册视频权限的结果转发给 livephoto 插件（Tauri 的 Plugin 基类不转发） */
@@ -121,16 +129,31 @@ class MainActivity : TauriActivity() {
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
-    if (hasFocus) injectStatusBarInset()
+    if (hasFocus) injectSystemInsets()
   }
 
-  private fun injectStatusBarInset() {
-    val dp = statusBarDp
-    if (dp <= 0f) return
+  private fun injectSystemInsets(retries: Int = 0) {
     val wv = activeWebView ?: return
-    val pxStr = String.format(java.util.Locale.US, "%.1fpx", dp)
-    val js = "document.documentElement&&document.documentElement.style.setProperty('--pf-status-bar-h','$pxStr');"
-    wv.post { runCatching { wv.evaluateJavascript(js, null) } }
+    wv.post {
+      if (wv !== activeWebView) return@post
+      // 首次回调可能早于入口文档，不能把安全区只注入到空白页。
+      if (wv.height == 0 || wv.url.isNullOrBlank() || wv.url == "about:blank" || wv.progress < 100) {
+        if (retries > 0) wv.postDelayed({ injectSystemInsets(retries - 1) }, 125)
+        return@post
+      }
+      val location = IntArray(2)
+      wv.getLocationInWindow(location)
+      val gap = (window.decorView.height - location[1] - wv.height).coerceAtLeast(0)
+      val bottom = (navigationBarPx - gap).coerceAtLeast(0) / resources.displayMetrics.density
+      val tab = if (navigationButtons) bottom else bottom * 0.7f
+      val js = buildString {
+        append("if(document.documentElement){const s=document.documentElement.style;")
+        append("s.setProperty('--pf-status-bar-h','${statusBarDp}px');")
+        append("s.setProperty('--pf-nav-h','${bottom}px');")
+        append("s.setProperty('--pf-tab-inset','${tab}px');}")
+      }
+      runCatching { wv.evaluateJavascript(js, null) }
+    }
   }
 
   /**

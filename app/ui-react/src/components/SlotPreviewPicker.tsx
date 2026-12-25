@@ -176,7 +176,7 @@ export function SlotPreviewPill({
           : `选择表盘组件${count > 0 ? `（${count} 个可切换）` : ""}`
       }
       onClick={onToggle}
-      className={`inline-flex h-9 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-3.5 pf-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pf-primary)] focus-visible:ring-offset-1 ${
+      className={`inline-flex min-h-11 shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-3.5 pf-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pf-primary)] focus-visible:ring-offset-1 ${
         active
           ? "bg-[var(--pf-primary-solid)] font-semibold text-white shadow-sm"
           : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
@@ -187,12 +187,12 @@ export function SlotPreviewPill({
       ) : (
         <SlidersHorizontal className="h-4 w-4 shrink-0" weight="bold" />
       )}
-      <span className="whitespace-nowrap pf-fs-12 leading-none">
+      <span className="whitespace-nowrap pf-fs-13 leading-none">
         {active ? "完成" : "组件"}
       </span>
       {count > 0 ? (
         <span
-          className={`tabular-nums pf-fs-11 leading-none ${
+          className={`tabular-nums pf-fs-13 leading-none ${
             active ? "text-white/70" : "text-[var(--pf-i-45)]"
           }`}
         >
@@ -444,7 +444,7 @@ export function SlotPreviewPanel({
               title="恢复默认"
               disabled={!onResetAll}
               onClick={onResetAll}
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-55)] hover:text-[var(--pf-ink)] pf-press disabled:cursor-default disabled:opacity-50"
+              className="inline-flex h-11 w-11 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-55)] hover:text-[var(--pf-ink)] pf-press disabled:cursor-default disabled:opacity-50"
             >
               <ArrowCounterClockwise className="h-3.5 w-3.5" weight="bold" />
             </button>
@@ -452,10 +452,10 @@ export function SlotPreviewPanel({
           <button
             type="button"
             onClick={onDone}
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[var(--pf-primary-solid)] px-3 font-semibold text-white pf-press"
+            className="inline-flex min-h-11 cursor-pointer items-center gap-1 rounded-full bg-[var(--pf-primary-solid)] px-3 font-semibold text-white pf-press"
           >
             <Check className="h-3.5 w-3.5" weight="bold" />
-            <span className="pf-fs-11 leading-none">完成</span>
+            <span className="pf-fs-13 leading-none">完成</span>
           </button>
         </div>
       </div>
@@ -507,7 +507,7 @@ export function SlotPreviewPanel({
                   )}
                 </div>
                 <span
-                  className={`mt-1 w-full truncate px-0.5 text-center pf-fs-11 font-medium leading-tight ${
+                  className={`mt-1 w-full truncate px-0.5 text-center pf-fs-13 font-medium leading-tight ${
                     selected
                       ? "text-[var(--pf-primary)]"
                       : "text-[var(--pf-i-55)]"
@@ -516,7 +516,7 @@ export function SlotPreviewPanel({
                   {variant.name}
                 </span>
                 {selected ? (
-                  <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--pf-primary)] text-white shadow-sm">
+                  <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--pf-primary-solid)] text-white shadow-sm">
                     <Check className="h-2.5 w-2.5" weight="bold" />
                   </span>
                 ) : null}
@@ -540,13 +540,13 @@ export function SlotChoice({active, picked, label, onClick}: {
       type="button"
       aria-pressed={active}
       onClick={onClick}
-      className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 pf-press ${
+      className={`inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 pf-press ${
         active
           ? "bg-[var(--pf-primary-solid)] font-semibold text-white"
           : "bg-[var(--pf-bg-5)] font-medium text-[var(--pf-ink)]"
       }`}
     >
-      <span className="max-w-[140px] truncate pf-fs-11 leading-none">
+      <span className="max-w-[140px] truncate pf-fs-13 leading-none">
         {label}
       </span>
       {picked ? (

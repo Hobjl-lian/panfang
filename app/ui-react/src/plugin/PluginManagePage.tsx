@@ -5,7 +5,9 @@ import {
   CaretRight, FolderOpen, Plug, PuzzlePiece,
 } from "@phosphor-icons/react";
 import { PfButton, PfTextButton, PfSwitch } from "../components/Button";
+import { ConfirmDialog } from "../components/ModalSheet";
 import { BoundedScroll, EmptyState } from "../components/PageElements";
+import { affectedWorksForPlugin } from "../app/resourceRecords";
 import { hasTauri } from "../tauri";
 import {
   cleanupStagedAbp,
@@ -35,7 +37,7 @@ import type { InstalledPluginInfo, PluginUpdateEntry } from "./types";
 export interface PluginManagePageProps {
   onBack: () => void;
   onOpenDetail: (pluginId: string) => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, kind?: "success" | "info" | "error") => void;
 }
 
 export function PluginManagePage({
@@ -71,7 +73,7 @@ export function PluginManagePage({
       setLoadFailed(false);
     } catch {
       setLoadFailed(true);
-      onToast?.("无法读取插件列表，请稍后重试");
+      onToast?.("无法读取插件列表，请稍后重试", "error");
     } finally {
       setLoading(false);
     }
@@ -116,13 +118,15 @@ export function PluginManagePage({
       });
       if (result) await loadPlugins();
     } catch {
-      onToast?.("无法导入，请检查插件文件");
+      onToast?.("无法导入，请检查插件文件", "error");
     } finally {
       setImporting(false);
     }
   };
 
-  const handleToggleEnabled = async (plugin: InstalledPluginInfo, nextEnabled: boolean) => {
+  const [disableConfirm, setDisableConfirm] = useState<{ plugin: InstalledPluginInfo; works: string[] } | null>(null);
+
+  const runToggleEnabled = async (plugin: InstalledPluginInfo, nextEnabled: boolean) => {
     if (!hasTauri || busyPluginId) return;
     setBusyPluginId(plugin.pluginId);
     try {
@@ -130,10 +134,24 @@ export function PluginManagePage({
       await loadPlugins();
       onToast?.(nextEnabled ? `已启用「${plugin.name}」` : `已停用「${plugin.name}」`);
     } catch {
-      onToast?.("未能更改插件状态，请重试");
+      onToast?.("未能更改插件状态，请重试", "error");
     } finally {
       setBusyPluginId(null);
     }
+  };
+
+  const handleToggleEnabled = async (plugin: InstalledPluginInfo, nextEnabled: boolean) => {
+    if (!hasTauri || busyPluginId) return;
+    if (!nextEnabled) {
+      const market = findMarketSummaryForInstalled(cachedSummaries, plugin);
+      const update = findUpdateEntryForPlugin(syncState.updates, plugin);
+      const works = affectedWorksForPlugin(plugin.pluginId, plugin.manifest?.id, market?.id, update?.pluginId);
+      if (works.length > 0) {
+        setDisableConfirm({ plugin, works });
+        return;
+      }
+    }
+    await runToggleEnabled(plugin, nextEnabled);
   };
 
   const handleUpdatePlugin = async (
@@ -214,6 +232,25 @@ export function PluginManagePage({
           )}
         </div>
       </BoundedScroll>
+      <ConfirmDialog
+        open={!!disableConfirm}
+        title="停用共享插件？"
+        itemName={disableConfirm?.plugin.name}
+        description={
+          disableConfirm
+            ? `停用后可能影响「${disableConfirm.works.join("」「")}」的正常使用或补传功能，默认建议保留启用。`
+            : ""
+        }
+        cancelLabel="保留启用"
+        confirmLabel="仍要停用"
+        danger="soft"
+        onCancel={() => setDisableConfirm(null)}
+        onConfirm={() => {
+          const target = disableConfirm?.plugin;
+          setDisableConfirm(null);
+          if (target) void runToggleEnabled(target, false);
+        }}
+      />
     </div>
   );
 }

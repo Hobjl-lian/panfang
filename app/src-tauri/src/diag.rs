@@ -86,24 +86,24 @@ pub fn set_phone_info(model: &str, os: &str) {
 const WEBVIEW_MIN_MAJOR: u32 = 83;
 
 /// 读安卓侧启动时写的 WebView 探测结果（`MainActivity.writeWebViewProbe`），
-/// 版本够不着界面门槛就上报一次。
+/// 仅在主版本低于最低要求时上报兼容性信息。
 ///
-/// 为什么走文件、为什么这事必须在这里做：这一档 WebView 可能连前端 JS 都解析不了，
-/// 界面根本没机会跑起来 —— 命令桥与打点接口对它全是空的，只有原生侧能说话。
-/// 上报的价值是「到底几台手机踩了这个坑」：一个人就帮他自己修，一批人才值得做兼容构建。
+/// 旧版 WebView 可能无法解析前端脚本，导致界面和命令桥无法初始化。
+/// 原生侧通过文件读取探测结果，不依赖前端启动。
+/// 上报结果用于评估受影响的系统版本和机型范围。
 pub fn report_webview_probe(dir: &std::path::Path) {
     let Ok(text) = std::fs::read_to_string(dir.join("webview_probe")) else {
         return;
     };
     let Some(major) = webview_major(&text) else { return };
-    // 版本够用的用户不报：省上报量，也只关心够不着门槛的这一群。
+    // 跳过已满足最低版本要求的 WebView。
     if major >= WEBVIEW_MIN_MAJOR {
         return;
     }
     let ua = probe_field(&text, "ua=").unwrap_or_default();
     let provider = probe_field(&text, "provider=").unwrap_or_default();
-    // 机型是 Kotlin 侧一起写进来的（Rust 这边登记手机型号要等 connkeep 的异步探测，
-    // 这条上报赶在它前面），既进正文也当 device_model，后台不用再靠 IP 猜是谁。
+    // 此时 connkeep 的异步机型探测可能尚未完成。
+    // 使用安卓侧随探测结果写入的机型填充消息和 device_model。
     let model = probe_field(&text, "model=").unwrap_or_default();
     // 同一台手机、同一套版本组合只报一次 —— 进程重启后节流表是空的，
     // 不靠这个标记的话每启动一次就重发一次。

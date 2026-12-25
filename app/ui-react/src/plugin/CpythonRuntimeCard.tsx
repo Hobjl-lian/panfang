@@ -15,7 +15,7 @@ export interface CpythonRuntimeCardProps {
   /** 资产就绪后回调（用于触发 waiting_runtime 插件重新初始化） */
   onReady?: () => void;
   /** 外部轻提示 */
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, kind?: "success" | "info" | "error") => void;
 }
 
 export function CpythonRuntimeCard({ onReady, onToast }: CpythonRuntimeCardProps) {
@@ -84,7 +84,7 @@ export function CpythonRuntimeCard({ onReady, onToast }: CpythonRuntimeCardProps
       if (next.stage === "ready") {
         onReady?.();
       } else if (next.error) {
-        onToast?.("下载失败，请重试");
+        onToast?.("下载失败，请重试", "error");
       }
     } finally {
       setBusy(false);
@@ -92,20 +92,18 @@ export function CpythonRuntimeCard({ onReady, onToast }: CpythonRuntimeCardProps
   };
 
   const handleCancel = async () => {
-    try {
-      const ok = await cancelCpythonRuntimeDownload();
-      if (ok) {
-        setStatus((prev) => ({
-          ...prev,
-          stage: "canceled",
-          message: "已取消下载，可随时点击恢复下载",
-          error: null,
-        }));
-        onToast?.("已取消下载");
-      }
-    } catch {
-      onToast?.("未能取消下载，请重试");
+    const ok = await cancelCpythonRuntimeDownload().catch(() => false);
+    if (!ok) {
+      onToast?.("未能取消下载，请重试", "error");
+      return;
     }
+    setStatus((prev) => ({
+      ...prev,
+      stage: "canceled",
+      message: "已取消下载，可随时点击恢复下载",
+      error: null,
+    }));
+    onToast?.("已取消下载");
   };
 
   const pctDisplay = Math.round(status.progress * 100);

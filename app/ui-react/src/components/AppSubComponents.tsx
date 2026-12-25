@@ -94,7 +94,7 @@ export function DiagSupportActions({
           </p>
           {localCheck !== "checking" && (localCheck === "clear" && !forceSubmit ? <>
             <p className="pf-fs-13 leading-relaxed text-[var(--pf-i-70)] text-balance">
-              最近半小时没有失败或崩溃记录，可能只是偶发。先不用提交，避免占用排查资源；如果确实还有问题，再点下面。
+              问题仍然存在吗？
             </p>
             <PfButton fullWidth variant="secondary" onClick={() => setForceSubmit(true)}>
               确实还有问题
@@ -105,7 +105,7 @@ export function DiagSupportActions({
           </> : <>
             <p className="pf-fs-13 leading-relaxed text-[var(--pf-i-70)] text-balance">
               {localCheck === "clear"
-                ? "没有异常也可以提交，系统会先做规则判断，不会直接占用人工排查。"
+                ? "请选择遇到的问题，继续排查。"
                 : "尚未上传排查信息。如果问题仍存在，请选择遇到的问题，上传脱敏日志继续排查。"}
             </p>
             {([["connect", "连接失败"], ["install", "安装失败"], ["other", "其他问题"]] as const).map(([scene, label]) =>

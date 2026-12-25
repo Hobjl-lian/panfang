@@ -460,6 +460,41 @@ describe("Phase 4：ext.bundledResources DAG 拓扑排序、去重、环检测�
     assert.equal(queue.isUnsubscribed(), true);
   });
 
+  it("慢速传输与断线等待保留原任务，等待设备回执后才可释放", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const queue = mockQueueEvents();
+    const active: (string | null)[] = [];
+    const task = waitForPluginQueueTask(async () => "job", value => value, {
+      subscribe: queue.subscribe, onTask: id => active.push(id),
+    });
+    const emit = await queue.listener;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    emit({ taskId: "job", status: "installing", progress: 0.2 });
+    t.mock.timers.tick(4 * 60_000);
+    emit({ taskId: "job", status: "waiting_device" });
+    t.mock.timers.tick(4 * 60_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(active, ["job"]);
+    emit({ taskId: "job", status: "succeeded", moduleId: "clock", rebootRequired: true });
+    const { terminal } = await task;
+    assert.equal(terminal?.ok, true);
+    assert.equal(terminal?.moduleId, "clock");
+    assert.equal(terminal?.rebootRequired, true);
+    assert.deepEqual(active, ["job", null]);
+    assert.equal(queue.isUnsubscribed(), true);
+  });
+
+  it("不同依赖路径声明的最低版本取较高值", () => {
+    const plan = buildBundledResourcesPlan("root", [
+      { id: "helper", mode: "required", minVersion: "2.8", versionCode: 9 },
+      { id: "app", mode: "required" },
+    ], id => id === "app" ? [{ id: "helper", mode: "required", minVersion: "2.10", versionCode: 10 }] : []);
+    assert.equal(plan.ok, true);
+    assert.deepEqual(plan.ordered.map(node => node.id), ["helper", "app"]);
+    assert.equal(plan.ordered[0].minVersion, "2.10");
+    assert.equal(plan.ordered[0].versionCode, 10);
+  });
+
   it("P1-6：保留原有安装，取消失败及无卸载能力的插件不计入回退", async () => {
     const plan = buildBundledResourcesPlan("root", [
       { id: "app", name: "既有快应用", mode: "required" },
@@ -1085,6 +1120,9 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
           assert.equal(stage2Calls, 1);
           assert.equal(getTwoStageInstallState()?.phase, "stage2_running");
           assert.equal(getTwoStageInstallState()?.taskId, "companion-task");
+        } else if (status === "canceled") {
+          assert.equal(stage2Calls, 0);
+          assert.equal(getTwoStageInstallState(), null);
         } else {
           assert.equal(stage2Calls, 0);
           assert.equal(getTwoStageInstallState()?.phase, "failed");
@@ -1200,7 +1238,7 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
     assert.equal(execBlocked.ok, false);
     assert.equal(execBlocked.abortedBeforeRoot, true);
     assert.deepEqual(calledNodes, []);
-    assert.match(execBlocked.error ?? "", /硬依赖/);
+    assert.match(execBlocked.error ?? "", /必要组件/);
 
     // 场景 C：Phase4InstallOverlayStore 确认后不得清空弹层，进度更新正确作用到各条目
     const store = new Phase4InstallOverlayStore();
@@ -1240,7 +1278,10 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
     );
     assert.equal(store.getSnapshot().bundled?.executing, false);
     assert.equal(store.getSnapshot().bundled?.executionItems[1].status, "succeeded");
-    store.closeBundledSheet();
+    const proceed = store.waitForPartialDecision();
+    store.closeBundledSheet(true);
+    assert.equal(await proceed, true);
+    assert.equal(await store.waitForPartialDecision(), false);
     assert.equal(store.getSnapshot().bundled, null);
   });
 
@@ -1687,5 +1728,86 @@ describe("插件安装面向用户的错误提示", () => {
     assert.equal(pluginErrorText(new Error("下载失败：SHA-256 不一致")), "文件校验未通过，请重新下载");
     assert.match(pluginErrorText("等待手环响应超时"), /蓝牙/);
     assert.match(pluginErrorText("旧表盘已卸载，新表盘安装未完成，请重新安装"), /旧表盘已卸载/);
+  });
+});
+
+describe("安装队列状态找回", () => {
+  it("漏掉通知时，从排队转入写入，再按真实回执结束", async () => {
+    const queue = mockQueueEvents();
+    const phases: (string | null)[] = [];
+    const statuses = ["queued", "running", "succeeded"] as const;
+    let index = 0;
+    const { terminal } = await waitForPluginQueueTask(async () => "job", value => value, {
+      subscribe: queue.subscribe, pollMs: 1, timeoutMs: 500,
+      onStatus: state => phases.push(state),
+      query: async taskId => ({ taskId, status: statuses[index++], moduleId: "corona", rebootRequired: true }),
+    });
+    assert.deepEqual(phases, ["queued", "running", null]);
+    assert.equal(terminal?.ok, true);
+    assert.equal(terminal?.moduleId, "corona");
+    assert.equal(terminal?.rebootRequired, true);
+    assert.equal(queue.isUnsubscribed(), true);
+  });
+
+  it("查询期间来了新进度，不能用迟到的排队快照重新显示取消按钮", async () => {
+    const queue = mockQueueEvents();
+    let count = 0;
+    const phases: (string | null)[] = [];
+    const { terminal } = await waitForPluginQueueTask(async () => "job", value => value, {
+      subscribe: queue.subscribe, pollMs: 1, timeoutMs: 500,
+      onStatus: state => phases.push(state),
+      query: async taskId => {
+        if (!count++) {
+          queue.emit({ taskId, status: "installing", progress: 0.5 });
+          return { taskId, status: "queued" };
+        }
+        return { taskId, status: "succeeded", themeId: "blue" };
+      },
+    });
+    assert.deepEqual(phases, ["running", null]);
+    assert.equal(terminal?.themeId, "blue");
+  });
+
+  it("查不到任务时提示核对，失败和取消保留具体原因", async () => {
+    for (const status of ["unknown", "failed", "canceled"] as const) {
+      const { terminal } = await waitForPluginQueueTask(async () => "job", value => value, {
+        subscribe: mockQueueEvents().subscribe, timeoutMs: 500,
+        query: async taskId => ({ taskId, status, error: "请先在手环安装 Corona 主题引擎" }),
+      });
+      assert.equal(terminal?.ok, false);
+      assert.match(terminal!.message, status === "unknown" ? /设备页查看/ : status === "failed" ? /Corona/ : /取消/);
+    }
+  });
+
+  it("配套模块要求重启时保留主程序，不触发素材传送", async () => {
+    startTwoStageProgress({ resourceId: "test", resourceName: "test", deliveryMode: "companion", pluginName: "test" });
+    try {
+      let dispatched = false;
+      const result = await completeQueuedCanopusCompanionInstall(
+        async () => ({ ok: true, supported: true, taskId: "job", message: "已排队" }),
+        async () => { dispatched = true; throw new Error("不能传送"); },
+        { subscribe: mockQueueEvents().subscribe, query: async taskId => ({ taskId, status: "succeeded", rebootRequired: true }) },
+      );
+      assert.equal(dispatched, false);
+      assert.match(result.message, /重启手环并重新激活/);
+      assert.equal(getTwoStageInstallState()?.phase, "stage2_handed_off");
+    } finally { clearTwoStageProgress(); }
+  });
+
+  it("依赖安装暂停时不清理已经装好的项目，也不再安装下一项", async () => {
+    const plan = buildBundledResourcesPlan("root", [
+      { id: "base", name: "主程序", mode: "required" },
+      { id: "mod", name: "模块", mode: "required", dependencies: ["base"] },
+      { id: "next", name: "素材", mode: "required", dependencies: ["mod"] },
+    ]);
+    const calls: string[] = [];
+    const res = await executeBundledInstallPlan({ plan, installNode: async node => {
+      calls.push(node.id);
+      if (node.id === "mod") return { ok: true, pause: "请先重启" };
+      return { ok: true, rollback: async () => { calls.push("rollback"); } };
+    } });
+    assert.deepEqual(calls, ["base", "mod"]);
+    assert.equal(res.abortedBeforeRoot, true);
+    assert.equal(res.error, "请先重启");
   });
 });

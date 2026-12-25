@@ -18,7 +18,7 @@ export function indexAppRequirements(
   };
   for (const product of products) {
     for (const variant of product.variants) {
-      add(product.ext?.requiredPlugin ?? variant.ext?.requiredPlugin, product.name,
+      add(variant.ext?.requiredPlugin === undefined ? product.ext?.requiredPlugin : variant.ext.requiredPlugin, product.name,
         variant.watchface_id, variant.package_name, variant.packageName);
     }
   }

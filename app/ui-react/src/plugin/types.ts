@@ -827,6 +827,9 @@ export interface RequiredPlugin {
 }
 
 export interface ResourcePluginExt {
+  resourceProfile?: import("../app/resourceProfile").ResourceProfile;
+  featurePlugin?: RequiredPlugin | null;
+  installerPlugin?: RequiredPlugin | null;
   requiredPlugin?: RequiredPlugin | null;
   deliveryMode?: PluginDeliveryMode | string;
   pluginId?: string | null;
@@ -869,6 +872,7 @@ export interface TwoStageInstallState {
   pluginId?: string | null;
   pluginName: string;
   phase: TwoStageInstallPhase;
+  queueStatus?: "queued" | "running" | null;
   stage1Label: string;
   stage2Label: string;
   taskId?: string | null;

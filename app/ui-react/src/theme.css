@@ -65,6 +65,8 @@
   --pf-bd-2: rgba(0, 0, 0, 0.02);
   --pf-bd-4: rgba(0, 0, 0, 0.04);
   --pf-bd-5: rgba(0, 0, 0, 0.05);
+  --pf-bd-6: rgba(0, 0, 0, 0.06);
+  --pf-bd-8: rgba(0, 0, 0, 0.08);
   --pf-bd-10: rgba(0, 0, 0, 0.1);
   --pf-bd-15: rgba(0, 0, 0, 0.15);
   --pf-bd-20: rgba(0, 0, 0, 0.2);
@@ -101,6 +103,8 @@
   --pf-ok-solid: #34c759;
   --pf-amber: #855308;
   --pf-amber-solid: #d4973b;
+  --pf-update-bg: #ffc36b;
+  --pf-update-ink: #4d2c04;
   --pf-amber-10: rgba(212, 151, 59, 0.1);
   --pf-amber-15: rgba(212, 151, 59, 0.15);
   --pf-gold-soft: rgba(212, 151, 59, 0.16);
@@ -199,6 +203,8 @@
   --pf-bd-2: rgba(255, 255, 255, 0.035);
   --pf-bd-4: rgba(255, 255, 255, 0.04);
   --pf-bd-5: rgba(255, 255, 255, 0.045);
+  --pf-bd-6: rgba(255, 255, 255, 0.07);
+  --pf-bd-8: rgba(255, 255, 255, 0.09);
   --pf-bd-10: rgba(255, 255, 255, 0.12);
   --pf-bd-15: rgba(255, 255, 255, 0.16);
   --pf-bd-20: rgba(255, 255, 255, 0.2);
@@ -231,6 +237,8 @@
   --pf-ok-solid: #2fb85a;
   --pf-amber: #e8b45c;
   --pf-amber-solid: #c9963f;
+  --pf-update-bg: #e8b45c;
+  --pf-update-ink: #321e06;
   --pf-amber-10: rgba(232, 180, 92, 0.16);
   --pf-amber-15: rgba(232, 180, 92, 0.2);
   --pf-gold-soft: rgba(232, 180, 92, 0.18);
