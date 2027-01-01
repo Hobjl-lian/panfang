@@ -54,7 +54,10 @@ function coordinate(root: Element) {
     }, 320);
   };
 
-  const onScroll = () => settle(true);
+  // scroll 不冒泡。每个列表只在捕获阶段监听一次，横滑橱窗与纵向列表共用停播计时器。
+  const onScroll = (event: Event) => {
+    if (event.target === root || (event.target instanceof Element && event.target.hasAttribute("data-pf-hscroll"))) settle(true);
+  };
   const onStateChange = () => settle(false);
 
   const observer = new IntersectionObserver(entries => {
@@ -64,7 +67,7 @@ function coordinate(root: Element) {
     }
     settle(false);
   }, { root, threshold: [0, 0.1] });
-  root.addEventListener("scroll", onScroll, { passive: true });
+  root.addEventListener("scroll", onScroll, { passive: true, capture: true });
   document.addEventListener("visibilitychange", onStateChange);
   reduce.addEventListener("change", onStateChange);
 
@@ -82,7 +85,7 @@ function coordinate(root: Element) {
         observer.disconnect();
         clearTimeout(timer);
         lists.delete(root);
-        root.removeEventListener("scroll", onScroll);
+        root.removeEventListener("scroll", onScroll, true);
         document.removeEventListener("visibilitychange", onStateChange);
         reduce.removeEventListener("change", onStateChange);
       }
@@ -95,6 +98,7 @@ export interface CoverProps {
   url: string;
   fallback: string;
   forceActive?: boolean;
+  frozen?: boolean;
   loop?: boolean;
 }
 
@@ -115,12 +119,12 @@ export function useCoverMotionAllowed(enabled: boolean) {
   return enabled && allowed;
 }
 
-export function useCoverPlayback(ref: React.RefObject<HTMLElement | null>, url: string, forceActive?: boolean) {
+export function useCoverPlayback(ref: React.RefObject<HTMLElement | null>, url: string, forceActive?: boolean, frozen = false) {
   const visible = useContext(CoverPlaybackVisible);
   const [requested, request] = useState(false);
   const [active, setActive] = useState(false);
   const controlled = forceActive !== undefined;
-  const explicitlyActive = useCoverMotionAllowed(forceActive === true);
+  const explicitlyActive = useCoverMotionAllowed(forceActive === true && !frozen);
 
   useLayoutEffect(() => {
     if (controlled) return;
@@ -181,10 +185,10 @@ async function prepare(styles: ShowcaseStyleItem[], signal?: AbortSignal) {
   return { images, movie, sheet, plate, slots, icons, perStyleOverlays };
 }
 
-export default React.memo(function CollectionCover({ url, fallback, forceActive, loop = forceActive === undefined }: CoverProps) {
+export default React.memo(function CollectionCover({ url, fallback, forceActive, frozen, loop = forceActive === undefined }: CoverProps) {
   const ref = useRef<HTMLCanvasElement>(null);
   const controlled = forceActive !== undefined;
-  const { active, manifest } = useCoverPlayback(ref, url, forceActive);
+  const { active, manifest } = useCoverPlayback(ref, url, forceActive, frozen);
   const elapsed = useRef(0);
   const [assets, setAssets] = useState<Awaited<ReturnType<typeof prepare>>>();
   const [failed, setFailed] = useState(false);
@@ -204,7 +208,7 @@ export default React.memo(function CollectionCover({ url, fallback, forceActive,
 
   useLayoutEffect(() => {
     const canvas = ref.current;
-    if (controlled && !active && canvas) {
+    if (forceActive === false && canvas) {
       elapsed.current = 0;
       canvas.style.opacity = "0";
     }
@@ -214,8 +218,8 @@ export default React.memo(function CollectionCover({ url, fallback, forceActive,
     const { images, movie, sheet, plate, slots, icons, perStyleOverlays } = assets;
     const [w, h] = manifest.screen;
     // 以表盘原生分辨率绘制动态封面，避免 212×520 等窄屏被压到 106×260 导致高分屏发糊
-    canvas.width = w;
-    canvas.height = h;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
@@ -256,7 +260,7 @@ export default React.memo(function CollectionCover({ url, fallback, forceActive,
     };
     draw(last);
     return () => cancelAnimationFrame(id);
-  }, [active, assets, manifest, controlled, loop]);
+  }, [active, assets, manifest, controlled, forceActive, loop]);
   return <>
     <img src={failed ? fallback : poster.href} onError={() => setFailed(true)}
       alt="" className="w-full h-full block object-cover" loading="lazy" decoding="async" />

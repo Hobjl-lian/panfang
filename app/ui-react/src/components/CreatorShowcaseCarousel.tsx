@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useCreatorPaused } from "./CreatorPlayback";
 import DialPreviewFrame from "../DialPreviewFrame";
 import { useCoverMotionAllowed } from "./CollectionCover";
 
@@ -10,7 +11,9 @@ interface ShowcaseItem {
 
 interface CreatorShowcaseCarouselProps<T extends ShowcaseItem> {
   items: T[];
-  renderCover: (item: T, active: boolean) => ReactNode;
+  centerMemory?: { current: string | null };
+  renderCover: (item: T, centered: boolean, frozen: boolean) => ReactNode;
+  frozen?: boolean;
   onSelect: (item: T) => void;
   /** 首次加载模板期间保留与真实展柜完全一致的高度和轮廓，防止下方入口卡下跳。 */
   loading?: boolean;
@@ -18,7 +21,7 @@ interface CreatorShowcaseCarouselProps<T extends ShowcaseItem> {
 }
 
 export default function CreatorShowcaseCarousel<T extends ShowcaseItem>({
-  items, renderCover, onSelect, loading, fallbackScreen = [336, 480],
+  centerMemory, items: incoming, renderCover: renderIncoming, onSelect, loading, frozen = false, fallbackScreen = [336, 480],
 }: CreatorShowcaseCarouselProps<T>) {
   const [position, setPosition] = useState(0);
   const [dragOffset, setDragOffset] = useState(0);
@@ -26,9 +29,37 @@ export default function CreatorShowcaseCarousel<T extends ShowcaseItem>({
   const [focused, setFocused] = useState(false);
   const gesture = useRef<{ id: number; x: number; y: number; horizontal: boolean } | null>(null);
   const suppressClick = useRef(false);
-  const canRotate = useCoverMotionAllowed(items.length > 1);
+  const paused = useCreatorPaused(frozen);
+  const motionAllowed = useCoverMotionAllowed(true);
+  // 网络回包可能在退出滑动途中替换封面地址。已起播的卡片保留原节点，入场仍可填充静态图。
+  const lastLive = useRef<Pick<CreatorShowcaseCarouselProps<T>, "items" | "renderCover"> | null>(null);
+  const held = paused ? lastLive.current : null;
+  const items = held?.items ?? incoming;
+  const renderCover = held?.renderCover ?? renderIncoming;
+  useLayoutEffect(() => {
+    if (!paused) lastLive.current = items.length ? { items, renderCover } : null;
+  }, [paused, items, renderCover]);
+  // 目录分页补齐、授权刷新和从编辑器返回时，按作品而非旧序号恢复中心。
+  const anchor = useRef({ offset: 0, position: 0, id: centerMemory?.current });
+  const retained = position === anchor.current.position && anchor.current.id
+    ? items.findIndex(item => item.id === anchor.current.id) : -1;
+  const offsetIndex = retained < 0 ? anchor.current.offset : retained - position;
+  useLayoutEffect(() => {
+    if (!items.length) return;
+    const id = items[((position + offsetIndex) % items.length + items.length) % items.length].id;
+    anchor.current = { position, id, offset: offsetIndex };
+    if (centerMemory) centerMemory.current = id;
+  }, [position, offsetIndex, items, centerMemory]);
+  const canRotate = !paused && motionAllowed && items.length > 1;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!paused && motionAllowed) return;
+    gesture.current = null;
+    setDragOffset(0);
+    setInteracting(false);
+  }, [paused, motionAllowed]);
+
+  useLayoutEffect(() => {
     if (!canRotate || interacting || focused) return;
     const timer = window.setTimeout(() => setPosition(value => value + 1), 4500);
     return () => window.clearTimeout(timer);
@@ -82,11 +113,11 @@ export default function CreatorShowcaseCarousel<T extends ShowcaseItem>({
       </section>
     );
   }
-  const indexAt = (slot: number) => ((slot % count) + count) % count;
+  const indexAt = (slot: number) => (((slot + offsetIndex) % count) + count) % count;
   const current = indexAt(position);
 
   function startGesture(event: PointerEvent<HTMLDivElement>) {
-    if (!event.isPrimary || event.button !== 0 || gesture.current) return;
+    if (paused || !event.isPrimary || event.button !== 0 || gesture.current) return;
     gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, horizontal: false };
     suppressClick.current = false;
     setFocused(false);
@@ -172,7 +203,7 @@ export default function CreatorShowcaseCarousel<T extends ShowcaseItem>({
             >
               <DialPreviewFrame screen={item.screen} width={width} height={height}>
                 <div className="relative size-full pointer-events-none">
-                  {renderCover(item, centered)}
+                  {renderCover(item, centered, paused || !motionAllowed)}
                 </div>
               </DialPreviewFrame>
             </button>
@@ -183,7 +214,7 @@ export default function CreatorShowcaseCarousel<T extends ShowcaseItem>({
         {items[current].name}
       </p>
       <div className="mt-1 flex h-4 items-center justify-center gap-1.5" aria-hidden="true">
-        {count > 1 && items.map((item, index) => (
+        {count > 7 ? <span className="pf-fs-12 tabular-nums text-[var(--pf-muted)]">{current + 1} / {count}</span> : count > 1 && items.map((item, index) => (
           <span
             key={item.id}
             className={`h-1.5 rounded-full motion-safe:transition-all ${index === current ? "w-4 bg-[var(--pf-primary)]" : "w-1.5 bg-[var(--pf-i-20)]"}`}

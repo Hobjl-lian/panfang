@@ -1,6 +1,6 @@
 import type { InstalledDial, InstalledQuickApp } from "./types";
-import { forgetDeviceSection, parseDeviceRuntime, parseDevicePacks, type DeviceRuntime, type DevicePack } from "./deviceSections";
-import { clearResourceRecords } from "./resourceRecords";
+import { forgetDeviceSection, parseDeviceRuntime, parseDevicePacks, type DeviceRuntime, type DevicePack } from "./deviceSections.ts";
+import { clearResourceRecords } from "./resourceRecords.ts";
 
 const STORAGE_KEY = "panfang:device-snapshots";
 const VERSION = 1;
@@ -95,6 +95,11 @@ function persist() {
   } catch {
     // 设备切换不依赖 localStorage 写入成功。
   }
+}
+
+export function deviceSnapshotAddresses(): string[] {
+  load();
+  return [...snapshots.keys()];
 }
 
 export function readDeviceSnapshot(addr: string, touch = false): DeviceSnapshot | undefined {

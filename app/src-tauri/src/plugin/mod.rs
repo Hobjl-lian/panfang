@@ -35,7 +35,7 @@ pub(crate) use transfer_scheduler::{device_transfer_lock, normalize_device_addr}
 
 type MainWindow = tauri::WebviewWindow;
 
-fn require_main(window: &MainWindow) -> Result<(), String> {
+pub(crate) fn require_main(window: &MainWindow) -> Result<(), String> {
     if window.label() == "main" {
         Ok(())
     } else {

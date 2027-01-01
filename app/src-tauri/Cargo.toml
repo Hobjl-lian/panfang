@@ -1,6 +1,6 @@
 [package]
 name = "wf_installer"
-version = "0.6.2"
+version = "0.6.8"
 description = "小米 Vela 设备表盘安装工具（个人/私域使用）"
 edition = "2024"
 default-run = "wf_installer"
@@ -32,6 +32,10 @@ parking_lot = "0.12"
 reqwest = { version = "0.12.22", features = ["json", "rustls-tls", "cookies", "multipart", "gzip"], default-features = false }
 reqwest_cookie_store = "0.8.0"
 url = "2.5.8"
+chrono = "0.4"
+iana-time-zone = "0.1"
+tempfile = "3.27.0"
+zeroize = "1"
 base64 = "0.22.1"
 sha1 = "0.10.6"
 sha2 = "0.10.9"
@@ -69,11 +73,12 @@ pluginwebview = { path = "plugins/pluginwebview" }
 # 直接依赖，确保 tauri CLI 的安卓插件扫描能发现它（它是 bluetooth 的二级依赖）
 btclassic-spp = { path = "../../repos/AstroBox-NG/src-tauri/plugins/btclassic-spp" }
 
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
 jni = "0.21"
-tempfile = "3.27.0"
 
 [patch.crates-io]
 # 安卓页面销毁后仍须完成后台插件回调，避免直接退出进程。

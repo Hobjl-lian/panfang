@@ -90,13 +90,13 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
     genRendering,
     genSaving,
     genCanvasRef,
+    drawGenPreview,
     genOverlayUrl,
     genLiveDrag,
     setGenExitAsk,
     genDrag,
     canvasScreen,
     showToast,
-    genPoppedHistoryRef,
     pickGenPhoto,
     setGenParam,
     resetGenLayer,
@@ -111,6 +111,8 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
     saveGenWallpapers,
   } = useAppCtx();
 
+  // 模板可能先于延迟模块就绪，画布挂载时补画首帧。
+  React.useLayoutEffect(() => { drawGenPreview() }, [genPlan])
   const previewHeight = usePreviewHeight(206, genSessionMade ? 494 : 430);
   const focusLayer = (index: number) => {
     setGenActive(index);
@@ -345,14 +347,13 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
                   onBack={() => {
                     if (genRendering) return;
                     if (!trial && genDirty) {
-                      genPoppedHistoryRef.current = false;
                       setGenExitAsk(true);
                     } else goBackOr("main/manage");
                   }}
                   right={
                     tools?.editing ? undefined : <PfPillButton
                       aria-label={trial ? "生成作品" : "保存并返回"}
-                      disabled={genRendering || !genDirty || missingAssets}
+                      disabled={genRendering || (!genDirty && !(trial && genSessionMade > 0)) || missingAssets}
                       onClick={() => void saveGenWallpapers()}
                     >
                       {genRendering && genSaving ? <CircleNotch className="animate-spin" /> : (
@@ -457,7 +458,7 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
                             type="button"
                             aria-pressed={genActive === idx}
                             onClick={() => focusLayer(idx)}
-                            className={`h-8 px-3 min-w-16 rounded-full pf-fs-13 whitespace-nowrap cursor-pointer ${genActive === idx
+                            className={`min-h-10 px-3 min-w-16 rounded-full pf-fs-13 whitespace-nowrap cursor-pointer ${genActive === idx
                               ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold"
                               : "text-[var(--pf-muted)] font-medium"}`}
                           >
@@ -495,7 +496,7 @@ export function WallpaperGenPage({ trial = false, tools }: { trial?: boolean; to
                 {/* 底部固定：只留生成按钮 */}
                 <div
                   data-pf-bottombar
-                  className="px-4 pt-2 safe-bottom-panel bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col gap-2 shrink-0 z-30"
+                  className="px-4 pt-3 safe-bottom-panel pf-bottom-panel flex flex-col gap-2 shrink-0 z-30"
                 >
                   {tools?.editing ? <p className="pf-note py-3 text-center">点选表盘上的组件，切换显示内容</p> : missingAssets ? (
                     <p role="alert" className="pf-note py-2 text-center">相框素材不完整，请联网后重新打开</p>

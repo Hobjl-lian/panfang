@@ -1,5 +1,5 @@
 import { SheetLayer, SheetPresence } from "./ModalSheet"
-import { installIssue, missingPurchase, unknownInstall } from "../app/installIssues";
+import { installIssue, missingPurchase } from "../app/installIssues";
 import { Cpu, Package, SquaresFour, Check, MagnifyingGlass, WarningCircle, Watch, Info, PuzzlePiece } from "@phosphor-icons/react"
 import { PfButton, PfButtonGroup, PfTextButton } from "./Button"
 
@@ -7,7 +7,7 @@ export type InstallSheetPhase = "idle" | "installing" | "done" | "error"
 
 
 export interface InstallRecoveryAction {
-  kind: "install" | "connect" | "manage" | "bind"
+  kind: "install" | "resume" | "connect" | "manage" | "bind" | "update"
   label: string
   run: () => void
   retryLabel?: string
@@ -81,7 +81,8 @@ function InstallPanel({
     0,
     Math.min(100, Math.round(Number.isFinite(progress) ? progress : 0)),
   )
-  const neutral = error?.includes(unknownInstall) || error?.includes("已安装并正在运行");
+  const issue = installIssue(error)
+  const neutral = issue?.pending || error?.includes("已安装并正在运行");
   const badgeClass =
     phase === "done"
       ? "bg-[var(--pf-ok-15)] text-[var(--pf-ok)]"
@@ -92,14 +93,19 @@ function InstallPanel({
   const InstallIcon = kind === "plugin" ? PuzzlePiece : kind === "quickapp" ? SquaresFour :
     kind === "pack" ? Package : kind === "module" ? Cpu : Watch;
   const busy = phase === "installing"
-  const recoveryFirst = recovery?.kind === "connect" || recovery?.kind === "manage"
-  const issue = installIssue(error)
+  if (phase === "error" && kind === "pack" && recovery?.kind === "resume") statusText = "导入中断"
+  if (issue?.pending) {
+    statusText = "请确认安装结果"
+    if (recovery?.kind !== "manage") recovery = undefined
+  }
+  if (issue?.action === "close" || (issue?.action === "update" && recovery?.kind !== "update")) recovery = undefined
+  const recoveryFirst = recovery?.kind === "resume" || recovery?.kind === "connect" || recovery?.kind === "manage"
   const statusHasPct = statusText.includes("%")
   const showPct = busy && !statusHasPct && pct > 0
 
   return (
     <SheetLayer exiting={exiting}
-      className={`fixed inset-0 ${kind === "device" || kind === "plugin" ? "z-[104]" : "z-[120]"} flex items-end justify-center bg-[var(--pf-mask)] backdrop-blur-[2px] px-4 pb-5 safe-bottom pf-sheet-layer`}
+      className={`fixed inset-0 ${kind === "device" || kind === "plugin" ? "z-[104]" : "z-[120]"} flex items-end justify-center bg-[var(--pf-mask)] px-4 pb-5 safe-bottom pf-sheet-layer`}
       onClick={() => {
         if (!busy) onClose()
       }}
@@ -127,7 +133,8 @@ function InstallPanel({
             {error && <p role="alert" className="mt-3 text-center text-[var(--pf-danger)] pf-fs-14 break-words">{error}</p>}
             <PfButtonGroup columns={2} className="mt-5">
               <PfButton variant="secondary" onClick={onClose}>取消</PfButton>
-              <PfButton onClick={companion.accept}>{error ? "重试" : "一起安装"}</PfButton>
+              {issue?.action !== "update" && issue?.action !== "close" && !issue?.pending &&
+                <PfButton onClick={companion.accept}>{error ? "重试" : "一起安装"}</PfButton>}
             </PfButtonGroup>
           </>
         )}
@@ -146,11 +153,13 @@ function InstallPanel({
             )}
           </div>
           <h2 className="mt-3.5 pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight text-center [overflow-wrap:anywhere] max-w-full">
-            {title}
+            {phase === "notice" && kind === "device"
+              ? <span className="pf-scroll-name pf-confirm-name no-scrollbar">{title}</span>
+              : title}
           </h2>
           <p
             aria-live="polite"
-            className="mt-1 pf-fs-13 font-medium text-[var(--pf-muted)] text-center [overflow-wrap:anywhere] max-w-full"
+            className={`mt-1 pf-fs-13 font-medium text-[var(--pf-muted)] text-center [overflow-wrap:anywhere] max-w-full tabular-nums ${phase === "notice" ? "text-balance" : ""}`}
           >
             {statusText}
           </p>
@@ -187,11 +196,6 @@ function InstallPanel({
                 )}
               </div>
             )}
-            {queueCancel && (
-              <PfButton className="mt-4" fullWidth variant="secondary" disabled={queueCancel.pending} onClick={queueCancel.run}>
-                {queueCancel.pending ? "正在取消" : "取消排队"}
-              </PfButton>
-            )}
             {onHide && <PfTextButton className="mt-2 w-full" onClick={onHide}>收起</PfTextButton>}
             <p className="mt-4 text-center pf-fs-12 font-normal text-[var(--pf-muted)]">
               请保持屏幕亮起，留在盘坊
@@ -199,19 +203,19 @@ function InstallPanel({
           </>
         ) : null}
 
+        {queueCancel && (phase === "installing" || phase === "error" || phase === "notice") && (
+          <PfButton className="mt-4" fullWidth variant="secondary" disabled={queueCancel.pending} onClick={queueCancel.run}>
+            {queueCancel.pending ? "正在取消" : "取消排队"}
+          </PfButton>
+        )}
         {phase === "notice" && <PfButton className="mt-5" fullWidth onClick={onClose}>知道了</PfButton>}
         {phase === "error" ? (
           <>
-            <div role="alert" className="mt-4 rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 text-left [overflow-wrap:anywhere]">
+            <div role="alert" className="mt-4 rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 text-center text-balance [overflow-wrap:anywhere]">
               <p className="pf-fs-15 font-medium whitespace-pre-line">{issue?.reason || error || statusText}</p>
-              <p className="pf-note mt-2 leading-relaxed">{issue?.hint || errorHint ||
-                (error?.includes(missingPurchase) ? "如果刚刚购买，可以先刷新已购。" :
-                error?.includes("请联系作者或客服") ? "请准备好购买记录，方便核实。" :
-                recovery?.kind === "connect" ? "请重新连接设备，再继续安装。" :
-                recovery?.kind === "manage" ? "请先在设备管理中处理，再继续安装。" :
-                recovery?.kind === "bind" ? "请先绑定账号，再同步已购资源。" :
-                recovery?.label === "重新选择文件" ? "请确认文件完整并允许盘坊读取。" :
-                "请检查设备连接和可用空间，再尝试安装。")}</p>
+              {(issue?.hint || errorHint || error?.includes(missingPurchase)) && (
+                <p className="pf-note mt-2 leading-relaxed">{issue?.hint || errorHint || "如果刚刚购买，可以先刷新已购。"}</p>
+              )}
             </div>
             <PfButtonGroup columns={recovery && (onSmartDiag || recovery.retry) ? 2 : 1} className="mt-5">
               {onSmartDiag && !recoveryFirst && (
@@ -233,7 +237,7 @@ function InstallPanel({
 
         {phase === "done" && guideCard ? (
           <div className="mt-4">
-            <div className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 text-left space-y-3">
+            <div className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 text-center text-balance space-y-3">
               {guideCard.steps.map((step, i) => (
                 <div key={step.title} className="flex items-start gap-2.5">
                   <span className="mt-0.5 size-5 shrink-0 rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)] pf-fs-11 font-semibold flex items-center justify-center">

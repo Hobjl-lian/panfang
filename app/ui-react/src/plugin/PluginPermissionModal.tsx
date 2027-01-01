@@ -31,7 +31,7 @@ export function PluginPermissionModal() {
         <div className="px-5 pt-6 pb-3 text-center [overflow-wrap:anywhere]">
           <p className="pf-note text-balance">「{current.plugin}」申请权限</p>
           <h3 id={titleId} className="mt-1.5 pf-fs-18 font-semibold text-balance">{current.rule.name_zh}</h3>
-          <div className="mt-4 text-left pf-fs-14 space-y-2 leading-relaxed">
+          <div className="mt-4 text-center text-balance pf-fs-14 space-y-2 leading-relaxed">
             <p>{current.rule.description_zh}</p>
             <p className="pf-note">影响对象　{permissionTarget(current.params)}</p>
             {current.rule.risk === "high_risk" ?

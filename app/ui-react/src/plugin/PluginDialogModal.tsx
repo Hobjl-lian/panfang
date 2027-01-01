@@ -9,8 +9,7 @@
  */
 
 import { useEffect, useId, useState, useSyncExternalStore } from "react";
-import { X } from "@phosphor-icons/react";
-import { PfButton, PfButtonGroup, PfIconButton } from "../components/Button";
+import { PfButton, PfButtonGroup, SheetCloseButton } from "../components/Button";
 import { SheetLayer, SheetPresence } from "../components/ModalSheet";
 import { dialogRequestQueue, type QueuedDialogPrompt } from "./frontbridge";
 
@@ -60,15 +59,12 @@ function DialogPromptCard({
           <div className="relative text-center px-8 [overflow-wrap:anywhere]">
             <p className="pf-note">{prompt.plugin}</p>
             {prompt.title && <h3 id={titleId} className="mt-1 pf-fs-17 font-semibold text-balance">{prompt.title}</h3>}
-            <PfIconButton compact aria-label="关闭对话框" onClick={handleDismiss}
-              className="absolute -right-2 -top-2">
-              <X className="size-5" />
-            </PfIconButton>
+            <SheetCloseButton aria-label="关闭对话框" onClick={handleDismiss} className="absolute -right-2 -top-2" />
           </div>
 
           {/* 正文内容 */}
           {prompt.content && (
-            <p className="pf-fs-14 text-center text-[var(--pf-i-75)] leading-relaxed whitespace-pre-line [overflow-wrap:anywhere]">
+            <p className="pf-fs-14 text-center text-balance text-[var(--pf-i-75)] leading-relaxed whitespace-pre-line [overflow-wrap:anywhere]">
               {prompt.content}
             </p>
           )}
@@ -81,7 +77,7 @@ function DialogPromptCard({
               onChange={(event) => setInputValue(event.target.value)}
               placeholder="请输入内容"
               autoFocus
-              className="w-full rounded-2xl bg-[var(--pf-control-bg)] border border-[var(--pf-bd-10)] px-3.5 py-2.5 pf-fs-15 text-[var(--pf-ink)] placeholder:text-[var(--pf-muted)] focus:outline-none focus:border-[var(--pf-primary)]"
+              className="w-full text-center rounded-2xl bg-[var(--pf-control-bg)] border border-[var(--pf-bd-10)] px-3.5 py-2.5 scroll-mb-16 text-[max(16px,var(--pf-fs-16))] text-[var(--pf-ink)] placeholder:text-[var(--pf-muted)] focus:outline-none focus:border-[var(--pf-primary)]"
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                   event.preventDefault();

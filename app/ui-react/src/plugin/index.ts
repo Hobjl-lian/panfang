@@ -4,7 +4,7 @@
  * 主控在 `App.tsx` 与 `MainTabsView.tsx` 中仅需引入本文件：
  * 1. 启动时调用 `initPluginFrontBridge(deps)`（单例防重入，自动完成握手与 API 5 并发/超时控制器绑定）；
  * 2. 在根节点挂载 `<PluginHostOverlays />`（含权限确认弹窗与插件对话框）；
- * 3. 在「插件」页挂载 `<PluginMarketTab />`；
+ * 3. 在集市插件频道挂载 `<PluginMarketTab />`；
  * 4. 在 `plugin/installed` / `plugin/detail` / `plugin/run` 路由挂载对应正式页面。
  */
 
@@ -62,7 +62,6 @@ export {
 } from "./PluginRunPage";
 export {
   PluginMarketTab,
-  type PluginMarketTabProps,
 } from "./PluginMarketTab";
 export {
   CpythonRuntimeCard,

@@ -14,20 +14,44 @@ test("模块缺少清单时拦截，资源包缺少清单时提示后允许导�
 test("公开机型逐一精确核对，Pro、eSIM 和同屏型号不可互换", () => {
   const models = {
     xmb9: "xiaomi-band-9", xmb9nfc: "xiaomi-band-9", xmb9p: "xiaomi-band-9-pro",
-    xmb10: "xiaomi-band-10", xmb10nfc: "xiaomi-band-10", xmb10p: "xiaomi-band-10-pro",
-    xmb11: "xiaomi-band-11", xmb11nfc: "xiaomi-band-11",
+    xmb10: "xiaomi-band-10", xmb10nfc: "xiaomi-band-10-nfc", xmb10p: "xiaomi-band-10-pro",
+    xmb11: "xiaomi-band-11", xmb11nfc: "xiaomi-band-11-nfc",
     xmrw5: "redmi-watch-5", xmrw5xring: "redmi-watch-5-xring", xmrw6: "redmi-watch-6",
   };
   for (const [deviceCode, model] of Object.entries(models)) {
     for (const other of Object.values(models)) {
       const result = checkLocalTargets(true, [other + "-03.01.028"], { ...device, deviceCode });
-      if (model === other) assert.equal(result.notice, "已核对支持当前设备和系统版本");
+      if (model === other || model === other + "-nfc") assert.equal(result.notice, "已核对支持当前设备和系统版本");
       else assert.equal(result.error, "这个文件不支持你的小米手环 10");
     }
   }
   assert.ok(checkLocalTargets(false, [target], { ...device, deviceCode: "xmb10suffix" }).error);
   assert.ok(checkLocalTargets(false, [target + "x"], device).error);
 });
+
+for (const series of [10, 11]) {
+  test(`手环 ${series} NFC 同时接受通用与专属目标，缓存和支持版本遵循同一规则`, () => {
+    const model = "xiaomi-band-" + series;
+    const plain = { ...device, deviceCode: "xmb" + series };
+    const nfc = { ...plain, deviceCode: plain.deviceCode + "nfc" };
+    const generic = model + "-" + device.firmwareVersion;
+    const exclusive = model + "-nfc-" + device.firmwareVersion;
+    for (const module of [true, false]) {
+      for (const targetId of [generic, exclusive]) {
+        const cached = { ...nfc, targetId, firmwareVersion: "" };
+        for (const file of [generic, exclusive]) {
+          assert.equal(checkLocalTargets(module, [file], nfc).version, device.firmwareVersion);
+          assert.equal(checkLocalTargets(module, [file], cached).version, device.firmwareVersion);
+        }
+        assert.ok(checkLocalTargets(module, [exclusive], { ...plain, targetId, firmwareVersion: "" }).error);
+        assert.ok(checkLocalTargets(module, [exclusive], plain).error);
+        const targets = [model + "-1.0", model + "-nfc-2.0", model + "-nfc-1.0", model + "-pro-3.0"];
+        assert.equal(checkLocalTargets(module, targets, cached).error, "当前系统版本是 03.01.028，这个文件仅支持 1.0、2.0");
+        assert.equal(checkLocalTargets(module, targets, plain).error, "当前系统版本是 03.01.028，这个文件仅支持 1.0");
+      }
+    }
+  });
+}
 
 test("版本逐字比较，保留前导零，提示只列出当前机型支持的不同版本", () => {
   assert.equal(checkLocalTargets(false, [

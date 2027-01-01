@@ -53,6 +53,7 @@ struct OpenNativeArgs {
     generation: u64,
     html: String,
     title: String,
+    theme: Option<String>,
     safe_area: SafeAreaInsets,
     on_event: Channel<NativeWebViewEvent>,
 }
@@ -84,6 +85,7 @@ struct PostEventNativeArgs {
 #[serde(rename_all = "camelCase")]
 struct UpdateSafeAreaNativeArgs {
     session_id: String,
+    theme: Option<String>,
     safe_area: SafeAreaInsets,
 }
 
@@ -239,6 +241,7 @@ impl<R: Runtime> PluginWebView<R> {
                     generation: req.generation,
                     html: req.html,
                     title: req.title,
+                    theme: req.theme,
                     safe_area: req.safe_area,
                     on_event,
                 },
@@ -394,6 +397,7 @@ impl<R: Runtime> PluginWebView<R> {
                 "updateSafeArea",
                 UpdateSafeAreaNativeArgs {
                     session_id: request.session_id.clone(),
+                    theme: request.theme,
                     safe_area: request.safe_area,
                 },
             )

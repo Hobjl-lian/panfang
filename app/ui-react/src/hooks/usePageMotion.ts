@@ -1,69 +1,131 @@
-import { flushSync } from "react-dom"
 import { useLayoutEffect, useRef, useState } from "react"
-import { useListEntry } from "./listMotion"
-import type { TabKey } from "../app/types"
+import type { FlowStep, TabKey } from "../app/types"
 
 type Direction = "forward" | "back"
+const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)")
+const canAnimate = () => !document.hidden && !reduced().matches
 
-/** 进入创作页时外层路由已有过渡，内部首屏不再叠一次。 */
-export function usePageMotion() {
-  const [{ seq, direction }, setMotion] = useState<{ seq: number; direction: Direction }>({
-    seq: 0,
-    direction: "forward",
+/** 首屏由外层路由入场。内部只消费实际切换的相邻屏，不写浏览历史。 */
+export function usePageMotion(screen: string, direction?: Direction) {
+  const [requested, move] = useState<Direction>("forward")
+  const [slide, setSlide] = useState<{ screen: string; leaving?: string; direction: Direction }>({
+    screen, direction: "forward",
   })
-  function move(next: Direction) {
-    setMotion(previous => ({ seq: previous.seq + 1, direction: next }))
+  if (screen !== slide.screen) {
+    setSlide({ screen, leaving: canAnimate() ? slide.screen : undefined, direction: direction ?? requested })
   }
-  const className = !seq ? "" : direction === "back" ? "page-return-anim" : "page-enter-anim"
-  return { seq, className, move }
-}
-
-const tabOrder: TabKey[] = ["home", "market", "plugins", "manage", "settings"]
-
-/** 只在相邻两次提交都是主界面时启用。仅对可见 Tab 播放列表入场，底栏常驻。 */
-export function useTabMotion(tab: TabKey | null, marketMode: string, marketReady: boolean) {
-  const viewport = useRef<HTMLDivElement>(null)
-  useListEntry(viewport, tab === "market" ? marketMode : tab, tab !== "market" || marketReady)
-  const previous = useRef(tab)
+  const finish = () => setSlide(current =>
+    current === slide && current.leaving ? { ...current, leaving: undefined } : current)
   useLayoutEffect(() => {
-    const from = previous.current
-    previous.current = tab
-    const node = viewport.current
-    if (!node || !tab || !from || tab === from) return
-    node.dataset.tabMotion = tabOrder.indexOf(tab) > tabOrder.indexOf(from) ? "right" : "left"
-    return () => { delete node.dataset.tabMotion }
-  }, [tab])
-  return viewport
+    if (!slide.leaving) return
+    const media = reduced()
+    media.addListener(finish)
+    // animationend 在切后台等情况下可能丢失。
+    const timer = window.setTimeout(finish, 500)
+    return () => {
+      media.removeListener(finish)
+      window.clearTimeout(timer)
+    }
+  }, [slide])
+  return { ...slide, move, finish }
 }
 
 export function scrollBehavior(): ScrollBehavior {
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"
+  return reduced().matches ? "auto" : "smooth"
 }
 
-// 只保留旧画面的像素，避免同时挂载两个带设备监听、媒体或输入框的页面。
-// 新页面沿用真实节点的 CSS 入场，老 WebView 不支持快照时也有同样的入场。
-let pending: { skipTransition(): void } | undefined
-export function transitionPage(kind: Direction | "tab", commit: () => void) {
-  const root = document.documentElement
-  pending?.skipTransition()
-  pending = undefined
-  delete root.dataset.pfNav
-  if (!document.startViewTransition || document.hidden ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    commit()
-    return
+export function creatorFor(step?: FlowStep) {
+  return step === "video_watchface" ? "video" : step === "depth_watchface" ? "depth" :
+    step === "photo_trial" ? "photo" : null
+}
+
+const tabOrder: Record<TabKey, number> = { home: 0, market: 1, manage: 2, settings: 3 }
+export function tabDirection(from: TabKey, to: TabKey) {
+  return Math.sign(tabOrder[to] - tabOrder[from])
+}
+
+// 使用实际已提交的上一屏，连点只保留相邻两屏。经过子页的 null 边界不产生横滑。
+export function useTabMotion(tab: TabKey | null) {
+  const [motion, setMotion] = useState<{ tab: TabKey | null; from: TabKey | null }>({ tab, from: null })
+  if (tab !== motion.tab) setMotion({ tab, from: tab && canAnimate() ? motion.tab : null })
+  const finish = () => setMotion(current => current === motion ? { tab, from: null } : current)
+  useLayoutEffect(() => {
+    if (!motion.from) return
+    const media = reduced()
+    media.addListener(finish)
+    const timeout = window.setTimeout(finish, 800)
+    return () => {
+      media.removeListener(finish)
+      window.clearTimeout(timeout)
+    }
+  }, [motion, tab])
+  return { finish, leaving: motion.from, direction: motion.from && tab ? tabDirection(motion.from, tab) : 0 }
+}
+
+// 只暂存即将由 React 卸载的普通页。卸载后复用无业务监听的原 DOM，
+// 不重跑组件，不复制节点。重新挂入时恢复滚动容器（包括横向图集）的位置。
+function capturePage() {
+  const node = document.querySelector<HTMLElement>("[data-pf-current]")
+  if (!node) return
+  const offsets = Array.from(node.querySelectorAll<HTMLElement>("[data-rb], .overflow-auto, .overflow-y-auto, .overflow-x-auto, .no-scrollbar"))
+    .filter(el => el.scrollTop || el.scrollLeft)
+    .map(el => ({ el, top: el.scrollTop, left: el.scrollLeft }))
+  return (host: HTMLElement) => {
+    if (node.isConnected) return
+    delete node.dataset.pfCurrent
+    node.className = "pf-page"
+    node.querySelectorAll("[data-rb-tab]").forEach(el => el.removeAttribute("data-rb-tab"))
+    host.appendChild(node)
+    offsets.forEach(({ el, top, left }) => { el.scrollTop = top; el.scrollLeft = left })
+    return () => node.remove()
   }
-  root.dataset.pfNav = kind
-  const transition = document.startViewTransition(() => {
-    if (pending === transition) flushSync(commit)
-  })
-  pending = transition
-  // 快速连点时 skipTransition 会拒绝 ready，但仍会执行更新回调。
-  void transition.ready.catch(() => undefined)
-  const release = () => {
-    if (pending !== transition) return
-    delete root.dataset.pfNav
-    pending = undefined
+}
+
+type Slide = {
+  from: FlowStep
+  tab: TabKey
+  direction: Direction
+  mount?: ReturnType<typeof capturePage>
+}
+
+export function useRouteMotion() {
+  const exit = useRef<HTMLDivElement>(null)
+  const [{ seq, slide }, setMotion] = useState<{ seq: number; slide?: Slide }>({ seq: 0 })
+  function move(direction: Direction, from: FlowStep, tab: TabKey, animate: boolean) {
+    const slide = animate ? {
+      direction, from, tab,
+      mount: from === "main" || from === "photo_home" || creatorFor(from) ? undefined : capturePage(),
+    } : undefined
+    setMotion(state => ({ seq: state.seq + 1, slide }))
   }
-  transition.finished.then(release, release)
+  useLayoutEffect(() => {
+    if (!slide) return
+    const unmount = exit.current && slide.mount?.(exit.current)
+    const finish = () => setMotion(state => state.slide === slide ? { seq: state.seq } : state)
+    const media = reduced()
+    media.addListener(finish)
+    const timer = window.setTimeout(finish, 800)
+    const front = document.querySelector<HTMLElement>(".page-enter-anim, .page-exit-anim")
+    const ended = (e: AnimationEvent) => {
+      if (e.target === front && (e.animationName === "pageEnter" || e.animationName === "pageExit")) finish()
+    }
+    front?.addEventListener("animationend", ended)
+    return () => {
+      unmount?.()
+      window.clearTimeout(timer)
+      media.removeListener(finish)
+      front?.removeEventListener("animationend", ended)
+    }
+  }, [slide])
+  const entering = slide?.direction === "forward"
+  return {
+    seq, slide, exit, move,
+    className: !slide ? "" : entering ? "page-enter-anim" : "page-reveal-anim",
+    leavingClass: entering ? "page-recede-anim" : "page-exit-anim",
+  }
+}
+
+// 同步切换业务状态，旧页由真实层保留到 animationend，不等待全屏截图。
+export function transitionPage(kind: Direction | "tab" | "instant", commit: (animate: boolean) => void) {
+  commit((kind === "forward" || kind === "back") && canAnimate())
 }

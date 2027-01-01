@@ -220,7 +220,7 @@ pub async fn watchface_layer_model(
     })
     .await
     .map_err(|e| format!("解析任务失败: {e}"))?
-    .map_err(|e| format!("{e:#}"))
+    .map_err(|e| format!("archive_parse_failed: {e:#}"))
 }
 
 /// 渲染预览（PNG base64）：背景（用户照片或原背景图）→ 逐层（图片 / 槽位→动作→数据项）

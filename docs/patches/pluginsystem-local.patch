@@ -565,10 +565,10 @@ index 0000000..7ba13a2
 +}
 diff --git a/src/device_transfer.rs b/src/device_transfer.rs
 new file mode 100644
-index 0000000..3ce12a1
+index 0000000..5945ca7
 --- /dev/null
 +++ b/src/device_transfer.rs
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,323 @@
 +use std::collections::HashMap;
 +use std::sync::{Arc, Mutex, OnceLock, Weak};
 +
@@ -743,11 +743,13 @@ index 0000000..3ce12a1
 +}
 +
 +pub fn valid_quickapp_package_name(name: &str) -> bool {
-+    name.len() <= 128 && name.contains('.') && name.split('.').all(|segment| {
-+        let mut bytes = segment.bytes();
-+        bytes.next().is_some_and(|first| first.is_ascii_alphabetic())
-+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-+    })
++    !name.is_empty()
++        && name.len() <= 160
++        && name.contains('.')
++        && name.split('.').all(|segment| {
++            !segment.is_empty()
++                && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
++        })
 +}
 +
 +pub struct QueuePackage {
@@ -817,6 +819,31 @@ index 0000000..3ce12a1
 +mod tests {
 +    use super::*;
 +    use std::{cell::Cell, sync::atomic::{AtomicBool, Ordering}};
++
++    #[test]
++    fn quickapp_package_names_match_server_rules() {
++        for name in [
++            "com.SkillMan.Xiaomi-Vela.watch.happy-match",
++            "com.deathagain.vela.212x520",
++            "com.SkillMan.wrist-chessroom",
++            "com.openblack.mahjong-next",
++            "com.openblack.24point",
++            "cn.waijade.Isotope.2048",
++            "com.Example_App",
++        ] {
++            assert!(valid_quickapp_package_name(name), "{name}");
++        }
++        for len in [128, 129, 160, 161] {
++            let name = format!("a.{}", "b".repeat(len - 2));
++            assert_eq!(valid_quickapp_package_name(&name), len <= 160, "{len}");
++        }
++        for name in [
++            "", "1234", ".com", "com.", "bad..id", " com.app", "com.app ", "com.a pp",
++            "com.a/b", "com.a\\b", "com.a\0b", "com.a\nb", "com.应用",
++        ] {
++            assert!(!valid_quickapp_package_name(name), "{name:?}");
++        }
++    }
 +
 +    #[tokio::test]
 +    async fn final_write_check_rejects_changes_during_package_preparation() {
@@ -5523,7 +5550,7 @@ index 9bb4896..4224c3c 100644
          None
      }
 diff --git a/src/v4/host/mass.rs b/src/v4/host/mass.rs
-index 672105e..d16c453 100644
+index 672105e..815c241 100644
 --- a/src/v4/host/mass.rs
 +++ b/src/v4/host/mass.rs
 @@ -75,12 +75,30 @@ pub(crate) struct StagedFile {
@@ -5642,7 +5669,20 @@ index 672105e..d16c453 100644
  }
 
  pub(crate) async fn remove_staged(path: &Path) {
-@@ -224,6 +249,11 @@ impl mass::HostWithStore<PluginCtxV4> for PluginCtxV4 {
+@@ -185,6 +210,12 @@ fn permission_for(data_type: &mass::DataType) -> &'static str {
+ fn normalized_package_name(data_type: &mass::DataType, package_name: Option<String>) -> Result<String, String> {
+     let name = package_name.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+     match (data_type, name) {
++        (mass::DataType::Quickapp, Some(name)) => {
++            if !crate::device_transfer::valid_quickapp_package_name(&name) {
++                return Err("package-name contains invalid characters".to_string());
++            }
++            Ok(name)
++        }
+         (_, Some(name)) => {
+             if name.len() > 128 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+                 return Err("package-name contains invalid characters".to_string());
+@@ -224,6 +255,11 @@ impl mass::HostWithStore<PluginCtxV4> for PluginCtxV4 {
          if data.is_empty() {
              return Ok(Err("data is empty".to_string()));
          }
@@ -5654,7 +5694,7 @@ index 672105e..d16c453 100644
          let package_name = match normalized_package_name(&data_type, options.package_name) {
              Ok(name) => name,
              Err(err) => return Ok(Err(err)),
-@@ -237,28 +267,67 @@ impl mass::HostWithStore<PluginCtxV4> for PluginCtxV4 {
+@@ -237,28 +273,67 @@ impl mass::HostWithStore<PluginCtxV4> for PluginCtxV4 {
              "size": data.len(),
              "packageName": package_name,
          });
@@ -5733,7 +5773,7 @@ index 672105e..d16c453 100644
      }
  }
 
-@@ -273,81 +342,35 @@ async fn ensure_xiaomi(addr: &str) -> Result<(), String> {
+@@ -273,81 +348,35 @@ async fn ensure_xiaomi(addr: &str) -> Result<(), String> {
      }
  }
 
@@ -5840,7 +5880,7 @@ index 672105e..d16c453 100644
  }
 
  /// 把一条插件消息投给指定插件；插件已经停了/换代了就丢掉。
-@@ -429,7 +452,7 @@ mod tests {
+@@ -429,7 +458,7 @@ mod tests {
 
          let file = staged_from(&root, "downloads/face.bin", &staging);
          assert!(!root.join("downloads/face.bin").exists());
@@ -5849,7 +5889,7 @@ index 672105e..d16c453 100644
          assert_eq!(std::fs::read(root.join("downloads/face.bin")).unwrap(), b"face");
          assert!(!file.staged.exists(), "the staged copy is gone");
 
-@@ -445,9 +468,10 @@ mod tests {
+@@ -445,9 +474,10 @@ mod tests {
 
          let file = staged_from(&root, "face.bin", &staging);
          std::fs::write(root.join("face.bin"), b"new").unwrap();
@@ -5862,7 +5902,7 @@ index 672105e..d16c453 100644
 
          let _ = std::fs::remove_dir_all(&root);
          let _ = std::fs::remove_dir_all(&staging);
-@@ -466,15 +490,44 @@ mod tests {
+@@ -466,15 +496,44 @@ mod tests {
          // 插件趁入队期间把原目录换成了指向外面的链接
          std::fs::remove_dir(root.join("downloads")).unwrap();
          std::os::unix::fs::symlink(&outside, root.join("downloads")).unwrap();
@@ -5909,7 +5949,34 @@ index 672105e..d16c453 100644
      #[test]
      fn staged_names_are_flat_and_extension_is_sanitised() {
          assert_eq!(safe_extension("pkg.RPK").as_deref(), Some("rpk"));
-@@ -511,4 +564,38 @@ mod tests {
+@@ -498,7 +557,25 @@ mod tests {
+         assert_eq!(normalized_package_name(&quick, Some("com.example.app".into())).unwrap(), "com.example.app");
+         assert!(normalized_package_name(&icon, None).is_err());
+         assert!(normalized_package_name(&quick, Some("bad name!".into())).is_err());
+-        assert!(normalized_package_name(&quick, Some("a".repeat(129))).is_err());
++        for name in [
++            "com.SkillMan.Xiaomi-Vela.watch.happy-match",
++            "com.deathagain.vela.212x520",
++            "com.SkillMan.wrist-chessroom",
++            "com.openblack.mahjong-next",
++            "com.openblack.24point",
++            "cn.waijade.Isotope.2048",
++        ] {
++            assert_eq!(normalized_package_name(&quick, Some(name.into())).unwrap(), name);
++        }
++        for len in [129, 160] {
++            let name = format!("a.{}", "b".repeat(len - 2));
++            assert_eq!(normalized_package_name(&quick, Some(name.clone())).unwrap(), name);
++        }
++        assert!(normalized_package_name(&quick, Some(format!("a.{}", "b".repeat(159)))).is_err());
++        assert!(normalized_package_name(&quick, Some("bad..id".into())).is_err());
++        assert!(normalized_package_name(&quick, Some("1234".into())).is_err());
++        assert_eq!(normalized_package_name(&icon, Some("1234".into())).unwrap(), "1234");
++        assert!(normalized_package_name(&icon, Some("a".repeat(129))).is_err());
+     }
+
+     #[test]
+@@ -511,4 +588,38 @@ mod tests {
          assert_eq!(data_type_code(&mass::DataType::NotificationIcon), 50);
          assert_eq!(data_type_code(&mass::DataType::Quickapp), 64);
      }

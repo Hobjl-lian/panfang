@@ -221,6 +221,7 @@ export interface PluginWebViewLifecycleEvent {
     | "connected"
     | "probe_result"
     | "navigation_state"
+    | "closing"
     | "error"
     | "closed"
     | "destroyed"
@@ -496,6 +497,7 @@ export type Api5SessionPhase =
   | "idle"
   | "opening"
   | "waiting_handshake"
+  | "closing"
   | "ready"
   | "timeout"
   | "error"
@@ -574,6 +576,7 @@ export type PluginResourceInstallStatus =
 
 export interface MarketPluginScreenshot {
   id: string;
+  thumb_url?: string;
   url: string;
   w: number;
   h: number;
@@ -587,6 +590,8 @@ export interface MarketPluginKillSwitchNotice {
 }
 
 export interface MarketPluginSummary {
+  pluginZones?: string[];
+  surgeScore?: number;
   id: string;
   manifestId?: string | null;
   manifestName: string;
@@ -627,6 +632,9 @@ export interface MarketPluginVersion {
   packageSize: number;
   sha256Plain: string;
   changelog: string;
+  privacyPolicyUrl?: string | null;
+  /** 包中检测到的额外普通能力，仅用于提示，不参与授权。 */
+  capabilityNotes?: string[];
   permissions: string[];
   highRiskPermissions: string[];
   unknownPermissions: string[];
@@ -669,6 +677,17 @@ export interface MarketPluginDownloadManifest {
   apiLevel?: number;
   runtime?: string;
   sha256Plain: string;
+  alg?: string;
+  cipherSize?: number;
+  sha256Cipher: string;
+  fileNonce: string;
+  keyWrap: {
+    alg?: string;
+    epk: string;
+    salt: string;
+    wrap_nonce: string;
+    cipher: string;
+  };
   size: number;
   downloadUrl: string;
   fallbackUrl?: string | null;
@@ -788,6 +807,21 @@ export type BundledResourceMode = "required" | "recommend";
 
 /** 单个捆绑依赖资源声明（对齐 `ext.bundledResources`） */
 export interface BundledResourceSpec {
+  type?: "resource" | "plugin";
+  collection?: "market" | "products" | "plugins";
+  paid?: boolean;
+  priceText?: string;
+  iconUrl?: string;
+  feature?: string;
+  available?: boolean;
+  unavailableReason?: string;
+  pluginInstallSpec?: (RequiredPlugin & {
+    releaseSeq?: number;
+    manifestId?: string | null;
+    manifestName?: string;
+    iconUrl?: string | null;
+  }) | null;
+  invalidMode?: boolean;
   id: string;
   name?: string;
   mode: BundledResourceMode;
@@ -797,8 +831,8 @@ export interface BundledResourceSpec {
   manifestName?: string | null;
   minVersion?: string | null;
   versionCode?: number | null;
-  /** 嵌套依赖资源 ID 列表（用于 DAG 拓扑排序与环检测） */
-  dependencies?: string[];
+  /** 编号和对象均可声明依赖。规范化后对象并入 bundledResources，编号保留在此。 */
+  dependencies?: Array<string | (Omit<BundledResourceSpec, "mode"> & { mode?: BundledResourceMode })>;
   /** 嵌套子捆绑资源（自动展平并构图） */
   bundledResources?: BundledResourceSpec[];
 }
@@ -826,7 +860,26 @@ export interface RequiredPlugin {
   sha256Plain: string;
 }
 
+// 仅随本轮安装对象传递，不接受服务端或缓存声明的安装结果。
+export const installedBundleIds = Symbol("installedBundleIds");
+export const afterBundleRoot = Symbol("afterBundleRoot");
+export interface PaidSupplement {
+  assetId: string;
+  fileName: string;
+  format: string;
+  sizePlain: number;
+  sha256Plain: string;
+  protocolVersion: string | number;
+  targetPackage: string;
+  pluginId: string;
+  pluginVersionId: string;
+  pluginSha256Plain: string;
+  reviewRevision: string | number;
+}
 export interface ResourcePluginExt {
+  paidSupplement?: PaidSupplement | null;
+  [installedBundleIds]?: string[];
+  [afterBundleRoot]?: () => Promise<void>;
   resourceProfile?: import("../app/resourceProfile").ResourceProfile;
   featurePlugin?: RequiredPlugin | null;
   installerPlugin?: RequiredPlugin | null;

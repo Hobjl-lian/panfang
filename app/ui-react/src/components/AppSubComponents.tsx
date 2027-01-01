@@ -176,11 +176,13 @@ export function GenSwatchGrid(props: {
 /** 隐私政策 / 用户协议所在站点（已备案域名上的静态页；App 内、登录页、购买页都指向这里） */
 
 export function SubPageTopBar({
+  className,
   title,
   onBack,
   action,
   right,
 }: {
+  className?: string;
   title: string;
   onBack: () => void;
   /** 右侧文字动作（目前只有「使用指引」用：重看界面引导） */
@@ -188,7 +190,7 @@ export function SubPageTopBar({
   right?: React.ReactNode;
 }) {
   return (
-    <TopBar title={title} onBack={onBack} right={right ?? (action && (
+    <TopBar className={className} title={title} onBack={onBack} right={right ?? (action && (
       <PfPillButton variant="primary-soft" onClick={action.onClick}>
         {action.label}
       </PfPillButton>
@@ -214,7 +216,7 @@ export function MarketCardPrice(props: {
         <div className="flex flex-wrap items-baseline justify-center gap-x-1 pf-fs-13 font-medium text-[var(--pf-amber)] tabular-nums">
           <span>{info.price ? `¥${info.price}` : "付费"}</span>
           {info.listPrice && (
-            <span className="pf-fs-12 font-normal text-[var(--pf-i-30)] line-through">¥{info.listPrice}</span>
+            <span className="pf-fs-12 font-normal text-[var(--pf-muted)] line-through">¥{info.listPrice}</span>
           )}
         </div>
       );
@@ -224,18 +226,6 @@ export function MarketCardPrice(props: {
       return <div className="pf-fs-13 font-medium text-[var(--pf-muted)]">{info.label}</div>;
   }
 }
-
-/**
- * 集市排序轮换：不让「最上面永远是那几个」。
- *
- * 做法是**时间窗口 + 本机标识的确定性洗牌**：
- *  - 同一小时内、同一台手机上顺序固定，来回切标签、刷新列表都不跳；
- *  - 过了这个窗口再进集市，整体换一批；
- *  - 种子掺了本机安装标识，不同买家看到的排头也不一样，曝光更分散。
- *
- * 为什么不是「每次打开都随机」：用户看完第 3 行一刷新就换位置，会找不到东西；
- * 也不放在服务端算：那边只能给全站同一个顺序，解决不了「所有人都看到同一批新品」。
- */
 
 export function DeviceCard({
   device,
@@ -276,7 +266,7 @@ export function DeviceCard({
       : "bg-[var(--pf-page)]";
   return (
     <div
-      className={`pf-device-card w-full rounded-2xl px-4 py-3.5 transition-colors ${
+      className={`pf-device-card tabular-nums w-full rounded-2xl px-4 py-3.5 transition-colors ${
         isCurrent ? "bg-[var(--pf-primary-5)] ring-1 ring-[var(--pf-primary-25)]" : surfaceClass
       }`}
     >

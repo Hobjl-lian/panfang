@@ -1,5 +1,6 @@
 //! 仅供主窗口读写小米设备。所有写入与原安装队列串行，先确认设备和连接代次。
 use super::{MainWindow, require_main, transfer_scheduler as scheduler};
+use crate::paid::RuntimeMinRequirement;
 use crate::resource_pack::{self, PackMeta};
 use base64::Engine;
 use corelib::device::{
@@ -227,6 +228,13 @@ async fn device(addr: &str) -> Result<CanopusDeviceInfo, String> {
         .map_err(|_| "暂时无法确认 Canopus 状态，请在手环激活表盘点 Run 后重试".into())
 }
 
+fn is_probe_timeout(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    ["timed out", "timeout", "no response", "response not received"]
+        .iter()
+        .any(|message| lower.contains(message))
+}
+
 async fn modules(addr: &str) -> Result<Vec<CanopusDeviceModule>, String> {
     let list = canopus::list_device_modules(addr)
         .await
@@ -246,6 +254,52 @@ fn validate_id_list<'a>(ids: impl Iterator<Item = &'a str>) -> Result<(), String
 }
 
 #[tauri::command]
+pub async fn quickapp_launch(
+    window: MainWindow,
+    device_addr: String,
+    package_name: String,
+) -> Result<(), String> {
+    use corelib::device::xiaomi::components::resource::ResourceComponent;
+
+    require_main(&window)?;
+    if !device_transfer::valid_quickapp_package_name(&package_name) {
+        return Err("快应用包名无效，请刷新列表".into());
+    }
+    let (link, _lease) = session(&device_addr).await.map_err(|e| {
+        if e == scheduler::UNSUPPORTED_VENDOR {
+            "vivo 设备暂不支持从手机打开快应用".to_owned()
+        } else {
+            e
+        }
+    })?;
+    let addr = link.addr.clone();
+    let package = package_name.clone();
+    let cached = corelib::ecs::with_rt_mut(move |rt| {
+        rt.component_ref::<ResourceComponent>(&addr)
+            .is_some_and(|c| c.quick_apps.iter().any(|app| app.package_name == package))
+    }).await;
+    if !cached {
+        device_transfer::verify_link(&link.addr, Some(&link))?;
+        let installed = crate::bridge::installed_quickapp_packages(&link.addr)
+            .await.map_err(|_| "无法读取快应用，请检查连接后重试")?;
+        if !installed.contains(&package_name) {
+            return Err("此应用已不在手表上，请刷新列表".into());
+        }
+    }
+    device_transfer::verify_link(&link.addr, Some(&link))?;
+    corelib::device::thirdparty_app::launch(link.addr.clone(), package_name, String::new())
+        .await.map_err(|_| "打开失败，请检查手表连接后重试")?;
+    device_transfer::verify_link(&link.addr, Some(&link))
+}
+
+fn safe_runtime(info: &CanopusDeviceInfo) -> Value {
+    let mut response = json!(info);
+    response["modules"] = json!([]);
+    response["modulesSkipped"] = json!(true);
+    response
+}
+
+#[tauri::command]
 pub async fn resource_runtime(
     window: MainWindow,
     state: tauri::State<'_, crate::bridge::AppState>,
@@ -253,13 +307,24 @@ pub async fn resource_runtime(
 ) -> Result<Value, String> {
     require_main(&window)?;
     let (link, _lease) = session(&device_addr).await?;
-    let info = device(&link.addr).await?;
+    let info = match canopus::get_device_info(&link.addr).await {
+        Ok(info) => info,
+        Err(error) if is_probe_timeout(&error) => {
+            device_transfer::verify_link(&link.addr, Some(&link))?;
+            return Ok(json!({ "absent": true }));
+        }
+        Err(_) => return Err("无法读取 Canopus 状态，请检查手环连接后重试".into()),
+    };
+    if info.safe_mode {
+        device_transfer::verify_link(&link.addr, Some(&link))?;
+        return Ok(safe_runtime(&info));
+    }
     let list = modules(&link.addr).await?;
     device_transfer::verify_link(&link.addr, Some(&link))?;
     if list.len() != info.module_count as usize {
         return Err("模块清单已变化，请重新检测".into());
     }
-    if !info.safe_mode && info.error_code == 0 {
+    if info.error_code == 0 {
         crate::market::reconcile_runtime(
             &state,
             &link.addr,
@@ -280,6 +345,112 @@ pub async fn resource_runtime(
     let mut response = json!(info);
     response["modules"] = Value::Array(modules);
     Ok(response)
+}
+
+const UNSUPPORTED_ACTION: &str = "当前管理器不支持或不允许此操作";
+const UNCERTAIN_ACTION: &str = "结果待确认，请重连后重新检测";
+
+fn boot_unsupported(error: &str) -> bool {
+    error.contains("does not support boot persistence")
+        || error == "Rejected"
+        || error.ends_with("query returned Rejected")
+}
+
+fn repair_result(result: CanopusResult) -> Result<Value, String> {
+    use CanopusResult::*;
+    let status = match result {
+        Completed => "completed",
+        RebootRequired => "reboot_required",
+        Accepted | Queued | Running => "pending",
+        Rejected | Disallowed => return Err(UNSUPPORTED_ACTION.into()),
+        Failed => return Err("手环操作失败，请重新检测".into()),
+    };
+    Ok(json!({ "status": status, "rebootRequired": result == RebootRequired }))
+}
+
+fn finish_repair(
+    link: &DeviceLink,
+    response: Result<canopus::Cpc2Response, String>,
+) -> Result<Value, String> {
+    device_transfer::verify_link(&link.addr, Some(link)).map_err(|_| UNCERTAIN_ACTION)?;
+    let response = response.map_err(|error| {
+        if boot_unsupported(&error) { UNSUPPORTED_ACTION } else { UNCERTAIN_ACTION }
+    })?;
+    repair_result(response.result)
+}
+
+async fn check_mode(link: &DeviceLink, safe: bool) -> Result<(), String> {
+    let info = device(&link.addr).await.map_err(|_| UNCERTAIN_ACTION)?;
+    device_transfer::verify_link(&link.addr, Some(link)).map_err(|_| UNCERTAIN_ACTION)?;
+    if info.safe_mode != safe {
+        return Err("手环运行模式已变化，请重新检测".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn resource_canopus_repair(
+    window: MainWindow,
+    device_addr: String,
+    action: String,
+    confirmed: bool,
+) -> Result<Value, String> {
+    use canopus::SafeModeExit;
+    require_main(&window)?;
+    if !confirmed {
+        return Err("请先确认修复操作".into());
+    }
+    let exit = match action.as_str() {
+        "scan" => None,
+        "safe_keep" => Some(SafeModeExit::Keep),
+        "safe_disable_all" => Some(SafeModeExit::DisableAll),
+        "safe_rollback_all" => Some(SafeModeExit::RollbackAll),
+        _ => return Err("不支持此修复操作".into()),
+    };
+    let (link, _lease) = session(&device_addr).await?;
+    let _busy = crate::conn::busy_guard();
+    check_mode(&link, exit.is_some()).await?;
+    let response = match exit {
+        Some(mode) => canopus::exit_safe_mode(&link.addr, mode).await,
+        None => canopus::trigger_scan(&link.addr).await,
+    };
+    finish_repair(&link, response)
+}
+
+#[tauri::command]
+pub async fn resource_boot_persistence(
+    window: MainWindow,
+    device_addr: String,
+) -> Result<canopus::BootPersistence, String> {
+    require_main(&window)?;
+    let (link, _lease) = session(&device_addr).await?;
+    let result = canopus::query_boot_persistence(&link.addr).await;
+    device_transfer::verify_link(&link.addr, Some(&link))?;
+    match result {
+        Err(e) if boot_unsupported(&e) => Ok(canopus::BootPersistence {
+            supported: false,
+            pinned: false,
+        }),
+        other => other,
+    }
+}
+
+#[tauri::command]
+pub async fn resource_set_boot_persistence(
+    window: MainWindow,
+    device_addr: String,
+    pinned: bool,
+    confirmed: bool,
+) -> Result<Value, String> {
+    require_main(&window)?;
+    if !confirmed {
+        return Err("请先确认开机设置".into());
+    }
+    let (link, _lease) = session(&device_addr).await?;
+    let _busy = crate::conn::busy_guard();
+    check_mode(&link, false).await?;
+    let response = canopus::set_boot_persistence(&link.addr, pinned).await;
+    finish_repair(&link, response)
 }
 
 #[tauri::command]
@@ -386,29 +557,72 @@ pub(super) async fn ready(addr: &str, pack: bool) -> Result<(String, CanopusDevi
         .filter(|id| !id.is_empty())
         .ok_or("当前 Canopus 未返回精确机型与固件，请检查底座版本")?;
     if pack {
-        let list = modules(addr).await?;
-        if list.len() != info.module_count as usize {
-            return Err("模块清单已变化，请重新检测后安装".into());
-        }
-        let engine = list
-            .iter()
-            .find(|m| m.module_id == res_pack::CORONA_MODULE_ID)
-            .ok_or("请先在手环安装 Corona 主题引擎")?;
-        if engine.activation_error != 0 || activity(engine.state).1 != Some(true) {
-            return Err("请先在手环启用并激活 Corona，按提示重启后重试".into());
-        }
+        active_engine_version(addr, &info).await?;
         list_packs(addr).await?;
     }
-    Ok((target,info))
+    Ok((target, info))
 }
 
-pub(super) async fn recheck_manager(addr: &str, expected: &CanopusDeviceInfo) -> Result<(), String> {
-    let current = device(addr).await?;
-    if current.safe_mode || current.error_code != 0 || current.framework_revision != expected.framework_revision
-        || current.target_id != expected.target_id {
+async fn active_engine_version(addr: &str, info: &CanopusDeviceInfo) -> Result<u32, String> {
+    let list = modules(addr).await?;
+    if list.len() != info.module_count as usize {
+        return Err("模块清单已变化，请重新检测后安装".into());
+    }
+    let engine = list.iter().find(|m| m.module_id == res_pack::CORONA_MODULE_ID)
+        .ok_or("请先在手环安装 Corona 主题引擎")?;
+    if engine.activation_error != 0 || activity(engine.state).1 != Some(true) {
+        return Err("请先在手环启用并激活 Corona，按提示重启后重试".into());
+    }
+    Ok(engine.version)
+}
+
+impl RuntimeMinRequirement {
+    pub(super) fn require_module_revision(self) -> Result<u32, String> {
+        self.canopus_framework_revision.filter(|&min| min > 0)
+            .ok_or_else(|| "无法核实本次模块的最低框架版本，请重新确认安装".into())
+    }
+
+    pub(super) fn check_manager(self, revision: u32) -> Result<(), String> {
+        if self.canopus_framework_revision.is_some_and(|min| revision < min) {
+            return Err("当前扩展管理器版本过低，请更新后再安装".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_engine(self, version: u32) -> Result<(), String> {
+        if self.corona_version.is_some_and(|min| version < min) {
+            return Err("当前主题引擎版本过低，请更新后再安装".into());
+        }
+        Ok(())
+    }
+}
+
+// 在下载、解析及用户确认之后重新读取。官方 Corona 仍须与下载时的管理器精确匹配。
+pub(super) async fn recheck_manager(
+    addr: &str, expected: Option<&CanopusDeviceInfo>, minimum: RuntimeMinRequirement,
+) -> Result<(), String> {
+    recheck_manager_with(expected, minimum, device(addr)).await
+}
+
+pub(super) async fn recheck_manager_with(
+    expected: Option<&CanopusDeviceInfo>, minimum: RuntimeMinRequirement,
+    probe: impl std::future::Future<Output = Result<CanopusDeviceInfo, String>>,
+) -> Result<(), String> {
+    let current = probe.await?;
+    if current.safe_mode || current.error_code != 0 || expected.is_some_and(|info|
+        current.framework_revision != info.framework_revision || current.target_id != info.target_id)
+    {
         return Err("Canopus 运行状态已变化，请重新检测后安装".into());
     }
-    Ok(())
+    minimum.check_manager(current.framework_revision)
+}
+
+pub(super) async fn pack_versions(addr: &str) -> Result<(u32, u32), String> {
+    let current = device(addr).await?;
+    if current.safe_mode || current.error_code != 0 {
+        return Err("扩展管理器状态异常，请在手环上检查后重试".into());
+    }
+    Ok((current.framework_revision, active_engine_version(addr, &current).await?))
 }
 
 fn check_pack(meta: &PackMeta, expected: Option<&str>, target: &str) -> Result<(), String> {
@@ -523,6 +737,7 @@ pub(super) async fn check_module_install(
 }
 
 pub(super) struct PackSource {
+    pub sha256: String,
     pub path: PathBuf,
     pub theme_id: String,
     pub expected_bytes: u64,
@@ -568,6 +783,7 @@ pub(super) async fn prepare_pack(
         #[cfg(not(target_os = "android"))]
         let path = original.ok_or("请使用安卓手机导入资源包")?;
         Ok(PackSource {
+            sha256: crate::paid::sha256_hex(&bytes),
             path,
             theme_id: meta.theme_id,
             expected_bytes: meta.expanded_bytes + bytes.len() as u64,
@@ -582,6 +798,68 @@ pub(super) async fn prepare_pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_versions_allow_equal_and_newer_only() {
+        let minimum = RuntimeMinRequirement { canopus_framework_revision: Some(3), corona_version: Some(7) };
+        assert!(minimum.check_manager(2).unwrap_err().contains("扩展管理器版本过低"));
+        assert!(minimum.check_engine(6).unwrap_err().contains("主题引擎版本过低"));
+        for delta in [0, 1] {
+            minimum.check_manager(3 + delta).unwrap();
+            minimum.check_engine(7 + delta).unwrap();
+        }
+        RuntimeMinRequirement::default().check_manager(0).unwrap();
+        RuntimeMinRequirement::default().check_engine(0).unwrap();
+    }
+
+    #[test]
+    fn safe_mode_keeps_device_status_without_requiring_module_list() {
+        let info = serde_json::from_value(json!({
+            "frameworkRevision": 6, "safeMode": true, "moduleCount": 3, "safeModeReason": 7,
+            "errorCode": 9, "flags": 1, "scanSummary": 4, "targetId": "band"
+        })).unwrap();
+        let reply = safe_runtime(&info);
+        assert_eq!(reply["modules"], json!([]));
+        assert_eq!(reply["modulesSkipped"], true);
+        for (key, value) in json!(info).as_object().unwrap() {
+            assert_eq!(&reply[key], value);
+        }
+    }
+
+    #[test]
+    fn repair_results_and_boot_errors_remain_distinct() {
+        use CanopusResult::*;
+        for result in [Accepted, Queued, Running] {
+            assert_eq!(repair_result(result).unwrap(), json!({"status":"pending","rebootRequired":false}));
+        }
+        assert_eq!(repair_result(Completed).unwrap(), json!({"status":"completed","rebootRequired":false}));
+        assert_eq!(repair_result(RebootRequired).unwrap(), json!({"status":"reboot_required","rebootRequired":true}));
+        for result in [Rejected, Disallowed] {
+            assert_eq!(repair_result(result).unwrap_err(), UNSUPPORTED_ACTION);
+        }
+        assert!(repair_result(Failed).unwrap_err().contains("失败"));
+        assert!(boot_unsupported("This Supervisor does not support boot persistence"));
+        assert!(boot_unsupported("Canopus boot persistence query returned Rejected"));
+        for error in ["timed out", "disconnect", "Invalid Canopus boot persistence response", "Disallowed"] {
+            assert!(!boot_unsupported(error));
+        }
+    }
+
+    #[test]
+    fn probe_timeout_excludes_connection_session_and_protocol_errors() {
+        for error in ["Canopus request timed out", "TIMEOUT", "No response", "Response not received"] {
+            assert!(is_probe_timeout(error), "{error}");
+        }
+        for error in [
+            "device_not_connected: Canopus session closed",
+            "Device component access failed",
+            "Canopus RPC requires an authenticated encrypted L2 session",
+            "Response channel closed",
+            "Invalid Canopus device info size",
+        ] {
+            assert!(!is_probe_timeout(error), "{error}");
+        }
+    }
 
     #[test]
     fn module_preview_separates_empty_corrupt_missing_and_invalid_manifest() {

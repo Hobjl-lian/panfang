@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import DialPreviewFrame, { previewCornerRadius, previewImageScale } from "../DialPreviewFrame";
 import {
   AlbumWall, createPausableScheduler, VideoSpriteCanvas,
@@ -9,11 +9,10 @@ import "./MarketCollection.css";
 type Stage = "styles" | "movie" | "ambient" | "clock" | "widgets";
 type Phase = "start" | "scroll" | "pick" | "trim" | "dial";
 const wrap = (i: number, count: number) => (i + count) % count;
-const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const IDLE_PAGE_MS = 4500;
 const IDLE_SLOT_MS = 2600;
 
-/** 多样式圆点进度条：<=10 全显示，>10 采用 9 点居中滑动窗口，两端渐缩 */
+/** 最多显示 9 个圆点，超出时以当前页为中心移动窗口。 */
 function DotIndicator({
   count,
   active,
@@ -40,6 +39,7 @@ function DotIndicator({
   return (
     <div
       className={`pf-c-dots ${hidden ? "pf-c-away" : ""}`}
+      inert={hidden}
       role="tablist"
       aria-label="表盘样式进度"
       onPointerDown={e => e.stopPropagation()}
@@ -78,13 +78,15 @@ export default function MarketCollection({
   const album = thumbs.length > 0 || category === "album";
   const hasAnySlots = styles.some(s => (s.slots?.length ?? 0) > 0);
   const count = styles.length;
+  const motion = useMemo(() => window.matchMedia("(prefers-reduced-motion: reduce)"), []);
+  const [reduced, setReduced] = useState(motion.matches);
   const [style, setStyle] = useState(0);
   const [stage, setStage] = useState<Stage>(album ? "movie" : "styles");
-  const [phase, setPhase] = useState<Phase>(album && !reduced() ? "start" : "dial");
+  const [phase, setPhase] = useState<Phase>(album && !reduced ? "start" : "dial");
   const [trimRange, setTrimRange] = useState<[number, number]>([18, 79]);
-  const [pageAuto, setPageAuto] = useState(() => !reduced());
-  const [slotAuto, setSlotAuto] = useState(() => !reduced());
-  const [introDone, setIntroDone] = useState(() => reduced());
+  const [pageAuto, setPageAuto] = useState(() => !reduced);
+  const [slotAuto, setSlotAuto] = useState(() => !reduced);
+  const [introDone, setIntroDone] = useState(() => reduced);
   const [pick, setPick] = useState(0);
   const [holding, hold] = useState(false);
   const [visible, setVisible] = useState(true);
@@ -95,7 +97,7 @@ export default function MarketCollection({
   const trackRef = useRef<HTMLDivElement>(null);
   const pageIdleRef = useRef<number | null>(null);
   const slotIdleRef = useRef<number | null>(null);
-  const paused = !!scrollPaused || holding || !visible;
+  const paused = reduced || !!scrollPaused || holding || !visible;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
 
@@ -142,7 +144,7 @@ export default function MarketCollection({
       window.clearTimeout(pageIdleRef.current);
       pageIdleRef.current = null;
     }
-    if (!reduced() && count > 1) {
+    if (!reduced && count > 1) {
       pageIdleRef.current = window.setTimeout(() => {
         pageIdleRef.current = null;
         setPageAuto(true);
@@ -153,8 +155,8 @@ export default function MarketCollection({
       window.clearTimeout(slotIdleRef.current);
       slotIdleRef.current = null;
     }
-    if (!reduced()) setSlotAuto(true);
-  }, [count]);
+    if (!reduced) setSlotAuto(true);
+  }, [count, reduced]);
 
   /** 点击组件/标签交互：暂停画廊翻页 4.5s，同时短暂暂停组件自动切换 2.6s 方便用户连续自选搭配 */
   const noteSlotInteraction = useCallback(() => {
@@ -169,7 +171,7 @@ export default function MarketCollection({
       window.clearTimeout(slotIdleRef.current);
       slotIdleRef.current = null;
     }
-    if (!reduced()) {
+    if (!reduced) {
       if (count > 1) {
         pageIdleRef.current = window.setTimeout(() => {
           pageIdleRef.current = null;
@@ -183,12 +185,36 @@ export default function MarketCollection({
         }, IDLE_SLOT_MS);
       }
     }
-  }, [count, hasAnySlots]);
+  }, [count, hasAnySlots, reduced]);
 
-  useEffect(() => () => {
-    if (pageIdleRef.current !== null) window.clearTimeout(pageIdleRef.current);
-    if (slotIdleRef.current !== null) window.clearTimeout(slotIdleRef.current);
-  }, []);
+  useLayoutEffect(() => {
+    const clearIdle = () => {
+      for (const timer of [pageIdleRef, slotIdleRef]) {
+        if (timer.current !== null) window.clearTimeout(timer.current);
+        timer.current = null;
+      }
+    };
+    const sync = () => {
+      const stop = motion.matches;
+      clearIdle();
+      if (stop) {
+        pausedRef.current = true;
+        setPhase("dial");
+        setIntroDone(true);
+        setPick(0);
+        setPrevChoices({});
+      }
+      setReduced(stop);
+      setPageAuto(!stop);
+      setSlotAuto(!stop);
+    };
+    motion.addEventListener("change", sync);
+    sync();
+    return () => {
+      motion.removeEventListener("change", sync);
+      clearIdle();
+    };
+  }, [motion]);
 
   const change = useCallback((index: number) => {
     setPhase("dial");
@@ -205,11 +231,11 @@ export default function MarketCollection({
     setChoices(prev => {
       const cur = prev[key] ?? 0;
       const nextIdx = (cur + 1) % urls.length;
-      setPrevChoices(p => ({ ...p, [key]: { idx: cur, seq } }));
+      if (!reduced) setPrevChoices(p => ({ ...p, [key]: { idx: cur, seq } }));
       return { ...prev, [key]: nextIdx };
     });
     setStage(target.clock ? "clock" : "widgets");
-  }, [styles]);
+  }, [styles, reduced]);
 
   useEffect(() => {
     const node = ref.current;
@@ -238,8 +264,8 @@ export default function MarketCollection({
   }, [onActiveChange, pane.id, stage]);
 
   // 相册视频选片 + 纯原视频裁剪条时间线
-  useEffect(() => {
-    if (!album || (introDone && !pick) || reduced()) return;
+  useLayoutEffect(() => {
+    if (!album || (introDone && !pick) || reduced) return;
     const sched = createPausableScheduler(pausedRef);
     setTrimRange([18, 79]);
     sched.schedule(() => setPhase(p => p === "start" ? "scroll" : p), 45);
@@ -259,12 +285,12 @@ export default function MarketCollection({
       }, 2170);
     }
     return () => sched.clear();
-  }, [album, pick, introDone, trimStripUrl]);
+  }, [album, pick, introDone, trimStripUrl, reduced]);
 
   // 当前居中卡片的持续错落组件/时钟切换引擎：
   // 手动翻到新表盘后只需 ~0.42s 卡片落稳即立刻开始错落切换，绝不傻等好几秒！
-  useEffect(() => {
-    if (!slotAuto || album || picking || trimming || isAmbient || reduced()) return;
+  useLayoutEffect(() => {
+    if (!slotAuto || album || picking || trimming || isAmbient || reduced) return;
     const slots = styles[style]?.slots ?? [];
     if (slots.length === 0) return;
 
@@ -309,11 +335,11 @@ export default function MarketCollection({
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [slotAuto, album, picking, trimming, isAmbient, style, styles, swap]);
+  }, [slotAuto, album, picking, trimming, isAmbient, style, styles, swap, reduced]);
 
   // 多样式画廊自动翻页引擎：与上方组件切换解耦，用户手动滑页后安静等 4.5s 再自动翻下一页
-  useEffect(() => {
-    if (!pageAuto || count <= 1 || picking || trimming || isAmbient || reduced()) return;
+  useLayoutEffect(() => {
+    if (!pageAuto || count <= 1 || picking || trimming || isAmbient || reduced) return;
     if (album && !introDone) return;
     const curSlots = styles[style]?.slots ?? [];
     const stepMs = curSlots.length > 0 ? 3900 : Math.max(2300, tempo + 500);
@@ -335,7 +361,7 @@ export default function MarketCollection({
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [pageAuto, introDone, count, picking, trimming, isAmbient, tempo, album, style, styles]);
+  }, [pageAuto, introDone, count, picking, trimming, isAmbient, tempo, album, style, styles, reduced]);
 
   const next = useCallback((dir: number) => {
     notePageInteraction();
@@ -350,9 +376,9 @@ export default function MarketCollection({
   const replayVideo = useCallback(() => {
     notePageInteraction();
     setStage("movie");
-    setPhase(reduced() ? "dial" : "start");
-    setPick(i => i + 1);
-  }, [notePageInteraction]);
+    setPhase(reduced ? "dial" : "start");
+    if (!reduced) setPick(i => i + 1);
+  }, [notePageInteraction, reduced]);
 
   const chipRef = useRef((_: string) => {});
   chipRef.current = action => {
@@ -559,14 +585,14 @@ export default function MarketCollection({
                     {center && album && trimming && trimVideo ? (
                       <VideoSpriteCanvas key={`trim-${trimVideo.url}`}
                         sprite={trimVideo} posterUrl={manifest.collection?.poster || item.imageUrl!}
-                        playing={visible} pausedRef={pausedRef} />
+                        playing={visible && !reduced} pausedRef={pausedRef} />
                     ) : (
                       <>
                         <img alt="" className="pf-sc-layer" src={item.imageUrl} />
                         {center && album && (
                           <>
                             {item.sprite && <VideoSpriteCanvas key={item.sprite.url}
-                              sprite={item.sprite} posterUrl={item.imageUrl!} playing={visible && !picking} pausedRef={pausedRef} />}
+                              sprite={item.sprite} posterUrl={item.imageUrl!} playing={visible && !picking && !reduced} pausedRef={pausedRef} />}
                             <img alt="" className={`pf-sc-layer pf-c-plate ${picking || trimming ? "pf-c-away" : ""}`} src={item.plate} />
                           </>
                         )}
@@ -579,7 +605,7 @@ export default function MarketCollection({
                     const prev = prevChoices[key];
                     const showStaticBase = !slot.transparent && !album;
                     const showCurrent = !showStaticBase || choice !== 0;
-                    const showPrev = center && prev && prev.idx !== choice && (!showStaticBase || prev.idx !== 0);
+                    const showPrev = !reduced && center && prev && prev.idx !== choice && (!showStaticBase || prev.idx !== 0);
                     if (!center) {
                       // 左右侧露卡片同样完整显示透明时钟/组件（如光感液态数字、OS27模块组件），不抢点击切页
                       if (!showCurrent || !slot.variantUrls?.[choice]) return null;

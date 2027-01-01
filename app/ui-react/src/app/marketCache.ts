@@ -1,8 +1,13 @@
 import type { MarketBanner, MarketFace } from "../tauri";
 
-const FACES_KEY = "pf.marketFacesCache.v1";
-const APPS_KEY = "pf.marketAppsCache.v1";
+const FACES_KEY = "pf.marketFacesCache.v2";
+const APPS_KEY = "pf.marketAppsCache.v2";
 const MAX_BUCKETS = 4;
+
+try {
+  localStorage.removeItem("pf.marketFacesCache.v1");
+  localStorage.removeItem("pf.marketAppsCache.v1");
+} catch { /* 存储不可用 */ }
 
 export type MarketFacesCacheEntry = {
   faces: MarketFace[];
@@ -10,6 +15,8 @@ export type MarketFacesCacheEntry = {
   screen: [number, number] | null;
   ninePro: boolean;
   deviceCode: string | null;
+  configRevision?: number;
+  snapshot?: string;
   updatedAt: number;
 };
 
@@ -18,11 +25,13 @@ export type MarketAppsCacheEntry = {
   hasResourcePacks?: boolean;
   apps: MarketFace[];
   screen: [number, number] | null;
+  configRevision?: number;
+  snapshot?: string;
   updatedAt: number;
 };
 
 type CacheStore<T> = {
-  version: 1;
+  version: 2;
   buckets: Record<string, T>;
 };
 
@@ -33,10 +42,11 @@ export function marketCacheBucketKey(params: {
   model?: string | null;
   firmware?: string | null;
 }): string {
-  // 旧键不含固件，不能判断适用范围。首次未命中时正常刷新，由原有容量上限淘汰旧条目。
+  // 同一地址的配对记录可能只有系列名，实机识别出具体版本后隔离旧请求和旧缓存。
   return JSON.stringify([
     params.vendor.trim().toLowerCase() || "xiaomi",
-    (params.deviceId?.trim() || params.deviceCode?.trim() || "").toLowerCase(),
+    params.deviceId?.trim().toLowerCase() || "",
+    params.deviceCode?.trim().toLowerCase() || "",
     params.model?.trim().toLowerCase() || "",
     params.firmware?.trim() || "",
   ]);
@@ -45,13 +55,13 @@ export function marketCacheBucketKey(params: {
 function readStore<T>(storageKey: string): CacheStore<T> {
   try {
     const parsed = JSON.parse(localStorage.getItem(storageKey) ?? "null");
-    if (parsed && parsed.version === 1 && parsed.buckets && typeof parsed.buckets === "object") {
+    if (parsed && parsed.version === 2 && parsed.buckets && typeof parsed.buckets === "object") {
       return parsed as CacheStore<T>;
     }
   } catch {
     /* 损坏或不可用时忽略缓存 */
   }
-  return { version: 1, buckets: {} };
+  return { version: 2, buckets: {} };
 }
 
 function writeStore<T extends { updatedAt: number }>(
@@ -95,4 +105,11 @@ export function readMarketAppsCache(bucketKey: string): MarketAppsCacheEntry | n
 
 export function writeMarketAppsCache(bucketKey: string, entry: MarketAppsCacheEntry) {
   writeStore(APPS_KEY, bucketKey, entry);
+}
+
+// 目录只缓存当前账号的展示价，不把账号标识拼进持久化键。
+export function invalidateMarketCatalogue() {
+  for (const key of [FACES_KEY, APPS_KEY]) {
+    try { localStorage.removeItem(key); } catch { /* 存储不可用时只使用内存中的新列表 */ }
+  }
 }

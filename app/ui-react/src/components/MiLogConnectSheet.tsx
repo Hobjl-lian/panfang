@@ -187,7 +187,7 @@ export function MiLogConnectSheet({
             </button>
           ) : <span aria-hidden="true" className="w-11" />}
 
-          <h2 id={titleId} className="text-center pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight truncate">
+          <h2 id={titleId} className="text-center pf-fs-17 font-semibold text-[var(--pf-ink)] tracking-tight text-balance">
             {pendingKeyDev
               ? "选择对应手环"
               : fallbackDevices.length > 0
@@ -201,9 +201,9 @@ export function MiLogConnectSheet({
         {/* 主视图：简洁两步正文 + 底部操作按钮 */}
         {!inFallbackStep && (
           <>
-            <ol className="space-y-2 rounded-2xl bg-[var(--pf-bg-4)] px-4 py-3 text-left pf-note leading-relaxed">
-              <li>1. 打开手机上的「小米运动健康」App，点击「我的」→「关于」，再点击顶部的小米图标 5 次导出日志。</li>
-              <li>2. 回到盘坊点击下方「识别」，首次授权时请选择「使用此文件夹」。</li>
+            <ol className="space-y-2 rounded-2xl bg-[var(--pf-bg-4)] px-4 py-3 text-center text-balance pf-note leading-relaxed">
+              <li>1. 打开「小米运动健康」的「我的 → 关于」。连点顶部小米图标 5 次，导出日志。</li>
+              <li>2. 回到盘坊点「识别」。首次授权选「使用此文件夹」。</li>
             </ol>
 
             <PfButtonGroup columns={2} className="mt-5">

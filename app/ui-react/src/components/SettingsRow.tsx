@@ -5,7 +5,7 @@ import type { MouseEventHandler, ReactNode } from "react"
 
 /** 独立卡片、分组列表共享同一图标列和文字列。 */
 export default function SettingsRow({
-  icon, title, detail, onClick, external, avatar, highlighted, standalone, checked,
+  icon, title, detail, onClick, external, avatar, highlighted, standalone, checked, disabled,
 }: {
   icon: ReactNode
   title: string
@@ -16,12 +16,14 @@ export default function SettingsRow({
   highlighted?: boolean
   standalone?: boolean
   checked?: boolean
+  disabled?: boolean
 }) {
   const Arrow = external ? ArrowSquareOut : CaretRight
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       role={checked === undefined ? undefined : "switch"}
       aria-checked={checked}
       style={checked === undefined ? undefined : { gridTemplateColumns: "2.25rem minmax(0,1fr) auto" }}

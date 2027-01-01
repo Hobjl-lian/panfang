@@ -22,6 +22,7 @@ async function prepareCover(canvas: HTMLCanvasElement, manifest: ShowcaseManifes
     glass.url, sprite.url, ...slots.map(slot =>
       (slot.variantUrls ?? video?.widgets ?? [])[slot.defaultWidget ?? 0]),
   ].map(loadImage));
+  if (signal?.aborted) return;
   const oceanReady = spriteMatchesImage(sprite, ocean);
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -100,10 +101,10 @@ async function prepareCover(canvas: HTMLCanvasElement, manifest: ShowcaseManifes
   };
 }
 
-export default React.memo(function AwosCover({ url, fallback, forceActive, loop = forceActive === undefined }: CoverProps) {
+export default React.memo(function AwosCover({ url, fallback, forceActive, frozen, loop = forceActive === undefined }: CoverProps) {
   const ref = useRef<HTMLCanvasElement>(null);
   const controlled = forceActive !== undefined;
-  const { active, manifest } = useCoverPlayback(ref, url, forceActive);
+  const { active, manifest } = useCoverPlayback(ref, url, forceActive, frozen);
   // 每次进入集市重新演示，同一页面内滚动只暂停。
   const elapsed = useRef(0);
   const [draw, setDraw] = useState<Awaited<ReturnType<typeof prepareCover>>>();
@@ -124,7 +125,7 @@ export default React.memo(function AwosCover({ url, fallback, forceActive, loop 
 
   useLayoutEffect(() => {
     const canvas = ref.current;
-    if (controlled && !active && canvas) {
+    if (forceActive === false && canvas) {
       elapsed.current = 0;
       canvas.style.opacity = "0";
     }
@@ -146,12 +147,12 @@ export default React.memo(function AwosCover({ url, fallback, forceActive, loop 
     canvas.style.opacity = controlled ? String(coverFade(elapsed.current)) : "1";
     if (elapsed.current < 6000) id = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(id);
-  }, [active, draw, url, controlled, loop]);
+  }, [active, draw, url, controlled, forceActive, loop]);
 
   // 首帧与 canvas 使用相同裁切和明暗，等待素材、滚动中和减少动态效果时都不显示旧蕨叶封面。
   const [bgFailed, setBgFailed] = useState(false);
   const shibaStable = new URL(/\/(192x490|212x520)\//.test(url) ? "shiba-tall.webp" : "../../../shared/depth-shiba-bg.webp", url).href;
-  const background = controlled && bgFailed ? fallback :
+  const background = controlled ? (bgFailed ? fallback : shibaStable) :
     manifest?.panes.find(p => p.kind === "depth")?.photoUrl ?? (bgFailed ? fallback : shibaStable);
   return <>
     <img src={background} onError={() => setBgFailed(true)} alt="" className="w-full h-full block object-cover" />

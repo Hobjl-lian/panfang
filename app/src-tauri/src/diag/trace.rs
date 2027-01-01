@@ -145,15 +145,23 @@ impl Trace {
             let Some(trace) = history.iter_mut().find(|trace| trace["id"] == self.id) else {
                 return;
             };
+            let outcome = if trace["operation"] == "install_paid"
+                && (error == Some(crate::paid::CANCELLED_BY_USER)
+                    || (outcome == "ok" && super::install_cancelled(trace)))
+            {
+                "cancelled"
+            } else {
+                outcome
+            };
             trace["outcome"] = json!(outcome);
             trace["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
-            if let Some(error) = error {
+            if let Some(error) = error.filter(|_| outcome != "cancelled") {
                 trace["error"] = json!(safe_text(error, 600));
                 if self.connection {
                     trace["error_code"] = json!(crate::bridge::connection_error_code(error));
                 }
             }
-            if matches!(outcome, "ok" | "failed")
+            if matches!(outcome, "ok" | "failed" | "cancelled")
                 && trace["operation"]
                     .as_str()
                     .is_some_and(|s| s.starts_with("install_"))
@@ -210,15 +218,25 @@ pub(crate) fn stage(phase: &'static str, details: Value) {
 }
 
 pub(super) fn recent_failure(step: &str) -> Option<String> {
-    if !matches!(step, "install_paid" | "install_market" | "install_local") {
+    if !step.starts_with("install_") {
         return None;
     }
     let records = history().lock().ok()?;
+    failure_id(&records, step, unix_now_ms())
+}
+
+fn failure_id(records: &VecDeque<Value>, step: &str, now_ms: u64) -> Option<String> {
+    if !matches!(
+        step,
+        "install_paid" | "install_market" | "install_local" | "install_video" | "install_depth"
+    ) {
+        return None;
+    }
     let t = records.iter().find(|t| t["operation"] == step)?;
     let end = t["started_at_ms"]
         .as_u64()?
         .saturating_add(t["duration_ms"].as_u64()?);
-    if t["outcome"] != "failed" || (unix_now_ms() as u64).checked_sub(end)? > 5000 {
+    if t["outcome"] != "failed" || now_ms.checked_sub(end)? > 5000 {
         return None;
     }
     t["id"].as_str().map(str::to_owned)
@@ -246,6 +264,12 @@ pub(crate) fn safe_text(text: &str, limit: usize) -> String {
                 "auth key=",
                 "beaconkey:",
                 "beaconkey=",
+                "openid=",
+                "openid:",
+                "open_id=",
+                "open_id:",
+                "\"openid\"",
+                "\"open_id\"",
                 "token:",
                 "token=",
                 "token\"",
@@ -319,6 +343,24 @@ mod tests {
         assert!(!failed.to_string().contains("private-signature"));
         assert_eq!(succeeded["steps"][0]["phase"], "xiaomi_install_result");
         assert_eq!(succeeded["outcome"], "ok");
+    }
+
+    #[test]
+    fn video_and_depth_failures_link_only_to_the_latest_matching_attempt() {
+        let mut records = VecDeque::new();
+        for step in ["install_video", "install_depth"] {
+            records.push_front(json!({
+                "operation": step, "started_at_ms": 100, "duration_ms": 20, "id": step, "outcome": "failed"
+            }));
+        }
+        for step in ["install_video", "install_depth"] {
+            assert_eq!(failure_id(&records, step, 5120).as_deref(), Some(step));
+            assert_eq!(failure_id(&records, step, 5121), None);
+            records.push_front(json!({
+                "operation": step, "started_at_ms": 130, "duration_ms": 10, "outcome": "ok"
+            }));
+            assert_eq!(failure_id(&records, step, 141), None);
+        }
     }
 }
 

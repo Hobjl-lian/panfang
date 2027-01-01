@@ -128,6 +128,7 @@ pub struct OpenPluginWebViewRequest {
     pub html: String,
     #[serde(default)]
     pub title: String,
+    pub theme: Option<String>,
     #[serde(default, alias = "safe_area")]
     pub safe_area: SafeAreaInsets,
 }
@@ -186,7 +187,7 @@ impl PostWebResponseRequest {
     }
 }
 
-/// 宿主向容器推送事件的请求参数（host-close-state 只供原生容器消费）。
+/// 宿主向容器推送事件的请求参数（host-close-state 和窗口返回指令只供原生容器消费）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostWebEventRequest {
@@ -242,6 +243,11 @@ impl PostWebEventRequest {
         validate_identifier(&self.session_id, "session_id")?;
 
         match self.event_type.as_str() {
+            "host-exit-ready" | "host-request-back" => {
+                if self.payload != "null" {
+                    return Err(Error::InvalidArgument("window control expects null".into()));
+                }
+            }
             "host-close-state" => {
                 #[derive(Deserialize, Serialize)]
                 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -346,6 +352,7 @@ impl PostWebEventRequest {
 pub struct UpdateSafeAreaRequest {
     #[serde(alias = "session_id")]
     pub session_id: String,
+    pub theme: Option<String>,
     #[serde(alias = "safe_area")]
     pub safe_area: SafeAreaInsets,
 }

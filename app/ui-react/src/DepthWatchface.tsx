@@ -1,6 +1,14 @@
+import { useAppCtx } from "./app/AppContext"
+import { reportFailure } from "./app/diagnosticEvents.ts";
+import { depthError, guideUpgrade } from "./app/errorDisplay";
 import { motionList, usePreviewMotion } from "./hooks/listMotion"
+import type { NavigationHistory } from "./app/navigationHistory"
+import { StudioScreens } from "./components/StudioScreens"
+import { useCreatorHomeReady } from "./components/CreatorPlayback"
+import CreatorWebpCover from "./components/CreatorWebpCover"
 import { usePageMotion } from "./hooks/usePageMotion"
-import { PreviewGrid, usePreviewHeight } from "./components/PageElements"
+import { useProjectAction } from "./hooks/useProjectAction"
+import { EmptyState, LoadingState, LoadError, PreviewGrid, usePreviewHeight } from "./components/PageElements"
 import { useCreatorMarketFaces } from "./app/useCreatorMarketFaces"
 import AwosCover from "./components/AwosCover"
 import CollectionCover from "./components/CollectionCover"
@@ -79,7 +87,7 @@ import type { PreviewSlot, SlotPick } from "./components"
 import DialPreviewFrame, { previewCornerRadius } from "./DialPreviewFrame"
 import { drawExtendedPhotoBackground } from "./canvasBlur"
 import { GenSlider } from "./Slider"
-import { invoke, listen } from "./tauri"
+import { invoke, listen, projectOverview } from "./tauri"
 import { useWatchfaceDeviceScreen } from "./app/useWatchfaceDeviceScreen"
 import {
   resetScroll,
@@ -202,6 +210,7 @@ type Geom = {
 }
 
 type Props = {
+  suspended?: boolean
   onBack: () => void
   deviceAddr: string
   deviceName?: string
@@ -219,11 +228,11 @@ type Props = {
   onInstallTask?: (task: {
     name: string
     kind?: "watchface" | "quickapp"
-    run: () => Promise<void>
+    run: (onInstall: (step: "install_depth") => void) => Promise<void>
     onSuccess?: () => void
   }) => Promise<boolean>
   backGuardRef?: { current: (() => boolean) | null }
-  onInternalDepthChange?: (delta: number) => void
+  navigation: NavigationHistory
   showToast(msg: string, kind?: "success" | "info" | "error"): void
 }
 
@@ -232,30 +241,7 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 function shortError(e: unknown): string {
-  const original = String(e instanceof Error ? e.message : e)
-  const raw = original.replace(/^Error:\s*/i, "").trim()
-  // 原始异常留在控制台，界面只给能照做的下一步
-  console.error("[depth]", e)
-  const low = raw.toLowerCase()
-
-  // 网络 / 服务端抖动
-  if (/timeout|network|fetch|connection|dns|502|503|超时|网络/.test(low)) {
-    return "网络不太稳，请稍后再试"
-  }
-  // 抠图模型或推理链路的底层异常
-  if (/模型不存在/.test(raw)) return "请先下载抠图组件"
-  if (/ort_|onnx|memory|\boom\b|segment|抠图/.test(low)) {
-    return "抠图失败，请换一张清晰照片重试"
-  }
-  if (/model/.test(low)) return "请先下载抠图组件"
-
-  // 纯英文或框架异常不直接甩给普通用户
-  const hasCjk = /[\u4e00-\u9fff]/.test(raw)
-  if (!hasCjk || /error\s*:/i.test(original)) {
-    return "操作未完成，请重试"
-  }
-  const line = raw.split("\n")[0].trim() || raw
-  return line.length > 40 ? line.slice(0, 40) : line
+  return guideUpgrade(e) || depthError(e)
 }
 
 function absUrl(raw?: string): string {
@@ -578,6 +564,7 @@ function paintMaskHighlight(
 const cachedDepthTemplates = new Map<string, TemplatesState>()
 
 export default function DepthWatchface({
+  suspended = false,
   onBack,
   deviceAddr,
   deviceName,
@@ -591,7 +578,7 @@ export default function DepthWatchface({
   onInstalled,
   onInstallTask,
   backGuardRef,
-  onInternalDepthChange,
+  navigation,
   showToast,
 }: Props) {
   const { screen: resolvedScreen, resolving: resolvingScreen, message: unsupportedDeviceMessage, ensureCurrentScreen } =
@@ -603,7 +590,9 @@ export default function DepthWatchface({
       : "home"
   const [screen, setScreen] = useState<Screen>(firstScreen)
   const marketFaces = useCreatorMarketFaces(screen === "home", `${deviceConnected}:${deviceAddr}:${deviceModel}`)
-  const { seq: screenSeq, className: screenAnimClass, move: moveScreen } = usePageMotion()
+  const motion = usePageMotion(screen)
+  const homeReady = useCreatorHomeReady(screen === "home", suspended || !!motion.leaving)
+  const { move: moveScreen } = motion
   const screensRef = useRef<Screen[]>([firstScreen])
   const openedFromDialRef = useRef("")
 
@@ -623,6 +612,8 @@ export default function DepthWatchface({
   const [activeSlotIndex, setActiveSlotIndex] = useState<number | null>(null)
 
   const [projects, setProjects] = useState<DepthProject[]>([])
+  const [homeCount, setHomeCount] = useState<number>()
+  const projectListVersion = useRef(0)
   const [loadingProjects, setLoadingProjects] = useState(true)
   const [currentProject, setCurrentProject] = useState<DepthProject | null>(
     null,
@@ -672,6 +663,7 @@ export default function DepthWatchface({
   const [installPct, setInstallPct] = useState(0)
   const [installed, setInstalled] = useState(false)
   const [busy, setBusy] = useState("")
+  const beginProjectAction = useProjectAction(screensRef, screen, currentProject?.id, suspended, setBusy)
 
   const frameRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
@@ -724,7 +716,6 @@ export default function DepthWatchface({
   const maskStrokeSnapshotRef = useRef<Uint8Array | null>(null)
   const maskZoomRef = useRef(1)
   const maskPanRef = useRef({ x: 0, y: 0 })
-  const exitPoppedHistoryRef = useRef(false)
   const skipExitGuardRef = useRef(false)
 
   const [trialSize, setTrialSize] = useState<[number, number] | undefined>(initialCanvas)
@@ -906,20 +897,30 @@ export default function DepthWatchface({
   }, [])
 
   const loadProjects = useCallback(async () => {
+    const version = ++projectListVersion.current
     const inv = invoke
     if (!inv) {
       setLoadingProjects(false)
       return [] as DepthProject[]
     }
     try {
+      if (screensRef.current[screensRef.current.length - 1] === "home") {
+        const overview = await projectOverview(inv, "depth")
+        if (version === projectListVersion.current) setHomeCount(overview?.count)
+        return []
+      }
       const v = (await inv("depth_projects_list")) as { items?: DepthProject[] }
       const list = Array.isArray(v?.items) ? v.items : []
-      setProjects(list)
+      if (version === projectListVersion.current) {
+        setHomeCount(list.length)
+        if (screensRef.current[screensRef.current.length - 1] !== "home") setProjects(list)
+      }
       return list
-    } catch {
+    } catch (error) {
+      reportFailure("depth", "project_list", error)
       return [] as DepthProject[]
     } finally {
-      setLoadingProjects(false)
+      if (version === projectListVersion.current) setLoadingProjects(false)
     }
   }, [])
 
@@ -947,7 +948,10 @@ export default function DepthWatchface({
       setLoadError("")
       return next
     } catch (e) {
-      if (seq === requestSeq.current) setLoadError(shortError(e))
+      if (seq === requestSeq.current) {
+        reportFailure("depth", "templates", e)
+        setLoadError(shortError(e))
+      }
       return null
     } finally {
       if (seq === requestSeq.current) setLoadingTemplates(false)
@@ -960,44 +964,37 @@ export default function DepthWatchface({
     resetScroll(SCREEN_SCROLL_KEYS[next])
     moveScreen("forward")
     setScreen(next)
-    try {
-      window.history.pushState({ panfang: true, route: "depth-watchface" }, "", "#depth-watchface")
-    } catch {
-      /* 没有 history 时至少页内状态正确 */
-    }
-    onInternalDepthChange?.(1)
+    navigation.push("depth-watchface")
+  }
+
+  const closeEditMode = () => {
+    if (screen === "projects" && manageMode) {
+      setManageMode(false)
+      setSelectedIds([])
+    } else if (screen === "edit" && slotEditOpen) setSlotEditOpen(false)
+    else return false
+    return true
   }
 
   const popScreen = (): boolean => {
+    if (closeEditMode()) {
+      navigation.push("depth-watchface")
+      return true
+    }
     if (screensRef.current.length <= 1) return false
     // 修补有落笔、编辑有改动时先确认，避免误触返回把成果丢掉
     const maskGuard = screen === "mask_edit" && draftHistoryLen > 0
     const editGuard = screen === "edit" && !!photo && editDirty
     if (!skipExitGuardRef.current && (maskGuard || editGuard)) {
-      if (maskGuard ? !discardMaskAsk : !editDiscardAsk) {
-        // 这次 popstate 已经把历史弹掉了：先减 depth，取消时再补回
-        exitPoppedHistoryRef.current = true
-        onInternalDepthChange?.(-1)
-        if (maskGuard) setDiscardMaskAsk(true)
-        else setEditDiscardAsk(true)
-      }
+      navigation.push("depth-watchface")
+      if (maskGuard) setDiscardMaskAsk(true)
+      else setEditDiscardAsk(true)
       return true
     }
     skipExitGuardRef.current = false
-    exitPoppedHistoryRef.current = false
-    if (screen === "mask_edit") {
-      // 物理返回或侧滑离开修补页：直接丢弃草稿，主编辑页的蒙版保持原样
-      draftMaskRef.current = null
-      draftHistoryRef.current = []
-      maskStrokeRef.current = null
-      maskStrokeSnapshotRef.current = null
-      maskPointersRef.current.clear()
-      maskGestureRef.current = null
-    }
     screensRef.current = screensRef.current.slice(0, -1)
     moveScreen("back")
     setScreen(screensRef.current[screensRef.current.length - 1])
-    onInternalDepthChange?.(-1)
     return true
   }
 
@@ -1015,38 +1012,10 @@ export default function DepthWatchface({
       onBack()
       return
     }
-    exitPoppedHistoryRef.current = false
-    try {
-      window.history.back()
-    } catch {
-      popScreen()
-    }
+    navigation.requestBack(popScreen)
   }
 
-  /** 取消退出确认：把刚才被系统弹掉的历史补回来，留在原页 */
-  const restorePoppedHistory = () => {
-    if (!exitPoppedHistoryRef.current) return
-    exitPoppedHistoryRef.current = false
-    try {
-      window.history.pushState({ panfang: true, route: "depth-watchface" }, "", "#depth-watchface")
-      onInternalDepthChange?.(1)
-    } catch {
-      /* 无 history 时至少页内状态正确 */
-    }
-  }
-
-  /** 确认放弃后真正退一级；历史已在弹窗出现时被系统弹掉的，不再后退 */
   const leaveAfterGuard = () => {
-    if (exitPoppedHistoryRef.current) {
-      exitPoppedHistoryRef.current = false
-      const stack = screensRef.current
-      if (stack.length > 1) {
-        screensRef.current = stack.slice(0, -1)
-        moveScreen("back")
-        setScreen(screensRef.current[screensRef.current.length - 1])
-      }
-      return
-    }
     skipExitGuardRef.current = true
     backFromScreen()
   }
@@ -1056,7 +1025,10 @@ export default function DepthWatchface({
     setBooting(true)
     setLoadError("")
     void Promise.all([loadModel().catch(e => {
-      if (alive) setLoadError(shortError(e))
+      if (alive) {
+        reportFailure("depth", "load_model", e)
+        setLoadError(shortError(e))
+      }
     }), loadTemplates()]).finally(() => {
       if (alive) setBooting(false)
     })
@@ -1069,8 +1041,13 @@ export default function DepthWatchface({
   }, [deviceConnected, canBrowse, booting, editing, screen, templates, canvasKey])
 
   useEffect(() => {
-    if (screen === "home" || screen === "projects" || (initialProjectId && !openedFromDialRef.current)) void loadProjects()
-  }, [screen, loadProjects, initialProjectId])
+    if (homeReady) {
+      setProjects(items => items.length ? [] : items)
+      void loadProjects()
+    } else if (screen === "projects" || (initialProjectId && !openedFromDialRef.current)) {
+      void loadProjects()
+    }
+  }, [screen, loadProjects, initialProjectId, homeReady])
 
   useEffect(() => {
     if (unlocked) setUnlockAsk(false)
@@ -1085,12 +1062,13 @@ export default function DepthWatchface({
   }, [screen, projects.length])
 
   useEffect(() => {
+    if (suspended) return
     const onVisible = () => {
       if (document.visibilityState === "visible") void loadTemplates()
     }
     document.addEventListener("visibilitychange", onVisible)
     return () => document.removeEventListener("visibilitychange", onVisible)
-  }, [loadTemplates])
+  }, [suspended, loadTemplates])
 
   useEffect(() => {
     if (!listen) return
@@ -1147,7 +1125,7 @@ export default function DepthWatchface({
 
   useEffect(() => {
     const c = bgCanvasRef.current
-    if (!c) return
+    if (!c || screen !== "edit") return
     paintBg(c, cw, ch, photo?.img ?? null, geom, blur, darken)
   }, [cw, ch, photo, geom, blur, darken, screen, modelReady])
 
@@ -1166,8 +1144,8 @@ export default function DepthWatchface({
   }, [cw, ch, photo, geom, depthOn, hasFg])
 
   useEffect(() => {
-    drawFg()
-  }, [drawFg, maskVersion, screen, modelReady])
+    if (!suspended && screen === "edit") drawFg()
+  }, [suspended, drawFg, maskVersion, screen, modelReady])
 
   // 上半预览区：键盘滚轮只缩放画面，不把页面带走
   useEffect(() => {
@@ -1198,7 +1176,7 @@ export default function DepthWatchface({
   }, [screen])
 
   // 修补页三层重绘：底图、当前蒙版前景、玫瑰红快速蒙版高亮
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (screen !== "mask_edit") return
     const bg = maskBgCanvasRef.current
     const fg = maskFgCanvasRef.current
@@ -1242,6 +1220,7 @@ export default function DepthWatchface({
       setDownloadPct(100)
       showToast("抠图组件已就绪", "success")
     } catch (e) {
+      reportFailure("depth", "model_download", e)
       showToast(shortError(e), "error")
     } finally {
       setDownloading(false)
@@ -1254,19 +1233,16 @@ export default function DepthWatchface({
     try {
       await Promise.all([loadModel(), loadTemplates()])
     } catch (e) {
+      reportFailure("depth", "load_model", e)
       showToast(shortError(e), "error")
     } finally {
       setBooting(false)
     }
   }
 
+  const { openPublicLink } = useAppCtx()
   const goUnlock = () => {
-    const url = templates?.afdian_url || "https://afdian.com/a/Hobjl"
-    if (invoke) {
-      void invoke("open_external", { url }).catch(() => {})
-      return
-    }
-    window.open(url, "_blank", "noopener,noreferrer")
+    void openPublicLink(templates?.afdian_url || "https://afdian.com/a/Hobjl")
   }
 
   // 已购 AWOS 但还没绑爱发电的用户先走绑定，别让他们重复购买 —— 现在统一先进确认托盘
@@ -1330,6 +1306,7 @@ export default function DepthWatchface({
   }
 
   const openProjects = () => {
+    setLoadingProjects(!!invoke)
     setManageMode(false)
     setSelectedIds([])
     pushScreen("projects")
@@ -1378,8 +1355,9 @@ export default function DepthWatchface({
   const openEditorForProject = async (p: DepthProject) => {
     const inv = invoke
     if (!inv) return
+    const action = beginProjectAction("project", p.id, "读取中")
+    if (!action) return
     resetEditorState()
-    setBusy("读取中")
     try {
       const v = (await inv("depth_project_load", { projectId: p.id })) as {
         meta?: DepthProject
@@ -1388,15 +1366,18 @@ export default function DepthWatchface({
         mask_b64?: string
         preview_b64?: string
       }
+      if (!action.current()) return
       const meta = v?.meta ? { ...p, ...v.meta } : p
       const photoB64 = String(v?.photo_b64 || "")
       if (!photoB64) throw new Error("作品素材缺失")
       const photoUrl = `data:image/png;base64,${photoB64}`
       const photoImg = await loadImage(photoUrl)
+      if (!action.current()) return
 
       let list = items
       if (!list.length) {
         const t = await loadTemplates()
+        if (!action.current()) return
         list = t?.items ?? []
       }
       const styleKey = String(meta.style_id || styleId || "")
@@ -1423,6 +1404,7 @@ export default function DepthWatchface({
       if (fgB64) {
         originalFgB64Ref.current = fgB64
         const fgImg = await loadImage(`data:image/png;base64,${fgB64}`)
+        if (!action.current()) return
         const canvasEl = document.createElement("canvas")
         canvasEl.width = Math.max(1, fgImg.naturalWidth)
         canvasEl.height = Math.max(1, fgImg.naturalHeight)
@@ -1434,6 +1416,7 @@ export default function DepthWatchface({
       }
       if (maskB64) {
         const maskImg = await loadImage(`data:image/png;base64,${maskB64}`)
+        if (!action.current()) return
         const canvasEl = document.createElement("canvas")
         canvasEl.width = Math.max(1, maskImg.naturalWidth)
         canvasEl.height = Math.max(1, maskImg.naturalHeight)
@@ -1486,9 +1469,11 @@ export default function DepthWatchface({
       })
       pushScreen("edit")
     } catch (e) {
+      if (!action.current()) return
+      reportFailure("depth", "open_project", e)
       showToast(shortError(e), "error")
     } finally {
-      setBusy("")
+      action.finish()
     }
   }
 
@@ -1585,6 +1570,7 @@ export default function DepthWatchface({
       await applySegmentResult({ img, url, b64 }, token)
     } catch (e) {
       if (token === segmentTokenRef.current) {
+        reportFailure("depth", "matting", e)
         setSegmentError(shortError(e))
         showToast(shortError(e), "error")
       }
@@ -1604,6 +1590,7 @@ export default function DepthWatchface({
       await applySegmentResult(photo, token)
     } catch (e) {
       if (token === segmentTokenRef.current) {
+        reportFailure("depth", "matting", e)
         setSegmentError(shortError(e))
         showToast(shortError(e), "error")
       }
@@ -1840,25 +1827,27 @@ export default function DepthWatchface({
     setMaskDraftVersion((n) => n + 1)
   }
 
+  // 返回、放弃、保存走同一释放时机。快速重新打开时仍在使用的草稿不会被旧动画清掉。
+  useLayoutEffect(() => {
+    if (screen !== "mask_edit" && motion.leaving !== "mask_edit" && draftMaskRef.current) discardMaskDraft()
+  }, [screen, motion.leaving])
+
   const cancelMaskEdit = () => {
     if (draftHistoryLen > 0) {
       setDiscardMaskAsk(true)
       return
     }
-    discardMaskDraft()
     skipExitGuardRef.current = true
     backFromScreen()
   }
 
   const confirmDiscardMask = () => {
     setDiscardMaskAsk(false)
-    discardMaskDraft()
     leaveAfterGuard()
   }
 
   const cancelDiscardMask = () => {
     setDiscardMaskAsk(false)
-    restorePoppedHistory()
   }
 
   const finishMaskEdit = () => {
@@ -1869,9 +1858,6 @@ export default function DepthWatchface({
       setEditDirty(true)
       setMaskVersion((n) => n + 1)
     }
-    draftMaskRef.current = null
-    draftHistoryRef.current = []
-    setDraftHistoryLen(0)
     setDiscardMaskAsk(false)
     skipExitGuardRef.current = true
     backFromScreen()
@@ -1984,7 +1970,6 @@ export default function DepthWatchface({
 
   const cancelDiscardEdit = () => {
     setEditDiscardAsk(false)
-    restorePoppedHistory()
   }
 
   const paramsSnapshot = (): DepthParams => ({
@@ -2019,7 +2004,10 @@ export default function DepthWatchface({
     const behind = useSlotLayers ? behindFgUrls : [timeUrl].filter(Boolean)
     const above = useSlotLayers ? aboveFgUrls : [widgetsUrl].filter(Boolean)
     const [behindImages, aboveImages] = await Promise.all(
-      [behind, above].map((urls) => Promise.all(urls.map((url) => loadImage(url).catch(() => null)))),
+      [behind, above].map((urls) => Promise.all(urls.map((url) => loadImage(url).catch(error => {
+        reportFailure("depth", "layer_download", error)
+        return null
+      })))),
     )
     const dims = previewSize(cw, ch)
     const makePreview = (withOverlay: boolean) => {
@@ -2041,7 +2029,8 @@ export default function DepthWatchface({
     let previewB64: string
     try {
       previewB64 = makePreview(true)
-    } catch {
+    } catch (error) {
+      reportFailure("depth", "preview", error)
       previewB64 = makePreview(false)
     }
     return { bgB64: toB64(bg), fgB64: toB64(fg), previewB64 }
@@ -2132,7 +2121,8 @@ export default function DepthWatchface({
             templateSha256: currentStyle.bin_sha256 || "",
           })) as { build_id?: string }
           buildId = String(built?.build_id || "") || undefined
-        } catch {
+        } catch (error) {
+          reportFailure("depth", "build_preview", error)
           buildId = undefined
         }
       }
@@ -2147,6 +2137,7 @@ export default function DepthWatchface({
       }
       else showToast("已保存", "success")
     } catch (e) {
+      reportFailure("depth", "save_project", e)
       showToast(shortError(e), "error")
     } finally {
       setSaving(false)
@@ -2210,10 +2201,11 @@ export default function DepthWatchface({
         await onInstallTask({
           name: displayName,
           kind: "watchface",
-          run: async () => {
+          run: async onInstall => {
             ensureCurrentScreen()
             const project = await renderAndBuild()
             ensureCurrentScreen()
+            onInstall("install_depth")
             await inv("depth_project_install", { addr: deviceAddr, projectId: project.id, name: displayName })
           },
           onSuccess: () => {
@@ -2236,6 +2228,7 @@ export default function DepthWatchface({
       showToast("安装完成", "success")
       onInstalled?.()
     } catch (e) {
+      reportFailure("depth", "build", e)
       showToast(shortError(e), "error")
     } finally {
       setBuilding(false)
@@ -2442,10 +2435,11 @@ export default function DepthWatchface({
     }
     setInstalling(true)
     try {
-      const install = async () => {
+      const install = async (onInstall?: (step: "install_depth") => void) => {
         ensureCurrentScreen()
         const saved = p.has_bin ? p : await rebuildProjectBin(p)
         ensureCurrentScreen()
+        onInstall?.("install_depth")
         await inv("depth_project_install", { addr: deviceAddr, projectId: saved.id, name: displayName })
       }
       if (onInstallTask) {
@@ -2456,6 +2450,7 @@ export default function DepthWatchface({
         showToast("安装完成", "success")
       }
     } catch (e) {
+      reportFailure("depth", "project_install", e)
       showToast(shortError(e), "error")
     } finally {
       setInstalling(false)
@@ -2466,21 +2461,25 @@ export default function DepthWatchface({
     const inv = invoke
     const p = currentProject
     if (!inv || !p) return
+    const action = beginProjectAction("project", p.id, "清理中")
+    if (!action) return
     setDetailMoreOpen(false)
-    setBusy("清理中")
     try {
       const raw = (await inv("depth_project_delete", {
         projectId: p.id,
         onlyBin: true,
       })) as DepthProject
       const next = { ...p, ...raw, has_bin: false, bin_bytes: 0 }
-      setCurrentProject(next)
       addProjectToState(next)
+      if (!action.current()) return
+      setCurrentProject(next)
       showToast("已清理表盘文件", "success")
     } catch (e) {
+      if (!action.current()) return
+      reportFailure("depth", "clear_files", e)
       showToast(shortError(e), "error")
     } finally {
-      setBusy("")
+      action.finish()
     }
   }
 
@@ -2488,18 +2487,22 @@ export default function DepthWatchface({
     const inv = invoke
     const p = currentProject
     if (!inv || !p) return
+    const action = beginProjectAction("project", p.id, "删除中")
+    if (!action) return
     setDeleteAsk(false)
-    setBusy("删除中")
     try {
       await inv("depth_project_delete", { projectId: p.id, onlyBin: false })
       setProjects((prev) => prev.filter((x) => x.id !== p.id))
+      if (!action.current()) return
       setCurrentProject(null)
       showToast("已删除", "success")
       backFromScreen()
     } catch (e) {
+      if (!action.current()) return
+      reportFailure("depth", "delete", e)
       showToast(shortError(e), "error")
     } finally {
-      setBusy("")
+      action.finish()
     }
   }
 
@@ -2517,6 +2520,7 @@ export default function DepthWatchface({
       await loadProjects()
       showToast(onlyBin ? "已清理表盘文件" : "已删除", "success")
     } catch (e) {
+      reportFailure("depth", "delete", e)
       showToast(shortError(e), "error")
     } finally {
       setBusy("")
@@ -2706,7 +2710,7 @@ export default function DepthWatchface({
 
   const depthFaces = screen === "home" ? marketFaces.filter(face => face.supportsDepth) : []
   const firstStyle = galleryItems[0]
-  const singleDepthFace = depthFaces.find(face => face.showcaseUrl)
+  const singleDepthFace = depthFaces.find(face => face.showcaseUrl || face.animationUrl)
   const showcaseItems = screen !== "home" || !canBrowse || !firstStyle ? [] : depthFaces.length > 1
     ? depthFaces.map(face => ({
         id: face.id, name: face.name, screen: face.screen, face,
@@ -2722,24 +2726,27 @@ export default function DepthWatchface({
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative">
+      <StudioScreens motion={motion} underlay={screen === "mask_edit" ? "edit" : undefined}>
       {screen === "home" && (
         <CreatorHomePage
-          key={`home-${screenSeq}`}
           title="景深表盘"
           heroTitle="用照片制作景深效果"
           showcase={showShowcase && (
             <CreatorShowcaseCarousel
+              frozen={suspended || !!busy || unlockAsk || editDiscardAsk || discardMaskAsk || deleteAsk || batchDeleteAsk}
               items={showcaseItems}
               loading={booting || loadingTemplates || templates === null}
               fallbackScreen={targetScreen}
               onSelect={({ st }) => startNew(st)}
-              renderCover={({ st, face }, active) => {
+              renderCover={({ st, face }, active, frozen) => {
                 const fallback = (depthFaces.length > 1 ? face?.coverUrl : assetUrl(st.thumb_url)) || face?.coverUrl
                 const url = face?.showcaseUrl
                 const Cover = depthFaces.length === 1 || face?.paidProductId === "p_jgrf0i51hcyt" ||
                   face?.videoTemplateId === "awos" ? AwosCover : CollectionCover
                 return navigator.onLine && url
-                  ? <Cover key={url} url={url} fallback={fallback || ""} forceActive={active} loop />
+                  ? <Cover key={url} url={url} fallback={fallback || ""} forceActive={active} frozen={frozen} loop />
+                  : navigator.onLine && face?.animationUrl
+                  ? <CreatorWebpCover key={face.animationUrl} animation={face.animationUrl} poster={face.coverUrl || fallback || ""} centered={active} frozen={frozen} />
                   : fallback && <img src={fallback} alt="" className="size-full object-cover" />
               }}
             />
@@ -2748,12 +2755,12 @@ export default function DepthWatchface({
           heroIcon={<Stack className="w-6 h-6" />}
           worksIcon={<Images className="w-6 h-6" />}
           worksCountLabel={
-            projects.length > 0 ? `${projects.length} 个` : "暂无作品"
+            homeCount ? `${homeCount} 个` : loadingProjects ? "读取中…" : homeCount == null ? "查看作品" : "暂无作品"
           }
           onBack={onBack}
           onStart={openTemplates}
           onOpenWorks={() => {
-            if (!loadingProjects && projects.length === 0) {
+            if (!loadingProjects && homeCount === 0) {
               showToast("当前暂无作品", "info")
               return
             }
@@ -2761,14 +2768,11 @@ export default function DepthWatchface({
           }}
           scrollRef={homeScroll.ref}
           onScroll={homeScroll.onScroll}
-          animClass={screenAnimClass}
         />
       )}
 
       {screen === "projects" && (
         <WorksGridPage
-          key={`projects-${screenSeq}`}
-          animClass={screenAnimClass}
           onBack={backFromScreen}
           manageMode={manageMode}
           canManage={!loadingProjects && projects.length > 0}
@@ -2827,20 +2831,13 @@ export default function DepthWatchface({
           }
         >
           {loadingProjects ? (
-            <div className="h-full min-h-[320px] flex items-center justify-center">
-              <CircleNotch className="w-7 h-7 text-[var(--pf-primary)] animate-spin" />
-            </div>
+            <LoadingState label="读取中…" />
           ) : projects.length === 0 ? (
-            <div className="py-20 flex flex-col items-center justify-center">
-              <button
-                type="button"
-                onClick={openTemplates}
-                aria-label="制作景深表盘"
-                className="w-20 h-28 rounded-3xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-card)] text-[var(--pf-muted)] flex items-center justify-center pf-press cursor-pointer"
-              >
-                <Plus className="w-7 h-7 stroke-[2]" />
-              </button>
-            </div>
+            <EmptyState title="暂无作品">
+              <PfButton size="sm" variant="secondary" onClick={openTemplates}>
+                <Plus size={16} />制作景深表盘
+              </PfButton>
+            </EmptyState>
           ) : compatibleProjects.length > 0 ? (
             <div ref={motionList} className={mainLayout.gridClass}>
               {compatibleProjects.map((p) =>
@@ -2853,8 +2850,6 @@ export default function DepthWatchface({
 
       {screen === "project" && (
         <WorkDetailPage
-          key={`project-${screenSeq}`}
-          animClass={screenAnimClass}
           title={
             currentProject?.title?.trim() ||
             currentProject?.style_name ||
@@ -2916,8 +2911,7 @@ export default function DepthWatchface({
 
       {screen === "templates" && (
         <div
-          key={`templates-${screenSeq}`}
-          className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+          className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
         >
           <TopBar
             title="选择模板"
@@ -2938,45 +2932,20 @@ export default function DepthWatchface({
               onScroll={templatesScroll.onScroll}
               data-rb="y"
               data-rb-always="1"
-              className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
+              className="pf-state-layout h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
             >
               {!deviceConnected && !resolvingScreen && (
                 <TrialCanvasPicker sizes={templates?.canvases ?? [[192, 490], [212, 520], [336, 480], [432, 514]]}
                   value={targetScreen} onChange={size => { setTrialSize(size); setStyleId("") }} />
               )}
-              {booting || resolvingScreen ? (
-                <div className="h-full min-h-[320px] flex items-center justify-center">
-                  <CircleNotch className="w-7 h-7 text-[var(--pf-primary)] animate-spin" />
-                </div>
+              {booting || resolvingScreen || (loadingTemplates && !galleryItems.length) ? (
+                <LoadingState label="正在读取模板…" />
               ) : !canBrowse ? (
-                <div className="h-full min-h-[320px] flex flex-col items-center justify-center gap-3 pb-16">
-                  <DeviceMobile
-                    className="w-12 h-12 text-[var(--pf-i-25)]"
-                    weight="duotone"
-                  />
-                  <p className="pf-fs-14 font-normal text-[var(--pf-muted)]">
-                    {deviceConnected ? "当前设备暂未适配" : "请先连接或选择设备"}
-                  </p>
-                </div>
-              ) : galleryItems.length === 0 ? (
-                <div className="h-full min-h-[320px] flex flex-col items-center justify-center gap-3 pb-16">
-                  <ImageSquare
-                    className="w-12 h-12 text-[var(--pf-i-25)]"
-                    weight="duotone"
-                  />
-                  <p className="pf-fs-14 font-normal text-[var(--pf-muted)]">
-                    当前机型暂未适配
-                  </p>
-                  {loadError && (
-                    <button
-                      type="button"
-                      onClick={() => void retryBoot()}
-                      className="mt-1 h-9 px-4 rounded-full bg-[var(--pf-bg-8)] pf-fs-13 font-medium text-[var(--pf-ink)] pf-press cursor-pointer"
-                    >
-                      重试
-                    </button>
-                  )}
-                </div>
+                <EmptyState title={deviceConnected ? "当前设备暂未适配" : "请先连接或选择设备"} icon={<DeviceMobile />} />
+              ) : !galleryItems.length && loadError ? (
+                <LoadError message="暂时无法读取模板" onRetry={() => void retryBoot()} />
+              ) : !galleryItems.length ? (
+                <EmptyState title="当前机型暂未适配" icon={<ImageSquare />} />
               ) : (
                 <div className="flex flex-col gap-4">
                   <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 flex flex-col gap-3">
@@ -3047,8 +3016,7 @@ export default function DepthWatchface({
 
       {screen === "edit" && (
         <div
-          key={`edit-${screenSeq}`}
-          className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+          className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
         >
           <TopBar
             title={styleTitle}
@@ -3068,30 +3036,19 @@ export default function DepthWatchface({
           />
 
           {booting && !photo ? (
-            <div className="flex-1 min-h-0 flex items-center justify-center">
-              <CircleNotch className="w-7 h-7 text-[var(--pf-primary)] animate-spin" />
+            <div className="pf-state-layout flex-1 subpage-top">
+              <LoadingState label="正在读取模板…" />
             </div>
           ) : !modelReady ? (
             <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar subpage-top px-6 pb-10">
               {downloadCard}
             </div>
           ) : !currentStyle ? (
-            <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 pb-16">
-              <ImageSquare
-                className="w-12 h-12 text-[var(--pf-i-25)]"
-                weight="duotone"
-              />
-              <p className="pf-fs-14 font-normal text-[var(--pf-muted)]">
-                {resolvedScreen || deviceConnected ? "当前机型暂未适配" : "请先连接设备"}
-              </p>
-              {loadError && (
-                <button
-                  type="button"
-                  onClick={() => void retryBoot()}
-                  className="h-9 px-4 rounded-full bg-[var(--pf-bg-8)] pf-fs-13 font-medium text-[var(--pf-ink)] pf-press cursor-pointer"
-                >
-                  重试
-                </button>
+            <div className="pf-state-layout flex-1 min-h-0 overflow-y-auto subpage-top px-6">
+              {loadError ? (
+                <LoadError message="暂时无法读取模板" onRetry={() => void retryBoot()} />
+              ) : (
+                <EmptyState title={resolvedScreen || deviceConnected ? "当前机型暂未适配" : "请先连接设备"} icon={<ImageSquare />} />
               )}
             </div>
           ) : (
@@ -3278,7 +3235,7 @@ export default function DepthWatchface({
                   onScroll={editScroll.onScroll}
                   data-rb="y"
                   data-rb-always="1"
-                  className="h-full overflow-y-auto no-scrollbar px-3.5 pt-1 pb-28 flex flex-col gap-3"
+                  className="h-full overflow-y-auto no-scrollbar px-3.5 pt-1 pb-4 flex flex-col gap-3"
                 >
                   {slotEditOpen && editableSlots.length > 0 && (
                     <SlotPreviewPanel
@@ -3469,7 +3426,7 @@ export default function DepthWatchface({
                 </div>
               </div>
 
-              {photo && <BottomBar className="flex-col">
+              {photo && <BottomBar className="flex flex-col items-center gap-3">
                 {installing && installPct > 0 && (
                   <div className="w-full h-1 rounded-full bg-[var(--pf-bg-10)] overflow-hidden">
                     <div
@@ -3517,8 +3474,7 @@ export default function DepthWatchface({
 
       {screen === "mask_edit" && (
         <div
-          key={`mask_edit-${screenSeq}`}
-          className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+          className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
         >
           <TopBar
             title="修补前景"
@@ -3671,7 +3627,7 @@ export default function DepthWatchface({
               </DialPreviewFrame>
             </div>
 
-            <div className="shrink-0 px-3.5 pt-3 safe-bottom-panel bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col gap-2.5">
+            <div data-pf-bottombar className="shrink-0 px-3.5 pt-3 safe-bottom-panel pf-bottom-panel flex flex-col gap-2.5">
               <div
                 onPointerDown={() => setBrushPreviewVisible(true)}
                 onPointerUp={() => setBrushPreviewVisible(false)}
@@ -3745,6 +3701,8 @@ export default function DepthWatchface({
           </div>
         </div>
       )}
+
+      </StudioScreens>
 
       <ActionSheet
         open={batchDeleteAsk && selectedIds.length > 0}

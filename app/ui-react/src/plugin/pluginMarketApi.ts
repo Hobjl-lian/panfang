@@ -1,3 +1,4 @@
+import { upgradeText } from "../app/errorDisplay.ts";
 /**
  * 盘坊创作者插件系统 — 插件市场 `/v1/plugins` API 客户端封装
  *
@@ -210,6 +211,16 @@ function pickStringArray(obj: Record<string, unknown>, ...keys: string[]): strin
   return [];
 }
 
+function normalizePrivacyUrl(value: string): string | null {
+  if (!/^https?:\/\//i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.hostname && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function normalizePluginVersion(
   raw: unknown,
   fallback: { version?: string; apiLevel?: number; runtime?: string } = {},
@@ -233,6 +244,10 @@ function normalizePluginVersion(
     packageSize: pickNumber(v, 0, "package_size", "packageSize", "size"),
     sha256Plain: pickString(v, "sha256_plain", "sha256Plain"),
     changelog: pickString(v, "changelog"),
+    privacyPolicyUrl: normalizePrivacyUrl(pickString(v, "privacy_policy_url", "privacyPolicyUrl")),
+    capabilityNotes: Array.from(new Set(
+      pickStringArray(v, "capability_notes", "capabilityNotes").map(note => note.trim()),
+    )),
     permissions: pickStringArray(v, "permissions"),
     highRiskPermissions: pickStringArray(v, "high_risk_perms", "highRiskPermissions"),
     unknownPermissions: pickStringArray(v, "unknown_perms", "unknownPermissions"),
@@ -313,6 +328,8 @@ function normalizePluginSummary(raw: unknown, baseUrl?: string): MarketPluginSum
       pickString(o, "sha256_plain", "sha256Plain") ||
       undefined,
     downloads: pickNumber(o, 0, "downloads"),
+    surgeScore: pickNumber(o, 0, "surge_score", "surgeScore"),
+    pluginZones: pickStringArray(o, "plugin_zones", "pluginZones"),
     packageSize: cv
       ? pickNumber(cv, 0, "package_size", "packageSize", "size")
       : pickNumber(o, 0, "package_size", "packageSize", "size"),
@@ -530,6 +547,9 @@ async function fetchJsonSafely<T>(
       } catch {
         /* 保留默认错误文案 */
       }
+      if (resp.status === 426 || errCode === "client_upgrade_required") {
+        detail = upgradeText;
+      }
       if (resp.status === 403 && errCode === "plugin_kill_switched") {
         return {
           status: "kill_switched",
@@ -641,6 +661,7 @@ export async function fetchMarketPluginDetail(
     url,
     {
       method: "GET",
+      cache: "no-store",
       signal: options?.signal,
       appVersion: options?.appVersion,
       fetchImpl: options?.fetchImpl,
@@ -663,7 +684,7 @@ export async function fetchMarketPluginDetail(
         )
         .filter((v): v is MarketPluginVersion => v !== null);
 
-      const rawShots = Array.isArray(o.screenshots) ? o.screenshots : [];
+      const rawShots = Array.isArray(o.gallery) ? o.gallery : Array.isArray(o.screenshots) ? o.screenshots : [];
       const screenshots: MarketPluginScreenshot[] = rawShots
         .map((entry, idx): MarketPluginScreenshot | null => {
           if (typeof entry === "string" && entry.trim()) {
@@ -682,6 +703,7 @@ export async function fetchMarketPluginDetail(
           return {
             id: sid,
             url: resolved,
+            thumb_url: resolvePluginAssetUrl(pickString(rec, "thumb_url", "thumbUrl"), options?.baseUrl) ?? undefined,
             w: pickNumber(rec, 0, "w", "width"),
             h: pickNumber(rec, 0, "h", "height"),
             sortOrder: pickNumber(rec, idx, "sort_order", "sortOrder"),
@@ -704,7 +726,6 @@ export async function fetchMarketPluginDetail(
         description: pickString(o, "description") || summary.summary,
         sourceRepoUrl: pickString(o, "source_repo_url", "sourceRepoUrl") || null,
         screenshots,
-        currentVersionId: summary.currentVersionId || versions[0]?.id || null,
         versions,
         supportedDevices: summary.supportedModels,
         createdAt: pickNullableNumber(o, "created_at", "createdAt"),
@@ -714,11 +735,32 @@ export async function fetchMarketPluginDetail(
   );
 }
 
+const MAX_PLUGIN_BYTES = 128 * 1024 * 1024;
+const INVALID_ENCRYPTION = "插件下载清单的加密信息缺失或无效，已拒绝安装";
+
+function validEncryption(req: Pick<MarketPluginDownloadManifest, "sha256Cipher" | "fileNonce" | "keyWrap" | "cipherSize">) {
+  const { sha256Cipher, fileNonce, keyWrap, cipherSize } = req;
+  const validBase64 = (value: string, bytes: number) => {
+    if (typeof value !== "string" || value.length !== Math.ceil(bytes / 3) * 4) return false;
+    try {
+      const decoded = atob(value);
+      return decoded.length === bytes && btoa(decoded) === value;
+    } catch {
+      return false;
+    }
+  };
+  return /^[a-f0-9]{64}$/i.test(sha256Cipher) && validBase64(fileNonce, 12) &&
+    validBase64(keyWrap?.epk, 32) && validBase64(keyWrap?.salt, 16) &&
+    validBase64(keyWrap?.wrap_nonce, 12) && validBase64(keyWrap?.cipher, 48) &&
+    (cipherSize === undefined || (Number.isSafeInteger(cipherSize) && cipherSize > 16 && cipherSize <= MAX_PLUGIN_BYTES + 16));
+}
+
 /** `POST /v1/plugins/:version_id/download` */
 export async function requestPluginDownloadManifest(
   versionId: string,
   options?: {
     deviceFp?: string;
+    requireCurrent?: boolean;
     signal?: AbortSignal;
     baseUrl?: string;
     appVersion?: string;
@@ -727,9 +769,12 @@ export async function requestPluginDownloadManifest(
 ): Promise<MarketApiResult<MarketPluginDownloadManifest>> {
   const safeId = encodeURIComponent(versionId.trim());
   const url = `${normalizeBaseUrl(options?.baseUrl)}/v1/plugins/${safeId}/download`;
-  const reqBody = options?.deviceFp ? { device_fp: options.deviceFp } : {};
+  const reqBody = {
+    ...(options?.deviceFp ? { device_fp: options.deviceFp } : {}),
+    ...(options?.requireCurrent ? { require_current: true } : {}),
+  };
 
-  return fetchJsonSafely<MarketPluginDownloadManifest>(
+  const result = await fetchJsonSafely<MarketPluginDownloadManifest>(
     url,
     {
       method: "POST",
@@ -740,6 +785,7 @@ export async function requestPluginDownloadManifest(
     },
     (raw) => {
       const o = asRecord(raw) ?? {};
+      const wrap = asRecord(o.key_wrap ?? o.keyWrap) ?? {};
       return {
         versionId: pickString(o, "version_id", "versionId") || versionId,
         pluginId: pickString(o, "plugin_id", "pluginId"),
@@ -748,6 +794,18 @@ export async function requestPluginDownloadManifest(
         apiLevel: pickNullableNumber(o, "api_level", "apiLevel") ?? undefined,
         runtime: pickString(o, "runtime") || undefined,
         sha256Plain: pickString(o, "sha256_plain", "sha256Plain"),
+        alg: pickString(o, "alg") || undefined,
+        cipherSize: "cipher_size" in o || "cipherSize" in o
+          ? pickNumber(o, NaN, "cipher_size", "cipherSize") : undefined,
+        sha256Cipher: pickString(o, "sha256_cipher", "sha256Cipher"),
+        fileNonce: pickString(o, "file_nonce", "fileNonce"),
+        keyWrap: {
+          alg: pickString(wrap, "alg") || undefined,
+          epk: pickString(wrap, "epk"),
+          salt: pickString(wrap, "salt"),
+          wrap_nonce: pickString(wrap, "wrap_nonce"),
+          cipher: pickString(wrap, "cipher"),
+        },
         size: pickNumber(o, 0, "size", "package_size", "packageSize"),
         downloadUrl:
           resolvePluginAssetUrl(
@@ -762,9 +820,19 @@ export async function requestPluginDownloadManifest(
       };
     },
   );
+  if (result.status !== "ok") return result;
+  const manifest = result.data;
+  if (!validEncryption(manifest)) return { status: "error", message: INVALID_ENCRYPTION };
+  if (!Number.isSafeInteger(manifest.size) || manifest.size <= 0 || manifest.size > MAX_PLUGIN_BYTES ||
+      (manifest.cipherSize !== undefined && manifest.cipherSize !== manifest.size + 16)) {
+    return { status: "error", message: "插件下载清单的文件大小无效" };
+  }
+  return result;
 }
 
-/** `POST /v1/plugins/updates` */
+export const PLUGIN_UPDATE_BATCH_SIZE = 200;
+
+/** `POST /v1/plugins/updates`，单次仅处理一批，完整列表由同步流程分批提交。 */
 export async function checkMarketPluginUpdates(
   plugins: InstalledPluginUpdateQueryItem[],
   options?: {
@@ -776,7 +844,7 @@ export async function checkMarketPluginUpdates(
 ): Promise<MarketApiResult<PluginUpdatesResponse>> {
   const url = `${normalizeBaseUrl(options?.baseUrl)}/v1/plugins/updates`;
   const payload = {
-    plugins: plugins.slice(0, 200).map((item) => ({
+    plugins: plugins.slice(0, PLUGIN_UPDATE_BATCH_SIZE).map((item) => ({
       ...(item.id ? { id: item.id } : {}),
       ...(item.manifestId ? { manifest_id: item.manifestId } : {}),
       ...(item.manifestName ? { manifest_name: item.manifestName } : {}),
@@ -885,7 +953,8 @@ export async function fetchMarketRuntimeAssets(options?: {
 
 // ---------------------------------------------------------------- 插件市场在线下载 + 校验 + 本地安装命令封装
 
-export interface InstallPluginFromUrlRequest {
+export interface InstallPluginFromUrlRequest extends Pick<MarketPluginDownloadManifest,
+  "sha256Cipher" | "fileNonce" | "keyWrap" | "cipherSize"> {
   pluginId: string;
   versionId: string;
   downloadUrl: string;
@@ -936,6 +1005,9 @@ export async function installPluginFromUrl(
     };
   }
 
+  if (!validEncryption(req)) {
+    return { ok: false, supported: true, message: INVALID_ENCRYPTION };
+  }
   const invoker = options?.invokeImpl ?? (hasTauri ? invoke : null);
   if (!invoker) {
     return {
@@ -951,6 +1023,10 @@ export async function installPluginFromUrl(
     downloadUrl,
     fallbackUrl: req.fallbackUrl?.trim() || null,
     sha256Plain,
+    sha256Cipher: req.sha256Cipher,
+    fileNonce: req.fileNonce,
+    keyWrap: req.keyWrap,
+    cipherSize: req.cipherSize,
     fileName: req.fileName.trim() || `${req.pluginId.trim() || "plugin"}.abp`,
   };
 

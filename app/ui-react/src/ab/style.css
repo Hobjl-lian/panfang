@@ -52,11 +52,27 @@ input, select { font-size: 16px; }
 input[type="range"], input[type="checkbox"] { accent-color: var(--ab-blue); }
 
 .ab-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
   width: min(100%, 1060px);
   margin: 0 auto;
   padding: calc(15px + env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px))
     calc(24px + env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
 }
+.ab-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 20px;
+  margin-top: auto;
+  padding-top: 24px;
+  color: var(--ab-muted);
+  font-size: 13px;
+}
+.ab-footer a { padding: 4px 0; }
+.ab-footer a:hover { color: var(--ab-text); text-decoration: underline; }
 .ab-header {
   display: grid;
   grid-template-columns: 1fr auto;

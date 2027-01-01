@@ -1,6 +1,8 @@
 package com.wristry.pluginwebview
 
 import android.annotation.SuppressLint
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.content.Intent
@@ -8,26 +10,35 @@ import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnLayout
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
+import android.view.animation.PathInterpolator
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -41,11 +52,13 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.window.BackEvent
 import android.window.OnBackAnimationCallback
+import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
+import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
@@ -85,6 +98,7 @@ class OpenPluginWebViewArgs {
     var generation: Long = 0L
     lateinit var html: String
     var title: String = ""
+    var theme: String? = null
     var safeArea: SafeAreaArgs = SafeAreaArgs()
     lateinit var onEvent: Channel
 }
@@ -139,6 +153,7 @@ class PostWebEventArgs {
 @InvokeArg
 class UpdateSafeAreaArgs {
     lateinit var sessionId: String
+    var theme: String? = null
     var safeArea: SafeAreaArgs = SafeAreaArgs()
 }
 
@@ -175,6 +190,15 @@ class PluginWebViewPlugin(private val activity: Activity) : Plugin(activity) {
     private var activeSession: IsolatedWebViewSession? = null
 
     private val hostConfirmations = mutableSetOf<String>()
+
+    override fun onDestroy(activity: AppCompatActivity) {
+        if (activity !== this.activity) return
+        val session = synchronized(sessionLock) {
+            activeSession.also { activeSession = null }
+        }
+        session?.destroyNow("activity_destroyed")
+        super.onDestroy(activity)
+    }
 
     @Command
     fun showHostConfirmation(invoke: Invoke) {
@@ -215,6 +239,7 @@ class PluginWebViewPlugin(private val activity: Activity) : Plugin(activity) {
             generation = args.generation,
             rawPluginHtml = args.html,
             initialTitle = truncateCodePoints(args.title, MAX_TITLE_CHARS),
+            initialTheme = args.theme,
             initialSafeArea = SafeAreaArgs(), // 系统栏由外框避让，插件视口内无需再次留白。
             onEvent = args.onEvent,
             onDestroyed = { closed ->
@@ -238,7 +263,7 @@ class PluginWebViewPlugin(private val activity: Activity) : Plugin(activity) {
                 previous?.destroyNow("replaced_by_new_session")
                 // 若在 UI 线程排队期间已被 close() 或更新的 open() 取代/销毁，绝不创建幽灵 WebView。
                 val stillActive = synchronized(sessionLock) { activeSession === session }
-                if (!stillActive || session.isDisposed()) {
+                if (!stillActive || session.isDisposed() || activity.isFinishing || activity.isDestroyed) {
                     session.destroyNow("cancelled_before_open")
                     invoke.resolve()
                     return@runOnUiThread
@@ -340,6 +365,7 @@ class PluginWebViewPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         session.updateSafeArea(SafeAreaArgs())
+        activity.runOnUiThread { session.updateTheme(args.theme) }
         invoke.resolve()
     }
 
@@ -703,6 +729,7 @@ private class IsolatedWebViewSession(
     private val generation: Long,
     private val rawPluginHtml: String,
     private val initialTitle: String,
+    initialTheme: String?,
     private val initialSafeArea: SafeAreaArgs,
     private val onEvent: Channel,
     private val onDestroyed: (IsolatedWebViewSession) -> Unit,
@@ -719,6 +746,16 @@ private class IsolatedWebViewSession(
     private var pluginCanGoBack: Boolean = false
 
     private var dialog: Dialog? = null
+    private var windowContent: View? = null
+    private val pageCurve = PathInterpolator(0.28f, 0.76f, 0.28f, 1f)
+    private val enterMs = 280L
+    private val exitMs = 250L
+    private var windowBackdrop: View? = null
+    private var contentFade: ObjectAnimator? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var closingReason: String? = null
+    private var exitStarted = false
+    private val exitTimeout = Runnable { startExit() }
     private var closePermissionPrompt: (() -> Unit)? = null
     private var webView: WebView? = null
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -729,8 +766,24 @@ private class IsolatedWebViewSession(
     private var hostConfirming = false
     @Volatile private var needsCloseConfirmation = false
     @Volatile private var hostNeedsCloseConfirmation = false
-    private val night get() = (activity.resources.configuration.uiMode and
-        Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    private fun isNight(theme: String?) = when (theme) {
+        "dark" -> true
+        "light" -> false
+        else -> (activity.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    }
+    private var night = isNight(initialTheme)
+    private var refreshWindow: (() -> Unit)? = null
+    private var activePanel: Panel? = null
+
+    fun updateTheme(theme: String?) {
+        val dark = isNight(theme)
+        if (disposed.get() || night == dark) return
+        night = dark
+        refreshWindow?.invoke()
+        activePanel?.refreshColors()
+    }
+
     private fun tone(day: String, dark: String) = Color.parseColor(if (night) dark else day)
     private val surface get() = tone("#FFFFFF", "#20232B")
     private val primaryText get() = tone("#171C27", "#F4F6FC")
@@ -739,7 +792,7 @@ private class IsolatedWebViewSession(
     private val danger get() = tone("#B3261E", "#FFABA3")
 
     fun setHostConfirming(active: Boolean) {
-        if (disposed.get() || hostConfirming == active) return
+        if (disposed.get() || closingReason != null || hostConfirming == active) return
         hostConfirming = active
         if (active) {
             closePermissionPrompt?.invoke()
@@ -804,7 +857,6 @@ private class IsolatedWebViewSession(
         }
         val web = WebView(activity)
         webView = web
-        web.setBackgroundColor(surface)
 
         // 严格安全加固：关闭所有文件/内容/多窗/弹窗/表单/定位/存储能力，绝不挂载任何 Tauri IPC。
         web.settings.apply {
@@ -821,6 +873,7 @@ private class IsolatedWebViewSession(
             saveFormData = false
             setGeolocationEnabled(false)
             domStorageEnabled = false
+            @Suppress("DEPRECATION") // 旧版 WebView 仍需显式禁用 Web SQL。
             databaseEnabled = false
             cacheMode = WebSettings.LOAD_NO_CACHE
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -865,6 +918,12 @@ private class IsolatedWebViewSession(
         val pluginHtmlBytes = buildInjectedPluginHtml().toByteArray(Charsets.UTF_8)
 
         web.webViewClient = object : WebViewClient() {
+            @RequiresApi(Build.VERSION_CODES.O)
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                destroyNow("renderer_gone")
+                return true
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView?,
                 request: WebResourceRequest?,
@@ -973,7 +1032,7 @@ private class IsolatedWebViewSession(
                 if (filePathCallback == null) return false
                 finishFileSelection(null)
                 pendingFileCallback = filePathCallback
-                if (disposed.get() || activity !is ComponentActivity || webView !== this@IsolatedWebViewSession.webView) {
+                if (disposed.get() || closingReason != null || activity !is ComponentActivity || webView !== this@IsolatedWebViewSession.webView) {
                     finishFileSelection(null)
                     return true
                 }
@@ -1055,10 +1114,12 @@ private class IsolatedWebViewSession(
 
         // 原生容器布局：顶部简洁标题栏（返回/标题/关闭，绝不被插件覆盖）+ 独立隔离 WebView。
         // 宿主始终保留导航和四周边界，插件只能绘制在裁切后的内容区。
-        val root = LinearLayout(activity).apply {
+        val root = object : LinearLayout(activity) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean =
+                closingReason != null || super.dispatchTouchEvent(ev)
+        }.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(tone("#F0F2F8", "#11141A"))
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
@@ -1108,20 +1169,17 @@ private class IsolatedWebViewSession(
         titleView = TextView(activity).apply {
             text = "盘坊插件"
             gravity = Gravity.CENTER
-            setTextColor(primaryText)
             textSize = 17f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             header.addView(this, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
-        headerButton(false, "关闭插件") { requestClose("user_clicked_close") }
+        val closeButton = headerButton(false, "关闭插件") { requestClose("user_clicked_close") }
         root.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
 
         val frame = FrameLayout(activity).apply {
             background = GradientDrawable().apply {
-                setColor(surface)
-                setStroke(dp(1), line)
                 cornerRadius = dp(20).toFloat()
             }
             clipToOutline = true
@@ -1138,27 +1196,30 @@ private class IsolatedWebViewSession(
             }
         }
 
+        // 固定底色挡住宿主的打开中页面，收到宿主已返回的信号后才淡出。
+        val backdrop = View(activity)
+        windowBackdrop = backdrop
+        val stage = FrameLayout(activity).apply {
+            addView(backdrop)
+            addView(root)
+        }
+        windowContent = root
         val created = Dialog(activity, if (night) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
-            window?.let {
-                WindowCompat.setDecorFitsSystemWindows(it, false)
-                WindowCompat.getInsetsController(it, it.decorView).apply {
-                    isAppearanceLightStatusBars = !night
-                    isAppearanceLightNavigationBars = !night
-                }
-            }
             setCancelable(false)
             setCanceledOnTouchOutside(false)
             setContentView(
-                root,
+                stage,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
+            // Decor 安装时会读取主题动画，须在它完成后、show 之前覆盖。
+            window?.let { configureWindow(it) }
             setOnKeyListener { _, keyCode, event ->
-                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                    handleSystemBackPressed()
+                if (keyCode == KeyEvent.KEYCODE_BACK) {
+                    if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) handleSystemBackPressed()
                     true
                 } else {
                     false
@@ -1171,13 +1232,77 @@ private class IsolatedWebViewSession(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             registerPredictiveBack(created)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            created.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, OnBackInvokedCallback { handleSystemBackPressed() },
+            )
         }
 
         dialog = created
+        refreshWindow = {
+            backdrop.setBackgroundColor(tone("#F5F6F9", "#0E1014"))
+            root.setBackgroundColor(tone("#F0F2F8", "#11141A"))
+            titleView?.setTextColor(primaryText)
+            backButtonView?.invalidate()
+            closeButton.invalidate()
+            (frame.background as GradientDrawable).apply {
+                setColor(surface)
+                setStroke(dp(1), line)
+            }
+            web.setBackgroundColor(surface)
+            created.window?.let {
+                WindowCompat.getInsetsController(it, it.decorView).apply {
+                    isAppearanceLightStatusBars = !night
+                    isAppearanceLightNavigationBars = !night
+                }
+            }
+        }
+        refreshWindow?.invoke()
+        // 首次布局拿到真实窗口宽度后、第一次绘制前定位，避免先闪现一帧原位内容。
+        root.alpha = 0f
+        root.doOnLayout { v ->
+            if (disposed.get() || closingReason != null) return@doOnLayout
+            if (!motionEnabled()) {
+                v.alpha = 1f
+                return@doOnLayout
+            }
+            v.translationX = v.width * 0.2f
+            v.animate().translationX(0f).setDuration(enterMs).setInterpolator(pageCurve).start()
+            contentFade = ObjectAnimator.ofFloat(v, View.ALPHA, 1f).apply {
+                startDelay = enterMs / 5
+                duration = enterMs - startDelay
+                interpolator = pageCurve
+                start()
+            }
+        }
         created.show()
         ViewCompat.requestApplyInsets(root)
         emitLifecycle("opened", null)
         web.loadUrl(PluginWebViewPlugin.VIRTUAL_HOST_URL)
+    }
+
+    // 透明窗口内部由固定底色和滑动内容共同覆盖系统栏。
+    @Suppress("DEPRECATION")
+    private fun configureWindow(window: Window) {
+        window.setWindowAnimations(0)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
+    }
+
+    // 属性动画自身会应用系统倍率，不能再手动乘一次。
+    private fun motionEnabled(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ValueAnimator.areAnimatorsEnabled()) return false
+        val resolver = activity.contentResolver
+        return Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f &&
+            Settings.Global.getFloat(resolver, Settings.Global.WINDOW_ANIMATION_SCALE, 1f) > 0f &&
+            Settings.Global.getFloat(resolver, Settings.Global.TRANSITION_ANIMATION_SCALE, 1f) > 0f
     }
 
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -1186,13 +1311,13 @@ private class IsolatedWebViewSession(
             OnBackInvokedDispatcher.PRIORITY_DEFAULT,
             object : OnBackAnimationCallback {
                 override fun onBackProgressed(backEvent: BackEvent) {
-                    if (disposed.get() || !pluginCanGoBack) return
+                    if (disposed.get() || closingReason != null || !pluginCanGoBack) return
                     val progress = backEvent.progress.toDouble().coerceIn(0.0, 1.0)
                     sendBackProgressToPlugin(progress)
                 }
 
                 override fun onBackCancelled() {
-                    if (disposed.get() || !pluginCanGoBack) return
+                    if (disposed.get() || closingReason != null || !pluginCanGoBack) return
                     sendBackProgressToPlugin(0.0)
                 }
 
@@ -1204,13 +1329,7 @@ private class IsolatedWebViewSession(
     }
 
     private fun handleSystemBackPressed() {
-        if (disposed.get()) return
-        if (pluginCanGoBack) {
-            sendBackProgressToPlugin(0.0)
-            sendNavigateBackToPlugin()
-        } else {
-            requestClose("system_back_pressed")
-        }
+        requestClose("system_back_pressed", allowPluginBack = true)
     }
 
     private fun sendBackProgressToPlugin(progress: Double) {
@@ -1250,6 +1369,7 @@ private class IsolatedWebViewSession(
     }
 
     private inner class Panel(private val parent: Dialog) {
+        private val colors = mutableListOf<() -> Unit>()
         private val content = LinearLayout(parent.context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(24), dp(22), dp(18))
@@ -1257,18 +1377,22 @@ private class IsolatedWebViewSession(
         val prompt = Dialog(parent.context, if (night) android.R.style.Theme_Material_Dialog_NoActionBar
             else android.R.style.Theme_Material_Light_Dialog_NoActionBar).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
-            window?.setBackgroundDrawable(GradientDrawable().apply {
-                setColor(surface)
-                cornerRadius = dp(24).toFloat()
-            })
             setContentView(ScrollView(context).apply { addView(content) })
         }
 
-        fun label(value: String, size: Float = 14f, color: Int = secondary, bold: Boolean = false) {
+        fun refreshColors() {
+            prompt.window?.setBackgroundDrawable(GradientDrawable().apply {
+                setColor(surface)
+                cornerRadius = dp(24).toFloat()
+            })
+            colors.forEach { it() }
+        }
+
+        fun label(value: String, size: Float = 14f, color: () -> Int = { secondary }, bold: Boolean = false) {
             content.addView(TextView(parent.context).apply {
                 text = value
                 textSize = size
-                setTextColor(color)
+                colors.add { setTextColor(color()) }
                 if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setLineSpacing(dp(2).toFloat(), 1f)
                 setPadding(0, 0, 0, dp(9))
@@ -1276,7 +1400,7 @@ private class IsolatedWebViewSession(
         }
 
         fun divider() {
-            content.addView(View(parent.context).apply { setBackgroundColor(line) },
+            content.addView(View(parent.context).apply { colors.add { setBackgroundColor(line) } },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
                     topMargin = dp(3)
                     bottomMargin = dp(13)
@@ -1292,50 +1416,96 @@ private class IsolatedWebViewSession(
                 setPadding(dp(8), dp(10), dp(8), dp(10))
                 backgroundTintList = null
                 stateListAnimator = null
-                setTextColor(when {
-                    destructive -> danger
-                    primary -> tone("#FFFFFF", "#10234A")
-                    else -> primaryText
-                })
-                background = android.graphics.drawable.RippleDrawable(
-                    android.content.res.ColorStateList.valueOf(tone("#22000000", "#33FFFFFF")),
-                    GradientDrawable().apply {
-                        setColor(if (primary) tone("#3553D4", "#AFC4FF") else tone("#EFF1F6", "#303642"))
-                        cornerRadius = dp(14).toFloat()
-                    }, null)
+                colors.add {
+                    setTextColor(when {
+                        destructive -> danger
+                        primary -> tone("#FFFFFF", "#10234A")
+                        else -> primaryText
+                    })
+                    background = android.graphics.drawable.RippleDrawable(
+                        android.content.res.ColorStateList.valueOf(tone("#22000000", "#33FFFFFF")),
+                        GradientDrawable().apply {
+                            setColor(if (primary) tone("#3553D4", "#AFC4FF") else tone("#EFF1F6", "#303642"))
+                            cornerRadius = dp(14).toFloat()
+                        }, null)
+                }
                 setOnClickListener { choose() }
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
         }
 
         fun show() {
+            refreshColors()
             prompt.show()
+            activePanel = this
             val available = parent.window?.decorView?.width ?: activity.resources.displayMetrics.widthPixels
             prompt.window?.setLayout((available - dp(32)).coerceIn(dp(1), dp(400)), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
     }
 
-    private fun requestClose(reason: String) {
+    private fun requestClose(reason: String, allowPluginBack: Boolean = false) {
         val parent = dialog ?: return
-        if (disposed.get() || hostConfirming || closePrompt != null) return
+        if (disposed.get() || closingReason != null || hostConfirming || closePrompt != null) return
+        if (allowPluginBack && pluginCanGoBack) {
+            sendBackProgressToPlugin(0.0)
+            sendNavigateBackToPlugin()
+            return
+        }
         if (!hostNeedsCloseConfirmation && !needsCloseConfirmation && inFlightRequests.isEmpty() &&
             pendingFileCallback == null && closePermissionPrompt == null) {
-            destroyNow(reason)
+            beginExit(reason)
             return
         }
         val panel = Panel(parent)
         closePrompt = panel.prompt
-        panel.label("关闭插件？", 20f, primaryText, true)
+        panel.label("关闭插件？", 20f, { primaryText }, true)
         panel.label("还有操作没有完成，关闭后可能丢失当前进度。已加入安装队列的任务不会自动取消。")
         panel.action("继续操作", primary = true) { panel.prompt.dismiss() }
-        panel.action("关闭插件", destructive = true) { destroyNow(reason) }
-        panel.prompt.setOnDismissListener { closePrompt = null }
+        panel.action("关闭插件", destructive = true) { beginExit(reason) }
+        panel.prompt.setOnDismissListener { closePrompt = null; activePanel = null }
         panel.show()
+    }
+
+    private fun beginExit(reason: String) {
+        if (disposed.get() || closingReason != null || hostConfirming) return
+        closingReason = reason
+        closePrompt?.dismiss()
+        closePermissionPrompt?.invoke()
+        finishFileSelection(null)
+        // 只冻结，不回到原点。快速返回时从屏幕上的实际位置和透明度反向播放。
+        windowContent?.animate()?.cancel()
+        contentFade?.cancel()
+        mainHandler.postDelayed(exitTimeout, 300L)
+        if (!emitLifecycle("closing", JSObject().apply { put("reason", reason) })) {
+            destroyNow("host_disconnected")
+        }
+    }
+
+    private fun startExit() {
+        val reason = closingReason ?: return
+        if (disposed.get() || exitStarted) return
+        exitStarted = true
+        mainHandler.removeCallbacks(exitTimeout)
+        val root = windowContent
+        if (activity.isFinishing || activity.isDestroyed || root == null || !root.isShown ||
+            root.width <= 0 || !motionEnabled()) {
+            destroyNow(reason)
+            return
+        }
+        contentFade = ObjectAnimator.ofFloat(root, View.ALPHA, root.alpha, 0f).apply {
+            duration = exitMs * 38 / 100
+            interpolator = pageCurve
+            start()
+        }
+        windowBackdrop?.animate()?.alpha(0f)?.setStartDelay(exitMs / 5)
+            ?.setDuration(exitMs * 4 / 5)?.setInterpolator(pageCurve)?.start()
+        root.animate().translationX(root.width * 0.2f).setDuration(exitMs).setInterpolator(pageCurve)
+            .withEndAction { destroyNow(reason) }.start()
     }
 
     fun confirmPermission(args: ConfirmPermissionArgs, invoke: Invoke) {
         val parent = dialog
-        if (disposed.get() || parent == null || !parent.isShowing) {
+        if (disposed.get() || closingReason != null || parent == null || !parent.isShowing) {
             invoke.resolvePermission(false, false, "session_closed")
             return
         }
@@ -1350,6 +1520,7 @@ private class IsolatedWebViewSession(
             if (settled) return
             settled = true
             closePermissionPrompt = null
+            activePanel = null
             runCatching { prompt?.dismiss() }
             if (disposed.get() || !parent.isShowing) {
                 invoke.resolvePermission(false, false, "session_closed")
@@ -1398,11 +1569,11 @@ private class IsolatedWebViewSession(
             val panel = Panel(parent)
             prompt = panel.prompt
             panel.label("「${args.pluginName}」申请权限")
-            panel.label(operation, 20f, primaryText, true)
+            panel.label(operation, 20f, { primaryText }, true)
             panel.label(args.permissionDesc)
             panel.divider()
-            panel.label("影响对象　$target", 14f, primaryText, true)
-            panel.label(warning, 14f, if (highRisk) danger else secondary, highRisk)
+            panel.label("影响对象　$target", 14f, { primaryText }, true)
+            panel.label(warning, 14f, { if (highRisk) danger else secondary }, highRisk)
             panel.label(duration)
             panel.action("仅允许一次", primary = !highRisk) { finish(true) }
             if (rememberLabel != null) panel.action(rememberLabel) { finish(true, true) }
@@ -1417,6 +1588,8 @@ private class IsolatedWebViewSession(
     fun postEvent(eventType: String, payloadJson: String) {
         if (disposed.get()) return
         when (eventType) {
+            "host-exit-ready" -> activity.runOnUiThread { startExit() }
+            "host-request-back" -> activity.runOnUiThread { handleSystemBackPressed() }
             // 仅主窗口 postEvent 能写入。插件自己的 navigation-state 不得覆盖队列保护。
             "host-close-state" -> {
                 hostNeedsCloseConfirmation = JSONObject(payloadJson).get("hostNeedsCloseConfirmation") as Boolean
@@ -1490,7 +1663,7 @@ private class IsolatedWebViewSession(
     }
 
     private fun handleShellBridgeMessage(raw: String) {
-        if (disposed.get()) return
+        if (disposed.get() || closingReason != null) return
         // 快速前置大小检查（允许信封字段额外开销，但严格阻断超大报文）。
         if (raw.toByteArray(Charsets.UTF_8).size > PluginWebViewPlugin.MAX_PAYLOAD_BYTES * 2 + 4096) {
             return
@@ -1508,7 +1681,7 @@ private class IsolatedWebViewSession(
             }
             "lifecycle" -> {
                 val event = msg.optString("event")
-                if (event.isNotEmpty()) {
+                if (event == "ready" || event == "connected") {
                     emitLifecycle(event, null)
                 }
             }
@@ -1584,7 +1757,7 @@ private class IsolatedWebViewSession(
         }
     }
 
-    private fun emitLifecycle(event: String, detail: JSObject?) {
+    private fun emitLifecycle(event: String, detail: JSObject?): Boolean {
         val obj = JSObject().apply {
             put("kind", "lifecycle")
             put("sessionId", sessionId)
@@ -1595,7 +1768,7 @@ private class IsolatedWebViewSession(
                 put("detail", detail)
             }
         }
-        runCatching { onEvent.send(obj) }
+        return runCatching { onEvent.send(obj) }.isSuccess
     }
 
     /** 彻底销毁 WebView、解绑原生桥、拒绝未完成请求并向宿主发 `closed`。 */
@@ -1606,6 +1779,13 @@ private class IsolatedWebViewSession(
         pluginCanGoBack = false
 
         val doCleanup = {
+            mainHandler.removeCallbacks(exitTimeout)
+            contentFade?.cancel()
+            contentFade = null
+            windowBackdrop?.animate()?.cancel()
+            windowBackdrop = null
+            windowContent?.animate()?.cancel()
+            windowContent = null
             closePrompt?.dismiss()
             closePrompt = null
             closePermissionPrompt?.invoke()
@@ -1614,7 +1794,7 @@ private class IsolatedWebViewSession(
             webView = null
             replyProxyRef.set(null)
 
-            if (web != null) {
+            if (web != null && reason != "renderer_gone") {
                 runCatching { web.stopLoading() }
                 runCatching { web.webViewClient = WebViewClient() }
                 runCatching { web.webChromeClient = null }
@@ -1630,8 +1810,10 @@ private class IsolatedWebViewSession(
                 runCatching { web.loadUrl("about:blank") }
                 runCatching { web.clearHistory() }
                 runCatching { web.clearCache(true) }
+            }
+            if (web != null) {
                 runCatching { (web.parent as? ViewGroup)?.removeView(web) }
-                runCatching { web.removeAllViews() }
+                if (reason != "renderer_gone") runCatching { web.removeAllViews() }
                 runCatching { web.destroy() }
             }
 
@@ -1647,6 +1829,8 @@ private class IsolatedWebViewSession(
 
             titleView = null
             backButtonView = null
+            refreshWindow = null
+            activePanel = null
             onDestroyed(this)
             emitLifecycle(
                 "closed",
@@ -1720,7 +1904,7 @@ private class IsolatedWebViewSession(
               <meta charset="UTF-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
               <style>
-                html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; color-scheme: light dark; background: ${if (night) "#20232B" else "#FFFFFF"}; }
+                html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
                 #plugin-frame { border: 0; width: 100%; height: 100%; display: block; }
               </style>
             </head>

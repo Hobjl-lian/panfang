@@ -904,3 +904,10 @@
   color: var(--pf-primary);
   font-weight: 600;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-sc-root *, .pf-sc-root *::before, .pf-sc-root *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -959,6 +959,46 @@
         "src/rpc/mod.rs": "sha256:Q861BIfkgtvZnMYslMD7k9kWw4UpEH4lZIBxgcYtUFc=",
         "src/rpc/transfer.rs": "sha256:jaIUpt/W3HCrqQa7TnKULhermxuhSqU4F40LpGvSmoc="
       }
+    },
+    {
+      "id": "pluginsystem-quickapp-434d944c",
+      "module": "modules/pluginsystem",
+      "base_sha": "c839b32890a1fac60b478a7e63b6840d09ed58a0",
+      "files": {
+        "Cargo.toml": "sha256:bqIf1JDqNZFK/uATRhrV1mapPKeafW/HL+HNisdxcvo=",
+        "build.rs": "sha256:ZG+emsP9bDt4m+90laSHEyDp2fTxfX4BpF8FcCeMyUg=",
+        "src/api/host/event.rs": "sha256:rB4IKrvb6/nq0BM5aGdES25gum2tfqMpPNBVySCbTXQ=",
+        "src/api/host/interconnect.rs": "sha256:i8mLxBh0rRcrrU3zQRHQmQJp3UpSukGci6DHv41Z4PM=",
+        "src/api/host/mod.rs": "sha256:P/xc1yudyANH8L9hcq5Oin1myTHiTS2cMdBtOz5cfPc=",
+        "src/api/host/permission.rs": "sha256:BFYr1KMC8PF7e5RvDfEJXeDy5V8n8ptwwPuxWaUbubM=",
+        "src/api/host/queue.rs": "sha256:mLXISxeiBrozXHAXcCLPilm+ZOfeawrSyiXa0ek066M=",
+        "src/api/host/transport.rs": "sha256:7Hun2P0iEfl2vvESks7wuTAkDn3LVKXYjeoE1a/pb9U=",
+        "src/file_install.rs": "sha256:ENkcR8YIhCd/sLG1GYQ6sP5T8J6S2lc9P/4SBaHiAIs=",
+        "src/interconnect_link.rs": "sha256:4ECU7NQjeTcLLPtrJhko8tLsZbBUcJJ218c0VCfMm1k=",
+        "src/lib.rs": "sha256:2Jw2k5/iPAXL3/pf9bRwKElSemsSfUtgP0Rt4bKiyls=",
+        "src/manager.rs": "sha256:AVJJEN6XpRCK3868eEQuM66Q5WskkTG3+mRUF38JIAg=",
+        "src/plugin.rs": "sha256:XFiztzehl/hiaiq5PpBb9BFrX/3+l+a1tVdMycfaM6k=",
+        "src/resource_install.rs": "sha256:2Q7b0eYC6fQ2tmRKV5UMnlF+qMdcGQXW6di44EZCLH0=",
+        "src/storage/owners.rs": "sha256:XuxaHG+3bF8bsu7DEBwqq+96clgPA0tjEYCuNmKrH/U=",
+        "src/storage/tests.rs": "sha256:LhqAeH5jVpT9Cx4dCpIbGl2RS28eaGtKJWT+TkNvc8Q=",
+        "src/v4/ctx.rs": "sha256:4yuiQX0eCEFj9hbJjJGx/zngjXW/3mBerZ56iQ1vBhA=",
+        "src/v4/host/browser.rs": "sha256:iZpnQnWzPPULHmgE0Ck7df2hh6Gj1aDNWr78h2zqyhc=",
+        "src/v4/host/canopusconnect.rs": "sha256:TDhiP4b8doZXg2cLuMm4cky+RlT4mJWn4oPI8hOFSnI=",
+        "src/v4/host/mass.rs": "sha256:JweP76AoOpePDaNX5MhTJxYU2NOE2KI4WJE4BFJ7Y5s=",
+        "src/v4/host/queue.rs": "sha256:etO6kxa6cODf42KvTmfwbxA4V2d+WGN5ZzMGCJu2ldc=",
+        "src/v4/host/transport.rs": "sha256:ahe+Z44p+dT/SG9fy0cyNQBXkEW28ZacmD5DlgxEo1o=",
+        "src/v4/runtime.rs": "sha256:z/Cbz8SGxwng9RTcwZ1vhUlm21KP6TyTm/R3PZ2lSY8=",
+        "src/v5.rs": "sha256:qvOwfAzbv36XTh3fa/al0B/d0ehy8YeNabNaWhNMOz4=",
+        "src/v5/script.rs": "sha256:rwA7XrvkUjRH24ENHmS8LFtXQfnI0ibFFPoQ+PVBm1M=",
+        "src/device_events.rs": "sha256:9f3MpEK5ipWz/eWddkhijsg/uVaK25RLOmOtNHzpfWc=",
+        "src/device_transfer.rs": "sha256:66HYExb5kekTrWJcl/lckfJKMqC67EQE+ouK5VSYY4g=",
+        "src/host_policy.rs": "sha256:c4FuAFwxETGCnU2ehU27s9Y6/eNgNHrcYcP1EJQXVzQ="
+      },
+      "untracked": [
+        "src/device_events.rs",
+        "src/device_transfer.rs",
+        "src/host_policy.rs"
+      ]
     }
   ]
 }

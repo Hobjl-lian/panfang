@@ -1,4 +1,4 @@
-import { Reveal } from "./PageElements"
+import { EmptyState, Reveal } from "./PageElements"
 import {
   CheckCircle,
   CaretDown,
@@ -7,12 +7,11 @@ import {
   PencilSimple,
   Plus,
 } from "@phosphor-icons/react"
-import { useContext, useLayoutEffect, useState } from "react"
-import { AppContext } from "../app/AppContext"
+import { useState } from "react"
 import type { ReactNode, Ref, UIEventHandler } from "react"
 import { BottomBar } from "./BottomBar"
 import { PfButton, PfIconButton, PfPillButton } from "./Button"
-import { BottomSheet, BusyOverlay } from "./ModalSheet"
+import { BottomSheet, BusyOverlay, SheetHeader } from "./ModalSheet"
 import { TopBar } from "./TopBar"
 
 /** 作品网格列数：小尺寸手环（宽 ≤220）一行 4 个，其余设备一行 3 个 */
@@ -148,12 +147,6 @@ export function TrialCanvasPicker({ sizes, value, onChange }: {
   onChange: (size: CanvasSize) => void
 }) {
   const [open, setOpen] = useState(false)
-  const setDismiss = useContext(AppContext)?.setDismissCreatorSheet
-  useLayoutEffect(() => {
-    if (!open || !setDismiss) return
-    setDismiss(() => () => setOpen(false))
-    return () => setDismiss(null)
-  }, [open, setDismiss])
   const choices = Array.from(new Map(sizes.map(s => [s.join("×"), s])).values())
   if (!choices.length) return null
   const label = value.join("×")
@@ -168,7 +161,7 @@ export function TrialCanvasPicker({ sizes, value, onChange }: {
       </button>
       <BottomSheet open={open} onClose={() => setOpen(false)}>
         <div className="p-5 safe-bottom">
-          <h2 className="pf-fs-18 font-semibold text-center mb-4 text-[var(--pf-ink)]">选择预览尺寸</h2>
+          <div className="mb-4"><SheetHeader onClose={() => setOpen(false)}>选择预览尺寸</SheetHeader></div>
           <div className="grid grid-cols-2 gap-3 overflow-y-auto max-h-[56vh]">
             {choices.map(size => {
               const name = size.join("×")
@@ -193,16 +186,15 @@ export interface CreatorHomePageProps {
   heroTitle: string
   trial?: boolean
   heroIcon: ReactNode
-  worksIcon: ReactNode
-  worksCountLabel: string
+  worksIcon?: ReactNode
+  worksCountLabel?: string
   worksBadge?: ReactNode
   showcase?: ReactNode
   onBack: () => void
   onStart: () => void
-  onOpenWorks: () => void
+  onOpenWorks?: () => void
   scrollRef?: Ref<HTMLDivElement>
   onScroll?: UIEventHandler<HTMLDivElement>
-  animClass?: string
   busy?: string | null
 }
 
@@ -221,14 +213,11 @@ export function CreatorHomePage({
   onOpenWorks,
   scrollRef,
   onScroll,
-  animClass,
   busy,
 }: CreatorHomePageProps) {
   return (
     <div
-      className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${
-        animClass ?? ""
-      } select-none relative`}
+      className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
     >
       <TopBar title={title} onBack={onBack} />
 
@@ -243,7 +232,9 @@ export function CreatorHomePage({
           <div className={`min-h-full flex flex-col justify-center ${showcase ? "gap-6 py-2 [@media(max-height:660px)]:gap-4" : "gap-3.5"}`}>
             {showcase}
             <div className="flex flex-col gap-3">
-              <div className={`bg-[var(--pf-card)] pf-card-border rounded-3xl px-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] ${showcase ? "py-3" : "py-5"}`}>
+              <div onClick={!onOpenWorks ? e => {
+                if (!(e.target as Element).closest("button")) onStart()
+              } : undefined} className={`${!onOpenWorks ? "cursor-pointer" : ""} bg-[var(--pf-card)] pf-card-border rounded-3xl px-4 shadow-[0_1px_3px_rgba(0,0,0,0.02)] ${showcase ? "py-3" : "py-5"}`}>
                 <div className={showcase ? "flex items-center gap-3" : undefined}>
                   <div className={`rounded-2xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)] flex items-center justify-center shrink-0 ${showcase ? "size-10" : "size-12"}`}>
                     {heroIcon}
@@ -258,7 +249,7 @@ export function CreatorHomePage({
                 </PfButton>
               </div>
 
-              <button
+              {onOpenWorks && <button
                 type="button"
                 onClick={onOpenWorks}
                 className={`w-full text-left bg-[var(--pf-card)] pf-card-border rounded-3xl flex items-center gap-3.5 pf-press-card cursor-pointer shadow-[0_1px_3px_rgba(0,0,0,0.02)] ${showcase ? "px-4 py-3" : "p-4"}`}
@@ -278,7 +269,7 @@ export function CreatorHomePage({
                   {worksBadge}
                   <CaretRight className="w-5 h-5 text-[var(--pf-i-25)] stroke-[2]" />
                 </div>
-              </button>
+              </button>}
             </div>
           </div>
         </div>
@@ -291,7 +282,6 @@ export function CreatorHomePage({
 
 export interface WorksGridPageProps {
   title?: string
-  animClass?: string
   onBack: () => void
   manageMode: boolean
   onToggleManage: () => void
@@ -314,7 +304,6 @@ export interface WorksGridPageProps {
 /** 作品网格页，管理态带底部选择栏 */
 export function WorksGridPage({
   title = "我的作品",
-  animClass,
   onBack,
   manageMode,
   onToggleManage,
@@ -337,9 +326,7 @@ export function WorksGridPage({
 
   return (
     <div
-      className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${
-        animClass ?? ""
-      } select-none relative`}
+      className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
     >
       <TopBar
         title={title}
@@ -362,13 +349,11 @@ export function WorksGridPage({
           onScroll={onScroll}
           data-rb="y"
           data-rb-always="1"
-          className="h-full overflow-y-auto no-scrollbar subpage-top px-3.5 pb-10"
+          className="pf-state-layout h-full overflow-y-auto no-scrollbar subpage-top px-3.5 pb-10"
         >
           {children}
           {emptyCurrentLabel ? (
-            <p className="py-10 text-center pf-fs-13 font-normal text-[var(--pf-muted)]">
-              {emptyCurrentLabel}
-            </p>
+            <EmptyState title={emptyCurrentLabel} />
           ) : null}
           {unsupportedCount && unsupportedCount > 0 && unsupportedContent ? (
             <div className="mt-4">
@@ -396,7 +381,7 @@ export function WorksGridPage({
       {manageMode && canManage ? (
         <div
           data-pf-bottombar
-          className="px-3.5 pt-2.5 safe-bottom-panel bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] shrink-0 z-30 flex flex-col gap-2.5"
+          className="px-3.5 pt-3 safe-bottom-panel pf-bottom-panel shrink-0 z-30 flex flex-col gap-2.5"
         >
           <div className="flex items-center justify-between">
             <PfPillButton variant="secondary" aria-label={allSelected ? "取消全选" : "全选"} onClick={onToggleSelectAll}>
@@ -436,7 +421,6 @@ export interface WorkDetailStorageRow {
 
 export interface WorkDetailPageProps {
   title: string
-  animClass?: string
   onBack: () => void
   scrollRef?: Ref<HTMLDivElement>
   onScroll?: UIEventHandler<HTMLDivElement>
@@ -462,7 +446,6 @@ export interface WorkDetailPageProps {
 /** 作品详情页：居中预览 + 底部主次操作 + 本地占用托盘 */
 export function WorkDetailPage({
   title,
-  animClass,
   onBack,
   scrollRef,
   onScroll,
@@ -486,9 +469,7 @@ export function WorkDetailPage({
 }: WorkDetailPageProps) {
   return (
     <div
-      className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${
-        animClass ?? ""
-      } select-none relative`}
+      className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
     >
       <TopBar
         title={title}
@@ -510,16 +491,16 @@ export function WorkDetailPage({
           onScroll={onScroll}
           data-rb="y"
           data-rb-always="1"
-          className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-28 flex flex-col"
+          className="h-full overflow-y-auto no-scrollbar subpage-top pf-gutter pf-action-scroll flex flex-col"
         >
-          <div className="flex-1 flex flex-col items-center justify-center gap-5 py-4">
+          <div className="flex-1 flex flex-col items-center justify-center gap-5 pt-4">
             {preview}
             {statusBanner}
           </div>
         </div>
       </div>
 
-      <BottomBar>
+      <BottomBar variant="floating">
         {onSecondaryClick && <PfButton
           type="button"
           onClick={onSecondaryClick}
@@ -535,7 +516,7 @@ export function WorkDetailPage({
           disabled={primaryDisabled}
           onClick={onPrimaryClick}
           size="lg"
-          className="flex-1 self-stretch shadow-[0_8px_24px_rgba(0,0,0,0.10)]"
+          className="flex-1 self-stretch"
         >
           {primaryIcon}
           {primaryLabel}
@@ -545,9 +526,7 @@ export function WorkDetailPage({
       <BottomSheet open={moreOpen} onClose={() => setMoreOpen(false)}>
         <div className="p-5 flex flex-col gap-3 text-center">
           <div className="flex flex-col items-center gap-0.5">
-            <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)]">
-              {storageTitle}
-            </h3>
+            <div className="w-full"><SheetHeader onClose={() => setMoreOpen(false)}>{storageTitle}</SheetHeader></div>
             {storageTotalText ? (
               <span className="pf-fs-12 font-normal text-[var(--pf-muted)] tabular-nums">
                 共 {storageTotalText}

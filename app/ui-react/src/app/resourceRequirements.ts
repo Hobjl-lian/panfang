@@ -1,3 +1,4 @@
+import { normalizeBundledSpecRaw } from "../plugin/bundleSpec.ts";
 import type { DeviceRuntime } from "./deviceSections";
 import type { MarketFace } from "../tauri";
 import type { ResourcePluginExt } from "../plugin/types";
@@ -38,23 +39,53 @@ export function officialHardwareMatches(component: MarketFace["officialComponent
   return hardware.size === 1 && !!component.hardwareModels?.some(model => hardware.has(model));
 }
 
+export type RuntimeMinRequirement = {
+  canopusFrameworkRevision?: number;
+  coronaVersion?: number;
+};
+
+function builtinRuntime(name: string, kind?: string | null) {
+  if (kind === "resource_pack" && /^Corona(?: 主题引擎)?$/i.test(name)) return "coronaVersion";
+  if ((kind === "canopus_module" || kind === "resource_pack") && /^Canopus(?: 底座| 管理器)?$/i.test(name))
+    return "canopusFrameworkRevision";
+}
+
+function runtimeVersion(raw: unknown) {
+  if (typeof raw !== "string" || !/^[0-9]+$/.test(raw)) return;
+  const value = Number(raw);
+  if (value > 0 && value <= 0xffffffff) return value;
+}
+
+export function extractRuntimeMinRequirement(ext: ResourcePluginExt | null | undefined, kind: string | null | undefined) {
+  const minimum: RuntimeMinRequirement = {};
+  for (const item of ext?.resourceProfile?.requirements ?? []) {
+    if (item.role !== "required" || item.target !== "watch" || item.resourceId?.trim()) continue;
+    const key = builtinRuntime(item.name, kind);
+    const version = runtimeVersion(item.minVersion);
+    if (key && version) minimum[key] = Math.max(minimum[key] ?? 0, version);
+  }
+  return minimum;
+}
+
 export function missingRequirement(ext: ResourcePluginExt | null | undefined, kind: string | null | undefined,
   component?: MarketFace["officialComponent"]) {
+  const required = (ext?.bundledResources ?? []).map(raw => normalizeBundledSpecRaw(raw))
+    .filter(spec => spec?.mode === "required" && !spec.invalidMode);
   for (const item of ext?.resourceProfile?.requirements ?? []) {
     if (item.role !== "required") continue;
     const id = item.resourceId?.trim();
     if (item.target === "phone") {
       const takeover = ext?.deliveryMode === "plugin_generated" || ext?.deliveryMode === "plugin_authorized";
       const plugin = takeover && ext?.installerPlugin?.pluginId === ext?.pluginId ? ext?.installerPlugin : ext?.requiredPlugin;
-      if (!plugin || !id || id !== plugin.pluginId || !meetsVersion(plugin.version, item.minVersion)) return item.name;
+      const bundled = required.some(spec => spec?.type === "plugin" && spec.pluginId === id &&
+        meetsVersion(spec.pluginInstallSpec?.version || spec.minVersion, item.minVersion));
+      if (!id || (!bundled && (!plugin || id !== plugin.pluginId || !meetsVersion(plugin.version, item.minVersion)))) return item.name;
     } else if (!id) {
       if (component?.component === "corona" && item.name === "Canopus 模块管理器" &&
           item.minVersion && item.minVersion === component.managerVersion && component.managerRuntime) continue;
       // 内置前置组件由实时设备检测负责，其他任意名称都不能代替已核准的依赖编号。
-      const builtin = (kind === "resource_pack" && /^Corona(?: 主题引擎)?$/i.test(item.name)) ||
-        ((kind === "canopus_module" || kind === "resource_pack") && /^Canopus(?: 底座| 管理器)?$/i.test(item.name));
-      if (!builtin || item.minVersion) return item.name;
-    } else if (!ext?.bundledResources?.some(spec => spec.id === id && spec.mode !== "recommend" &&
+      if (item.target !== "watch" || !builtinRuntime(item.name, kind)) return item.name;
+    } else if (!required.some(spec => spec?.id === id && spec.type === "resource" &&
       meetsVersion(typeof spec.minVersion === "string" ? spec.minVersion : null, item.minVersion))) {
       return item.name;
     }

@@ -9,11 +9,13 @@ pub mod conn;
 pub mod crash;
 pub mod depth;
 pub mod diag;
+mod device_tools;
 pub mod generator_cmd;
 mod integrity;
 pub mod market;
 pub mod mi_log;
 pub mod paid;
+mod paid_supplement;
 pub mod plugin;
 mod resource_pack;
 pub mod video;
@@ -193,9 +195,27 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            device_tools::device_tool_capabilities,
+            device_tools::device_sync_time,
+            device_tools::device_set_language,
+            device_tools::device_music_summary,
+            device_tools::device_music_page,
+            device_tools::device_music_remove,
+            device_tools::device_music_upload,
+            device_tools::device_playlist_members,
+            device_tools::device_playlist_create,
+            device_tools::device_playlist_rename,
+            device_tools::device_playlist_delete,
+            device_tools::device_playlist_change_songs,
+            device_tools::device_recordings_list,
+            device_tools::device_recording_export,
+            device_tools::device_log_export,
+            device_tools::device_export_save,
+            device_tools::device_tool_task_status,
             bridge::start_scan,
             bridge::stop_scan,
             bridge::device_connect,
+            bridge::device_confirm_connect,
             bridge::device_cancel_connect,
             bridge::device_ensure_bt_permissions,
             bridge::mi_fitness_status,
@@ -214,20 +234,29 @@ pub fn run() {
             paid::paid_bind_mode,
             paid::paid_set_base,
             paid::paid_bind,
+            paid::paid_binding_begin,
+            paid::paid_binding_cancel,
+            paid::paid_binding_confirm,
             paid::paid_bind_oauth_start,
             paid::paid_bind_oauth_poll,
             paid::paid_claim_order,
             paid::paid_wearables,
             paid::paid_plugin_authorize,
+            paid_supplement::paid_supplement_transfer,
+            paid_supplement::paid_supplement_cancel,
             paid::paid_unbind,
             paid::paid_list,
             paid::paid_installs_get,
             paid::paid_latest_file,
             paid::paid_install,
+            paid::discard_paid_batch,
             paid::paid_install_stop_after_current,
             paid::cancel_paid_install,
             market::growth_pulse,
             market::market_list,
+            market::market_order,
+            market::market_v2_home,
+            market::market_resolve_bundle,
             market::resource_changelogs,
             market::market_install,
             market::market_trial_manifest,
@@ -267,6 +296,7 @@ pub fn run() {
             bridge::watchface_sync_slots,
             bridge::watchface_album_get,
             bridge::watchface_archive_list,
+            market::watchface_install_sources,
             bridge::watchface_archive_get,
             bridge::watchface_archive_photo_flags,
             bridge::watchface_archive_previews,
@@ -300,6 +330,7 @@ pub fn run() {
             video::video_frame_asset,
             video::video_project_create,
             video::video_project_list,
+            video::video_projects_overview,
             video::video_project_get,
             video::video_project_install,
             video::video_project_recovery_available,
@@ -323,6 +354,7 @@ pub fn run() {
             depth::depth_build_bin,
             depth::depth_install_bin,
             depth::depth_projects_list,
+            depth::depth_projects_count,
             depth::depth_project_save,
             depth::depth_project_load,
             depth::depth_project_install,
@@ -356,7 +388,12 @@ pub fn run() {
             plugin::plugin_enqueue_canopus_install,
             plugin::inspect_resource_pack,
             plugin::inspect_canopus_module,
+            plugin::quickapp_launch,
+            plugin::resource_canopus_repair,
+            plugin::resource_boot_persistence,
+            plugin::resource_set_boot_persistence,
             plugin::resource_runtime,
+            plugin::resource_pack_resume_info,
             plugin::resource_packs,
             plugin::resource_module_action,
             plugin::plugin_stage_external_file,

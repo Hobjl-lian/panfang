@@ -136,6 +136,7 @@ export const PfButton = forwardRef<HTMLButtonElement, PfButtonProps>(
         ref={ref}
         type={type}
         data-pf-size={groupSize ?? size}
+        data-pf-variant={variant}
         className={`${BASE_CLASS} ${SIZE_CLASS[groupSize ?? size]} ${toneClass} ${fullWidth || groupSize ? "w-full" : ""} ${className ?? ""}`}
         {...rest}
       />
@@ -271,7 +272,7 @@ export interface FlipToggleRowProps {
 }
 
 const FLIP_BUTTON_BASE =
-  "flex-1 h-10 rounded-xl pf-fs-12 flex items-center justify-center gap-1.5"
+  "flex-1 min-w-11 h-11 rounded-xl pf-fs-12 flex items-center justify-center gap-1.5"
 
 /** 照片 / 景深 / 视频编辑页共用的水平、垂直翻转按钮行 */
 export function FlipToggleRow({

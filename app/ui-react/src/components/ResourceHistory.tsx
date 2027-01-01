@@ -1,4 +1,4 @@
-import { CaretRight, CircleNotch, ClockCounterClockwise } from "@phosphor-icons/react";
+import { CaretRight, CircleNotch } from "@phosphor-icons/react";
 import { useEffect, useId, useState } from "react";
 import {
   fetchResourceChangelogs,
@@ -6,8 +6,9 @@ import {
   type ResourceChangelogItem,
   type ResourceChangelogQuery,
 } from "../tauri";
-import { PfTextButton, SheetCloseButton } from "./Button";
-import { BottomSheet } from "./ModalSheet";
+import { PfTextButton } from "./Button";
+import { EmptyState } from "./PageElements";
+import { BottomSheet, SheetHeader } from "./ModalSheet";
 
 export type HistoryRequest = { name: string; query: ResourceChangelogQuery };
 
@@ -34,19 +35,30 @@ export function UpdateSummary({ latest }: { latest?: LatestChangelog | null }) {
   );
 }
 
-export function HistoryPreview({ latest, onOpen, compact = false }: {
+export function HistoryRow({ version, onOpen, label = "更新历史" }: {
+  version?: string | null;
+  onOpen: () => void;
+  label?: string;
+}) {
+  return (
+    <button type="button" onClick={onOpen} aria-haspopup="dialog"
+      className="flex w-full min-h-11 items-center gap-1.5 text-left cursor-pointer pf-press pf-note">
+      <span className="mr-auto shrink-0">{label}</span>
+      {version && <span className="min-w-0 truncate tabular-nums">{versionLabel(version)}</span>}
+      <CaretRight aria-hidden className="size-4 shrink-0" />
+    </button>
+  );
+}
+
+export function HistoryPreview({ latest, onOpen }: {
   latest: LatestChangelog;
   onOpen: () => void;
-  compact?: boolean;
 }) {
   return (
     <button type="button" onClick={onOpen}
-      className={`block w-full text-left cursor-pointer pf-press [overflow-wrap:anywhere] ${compact
-        ? "relative z-[2] mt-2 border-t border-[var(--pf-bd-5)] pt-2"
-        : "mt-5 rounded-3xl bg-[var(--pf-card)] pf-card-border p-4"}`}>
+      className="block w-full text-left cursor-pointer pf-press [overflow-wrap:anywhere] relative z-[2] mt-2 border-t border-[var(--pf-bd-5)] pt-2">
       <span className="flex items-center">
-        {!compact && <ClockCounterClockwise aria-hidden className="size-[18px] mr-2 text-[var(--pf-muted)]" />}
-        <span className={compact ? "pf-fs-13 font-medium" : "pf-fs-15 font-semibold"}>更新历史</span>
+        <span className="pf-fs-13 font-medium">更新历史</span>
         <CaretRight aria-hidden className="ml-auto size-4 shrink-0 text-[var(--pf-muted)]" />
       </span>
       <span className="mt-1.5 flex flex-wrap items-baseline pf-meta">
@@ -62,7 +74,7 @@ function HistoryEntry({ item }: { item: ResourceChangelogItem }) {
   const version = versionLabel(item.version, item.versionCode);
   return (
     <li className="py-4 border-t border-[var(--pf-bd-5)] [overflow-wrap:anywhere]">
-      <div className="flex flex-wrap items-center justify-between">
+      <div className="flex flex-wrap items-center justify-center gap-y-1">
         <span className="mr-2 rounded-lg bg-[var(--pf-primary-10)] px-2 py-1 pf-fs-13 font-semibold text-[var(--pf-primary)]">
           {version || (item.eventKind === "publish" ? "首次发布" : "版本更新")}
         </span>
@@ -114,7 +126,7 @@ function HistoryList({ query }: { query: ResourceChangelogQuery }) {
   return (
     <div className="min-h-0 overflow-y-auto overscroll-contain px-5 pb-4">
       <ol>{items.map(item => <HistoryEntry key={item.id} item={item} />)}</ol>
-      <div aria-live="polite" className="text-center">
+      <div aria-live="polite" className="pf-state-layout text-center">
         {status === "loading" ? (
           <p className="flex items-center justify-center py-6 pf-note">
             <CircleNotch aria-hidden className="mr-2 size-4 motion-safe:animate-spin" />正在加载…
@@ -125,7 +137,7 @@ function HistoryList({ query }: { query: ResourceChangelogQuery }) {
             <PfTextButton onClick={() => setRequest({ ...request })}>重试</PfTextButton>
           </div>
         ) : !items.length ? (
-          <p className="pf-note py-8">暂无更新记录</p>
+          <EmptyState title="暂无更新记录" />
         ) : next !== null && (
           <PfTextButton onClick={() => setRequest({ offset: next })}>加载更多</PfTextButton>
         )}
@@ -142,12 +154,9 @@ export function ResourceHistorySheet({ history, onClose }: {
   return (
     <BottomSheet plainMask open={!!history} labelledBy={title} onClose={onClose} zIndexClass="z-[135]" maxWidthClass="max-w-md">
       {history && <>
-        <div className="flex items-center shrink-0 pl-5 pr-3 py-4">
-          <div className="min-w-0 flex-1">
-            <h2 id={title} className="pf-title">{history.query.channel === "trial" ? "试用版更新历史" : "更新历史"}</h2>
-            <p className="pf-meta mt-0.5 truncate">{history.name}</p>
-          </div>
-          <SheetCloseButton onClick={onClose} />
+        <div className="shrink-0 px-5 py-3">
+          <SheetHeader id={title} onClose={onClose}>{history.query.channel === "trial" ? "试用版更新历史" : "更新历史"}</SheetHeader>
+          <p className="pf-meta mt-0.5 pf-scroll-name pf-confirm-name no-scrollbar">{history.name}</p>
         </div>
         <HistoryList key={JSON.stringify(history.query)} query={history.query} />
       </>}

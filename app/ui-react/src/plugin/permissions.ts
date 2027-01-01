@@ -183,7 +183,7 @@ export function formatPermissionScopeLabel(scope: PluginPermissionScope): string
     case "session":
       return "仅本次会话";
     case "scoped":
-      return `本次会话 · 设备尾号 ${scope.device.replace(/[:-]/g, "").slice(-4).toUpperCase()}`;
+      return `本次会话，设备尾号 ${scope.device.replace(/[:-]/g, "").slice(-4).toUpperCase()}`;
   }
 }
 

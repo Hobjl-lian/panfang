@@ -1,3 +1,4 @@
+import { reportFailure } from "../app/diagnosticEvents.ts";
 import { PfCheckbox } from "../components/Button";
 /**
  * 盘坊创作者插件系统 — API 2–4 白名单元素树安全渲染器
@@ -64,6 +65,7 @@ export class PluginErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoun
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
+    reportFailure("plugin", "render", error);
     console.error("[plugin/renderer] PluginErrorBoundary caught:", error, info.componentStack);
   }
 
@@ -1316,8 +1318,8 @@ function PluginDialogContent({
         onClick={(e) => e.stopPropagation()}
         className={
           useDefaultStyle
-            ? "w-full max-w-xs max-h-[82%] overflow-y-auto bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-xl flex flex-col gap-3"
-            : "max-w-full max-h-full overflow-auto"
+            ? "w-full max-w-xs max-h-[82%] overflow-y-auto bg-[var(--pf-card)] pf-card-border rounded-3xl p-4 shadow-xl flex flex-col gap-3 text-center"
+            : "max-w-full max-h-full overflow-auto text-center"
         }
       >
         <div className="flex justify-end -mb-1">
@@ -1325,7 +1327,7 @@ function PluginDialogContent({
             type="button"
             aria-label="关闭插件弹窗"
             onClick={() => setOpen(false)}
-            className="size-7 rounded-full bg-[var(--pf-bg-6)] text-[var(--pf-muted)] inline-flex items-center justify-center cursor-pointer"
+            className="size-11 rounded-full bg-[var(--pf-bg-6)] text-[var(--pf-muted)] inline-flex items-center justify-center cursor-pointer"
           >
             <X className="size-4" />
           </button>

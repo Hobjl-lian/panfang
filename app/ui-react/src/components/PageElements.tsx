@@ -1,11 +1,13 @@
-import { CircleNotch } from "@phosphor-icons/react"
+import { CircleNotch, CloudSlash, Tray } from "@phosphor-icons/react"
 import { PfButton } from "./Button"
 import { motionList } from "../hooks/listMotion"
 import { useLayoutEffect, useRef, useState, type ComponentPropsWithRef, type ReactNode } from "react"
 
-export function LoadingState({ label, centered = false }: { label: string; centered?: boolean }) {
+const stateLayout = "pf-state mx-auto my-auto w-full max-w-sm shrink-0 px-3 py-7 text-center [overflow-wrap:anywhere]"
+
+export function LoadingState({ label }: { label: string }) {
   return (
-    <div role="status" className={`flex items-center justify-center gap-2 py-10 pf-note ${centered ? "my-auto" : ""}`}>
+    <div role="status" className={`${stateLayout} flex items-center justify-center gap-2 pf-fs-14 text-[var(--pf-muted)]`}>
       <CircleNotch aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
       {label}
     </div>
@@ -14,25 +16,27 @@ export function LoadingState({ label, centered = false }: { label: string; cente
 
 export function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="px-1 py-8 text-center">
-      <p role="alert" className="pf-note [overflow-wrap:anywhere]">{message}</p>
-      <PfButton size="sm" variant="secondary" className="mt-3" onClick={onRetry}>重试</PfButton>
-    </div>
+    <EmptyState title={message} icon={<CloudSlash />} alert>
+      <PfButton size="sm" variant="secondary" onClick={onRetry}>重试</PfButton>
+    </EmptyState>
   )
 }
 
-export function EmptyState({ title, icon, note, children }: {
+export function EmptyState({ title, icon = <Tray />, note, children, alert = false }: {
   title: string
   icon?: ReactNode
-  note?: string
+  note?: ReactNode
   children?: ReactNode
+  alert?: boolean
 }) {
   return (
-    <section className="pf-tab-fade my-auto w-full max-w-sm self-center py-8 text-center">
-      {icon && <div aria-hidden="true" className="mb-4 flex justify-center text-[var(--pf-muted)]">{icon}</div>}
-      <h2 className="pf-heading">{title}</h2>
-      {note && <p className="pf-note mt-2">{note}</p>}
-      {children && <div className="mt-6">{children}</div>}
+    <section className={`${stateLayout} pf-tab-fade`}>
+      {icon && <div aria-hidden="true" className="mb-3 flex justify-center text-[var(--pf-i-45)] [&>svg]:size-[34px]">{icon}</div>}
+      <div role={alert ? "alert" : "status"}>
+        <h2 className="pf-fs-15 font-medium leading-snug text-balance text-[var(--pf-i-75)]">{title}</h2>
+        {note && <p className="mt-1.5 pf-fs-13 leading-relaxed text-pretty text-[var(--pf-muted)]">{note}</p>}
+      </div>
+      {children && <div className="mt-4">{children}</div>}
     </section>
   )
 }

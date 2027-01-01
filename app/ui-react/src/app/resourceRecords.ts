@@ -1,3 +1,4 @@
+import { installedBundleIds } from "../plugin/types.ts";
 import type { FirmwareResource, MarketFace, ResourceKind } from "../tauri";
 import type { DeviceSnapshot } from "./deviceStore";
 import { resourceProfile, type ResourceProfile } from "./resourceProfile.ts";
@@ -17,6 +18,11 @@ export type ResourceRecord = {
   updatedAt: number;
   /** 手动确认不更改设备回执阶段，不能据此授权或替代设备确认。 */
   supplementConfirmedByUserAt?: number;
+  variantId?: string;
+  supplementAssetDigest?: string;
+  supplementAssetId?: string;
+  supplementFileName?: string;
+  paidSupplement?: boolean;
   version?: string;
   packageDigest?: string;
   stage: "installed" | "imported" | "supplement" | "activation" | "enable";
@@ -77,25 +83,26 @@ export function confirmSupplementByUser(deviceId: string, record: ResourceRecord
   const target = rows.find(row => row.stage === "supplement" && row.id === record.id &&
     row.updatedAt === record.updatedAt && row.kind === record.kind && row.version === record.version &&
     row.watchfaceId === record.watchfaceId && row.appPackage === record.appPackage && row.moduleId === record.moduleId);
-  if (!target) return false;
+  if (!target || record.paidSupplement || target.paidSupplement ||
+    record.variantId !== target.variantId || record.supplementAssetDigest !== target.supplementAssetDigest) return false;
   if (confirmed) target.supplementConfirmedByUserAt = Date.now();
   else delete target.supplementConfirmedByUserAt;
   return saveRecords(deviceId, rows);
 }
 
 export const supplementStatus = (row?: ResourceRecord) => row?.stage === "supplement"
-  ? row.supplementConfirmedByUserAt ? "已完成（用户确认）" : "补传结果待确认"
+  ? row.paidSupplement ? "本体已装，待补传" : row.supplementConfirmedByUserAt ? "已完成（用户确认）" : "补传结果待确认"
   : undefined;
 
 type RecordSource = FirmwareResource & Partial<Pick<MarketFace, "restype" | "watchfaceId" | "appVersion" | "officialComponent" | "appPackage" | "sha">> &
-  { latest_version?: string | null };
+  { latest_version?: string | null; variantId?: string | null; variant_id?: string | null };
 
 export function supplementReady(deviceId: string, item: MarketFace) {
   const kind = resourceKind(item);
   const devicePackage = kind === "quickapp" || kind === "canopus_module" ? resourcePackage(item) : item.watchfaceId;
   if (!devicePackage || !item.sha) return false;
   return readResourceRecords(deviceId).some(row =>
-    row.id === item.id && row.kind === kind && row.packageDigest === item.sha &&
+    !row.paidSupplement && row.variantId === (item.variantId || undefined) && row.id === item.id && row.kind === kind && row.packageDigest === item.sha &&
     row.resourceProfile?.installMode === "supplement" &&
     (row.moduleId || row.appPackage || row.watchfaceId) === devicePackage &&
     row.pluginId === item.ext?.requiredPlugin?.pluginId &&
@@ -105,46 +112,68 @@ export function supplementReady(deviceId: string, item: MarketFace) {
 
 export function recordResource(
   deviceId: string, item: RecordSource, id: string, name: string,
-  installedId?: string | null, stage?: ResourceRecord["stage"],
+  installedId?: string | null, stage?: ResourceRecord["stage"], installedDependencies: readonly string[] = item.ext?.[installedBundleIds] ?? [],
 ) {
   if (!deviceId || !id) return;
   const kind = resourceKind(item);
   if (!kind || kind === "free" || kind === "paid") return;
   const profile = resourceProfile(item);
   const packageId = installedId || resourcePackage(item) || undefined;
+  const asset = item.ext?.paidSupplement;
   const row: ResourceRecord = {
+    variantId: item.variant_id || item.variantId || undefined,
+    paidSupplement: asset ? true : undefined,
+    supplementAssetDigest: asset?.sha256Plain,
+    supplementAssetId: asset?.assetId,
+    supplementFileName: typeof asset?.fileName === "string" ? asset.fileName.trim() || undefined : undefined,
     id, name, kind, resourceProfile: profile,
     moduleId: kind === "canopus_module" ? packageId : undefined,
     themeId: kind === "resource_pack" ? packageId || profile?.themeId : undefined,
     watchfaceId: kind === "native_bin" || kind === "watchface" ? installedId || item.watchfaceId : undefined,
     appPackage: kind === "quickapp" ? packageId : undefined,
     officialComponent: item.officialComponent?.component,
-    pluginId: item.ext?.requiredPlugin?.pluginId || item.ext?.pluginInstall?.pluginId || item.ext?.pluginId || undefined,
+    pluginId: asset?.pluginId || item.ext?.requiredPlugin?.pluginId || item.ext?.pluginInstall?.pluginId || item.ext?.pluginId || undefined,
     version: item.appVersion || item.latest_version || undefined,
     packageDigest: item.sha,
     dependencies: [...new Set([
-      ...(item.ext?.bundledResources ?? []).map(d => d.id),
-      item.ext?.requiredPlugin?.pluginId, item.ext?.pluginInstall?.pluginId, item.ext?.pluginId,
+      ...installedDependencies,
+      item.ext?.requiredPlugin?.pluginId,
     ].filter((value): value is string => typeof value === "string" && !!value))],
     updatedAt: Date.now(),
-    stage: stage ?? (profile?.installMode === "supplement" ? "supplement" : kind === "resource_pack" ? "imported" :
+    stage: asset ? "supplement" : stage ?? (profile?.installMode === "supplement" ? "supplement" : kind === "resource_pack" ? "imported" :
       kind === "native_bin" || item.officialComponent?.component === "canopus" ? "activation" :
       kind === "canopus_module" ? "enable" : "installed"),
   };
   const field: Identity = kind === "quickapp" ? "appPackage" : kind === "canopus_module" ? "moduleId" :
     kind === "resource_pack" ? "themeId" : "watchfaceId";
-  const previous = readResourceRecords(deviceId).filter(r => row[field] ? r[field] !== row[field] : r.kind !== kind || r.id !== id);
-  saveRecords(deviceId, [row, ...previous]);
+  const previous = readResourceRecords(deviceId).filter(r => row[field] ? r[field] !== row[field] : r.kind !== kind || r.id !== id || r.variantId !== row.variantId);
+  if (saveRecords(deviceId, [row, ...previous])) return row;
 }
 
-export function completeSupplement(deviceId: string, resourceId: string) {
+function hasSupplementIdentity(...fields: unknown[]) {
+  return fields.every(value => typeof value === "string" && value.trim().length > 0);
+}
+
+export function paidSupplementRecord(deviceId: string, id: string, variantId: string, asset: { assetId: string; sha256Plain: string; pluginId: string }) {
+  if (!hasSupplementIdentity(deviceId, id, variantId, asset.assetId, asset.sha256Plain)) return;
+  return readResourceRecords(deviceId).find(row => row.paidSupplement && row.id === id && row.variantId === variantId &&
+    row.supplementAssetId === asset.assetId && row.supplementAssetDigest === asset.sha256Plain && row.pluginId === asset.pluginId);
+}
+
+export function completeSupplement(deviceId: string, resourceId: string, variantId?: string, assetDigest?: string, assetId?: string) {
+  // 免费插件的回执不带素材信息，不能用它完成付费记录。设备由独立的存储分区匹配。
+  const paid = assetDigest !== undefined || assetId !== undefined;
+  if (paid && !hasSupplementIdentity(deviceId, resourceId, variantId, assetId, assetDigest)) return false;
   const rows = readResourceRecords(deviceId);
-  const current = rows.find(row => row.id === resourceId && row.stage === "supplement");
-  if (!current) return;
+  const matches = rows.filter(row => row.id === resourceId && row.stage === "supplement" &&
+    row.variantId === variantId && !!row.paidSupplement === paid &&
+    row.supplementAssetId === assetId && row.supplementAssetDigest === assetDigest);
+  if (matches.length !== 1) return false;
+  const current = matches[0];
   current.stage = current.kind === "native_bin" ? "activation" : current.kind === "canopus_module" ? "enable" : "installed";
   delete current.supplementConfirmedByUserAt;
   current.updatedAt = Date.now();
-  saveRecords(deviceId, rows);
+  return saveRecords(deviceId, rows);
 }
 
 /** 详情页、设备页和集市共用同一份移除提示。离线记录只作风险提醒。 */

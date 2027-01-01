@@ -1123,6 +1123,22 @@ pub(crate) fn clear_template_cache(app_data_dir: &Path) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn cached_template(path: &Path, paid_dir: &Path, expect_sha: Option<&str>) -> Option<Vec<u8>> {
+    let raw = std::fs::read(path).ok()?;
+    // 通用留档读取仍兼容其他资源的旧明文，景深模板必须先确认是加密留档。
+    if crate::paid::is_sealed(&raw) {
+        if let Ok(cached) = crate::paid::open_archive_owned(paid_dir, raw) {
+            if template_valid(&cached) && expect_sha.filter(|s| valid_sha256(s))
+                .is_none_or(|sha| sha256_hex(&cached).eq_ignore_ascii_case(sha))
+            {
+                return Some(cached);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    None
+}
+
 /// 本地加密缓存优先；缓存不存在/校验不过时带设备公钥走加密通道拉取并加密落盘。
 async fn template_bytes(
     state: &AppState,
@@ -1143,26 +1159,8 @@ async fn template_bytes(
     let dir = template_dir(state)?.join(scope);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建模板缓存失败：{e}"))?;
     let path = dir.join(format!("{style_id}.bin"));
-    if let Ok(raw) = std::fs::read(&path) {
-        let was_sealed = crate::paid::is_sealed(&raw);
-        if let Ok(cached) = crate::paid::open_archive_owned(&paid_dir, raw) {
-            if template_valid(&cached) {
-                let sha_ok = match expect_sha.filter(|s| valid_sha256(s)) {
-                    Some(sha) => sha256_hex(&cached).eq_ignore_ascii_case(sha),
-                    None => true,
-                };
-                if sha_ok {
-                    // 老版本留下的明文缓存顺手原地升级为加密留档
-                    if !was_sealed {
-                        if let Ok(sealed) = crate::paid::seal_archive(&paid_dir, &cached) {
-                            let _ = crate::paid::atomic_write(&path, &sealed);
-                        }
-                    }
-                    return Ok(cached);
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&path);
+    if let Some(cached) = cached_template(&path, &paid_dir, expect_sha) {
+        return Ok(cached);
     }
 
     crate::integrity::resource_check()?;
@@ -1181,12 +1179,6 @@ async fn template_bytes(
         let body = resp.text().await.unwrap_or_default();
         return Err(server_error(status, &body));
     }
-    let encrypted = resp
-        .headers()
-        .get("x-wf-encrypted")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false);
     let header_str = |name: &str| {
         resp.headers()
             .get(name)
@@ -1195,17 +1187,16 @@ async fn template_bytes(
             .unwrap_or_default()
             .to_string()
     };
+    if header_str("x-wf-encrypted") != "1" {
+        return Err("景深模板未加密，已拒绝使用".into());
+    }
     let file_nonce = header_str("x-wf-file-nonce");
-    let key_wrap = if encrypted {
-        Some(json!({
-            "epk": header_str("x-wf-key-epk"),
-            "salt": header_str("x-wf-key-salt"),
-            "wrap_nonce": header_str("x-wf-key-wrap-nonce"),
-            "cipher": header_str("x-wf-key-wrap"),
-        }))
-    } else {
-        None
-    };
+    let key_wrap = json!({
+        "epk": header_str("x-wf-key-epk"),
+        "salt": header_str("x-wf-key-salt"),
+        "wrap_nonce": header_str("x-wf-key-wrap-nonce"),
+        "cipher": header_str("x-wf-key-wrap"),
+    });
 
     let raw_bytes = resp
         .bytes()
@@ -1214,12 +1205,8 @@ async fn template_bytes(
     if raw_bytes.len() > MAX_TEMPLATE_BYTES + 64 {
         return Err("景深模板体积异常，已拒绝使用".to_string());
     }
-    let bytes = if let Some(wrap) = key_wrap {
-        crate::paid::unwrap_and_decrypt_owned(&secret, &wrap, &file_nonce, raw_bytes.to_vec())
-            .map_err(|e| format!("解密景深模板失败：{e}"))?
-    } else {
-        raw_bytes.to_vec()
-    };
+    let bytes = crate::paid::unwrap_and_decrypt_owned(&secret, &key_wrap, &file_nonce, raw_bytes.to_vec())
+        .map_err(|e| format!("解密景深模板失败：{e}"))?;
     if bytes.len() > MAX_TEMPLATE_BYTES {
         return Err("景深模板体积异常，已拒绝使用".to_string());
     }
@@ -1486,8 +1473,8 @@ pub async fn depth_build_bin(
 
     let watchface_id = if let Some(id) = project_id.as_deref().filter(|id| !id.is_empty()) {
         let root = projects_root(&state)?;
-        let dir = project_dir_at(&root, id)?;
         let _guard = PROJECT_WRITE.lock();
+        let dir = project_dir_at(&root, id)?;
         let meta = read_project_meta(&dir)?;
         project_watchface_id(&meta)
     } else {
@@ -1552,6 +1539,7 @@ pub async fn depth_install_bin(
     name: Option<String>,
 ) -> Result<String, String> {
     crate::diag::trace::run("install_depth", json!({"source": "depth"}), async {
+        crate::diag::set_context("install", json!({"source": "depth", "phase": "read_depth_build"}));
         crate::diag::trace::stage("read_depth_build", Value::Null);
         let built = {
             let queue = builds().lock();
@@ -1656,7 +1644,60 @@ fn safe_project_id(id: &str) -> Result<String, String> {
 }
 
 fn project_dir_at(root: &Path, id: &str) -> Result<PathBuf, String> {
-    Ok(root.join(safe_project_id(id)?))
+    // 调用方持有 PROJECT_WRITE。仅在两次改名之间中断时恢复上一版。
+    let dir = root.join(safe_project_id(id)?);
+    let previous = dir.with_extension("previous");
+    if !dir.exists() && previous.is_dir() {
+        std::fs::rename(previous, &dir).map_err(|e| format!("恢复上次保存的作品失败: {e}"))?;
+    }
+    Ok(dir)
+}
+
+fn clear_project_copy(path: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清理作品临时文件失败: {e}")),
+    }
+}
+
+/// 仅在所有素材和元数据写完后才替换正式目录。两份副本均含点，不能作为真实作品 ID。
+struct PendingProject(PathBuf);
+
+impl Drop for PendingProject {
+    fn drop(&mut self) {
+        let _ = clear_project_copy(&self.0);
+    }
+}
+
+impl PendingProject {
+    fn begin(current: &Path) -> Result<Self, String> {
+        clear_project_copy(&current.with_extension("previous"))?;
+        let pending = current.with_extension("pending");
+        clear_project_copy(&pending)?;
+        std::fs::create_dir(&pending).map_err(|e| format!("创建作品临时目录失败: {e}"))?;
+        Ok(Self(pending))
+    }
+
+    fn commit(self, current: &Path) -> Result<(), String> {
+        let previous = current.with_extension("previous");
+        let replacing = current.is_dir();
+        if replacing {
+            std::fs::rename(current, &previous).map_err(|e| format!("保留旧作品失败: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&self.0, current) {
+            if replacing {
+                std::fs::rename(&previous, current)
+                    .map_err(|err| format!("还原旧作品失败，请重新打开作品: {err}"))?;
+            }
+            return Err(format!("提交作品失败: {e}"));
+        }
+        // 已提交成功。清理失败时留待列表或下次写入重试，不能回滚用户已看到的新版。
+        if replacing {
+            let _ = clear_project_copy(&previous);
+        }
+        Ok(())
+    }
 }
 
 fn read_project_meta(dir: &Path) -> Result<DepthProjectMeta, String> {
@@ -1795,25 +1836,45 @@ fn project_summary(dir: &Path, meta: &DepthProjectMeta) -> Value {
 /// 扫描作品目录，按 `updated_at` 倒序返回 `{ "items": [...] }`。
 /// 损坏 / 非法命名的目录直接跳过，不能因为一个坏作品让整页空白。
 fn list_projects(root: &Path) -> Value {
+    scan_projects(root, false)
+}
+
+fn scan_projects(root: &Path, count_only: bool) -> Value {
+    let mut count = 0usize;
+    let _guard = PROJECT_WRITE.lock();
     let mut items: Vec<Value> = Vec::new();
+    // 先收集目录名，避免恢复中断版本时修改正在遍历的目录。
+    let mut ids = std::collections::BTreeMap::new();
     if let Ok(entries) = std::fs::read_dir(root) {
         for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
             let name = entry.file_name().to_string_lossy().to_string();
-            if safe_project_id(&name).is_err() {
-                continue;
+            let id = name.strip_suffix(".previous")
+                .or_else(|| name.strip_suffix(".pending")).unwrap_or(&name);
+            if safe_project_id(id).as_deref() == Ok(id) {
+                let has_copy = ids.entry(id.to_string()).or_insert(false);
+                *has_copy |= id != name;
             }
-            let Ok(mut meta) = read_project_meta(&dir) else {
-                continue;
-            };
-            // 目录名才是真实主键；meta 里的 id 被手改坏时以目录为准
-            meta.id = name;
+        }
+    }
+    for (name, has_copy) in ids {
+        let Ok(dir) = project_dir_at(root, &name) else { continue };
+        if has_copy {
+            let _ = clear_project_copy(&dir.with_extension("pending"));
+            if dir.is_dir() {
+                let _ = clear_project_copy(&dir.with_extension("previous"));
+            }
+        }
+        let Ok(mut meta) = read_project_meta(&dir) else {
+            continue;
+        };
+        // 目录名才是真实主键；meta 里的 id 被手改坏时以目录为准
+        meta.id = name;
+        count += 1;
+        if !count_only {
             items.push(project_summary(&dir, &meta));
         }
     }
+    if count_only { return json!({ "count": count }); }
     items.sort_by(|a, b| {
         b["updated_at"]
             .as_i64()
@@ -1826,6 +1887,7 @@ fn list_projects(root: &Path) -> Value {
 /// 读取作品并解密三份素材，返回 `{ meta, photo_b64, fg_b64, mask_b64, preview_b64 }`。
 /// 所有 base64 都是**裸 base64**（不带 data URL 前缀）；缺失的可选留档返回空串。
 fn load_project(root: &Path, paid_dir: &Path, project_id: &str) -> Result<Value, String> {
+    let _guard = PROJECT_WRITE.lock();
     let dir = project_dir_at(root, project_id)?;
     if !dir.is_dir() {
         return Err("作品不存在".to_string());
@@ -1895,11 +1957,10 @@ fn save_project(
         return Err("底图与前景图的记录索引不能相同".to_string());
     }
 
-    let dir = root.join(&id);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建作品目录失败: {e}"))?;
+    let current = project_dir_at(root, &id)?;
     // 老作品覆盖保存时先读旧 meta：created_at / watchface_id / bin_bytes 等要保留
-    let mut meta = if dir.join("meta.json").is_file() {
-        read_project_meta(&dir)?
+    let mut meta = if current.join("meta.json").is_file() {
+        read_project_meta(&current)?
     } else {
         DepthProjectMeta::default()
     };
@@ -1911,10 +1972,24 @@ fn save_project(
             return Err("作品表盘 ID 已变化，请重新生成".to_string());
         }
     }
-    let stale = dir.join("output.stale");
-    if invalidate_bin || (bin.is_some() && dir.join("output.bin.enc").is_file()) {
-        crate::paid::atomic_write(&stale, b"")
-            .map_err(|e| format!("标记旧成品失败: {e}"))?;
+    let pending = PendingProject::begin(&current)?;
+    let dir = &pending.0;
+    // 新文件写入独立目录。沿用的密文优先硬链接，不支持时再复制。
+    let absent = |input: Option<&str>| input.is_none_or(|s| s.trim().is_empty());
+    for (name, keep) in [
+        ("photo.png.enc", absent(photo_b64)),
+        ("fg.png.enc", absent(fg_b64)),
+        ("mask.png.enc", absent(mask_b64) && !clear_mask),
+        ("preview.png", absent(preview_b64)),
+        ("output.bin.enc", bin.is_none() && !invalidate_bin && project_bin_ready(&current)),
+    ] {
+        let old = current.join(name);
+        if keep && old.try_exists().map_err(|e| format!("检查旧作品失败: {e}"))? {
+            let new = dir.join(name);
+            if std::fs::hard_link(&old, &new).is_err() {
+                std::fs::copy(old, new).map_err(|e| format!("保留作品素材失败: {e}"))?;
+            }
+        }
     }
     let now = now_secs() as i64;
     if meta.created_at <= 0 {
@@ -1968,15 +2043,9 @@ fn save_project(
             MAX_PROJECT_ASSET,
             "手绘蒙版",
         )?;
-    } else if clear_mask {
-        match std::fs::remove_file(dir.join("mask.png.enc")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("清除旧蒙版失败: {e}")),
-        }
     }
     if let Some(preview) = preview_b64.map(str::trim).filter(|s| !s.is_empty()) {
-        write_preview_png(&dir, preview)?;
+        write_preview_png(dir, preview)?;
     }
 
     if let Some((bytes, watchface_id)) = bin {
@@ -1988,16 +2057,14 @@ fn save_project(
         meta.bin_bytes = bytes.len() as u64;
     }
     // 以实际文件为准：没成品时不能显示「已打包」
-    meta.has_bin = bin.is_some() || project_bin_ready(&dir);
+    meta.has_bin = bin.is_some() || project_bin_ready(dir);
     if !meta.has_bin {
         meta.bin_bytes = 0;
     }
 
-    write_project_meta(&dir, &meta)?;
-    if bin.is_some() && stale.exists() {
-        std::fs::remove_file(stale).map_err(|e| format!("提交新成品失败: {e}"))?;
-    }
-    Ok(project_summary(&dir, &meta))
+    write_project_meta(dir, &meta)?;
+    pending.commit(&current)?;
+    Ok(project_summary(&current, &meta))
 }
 
 /// `only_bin == true`：只删成品 `.bin`，保留原图 / 抠图 / 蒙版 / 参数，之后还能继续编辑或重新生成；
@@ -2005,10 +2072,12 @@ fn save_project(
 fn delete_project(root: &Path, project_id: &str, only_bin: bool) -> Result<Value, String> {
     let _guard = PROJECT_WRITE.lock();
     let id = safe_project_id(project_id)?;
-    let dir = root.join(&id);
+    let dir = project_dir_at(root, &id)?;
     if !dir.is_dir() {
         return Err("作品不存在".to_string());
     }
+    clear_project_copy(&dir.with_extension("previous"))?;
+    clear_project_copy(&dir.with_extension("pending"))?;
     if !only_bin {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("删除作品失败: {e}"))?;
         return Ok(json!({
@@ -2020,7 +2089,11 @@ fn delete_project(root: &Path, project_id: &str, only_bin: bool) -> Result<Value
     }
     // 先读 meta 再删文件：meta 损坏时保持原样，别把成品删了却写不回状态
     let mut meta = read_project_meta(&dir)?;
-    let _ = std::fs::remove_file(dir.join("output.bin.enc"));
+    if let Err(e) = std::fs::remove_file(dir.join("output.bin.enc")) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("清理作品成品失败: {e}"));
+        }
+    }
     meta.has_bin = false;
     meta.bin_bytes = 0;
     meta.updated_at = now_secs() as i64;
@@ -2038,6 +2111,15 @@ fn normalize_params(v: Value) -> Value {
 }
 
 // ---------------------------------------------------------------- 我的作品（Tauri 命令）
+
+/// 首页沿用同一套有效作品判断，不读取预览文件。
+#[tauri::command]
+pub async fn depth_projects_count(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let root = projects_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || scan_projects(&root, true))
+        .await
+        .map_err(|e| format!("读取作品数量失败: {e}"))
+}
 
 /// 「我的作品」列表：每条 = meta 全字段 + `preview_b64`（裸 base64，等比缩放的 PNG，最长边 ≤ 360）。
 #[tauri::command]
@@ -2236,13 +2318,15 @@ pub async fn depth_project_install(
     name: Option<String>,
 ) -> Result<String, String> {
     crate::diag::trace::run("install_depth", json!({"source": "depth_project"}), async {
+        crate::diag::set_context("install", json!({"source": "depth_project", "phase": "read_depth_project"}));
         crate::diag::trace::stage("read_depth_project", Value::Null);
         let root = projects_root(&state)?;
         let paid_dir = crate::paid::paid_dir(&app_data(&state)?);
-        let dir = project_dir_at(&root, &project_id)?;
+        let read_id = project_id.clone();
         let (bytes, watchface_id) =
             tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
                 let _guard = PROJECT_WRITE.lock();
+                let dir = project_dir_at(&root, &read_id)?;
                 let raw = read_project_bin_file(&dir)?;
                 let mut plain = crate::paid::open_archive(&paid_dir, &raw)
                     .map_err(|e| format!("成品解密失败: {e:#}"))?;
@@ -2277,8 +2361,8 @@ pub async fn depth_project_install(
 pub(crate) fn read_depth_project_bin(state: &AppState, project_id: &str) -> Result<Vec<u8>, String> {
     let root = projects_root(state)?;
     let paid_dir = crate::paid::paid_dir(&app_data(state)?);
-    let dir = project_dir_at(&root, project_id)?;
     let _guard = PROJECT_WRITE.lock();
+    let dir = project_dir_at(&root, project_id)?;
     let raw = read_project_bin_file(&dir)?;
     crate::paid::open_archive(&paid_dir, &raw).map_err(|e| format!("成品解密失败: {e:#}"))
 }
@@ -3033,6 +3117,28 @@ mod tests {
         (base, root, paid)
     }
 
+    #[test]
+    fn template_cache_discards_plaintext_and_corrupted_envelopes() {
+        let (base, root, paid) = test_workspace("template-cache");
+        let path = root.join("style.bin");
+        let mut template = vec![0; HEADER_SIZE];
+        template[..4].copy_from_slice(&MAGIC_BIN.to_le_bytes());
+        template[0x1c] = 1;
+        let sha = sha256_hex(&template);
+        std::fs::write(&path, &template).unwrap();
+        assert!(cached_template(&path, &paid, Some(&sha)).is_none());
+        assert!(!path.exists());
+        let mut sealed = crate::paid::seal_archive(&paid, &template).unwrap();
+        std::fs::write(&path, &sealed).unwrap();
+        assert_eq!(cached_template(&path, &paid, Some(&sha)), Some(template));
+        assert_eq!(std::fs::read(&path).unwrap(), sealed);
+        sealed.pop();
+        std::fs::write(&path, sealed).unwrap();
+        assert!(cached_template(&path, &paid, None).is_none());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     fn test_png_b64(w: u32, h: u32, color: [u8; 4]) -> String {
         let img = image::RgbaImage::from_pixel(w, h, image::Rgba(color));
         let mut buf = std::io::Cursor::new(Vec::new());
@@ -3066,6 +3172,65 @@ mod tests {
         assert_eq!((read().width(), read().height()), (122, 310));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_failed_edit_and_interrupted_commit_keep_one_complete_version() {
+        let (base, root, paid) = test_workspace("interrupted");
+        let id = "dp_test_interrupted";
+        let dir = root.join(id);
+        let previous = dir.with_extension("previous");
+        let pending = dir.with_extension("pending");
+        let old = test_png_b64(32, 32, [20, 40, 90, 255]);
+        let new = test_png_b64(32, 32, [90, 40, 20, 255]);
+        let save = |title: &str, photo: &str, preview: &str| {
+            save_project(
+                &root, &paid, Some(id), "style", "样式", "模板", title, 32, 32, 1, 9,
+                "", &json!({}), Some(photo), Some(photo), Some(photo), Some(preview),
+                Some((b"complete", "710000000123")), true, false,
+            )
+        };
+        save("旧作品", &old, &old).unwrap();
+        let original = load_project(&root, &paid, id).unwrap();
+        let output = read_project_bin_file(&dir).unwrap();
+        // 最后一张图损坏，已经写完的新素材不得混进旧作品。
+        assert!(save("新作品", &new, &b64(b"not an image")).is_err());
+        assert_eq!(load_project(&root, &paid, id).unwrap(), original);
+        assert_eq!(read_project_bin_file(&dir).unwrap(), output);
+        assert!(!pending.exists());
+
+        // 两次改名之间退出。直接加载和先看列表应当都恢复原作。
+        std::fs::rename(&dir, &previous).unwrap();
+        assert_eq!(load_project(&root, &paid, id).unwrap(), original);
+        std::fs::rename(&dir, &previous).unwrap();
+        std::fs::create_dir(&pending).unwrap();
+        std::fs::write(pending.join("meta.json"), b"{}").unwrap();
+        assert_eq!(scan_projects(&root, true), json!({"count": 1}));
+        assert_eq!(list_projects(&root)["items"].as_array().unwrap().len(), 1);
+        assert_eq!(load_project(&root, &paid, id).unwrap(), original);
+        assert!(!pending.exists() && !previous.exists());
+
+        // 已完成替换时，旧副本既不能覆盖新版，也不能在主动删除后复活。
+        save("新作品", &new, &new).unwrap();
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("meta.json"), b"{}").unwrap();
+        assert_eq!(load_project(&root, &paid, id).unwrap()["photo_b64"], new);
+        delete_project(&root, id, false).unwrap();
+        assert!(list_projects(&root)["items"].as_array().unwrap().is_empty());
+        assert!(!previous.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn project_clear_bin_propagates_remove_failure() {
+        let (base, root, _paid) = test_workspace("clear-failed");
+        let dir = root.join("dp_clear_failed");
+        std::fs::create_dir_all(dir.join("output.bin.enc")).unwrap();
+        let meta = DepthProjectMeta { has_bin: true, bin_bytes: 9, ..Default::default() };
+        write_project_meta(&dir, &meta).unwrap();
+        assert!(delete_project(&root, "dp_clear_failed", true).is_err());
+        assert_eq!(read_project_meta(&dir).unwrap().bin_bytes, 9);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

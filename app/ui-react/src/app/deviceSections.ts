@@ -66,6 +66,7 @@ export interface DeviceRuntime {
   targetId?: string | null;
   errorCode?: number;
   safeMode: boolean;
+  modulesSkipped?: boolean;
   modules: DeviceModule[];
 }
 
@@ -83,12 +84,25 @@ const flag = (value: unknown) => value === null || typeof value === "boolean";
 // 对原生返回和离线快照使用相同检查。不能信任损坏的空列表或含重复编号的操作目标。
 export function parseDeviceRuntime(value: unknown): DeviceRuntime | undefined {
   const data = value as DeviceRuntime | null;
-  if (!data || !Number.isSafeInteger(data.frameworkRevision) || typeof data.safeMode !== "boolean" ||
+  if (!data || (data.modulesSkipped && !data.safeMode) || !Number.isSafeInteger(data.frameworkRevision) || typeof data.safeMode !== "boolean" ||
     !Array.isArray(data.modules) || !data.modules.every(m => m && validId(m.moduleId) &&
       Number.isSafeInteger(m.version) && Number.isSafeInteger(m.state) && Number.isSafeInteger(m.activationError) &&
       flag(m.enabled) && flag(m.active)) ||
     new Set(data.modules.map(m => m.moduleId)).size !== data.modules.length) return;
   return data;
+}
+
+// 安全模式只替换运行状态，历史模块仍是上次正常检测的记录。
+export function runtimeForDisplay(live: DeviceRuntime, previous?: DeviceRuntime): DeviceRuntime {
+  return live.safeMode ? { ...live, modules: previous?.modules ?? [] } : live;
+}
+
+export type RepairAction = "scan" | "safe_disable_all" | "safe_keep" | "safe_rollback_all" | "pin" | "unpin";
+export function repairCommand(deviceAddr: string, action: RepairAction) {
+  const args = { deviceAddr, confirmed: true };
+  return action === "pin" || action === "unpin"
+    ? { command: "resource_set_boot_persistence", args: { ...args, pinned: action === "pin" } }
+    : { command: "resource_canopus_repair", args: { ...args, action } };
 }
 
 export function parseDevicePacks(value: unknown): DevicePack[] | undefined {
@@ -112,12 +126,13 @@ export function moduleStatus(mod: DeviceModule | undefined) {
   return "启用状态待确认";
 }
 
-export function recordTime(time?: number) {
+export function recordTime(time?: number, compact = false) {
   if (!time || !Number.isFinite(time)) return "";
   const date = new Date(time);
   if (!Number.isFinite(date.getTime())) return "";
   const two = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}/${two(date.getMonth() + 1)}/${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
+  const year = compact && date.getFullYear() === new Date().getFullYear() ? "" : `${date.getFullYear()}/`;
+  return `${year}${two(date.getMonth() + 1)}/${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
 }
 
 export function moduleAction(mod?: DeviceModule) {

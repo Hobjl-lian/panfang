@@ -1,6 +1,22 @@
 import type { fetchMarketPluginDetail } from "./pluginMarketApi";
+import type { InstalledPluginInfo, MarketPluginDetail } from "./types";
 
-// 仅供详情页展示。短期复用列表预取和点击产生的请求，不缓存失败、权限或安装状态。
+// 已安装版可能落后于市场，回滚后版本列表第一项也不一定是当前版。
+export function matchingPluginVersion(
+  detail: MarketPluginDetail | null,
+  installed: Pick<InstalledPluginInfo, "packageSha256" | "version"> | null,
+) {
+  if (!detail) return null;
+  const hash = installed?.packageSha256?.trim().toLowerCase();
+  const matches = detail.versions.filter(v => {
+    if (!installed) return v.id && v.id === detail.currentVersionId;
+    if (hash) return v.sha256Plain.toLowerCase() === hash;
+    return installed.version && v.version === installed.version;
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+// 展示时短期复用预取，安装前始终重新查询，不缓存失败、权限或安装状态。
 export function createPluginDetailLoader(fetchDetail: typeof fetchMarketPluginDetail) {
   const entries = new Map<string, { time: number; request: ReturnType<typeof fetchDetail> }>();
 
@@ -24,6 +40,16 @@ export function createPluginDetailLoader(fetchDetail: typeof fetchMarketPluginDe
 
   return {
     load,
+    async confirmVersion(id: string, expectedVersionId: string | null | undefined) {
+      const result = await load(id, true);
+      if (result.status !== "ok") return { ok: false, message: result.message } as const;
+      const detail = result.data;
+      const versionId = detail.currentVersionId?.trim();
+      if (detail.id !== id || !versionId || versionId !== expectedVersionId?.trim()) {
+        return { ok: false, message: "插件版本已变化，请核对当前版本后再试" } as const;
+      }
+      return { ok: true, detail, versionId } as const;
+    },
     invalidate(id: string) { entries.delete(id); },
     preload(id?: string) { if (id) void load(id); },
   };

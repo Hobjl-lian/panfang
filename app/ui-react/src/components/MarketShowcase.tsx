@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import DialPreviewFrame, { previewCornerRadius, squirclePath } from "../DialPreviewFrame";
 import { getCachedShowcaseImage, loadShowcaseImage } from "./showcaseAssets";
 import "./MarketShowcase.css";
+import { sharedCatalogueRead } from "../app/catalogueRequest";
 
 /* ------------------------------------------------------------------ 协议类型 */
 
@@ -162,21 +163,13 @@ export function prefetchMarketShowcase(showcaseUrl?: string | null): Promise<Sho
   const cleanUrl = (showcaseUrl || "").trim();
   if (!cleanUrl) return Promise.resolve(null);
   if (manifestCache.has(cleanUrl)) return Promise.resolve(manifestCache.get(cleanUrl) ?? null);
-  const existing = manifestInflight.get(cleanUrl);
-  if (existing) return existing;
-  const req = fetch(cleanUrl)
-    .then(r => (r.ok ? r.json() : null))
-    .then((data: ShowcaseManifest | null) => {
-      const resolved = parseManifest(data, cleanUrl);
-      if (resolved) manifestCache.set(cleanUrl, resolved);
-      return resolved;
-    })
-    .catch(() => null)
-    .finally(() => {
-      manifestInflight.delete(cleanUrl);
-    });
-  manifestInflight.set(cleanUrl, req);
-  return req;
+  return sharedCatalogueRead(manifestInflight, cleanUrl, async signal => {
+    const response = await fetch(cleanUrl, { signal });
+    return response.ok ? parseManifest(await response.json(), cleanUrl) : null;
+  }).then(resolved => {
+    if (resolved) manifestCache.set(cleanUrl, resolved);
+    return resolved;
+  }).catch(() => null);
 }
 
 function resolveRel(baseUrl: string, rel?: string): string {
@@ -864,6 +857,7 @@ function VideoPaneView({
   sharedTimeLayers,
   isActive,
   interactiveMode,
+  reducedMotion,
   jumpStage,
   jumpSeq,
   onStage,
@@ -878,6 +872,7 @@ function VideoPaneView({
   sharedTimeLayers?: ShowcaseTimeLayer[];
   isActive: boolean;
   interactiveMode: boolean;
+  reducedMotion: boolean;
   jumpStage?: string;
   jumpSeq: number;
   onStage: (stage: string) => void;
@@ -930,7 +925,7 @@ function VideoPaneView({
 
   // 帧序列慢动作播放（仅在无 sprite 时启用）
   useEffect(() => {
-    if (!isActive || pane.sprite || frames.length <= 1) return;
+    if (reducedMotion || !isActive || pane.sprite || frames.length <= 1) return;
     const ms = Math.max(60, pane.frameMs ?? 120);
     const id = window.setInterval(() => {
       if (!pausedRef.current) {
@@ -938,7 +933,7 @@ function VideoPaneView({
       }
     }, ms);
     return () => window.clearInterval(id);
-  }, [isActive, pane.sprite, frames.length, pane.frameMs, pausedRef]);
+  }, [reducedMotion, isActive, pane.sprite, frames.length, pane.frameMs, pausedRef]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -1040,7 +1035,7 @@ function VideoPaneView({
   const centerSlotH = 68;
   const isPicking = act === "scroll" || act === "pick";
   const isAlbumAway = act === "trim" || act === "showcase";
-  const isVideoPlaying = isActive && (act === "trim" || act === "showcase");
+  const isVideoPlaying = !reducedMotion && isActive && (act === "trim" || act === "showcase");
   const isShowcase = act === "showcase";
   const pickPhase: "pre" | "scroll" | "pick" | "away" =
     act === "scroll" ? (preScroll ? "pre" : "scroll") : act === "pick" ? "pick" : "away";
@@ -1566,7 +1561,15 @@ export const MarketShowcase = React.memo(function MarketShowcase({
   const panes = manifest.panes;
   const total = panes.length;
   const [paneIndex, setPaneIndex] = useState(0);
-  const [interactiveMode, setInteractiveMode] = useState(false);
+  const motion = useMemo(() => window.matchMedia("(prefers-reduced-motion: reduce)"), []);
+  const [reducedMotion, setReducedMotion] = useState(motion.matches);
+  useEffect(() => {
+    const sync = () => setReducedMotion(motion.matches);
+    motion.addEventListener("change", sync);
+    return () => motion.removeEventListener("change", sync);
+  }, [motion]);
+  const [manual, setInteractiveMode] = useState(false);
+  const interactiveMode = manual || reducedMotion;
   const [holding, setHolding] = useState(false);
   const [jumpStage, setJumpStage] = useState<string | undefined>(undefined);
   const [jumpSeq, setJumpSeq] = useState(0);
@@ -1821,6 +1824,7 @@ export const MarketShowcase = React.memo(function MarketShowcase({
                   metrics={metrics}
                   albumThumbs={albumThumbs}
                   sharedTimeLayers={sharedTimeLayers}
+                  reducedMotion={reducedMotion}
                   isActive={active}
                   interactiveMode={interactiveMode}
                   jumpStage={active ? jumpStage : undefined}

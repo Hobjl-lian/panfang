@@ -64,15 +64,24 @@ export function snoozeUpdate(version: string | undefined) {
 
 // ================= 页面栈 / 页面恢复（逐级返回 + 退出 App 后回到上次页面） =================
 
-/** 主界面 Tab（与 activeTab 同口径） */
+const LAST_CONNECTED_BRAND = "panfang.lastConnectedBrand";
 
-export function readOnboarding(): OnboardingSource | null {
+function readBrand(key: string): OnboardingSource | null {
   try {
-    const v = localStorage.getItem(ONBOARDING_KEY);
+    const v = localStorage.getItem(key);
     return v === "xiaomi" || v === "vivo" ? v : null;
   } catch {
     return null;
   }
+}
+
+export const readOnboarding = () => readBrand(ONBOARDING_KEY);
+export const readLastConnectedBrand = () => readBrand(LAST_CONNECTED_BRAND);
+
+export function storeLastConnectedBrand(brand: OnboardingSource) {
+  try {
+    localStorage.setItem(LAST_CONNECTED_BRAND, brand);
+  } catch { /* 本次会话仍可用 */ }
 }
 
 export function storeOnboarding(src: OnboardingSource) {
@@ -170,20 +179,31 @@ export function writePersistedUi(v: PersistedUi) {
  * - 裁剪页的现场（待裁剪照片）在内存里，重启恢复不了 → 退到编辑页；
  * - 编辑页要有「编辑中的表盘」对象，没有就退到管理页。
  */
+export function migratedPluginTab(p: PersistedUi | null) {
+  return [...(p?.stack ?? [])].reverse().find(r => typeof r === "string" && r.startsWith("main/")) === "main/plugins";
+}
+
 export function sanitizeBootStack(p: PersistedUi | null): string[] {
-  const raw = (p?.stack || []).filter(r => KNOWN_ROUTES.includes(r));
+  const raw = (p?.stack || []).map(r => r === "main/plugins" ? "main/market" : r).filter(r => KNOWN_ROUTES.includes(r));
   const lastMain = [...raw].reverse().find(r => r.startsWith("main/"));
   const rest = raw.filter(r => !r.startsWith("main/"));
+  // 恢复旧版模板页时补齐展柜。vivo 不保留相册页及其下游编辑现场。
+  const photo = rest.findIndex(route => ["photo-home", "photo-templates", "photo-trial"].includes(route));
+  if (photo >= 0) {
+    if (p?.device?.brand === "vivo") rest.splice(photo);
+    else if (rest[photo] === "photo-templates") rest.splice(photo, 0, "photo-home");
+  }
   const stack = (lastMain ? [lastMain, ...rest] : rest).slice(-20);
   if (!stack.length) return ["welcome"];
   // 登录页不再是根页面：旧存档以 login 为根时补一层首屏，返回/侧滑能退回首屏
   if (stack[0] === "login") stack.unshift("welcome");
-  // 「登录过小米账号」或「选过 vivo 且本机有手表」都算完成接入；否则只允许首屏/登录/选设备
+  // Key 用户、移除最后一台设备的老用户仍可回到主界面。主动退出小米账号会重置到 welcome。
   const loggedIn = !!p?.profile?.nickname;
-  const vivoReady = readOnboarding() === "vivo" && readVivoDevices().length > 0;
   if (
     !loggedIn &&
-    !vivoReady &&
+    !readLastConnectedBrand() &&
+    !(lastMain && (readOnboarding() || p?.device?.id)) &&
+    !(readOnboarding() === "vivo" && readVivoDevices().length > 0) &&
     stack.some(r => r !== "welcome" && r !== "login" && r !== "devices")
   ) {
     return ["welcome"];

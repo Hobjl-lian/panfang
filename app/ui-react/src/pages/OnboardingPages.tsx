@@ -1,8 +1,7 @@
-import { XiaomiDeviceActions } from "../components/XiaomiDeviceActions";
+import { XiaomiDeviceActions, XiaomiDeviceEmpty } from "../components/XiaomiDeviceActions";
 import React, { useEffect, useRef } from "react";
-import { CaretRight, Watch, CircleNotch, ArrowSquareOut } from "@phosphor-icons/react";
+import { CaretRight, CircleNotch, ArrowSquareOut } from "@phosphor-icons/react";
 import { LEGAL_BASE, APP_BEIAN_NO, BEIAN_URL, TOPBAR_H, TITLE_END_TOP, TITLE_SWITCH_AT } from "../app/constants";
-import { storeOnboarding } from "../app/storage";
 import { orderDevicesForSwitch } from "../app/helpers";
 import { PfButton, PfButtonGroup } from "../components/Button";
 import { DeviceCard } from "../components/AppSubComponents";
@@ -11,14 +10,14 @@ import { useAppCtx } from "../app/AppContext";
 export function OnboardingPages() {
   const {
     currentStep,
-    userProfile,
+    chooseOnboarding,
     isLoggingIn,
     connectingId,
-    connectedId,
+    selectedDevice, isDeviceConnected,
     deviceSelectScroll,
     loginButtonText,
     loginError,
-    mockDevicesList,
+    xiaomiDevices,
     vivoScanning,
     vivoSearched,
     vivoFound,
@@ -77,7 +76,7 @@ export function OnboardingPages() {
                     key={brand}
                     type="button"
                     onClick={() => {
-                      storeOnboarding(brand);
+                      chooseOnboarding(brand);
                       pushRoute(route);
                     }}
                     className="pf-panel relative w-full min-h-[120px] flex items-center justify-between gap-2 text-left overflow-hidden pf-press-card"
@@ -97,7 +96,7 @@ export function OnboardingPages() {
                 <button aria-label="暂不连接，先看看"
                   type="button"
                   onClick={() => resetStackTo("main/home")}
-                  className="min-h-11 pf-fs-14 font-medium text-[var(--pf-muted)] active:opacity-60 transition-opacity cursor-pointer"
+                  className="min-h-11 min-w-11 pf-fs-14 font-medium text-[var(--pf-muted)] active:opacity-60 transition-opacity cursor-pointer"
                 >
                   跳过
                 </button>
@@ -173,7 +172,7 @@ export function OnboardingPages() {
                       <div className="min-w-0">
                         <div className="pf-fs-16 font-semibold text-[var(--pf-ink)] [overflow-wrap:anywhere]">{v.name}</div>
                         <div className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-0.5">
-                          {connectingId === v.id ? "连接中 · 点按取消" : v.id}
+                          {connectingId === v.id ? "连接中，点按取消" : v.id}
                         </div>
                       </div>
                       <CaretRight className="w-5 h-5 shrink-0 text-[var(--pf-i-20)]" />
@@ -257,7 +256,7 @@ export function OnboardingPages() {
             </div>
           )}
 
-          {/* 2. 设备连接页：与盘坊正式 Tab 页同源的折叠大标题 + 渐进模糊顶栏 + 毛玻璃底栏 */}
+          {/* 2. 设备连接页：与盘坊正式 Tab 页同源的折叠大标题 + 渐进模糊顶栏 */}
           {currentStep === "device_select" && (
             <div className="flex-1 flex flex-col overflow-hidden relative">
               {/* 顶部渐进模糊顶栏 + 滚动后平滑出现的居中标题 */}
@@ -273,7 +272,7 @@ export function OnboardingPages() {
                 选择设备
               </div>
 
-              {/* 全高滚动容器：卡片柔和滑过顶栏与底栏毛玻璃，无硬裁切 */}
+              {/* 短列表让跳过入口靠底，长列表随内容滚动。 */}
               <div
                 ref={deviceSelectScroll.ref}
                 onScroll={e => {
@@ -282,7 +281,7 @@ export function OnboardingPages() {
                 }}
                 data-rb="y"
                 data-rb-always="1"
-                className="flex-1 overflow-y-auto no-scrollbar safe-top-tab pf-gutter pb-40"
+                className="pf-state-layout flex-1 min-h-0 overflow-y-auto no-scrollbar safe-top-tab pf-gutter pb-[calc(12px+var(--pf-bottom-inset))]"
               >
                 <div ref={deviceBigTitleRef} className="pf-title-big shrink-0 pl-2">
                   <h1 className="pf-fs-32 font-bold text-[var(--pf-ink)] tracking-tight leading-none">
@@ -293,48 +292,29 @@ export function OnboardingPages() {
                   </p>
                 </div>
 
-                <div className="flex flex-col gap-2.5 mt-5">
-                  {mockDevicesList.length === 0 && !userProfile.nickname && (
-                    <p className="pf-note text-center py-3">暂无已连接的设备</p>
-                  )}
-                  {orderDevicesForSwitch(mockDevicesList, connectedId).map(device => (
+                <div className="pf-state-layout grow gap-2.5 mt-5">
+                  {connectGuideCard}
+                  {!xiaomiDevices.length && <XiaomiDeviceEmpty />}
+                  {orderDevicesForSwitch(xiaomiDevices, selectedDevice.id).map(device => (
                       <DeviceCard
                         key={device.id}
                         device={device}
-                        showAddress={mockDevicesList.some(d => d.id !== device.id && d.name === device.name)}
-                        isCurrent={!!connectedId && connectedId === device.id}
+                        showAddress={xiaomiDevices.some(d => d.id !== device.id && d.name === device.name)}
+                        isCurrent={selectedDevice.id === device.id}
                         isConnecting={connectingId === device.id}
-                        isConnected={!!connectedId && connectedId === device.id}
+                        isConnected={isDeviceConnected && selectedDevice.id === device.id}
                         surface="page"
-                        onSelect={handleSelectDevice}
+                        onSelect={d => isDeviceConnected && selectedDevice.id === d.id ? resetStackTo("main/home") : handleSelectDevice(d)}
                         onMore={openDeviceMenu}
                       />
                     ))}
                   <XiaomiDeviceActions />
-
-                  {connectGuideCard}
-
-                  {/* vivo 没有账号体系：附近的手表靠扫描发现（插件只上报 vivo / iQOO 广播）。
-                      小米账号或日志导入的小米设备这里不出现，避免和小米设备混在一起。 */}
-                  {!userProfile.nickname && !mockDevicesList.some(d => d.brand === "xiaomi") && (
-                    <button aria-label="扫描附近的 vivo 手表"
-                      type="button"
-                      onClick={startVivoScan}
-                      className="w-full h-[50px] rounded-2xl border border-dashed border-[var(--pf-bd-15)] text-[var(--pf-i-60)] font-medium pf-fs-15 flex items-center justify-center gap-2 cursor-pointer pf-press-card"
-                    >
-                      <Watch className="w-4 h-4" />
-                      扫描 vivo
-                    </button>
-                  )}
                 </div>
-              </div>
 
-              {/* 底部 Miuix 毛玻璃浮栏：与主界面 Tab 栏同材质，消除底部生硬截断 */}
-              <div className="pf-bottombar pf-hairline-top absolute bottom-0 left-0 right-0 z-30 pf-gutter pt-3 pb-3 safe-bottom flex flex-col items-center gap-2">
                 <button aria-label="暂不连接，先看看"
                   type="button"
                   onClick={() => resetStackTo("main/home")}
-                  className="min-h-11 px-4 inline-flex items-center justify-center pf-fs-13 font-medium text-[var(--pf-muted)] active:opacity-60 transition-opacity cursor-pointer"
+                  className="mt-auto self-center min-h-11 min-w-11 px-4 inline-flex items-center justify-center pf-fs-13 text-[var(--pf-muted)] active:opacity-60 transition-opacity cursor-pointer"
                 >
                   跳过
                 </button>

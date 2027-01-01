@@ -1240,7 +1240,10 @@ export function initPluginFrontBridge(deps: FrontBridgeDeps = {}): PluginFrontBr
 export async function fetchInstalledPlugins(): Promise<InstalledPluginInfo[]> {
   if (!invoke) return [];
   const raw = await invoke("plugin_list_installed");
-  return Array.isArray(raw) ? (raw as InstalledPluginInfo[]) : [];
+  if (!Array.isArray(raw) || raw.some(item => typeof item?.pluginId !== "string" || !item.pluginId.trim())) {
+    throw new Error("无法读取本机插件列表，请稍后重试");
+  }
+  return raw as InstalledPluginInfo[];
 }
 
 export async function installPluginFromFile(path: string): Promise<InstalledPluginInfo> {
@@ -1336,6 +1339,7 @@ export async function openPluginWebView(args: {
       generation: args.generation,
       html: args.html,
       title: args.title ?? args.pluginId,
+      theme: getAppearanceFallback(),
       safeArea: args.safeArea ?? { top: 0, right: 0, bottom: 0, left: 0 },
     },
   })) as PluginWebViewStatus;
@@ -1355,7 +1359,7 @@ export async function updatePluginWebViewSafeArea(
 ): Promise<PluginWebViewStatus | null> {
   if (!invoke) return null;
   return (await invoke("plugin:pluginwebview|update_safe_area", {
-    request: { sessionId, safeArea },
+    request: { sessionId, safeArea, theme: getAppearanceFallback() },
   })) as PluginWebViewStatus;
 }
 

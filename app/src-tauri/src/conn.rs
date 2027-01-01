@@ -232,6 +232,7 @@ pub struct Supervisor {
     /// 期望连接的代际：换设备、主动断开或手动接管重连时，让旧重连作废。
     generation: watch::Sender<u64>,
     physical_generation: std::sync::atomic::AtomicU64,
+    link_invalidated: watch::Sender<()>,
     connected: AtomicBool,
     retrying: AtomicBool,
     gave_up: AtomicBool,
@@ -272,9 +273,43 @@ struct ManualSelection {
     cancelled: std::collections::VecDeque<String>,
     user_cancelled: Option<Arc<AtomicBool>>,
     retired_targets: Vec<String>,
+    // 仅在本次跨品牌试连期间保留原目标。凭证不离开连接总管。
+    previous: Option<DesiredConn>,
 }
 
 impl ManualSelection {
+    fn remember_previous(&mut self, desired: Option<&DesiredConn>, brand: DevBrand, addr: Option<&str>) {
+        let eligible = |d: &DesiredConn| d.brand != brand && addr.is_some_and(|a| d.addr.eq_ignore_ascii_case(a));
+        self.previous = desired.filter(|d| eligible(d)).cloned()
+            .or_else(|| self.previous.take().filter(eligible));
+    }
+
+    fn confirm(&mut self, addr: &str, request_id: &str) {
+        if self.matches(addr, Some(request_id)) {
+            self.previous = None;
+        }
+    }
+
+    fn take_previous(&mut self, addr: Option<&str>) -> Option<DesiredConn> {
+        self.previous.take().filter(|d| addr.is_some_and(|a| d.addr.eq_ignore_ascii_case(a)))
+    }
+
+    fn forget_previous(&mut self, matches: impl FnOnce(&DesiredConn) -> bool) {
+        if self.previous.as_ref().is_some_and(matches) {
+            self.previous = None;
+        }
+    }
+
+    fn prepare_xiaomi_logout(&mut self, desired: Option<&DesiredConn>) -> Option<String> {
+        // 原表可能只在回退记录里，此时只销毁凭据，不打断正在试连的 vivo。
+        self.forget_previous(|d| d.brand == DevBrand::Xiaomi);
+        desired.filter(|d| d.brand == DevBrand::Xiaomi)
+            .map(|d| d.addr.clone())
+            .or_else(|| self.target.as_ref()
+                .filter(|(_, _, brand)| *brand == DevBrand::Xiaomi)
+                .map(|(addr, _, _)| addr.clone()))
+    }
+
     fn order(id: &str) -> Option<(u64, u64, u64)> {
         let mut fields = id.split(':');
         Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
@@ -462,7 +497,7 @@ impl Supervisor {
     }
 
     pub(crate) fn begin_manual(
-        &self, addr: &str, request_id: Option<String>, brand: DevBrand,
+        &self, addr: &str, request_id: Option<String>, brand: DevBrand, restore_addr: Option<&str>,
     ) -> Result<ConnectionAttempt, String> {
         let mut desired = self.desired.lock();
         let mut manual = self.manual.lock();
@@ -471,12 +506,15 @@ impl Supervisor {
         if !manual.begin(addr, request_id, brand) {
             return Err(if user_cancelled { "CANCELLED_BY_USER" } else { "PREEMPTED" }.into());
         }
+        let live = self.connected.load(Ordering::SeqCst) || self.retrying.load(Ordering::SeqCst);
+        manual.remember_previous(desired.as_ref().filter(|_| live), brand, restore_addr);
         let previous = desired.take().map(|device| device.addr).or(previous_target);
         if let Some(previous) = previous.as_ref() {
             if !manual.retired_targets.iter().any(|target| target.eq_ignore_ascii_case(previous)) {
                 manual.retired_targets.push(previous.clone());
             }
         }
+        self.link_invalidated.send_replace(());
         self.generation.send_modify(|id| *id = id.wrapping_add(1));
         self.connected.store(false, Ordering::SeqCst);
         self.retrying.store(false, Ordering::SeqCst);
@@ -513,6 +551,7 @@ impl Supervisor {
             session: attempt.clone(),
         });
         self.connected.store(true, Ordering::SeqCst);
+        self.link_invalidated.send_replace(());
         let physical = self.physical_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.retrying.store(false, Ordering::SeqCst);
         *self.connected_at.lock() = Some(Instant::now());
@@ -527,19 +566,26 @@ impl Supervisor {
         true
     }
 
-    pub(crate) fn cancel_manual(&self, addr: &str, request_id: &str) -> bool {
-        self.disarm_matching(addr, Some(request_id))
+    pub(crate) fn confirm_manual(&self, addr: &str, request_id: &str) {
+        self.manual.lock().confirm(addr, request_id);
     }
 
-    pub(crate) fn disarm(&self, addr: &str) {
-        self.disarm_matching(addr, None);
+    pub(crate) fn cancel_manual(self: &Arc<Self>, addr: &str, request_id: &str, restore_addr: Option<&str>) -> bool {
+        self.disarm_matching(addr, Some(request_id), restore_addr)
     }
 
-    fn disarm_matching(&self, addr: &str, request_id: Option<&str>) -> bool {
+    pub(crate) fn disarm(self: &Arc<Self>, addr: &str) {
+        self.disarm_matching(addr, None, None);
+    }
+
+    fn disarm_matching(self: &Arc<Self>, addr: &str, request_id: Option<&str>, restore_addr: Option<&str>) -> bool {
         let mut desired = self.desired.lock();
         let mut manual = self.manual.lock();
         if let Some(request) = request_id {
             manual.record_cancel(request);
+        } else {
+            // 用户主动断开原表，即使试连结果还没回来也撤销恢复资格。
+            manual.forget_previous(|d| d.addr.eq_ignore_ascii_case(addr));
         }
         let target_matches = manual.matches(addr, request_id);
         let desired_matches = desired.as_ref().is_some_and(|device| device.addr.eq_ignore_ascii_case(addr));
@@ -552,6 +598,7 @@ impl Supervisor {
             }
             manual.target = None;
         }
+        self.link_invalidated.send_replace(());
         self.generation.send_modify(|id| *id = id.wrapping_add(1));
         if desired_matches {
             *desired = None;
@@ -564,8 +611,22 @@ impl Supervisor {
             self.probe_failures.store(0, Ordering::SeqCst);
             log::info!("[conn] 已撤销期望连接 {addr}，保活服务停止");
         }
+        let reconnect = manual.take_previous(restore_addr).map(|previous| {
+            // 旧会话已经失效。只恢复目标，真实在线事件由 retry_loop 发出。
+            *desired = Some(previous);
+            self.connected.store(false, Ordering::SeqCst);
+            self.retrying.store(false, Ordering::SeqCst);
+            self.gave_up.store(false, Ordering::SeqCst);
+            self.flap_count.store(0, Ordering::SeqCst);
+            *self.connected_at.lock() = None;
+            ConnectionAttempt::current(&self.generation)
+        });
         drop(manual);
         drop(desired);
+        if let Some(generation) = reconnect {
+            self.start_retry(true, Some(&generation));
+            self.sync_keepalive();
+        }
         if desired_matches {
             crate::plugin::link_changed(&self.app, addr, self.physical_generation.load(Ordering::SeqCst), false);
             self.sync_keepalive();
@@ -614,13 +675,9 @@ impl Supervisor {
             .map(|device| device.addr.clone())
     }
 
-    pub(crate) fn xiaomi_session_addr(&self) -> Option<String> {
+    pub(crate) fn prepare_xiaomi_logout(&self) -> Option<String> {
         let desired = self.desired.lock();
-        desired.as_ref().filter(|device| device.brand == DevBrand::Xiaomi)
-            .map(|device| device.addr.clone())
-            .or_else(|| self.manual.lock().target.as_ref()
-                .filter(|(_, _, brand)| *brand == DevBrand::Xiaomi)
-                .map(|(addr, _, _)| addr.clone()))
+        self.manual.lock().prepare_xiaomi_logout(desired.as_ref())
     }
 
     /// 掉线上报（三条检测线都汇到这里）
@@ -653,6 +710,7 @@ impl Supervisor {
             return;
         }
         let generation = ConnectionAttempt::current(&self.generation);
+        self.link_invalidated.send_replace(());
         let was_connected = self.connected.swap(false, Ordering::SeqCst);
         if was_connected {
             crate::plugin::link_changed(&self.app, addr, self.physical_generation.load(Ordering::SeqCst), false);
@@ -766,6 +824,25 @@ impl Supervisor {
             .as_ref()
             .filter(|d| d.addr.eq_ignore_ascii_case(addr))
             .map(|_| *self.generation.borrow())
+    }
+
+    pub(crate) fn watch_link_loss(&self) -> watch::Receiver<()> {
+        self.link_invalidated.subscribe()
+    }
+
+    // 只取已握手连接的身份，不导出绑定材料。切换与重连也在同一把锁内更新代次。
+    pub(crate) fn tool_link(&self) -> Option<(DevBrand, pluginsystem::device_transfer::DeviceLink)> {
+        let desired = self.desired.lock();
+        let device = desired.as_ref()?;
+        if !self.connected.load(Ordering::SeqCst) || self.retrying.load(Ordering::SeqCst)
+            || device.session.is_cancelled() || device.session.link_loss().is_some()
+        {
+            return None;
+        }
+        Some((device.brand, pluginsystem::device_transfer::DeviceLink {
+            addr: device.addr.clone(),
+            connection_generation: self.physical_generation.load(Ordering::SeqCst),
+        }))
     }
 
     pub(crate) fn plugin_link(&self, addr: &str) -> Result<pluginsystem::device_transfer::DeviceLink, String> {
@@ -962,6 +1039,11 @@ impl Supervisor {
                 _ = reconnect.cancelled() => return,
                 selection = selection_lock().lock_owned() => selection,
             };
+            // 试连可能在取得串行锁前已被取消，此时仍需拆掉原来的物理会话。
+            for previous in self.take_retired_targets() {
+                let _previous = connection_lock(&previous).lock_owned().await;
+                bridge::teardown_device(&previous).await;
+            }
             let _connection = tokio::select! {
                 _ = reconnect.cancelled() => return,
                 connection = connection_lock(&d.addr).lock_owned() => connection,
@@ -1093,6 +1175,7 @@ impl Supervisor {
                         let mut desired = self.desired.lock();
                         if let Some(device) = desired.as_mut().filter(|_| !reconnect.is_cancelled() && link.link_loss().is_none()) {
                             device.session = link.clone();
+                            self.link_invalidated.send_replace(());
                             self.physical_generation.fetch_add(1, Ordering::SeqCst);
                             self.connected.store(true, Ordering::SeqCst);
                             *self.connected_at.lock() = Some(Instant::now());
@@ -1259,6 +1342,7 @@ pub fn init(app: AppHandle, core: Handle) {
         manual: Mutex::new(ManualSelection::default()),
         generation: watch::Sender::new(0),
         physical_generation: std::sync::atomic::AtomicU64::new(0),
+        link_invalidated: watch::Sender::new(()),
         connected: AtomicBool::new(false),
         retrying: AtomicBool::new(false),
         gave_up: AtomicBool::new(false),
@@ -1365,6 +1449,71 @@ mod manual_reconnect_tests {
         assert!(!next.is_cancelled());
         assert!(connection_lock("a").try_lock().is_err());
         drop(old_native);
+    }
+
+    #[test]
+    fn cross_brand_restore_follows_only_the_latest_selection() {
+        for (brand, other) in [(DevBrand::Xiaomi, DevBrand::Vivo), (DevBrand::Vivo, DevBrand::Xiaomi)] {
+            let generation = watch::Sender::new(1);
+            let original = DesiredConn {
+                addr: "A".into(), name: "original".into(), authkey: String::new(), brand,
+                model: None, transport: bridge::TransportPreference::Auto,
+                session: ConnectionAttempt::current(&generation),
+            };
+            let mut manual = ManualSelection::default();
+            assert!(manual.begin("B", Some("10:1:1".into()), other));
+            manual.remember_previous(Some(&original), other, Some("a"));
+            generation.send_modify(|g| *g += 1);
+            assert!(manual.begin("C", Some("10:2:1".into()), other));
+            manual.remember_previous(None, other, Some("A"));
+            assert!(!manual.matches("B", Some("10:1:1")));
+            manual.confirm("B", "10:1:1"); // 迟到的确认不能撤销下一次切换的恢复目标
+            assert!(manual.matches("C", Some("10:2:1")));
+            let restore = manual.take_previous(Some("A")).unwrap();
+            assert_eq!(restore.brand, brand);
+            assert!(restore.session.is_cancelled());
+            assert!(manual.take_previous(Some("A")).is_none());
+
+            manual.remember_previous(Some(&original), other, Some("A"));
+            assert!(manual.take_previous(None).is_none()); // 主动断开
+            assert!(manual.take_previous(Some("A")).is_none());
+            manual.remember_previous(Some(&original), other, Some("A"));
+            manual.confirm("C", "10:2:1");
+            assert!(manual.take_previous(Some("A")).is_none());
+            manual.remember_previous(Some(&original), brand, Some("A"));
+            assert!(manual.take_previous(Some("A")).is_none()); // 同品牌
+        }
+    }
+
+    #[test]
+    fn logout_or_removing_original_revokes_restore_without_cancelling_vivo() {
+        let generation = watch::Sender::new(1);
+        let original = DesiredConn {
+            addr: "Mi".into(), name: "original".into(), authkey: String::new(),
+            brand: DevBrand::Xiaomi, model: None, transport: bridge::TransportPreference::Auto,
+            session: ConnectionAttempt::current(&generation),
+        };
+        let mut manual = ManualSelection::default();
+        assert!(manual.begin("V", Some("10:1:1".into()), DevBrand::Vivo));
+        for logout in [true, false] {
+            manual.remember_previous(Some(&original), DevBrand::Vivo, Some("Mi"));
+            assert!(manual.previous.is_some());
+            if logout {
+                assert_eq!(manual.prepare_xiaomi_logout(None), None);
+            } else {
+                manual.forget_previous(|d| d.addr.eq_ignore_ascii_case("mi"));
+            }
+            assert!(manual.previous.is_none());
+            assert!(manual.matches("V", Some("10:1:1")));
+            assert!(manual.take_previous(Some("Mi")).is_none());
+        }
+        // 若恢复先于退出发生，仍要断开已经接管的原小米表。
+        assert_eq!(manual.prepare_xiaomi_logout(Some(&original)).as_deref(), Some("Mi"));
+        let vivo = DesiredConn { addr: "V".into(), brand: DevBrand::Vivo, ..original };
+        assert!(manual.begin("Mi", Some("10:2:1".into()), DevBrand::Xiaomi));
+        manual.remember_previous(Some(&vivo), DevBrand::Xiaomi, Some("V"));
+        assert_eq!(manual.prepare_xiaomi_logout(None).as_deref(), Some("Mi"));
+        assert!(manual.take_previous(Some("V")).is_some());
     }
 
     #[test]

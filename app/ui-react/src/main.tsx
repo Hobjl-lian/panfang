@@ -8,17 +8,7 @@ import { applyTheme, readThemeMode } from './theme'
 import { applyFontSize, readFontSizeMode } from './font'
 import { invoke } from './tauri'
 
-function captureRuntimeError(kind: string, reason: unknown, context?: string): Promise<unknown> {
-  const error = reason instanceof Error ? reason : null
-  const message = error?.message || (typeof reason === 'string' ? reason : kind)
-  const stack = [error?.stack, context].filter(Boolean).join('\n')
-    .replace(/(?:https?|tauri|asset):\/\/[^\s()]*\/(assets\/[a-zA-Z0-9_.-]+\.js:\d+:\d+)/g, '$1')
-  return invoke?.('diag_ui_error', {
-    kind,
-    message: message.slice(0, 1600),
-    stack: stack.slice(0, 4000),
-  }).catch(() => undefined) ?? Promise.resolve()
-}
+import { captureRuntimeError } from './app/diagnosticEvents.ts'
 
 window.addEventListener('error', (event) => {
   void captureRuntimeError('window_error', event.error ?? event.message)

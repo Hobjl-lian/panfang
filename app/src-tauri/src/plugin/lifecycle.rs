@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, watch};
 const MAX_WEB_PAYLOAD: usize = 256 * 1024;
 const MAX_WEB_CONCURRENT: usize = 8;
 const WEB_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PACKAGE_BYTES: u64 = super::download::LIMIT;
 const FRONTEND_GENERATION_EVENT: &str = "astrobox://frontend/ready-generation";
 
 static SUBSYSTEM: OnceLock<PluginSubsystem> = OnceLock::new();
@@ -698,9 +698,6 @@ async fn install_package(
     path: PathBuf,
     market: Option<(String, [u8; 32])>,
 ) -> Result<InstalledPluginInfo, String> {
-    let subsystem = subsystem()?;
-    let _mutation = subsystem.mutations.lock().await;
-    ensure_ready(subsystem)?;
     let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
     if !metadata.is_file()
         || metadata.len() > MAX_PACKAGE_BYTES
@@ -712,6 +709,20 @@ async fn install_package(
         return Err("请选择不超过 128 MiB 的 .abp 插件文件".into());
     }
     let (package, digest) = super::download::read_abp(&path).await?;
+    install_package_bytes(package, digest, market).await
+}
+
+async fn install_package_bytes(
+    package: Vec<u8>,
+    digest: [u8; 32],
+    market: Option<(String, [u8; 32])>,
+) -> Result<InstalledPluginInfo, String> {
+    let subsystem = subsystem()?;
+    let _mutation = subsystem.mutations.lock().await;
+    ensure_ready(subsystem)?;
+    if package.is_empty() || package.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err("插件安装包大小无效".into());
+    }
     if market.as_ref().is_some_and(|(_, expected)| &digest != expected) {
         return Err("插件安装包 SHA-256 校验失败".into());
     }
@@ -748,7 +759,10 @@ async fn install_package(
             let installed = read_installed(&subsystem.directory).map_err(anyhow::Error::msg)?;
             let mut digests = installed_digests(&subsystem.directory, &installed)
                 .map_err(anyhow::Error::msg)?;
-            subsystem.write_store(|store| refresh_kill_switch(store, None, &installed, &digests))
+            subsystem.write_store(|store| {
+                store.record_market_install(key(&manifest), market.as_ref().map(|(id, _)| (id.as_str(),install_sha.as_str())))?;
+                refresh_kill_switch(store, None, &installed, &digests)
+            })
                 .await.map_err(anyhow::Error::msg)?;
             let resume_after_unblock = {
                 let store = subsystem.store.lock();
@@ -785,18 +799,39 @@ async fn install_package(
     ))
 }
 
+pub(super) fn validate_market_key_wrap(file_nonce: &str, key_wrap: &Value) -> Result<(), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for (encoded, size) in [
+        (Some(file_nonce), 12),
+        (key_wrap["epk"].as_str(), 32),
+        (key_wrap["salt"].as_str(), 16),
+        (key_wrap["wrap_nonce"].as_str(), 12),
+        (key_wrap["cipher"].as_str(), 48),
+    ] {
+        if !encoded.is_some_and(|s| STANDARD.decode(s).is_ok_and(|v| v.len() == size)) {
+            return Err("插件下载清单的加密信息无效".into());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn plugin_install_from_url(
     window: super::MainWindow,
     app: AppHandle,
+    state: tauri::State<'_, crate::AppState>,
     plugin_id: String,
     version_id: String,
     download_url: String,
     fallback_url: Option<String>,
     sha256_plain: String,
+    file_nonce: String,
+    key_wrap: Value,
+    sha256_cipher: String,
+    cipher_size: Option<u64>,
     file_name: String,
 ) -> Result<InstalledPluginInfo, String> {
-    use super::download::{download_verified, parse_hash, parse_url};
+    use super::download::{decrypt_market_package, download_market_verified, parse_hash, parse_url};
     super::require_main(&window)?;
     let subsystem = subsystem()?;
     ensure_ready(subsystem)?;
@@ -810,6 +845,8 @@ pub async fn plugin_install_from_url(
         return Err("插件市场安装参数无效".into());
     }
     let expected = parse_hash(&sha256_plain)?;
+    let expected_cipher = parse_hash(&sha256_cipher)?;
+    validate_market_key_wrap(&file_nonce, &key_wrap)?;
     {
         let store = subsystem.store.lock();
         if store.is_locally_blocked(&plugin_id)
@@ -830,29 +867,41 @@ pub async fn plugin_install_from_url(
         .app_cache_dir()
         .map_err(|e| e.to_string())?
         .join("market-plugin-downloads");
-    let file = download_verified(&urls, &cache, "abp", expected, None, |_, _| {}).await?;
-    install_package(file.0.clone(), Some((plugin_id, expected))).await
+    let cipher = download_market_verified(&urls, &cache, expected_cipher, cipher_size).await?;
+    let (secret, _, _) = crate::paid::device_identity(&state).map_err(|e| e.to_string())?;
+    let plain = decrypt_market_package(&secret, &key_wrap, &file_nonce, cipher, expected)?;
+    install_package_bytes(plain, expected, Some((plugin_id, expected))).await
 }
 
 #[tauri::command]
 pub async fn plugin_install_from_market(
     window: super::MainWindow,
     app: AppHandle,
+    state: tauri::State<'_, crate::AppState>,
     plugin_id: String,
     version_id: String,
     download_url: String,
     fallback_url: Option<String>,
     sha256_plain: String,
+    file_nonce: String,
+    key_wrap: Value,
+    sha256_cipher: String,
+    cipher_size: Option<u64>,
     file_name: String,
 ) -> Result<InstalledPluginInfo, String> {
     plugin_install_from_url(
         window,
         app,
+        state,
         plugin_id,
         version_id,
         download_url,
         fallback_url,
         sha256_plain,
+        file_nonce,
+        key_wrap,
+        sha256_cipher,
+        cipher_size,
         file_name,
     )
     .await
@@ -1150,6 +1199,16 @@ fn check_ui_access(store: &PluginStore, manifest: &PluginManifest) -> Result<(),
     Ok(())
 }
 
+fn check_web_access(store: &PluginStore, manifest: &PluginManifest) -> Result<(), String> {
+    if manifest.api_level != 5
+        || store.is_plugin_blocked_or_disabled(key(manifest))
+        || store.is_plugin_blocked_or_disabled(&manifest.name)
+    {
+        return Err("插件未启用或未提供 API 5 网页入口".into());
+    }
+    Ok(())
+}
+
 async fn ui_runtime(plugin_id: &str, opening: bool) -> Result<(PluginManifest, PluginRuntime), String> {
     let subsystem = subsystem()?;
     ensure_ready(subsystem)?;
@@ -1166,17 +1225,37 @@ async fn ui_runtime(plugin_id: &str, opening: bool) -> Result<(PluginManifest, P
     ensure_ready(subsystem)?;
     let (_, manifest) = find_installed(subsystem, plugin_id)?;
     check_ui_access(&subsystem.store.lock(), &manifest)?;
+    let runtime = runtime_for_open(&manifest).await?;
+    ensure_ready(subsystem)?;
+    check_ui_access(&subsystem.store.lock(), &manifest)?;
+    Ok((manifest, runtime))
+}
+
+fn needs_start_for_open(
+    expected_id: &str,
+    expected_api: u32,
+    registered: &PluginManifest,
+    state: &pluginsystem::plugin::PluginState,
+) -> Result<bool, String> {
+    if key(registered) != expected_id || registered.api_level != expected_api || state.waiting_runtime {
+        return Err("插件尚未准备好，请重新打开".into());
+    }
+    Ok(!state.loaded)
+}
+
+// 调用方已经持有 mutations，并检查了对应界面类型和启用状态。
+// 停用保护解除后实例仍可能处于停止状态，仅在主动打开时恢复。
+async fn runtime_for_open(manifest: &PluginManifest) -> Result<PluginRuntime, String> {
     let name = manifest.name.clone();
-    let id = key(&manifest).to_owned();
-    let runtime = pluginsystem::with_plugin_manager_async(move |manager| {
+    let id = key(manifest).to_owned();
+    let api_level = manifest.api_level;
+    pluginsystem::with_plugin_manager_async(move |manager| {
         Box::pin(async move {
             let plugin = manager.get(&name).ok_or("未找到插件，请重新安装")?;
-            if key(&plugin.manifest) != id || plugin.state.waiting_runtime {
-                return Err("插件尚未准备好，请重新打开".to_owned());
-            }
+            let start = needs_start_for_open(&id, api_level, &plugin.manifest, &plugin.state)?;
             // stop() 会把内存中的 disabled 设为 true。以盘坊保存的开关为准，
             // 由管理器重新校验策略并启动，不写入用户的启用设置。
-            if !plugin.state.loaded && !manager.enable(&name).await {
+            if start && !manager.enable(&name).await {
                 return Err("插件启动失败，请稍后重试".to_owned());
             }
             manager.get(&name)
@@ -1184,10 +1263,7 @@ async fn ui_runtime(plugin_id: &str, opening: bool) -> Result<(PluginManifest, P
                 .map(|p| p.runtime.clone())
                 .ok_or_else(|| "插件未能启动，请重新打开".to_owned())
         })
-    }).await.map_err(|e| e.to_string())??;
-    ensure_ready(subsystem)?;
-    check_ui_access(&subsystem.store.lock(), &manifest)?;
-    Ok((manifest, runtime))
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1292,21 +1368,179 @@ pub async fn plugin_stop_execution(
     .map_err(|e| e.to_string())
 }
 
+// 市场编号和本地 manifest 编号不是同一个命名空间。只信任在线签发的映射与安装登记摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PaidPlugin {
+    market: String,
+    name: String,
+    version_id: String,
+    manifest: Option<String>,
+    version: String,
+    sha: String,
+    pub(super) generation: u64,
+}
+
+impl PaidPlugin {
+    const CHANGED: &'static str = "配套插件已变化或停用，请重新安装";
+
+    pub(super) fn from_reply(reply: &Value, generation: u64) -> Result<Self, String> {
+        let field = |k: &str| {
+            reply[k]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or(Self::CHANGED)
+        };
+        let sha = field("plugin_sha256_plain")?.to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Self::CHANGED.into());
+        }
+        Ok(Self {
+            market: field("plugin_id")?,
+            name: field("plugin_name")?,
+            version_id: field("plugin_version_id")?,
+            manifest: match &reply["manifest_id"] {
+                Value::Null => None,
+                Value::String(id) if id.trim().is_empty() => None,
+                Value::String(id) => Some(id.clone()),
+                _ => return Err(Self::CHANGED.into()),
+            },
+            version: field("plugin_version")?,
+            sha,
+            generation,
+        })
+    }
+
+    pub(crate) async fn capture_supplement(reply: &Value) -> Result<Self, String> {
+        // 补传素材和受审安装器必须来自同一份在线登记，不能猜测本机版本。
+        for (public, issued) in [
+            ("pluginId", "plugin_id"),
+            ("pluginVersionId", "plugin_version_id"),
+            ("pluginSha256Plain", "plugin_sha256_plain"),
+            ("reviewRevision", "review_revision"),
+        ] {
+            if reply["asset"][public] != reply[issued] || reply[issued].is_null() {
+                return Err(Self::CHANGED.into());
+            }
+        }
+        Self::capture(reply).await
+    }
+
+    fn local_key(&self) -> &str {
+        self.manifest.as_deref().unwrap_or(&self.name)
+    }
+
+    pub(crate) async fn capture(reply: &Value) -> Result<Self, String> {
+        let mut identity = Self::from_reply(reply, 0)?;
+        let system = subsystem()?;
+        let _mutation = system.mutations.lock().await;
+        let (_, manifest) =
+            find_installed(system, identity.local_key()).map_err(|_| Self::CHANGED)?;
+        identity.generation = loaded_runtime(&manifest)
+            .await?
+            .ok_or(Self::CHANGED)?
+            .generation();
+        identity.verify(&manifest.name, identity.generation)?;
+        Ok(identity)
+    }
+
+    pub(super) fn matches(
+        &self,
+        id: Option<&str>,
+        version: &str,
+        sha: Option<&str>,
+        generation: u64,
+    ) -> bool {
+        self.manifest
+            .as_deref()
+            .is_none_or(|expected| id == Some(expected))
+            && version == self.version
+            && generation != 0
+            && generation == self.generation
+            && sha.is_some_and(|s| s.eq_ignore_ascii_case(&self.sha))
+    }
+
+    pub(crate) fn active(&self) -> Result<(), String> {
+        let system = subsystem()?;
+        let store = system.store.lock();
+        if !pluginsystem::plugin::running_generation_matches(&self.name, self.generation)
+            || [self.local_key(), &self.market, &self.name]
+                .iter()
+                .any(|id| store.is_plugin_blocked_or_disabled(id))
+            || store.matches_remote_rule(
+                self.manifest.as_deref(),
+                Some(&self.name),
+                Some(&self.version),
+                Some(&self.sha),
+            )
+        {
+            return Err(Self::CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&self, name: &str, generation: u64) -> Result<(), String> {
+        let system = subsystem()?;
+        ensure_ready(system)?;
+        let (directory, manifest) =
+            find_installed(system, self.local_key()).map_err(|_| Self::CHANGED)?;
+        // 无固定 ID 时以唯一安装登记为准。旧偏好文件里的摘要不能证明安装来源。
+        let digests = if self.manifest.is_none() {
+            let installed = read_installed(&system.directory)?;
+            let digests = installed_digests(&system.directory, &installed)?;
+            if digests
+                .values()
+                .filter(|sha| sha.eq_ignore_ascii_case(&self.sha))
+                .count()
+                != 1
+                || !system.store.lock().matches_market_install(
+                    key(&manifest),
+                    &self.market,
+                    &self.sha,
+                )
+            {
+                return Err(Self::CHANGED.into());
+            }
+            digests
+        } else {
+            installed_digests(&system.directory, &[(directory, manifest.clone())])?
+        };
+        if name != manifest.name
+            || name != self.name
+            || !self.matches(
+                manifest.id.as_deref(),
+                &manifest.version,
+                digests.get(key(&manifest)).map(String::as_str),
+                generation,
+            )
+        {
+            return Err(Self::CHANGED.into());
+        }
+        self.active()
+    }
+}
+
 #[tauri::command]
 pub async fn plugin_dispatch_resource_install(
     window: super::MainWindow,
     app: AppHandle,
     plugin_id: String,
     plugin_name: Option<String>,
+    paid_delivery_id: Option<String>,
+    module_delivery_id: Option<String>,
+    module_source: Option<super::ModuleSource>,
     mut request: pluginsystem::resource_install::ResourceInstallRequest,
 ) -> Result<pluginsystem::resource_install::ResourceInstallOutcome, String> {
     use pluginsystem::resource_install::{
         ResourceInstallOutcome as Outcome, UnavailableReason as Reason,
     };
     super::require_main(&window)?;
+    if paid_delivery_id.is_some() || module_delivery_id.is_some() {
+        request.data = "null".into();
+    }
     request.validate()?;
     let subsystem = subsystem()?;
-    let (_, manifest) = match find_installed(subsystem, &plugin_id) {
+    let (directory, manifest) = match find_installed(subsystem, &plugin_id) {
         Ok(found) => found,
         Err(_) => {
             return Ok(Outcome::Unavailable {
@@ -1347,16 +1581,75 @@ pub async fn plugin_dispatch_resource_install(
             reason: Reason::Unsupported,
         });
     }
-    if request.provider != "LocalFile" {
-        match super::transfer_scheduler::xiaomi_link(&request.device_addr) {
-            Ok(link) => request.device_addr = link.addr,
-            Err(message) => return Ok(Outcome::Failed { message }),
-        }
-    }
     let generation = runtime.generation();
-    let result = if request.provider == "LocalFile" {
+    if paid_delivery_id.is_some()
+        && module_delivery_id.is_some()
+        && paid_delivery_id != module_delivery_id
+    {
+        return Err("安装授权不一致，请重试".into());
+    }
+    let grant_id = paid_delivery_id.or(module_delivery_id);
+    let local = request.provider == "LocalFile";
+    let delivery = if local {
+        if grant_id.is_some() || module_source.is_some() || request.resource_type != "other" {
+            return Err("外部文件安装信息不一致".into());
+        }
+        None
+    } else {
+        let link = match super::transfer_scheduler::xiaomi_link(&request.device_addr) {
+            Ok(link) => link,
+            Err(message) => return Ok(Outcome::Failed { message }),
+        };
+        request.device_addr.clone_from(&link.addr);
+        let sha = installed_digests(&subsystem.directory, &[(directory, manifest.clone())])?
+            .remove(key(&manifest))
+            .or_else(|| {
+                grant_id
+                    .is_none()
+                    .then(|| {
+                        subsystem
+                            .store
+                            .lock()
+                            .legacy_package_sha256(key(&manifest))
+                            .map(str::to_owned)
+                    })
+                    .flatten()
+            })
+            .ok_or("无法核实接管插件版本，请重新安装")?;
+        if grant_id.is_none() && request.resource_type != "canopus" {
+            super::queue_registry::check_ordinary(&app, &request, module_source.as_ref(), &sha)
+                .await?;
+            pluginsystem::device_transfer::verify_link(&request.device_addr, Some(&link))?;
+            None
+        } else {
+            let grant = super::queue_registry::VerifiedGrant::resolve(
+                &app,
+                &request,
+                link.clone(),
+                grant_id.as_deref(),
+                module_source,
+            )
+            .await?;
+            if grant_id.is_some() {
+                grant.inject(&mut request, &manifest.name, generation)?;
+            }
+            Some(super::queue_registry::ModuleDelivery::begin(
+                grant,
+                &request,
+                link,
+                &manifest.name,
+                manifest.id.as_deref(),
+                &sha,
+                generation,
+            )?)
+        }
+    };
+    let result = if local {
         let data: Value = serde_json::from_str(&request.data).map_err(|e| e.to_string())?;
         let file_name = data["fileName"].as_str().ok_or("缺少外部文件名")?;
+        if request.resource_id != format!("local:{file_name}").trim() {
+            return Err("外部文件与安装请求不一致".into());
+        }
         let path = data["path"].as_str().ok_or("缺少外部暂存路径")?;
         let source = super::external_files::staged_source(&app, path, file_name)?;
         if !manifest.handles_install_file(Path::new(file_name)) {
@@ -1364,6 +1657,7 @@ pub async fn plugin_dispatch_resource_install(
                 reason: Reason::Unsupported,
             });
         }
+        let _scope = super::queue_registry::OrdinaryScope::begin(&manifest.name, generation, None)?;
         let result = runtime
             .install_staged_file(source.clone(), file_name, request)
             .await;
@@ -1372,6 +1666,15 @@ pub async fn plugin_dispatch_resource_install(
         }
         result
     } else {
+        let _scope = if delivery.is_none() {
+            Some(super::queue_registry::OrdinaryScope::begin(
+                &manifest.name,
+                generation,
+                Some(&request.device_addr),
+            )?)
+        } else {
+            None
+        };
         runtime.call_resource_install(request).await
     };
     if !runtime.is_generation_current(generation)
@@ -1383,6 +1686,18 @@ pub async fn plugin_dispatch_resource_install(
         return Ok(Outcome::Unavailable {
             reason: Reason::Disabled,
         });
+    }
+    if grant_id.is_some()
+        && (delivery.as_ref().is_some_and(|d| d.ambiguous())
+            || matches!(
+                &result,
+                Ok(Outcome::Redeem { .. } | Outcome::Pass | Outcome::Queued { task_id: None })
+            ))
+    {
+        return Ok(Outcome::Queued { task_id: None });
+    }
+    if let (Some(delivery), Ok(Outcome::Queued { task_id })) = (delivery, &result) {
+        delivery.commit(task_id.as_deref())?;
     }
     Ok(result.unwrap_or_else(|error| Outcome::Failed {
         message: error.to_string(),
@@ -1599,38 +1914,14 @@ pub async fn plugin_open_web_entry(
     let (_, manifest) = find_installed(subsystem, &plugin_id)?;
     let plugin_id = key(&manifest).to_owned();
     let initial_epoch = subsystem.frontend.lock().handshake_epoch;
-    if manifest.api_level != 5
-        || subsystem
-            .store
-            .lock()
-            .is_plugin_blocked_or_disabled(&plugin_id)
-    {
-        return Err("插件未启用或未提供 API 5 网页入口".into());
-    }
-    let plugin_name = manifest.name;
-    let runtime = pluginsystem::with_plugin_manager_async({
-        let plugin_name = plugin_name.clone();
-        move |manager| {
-            Box::pin(async move {
-                manager
-                    .get(&plugin_name)
-                    .filter(|plugin| plugin.state.loaded && !plugin.state.disabled)
-                    .map(|plugin| plugin.runtime.clone())
-            })
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .ok_or("插件当前未运行")?;
+    check_web_access(&subsystem.store.lock(), &manifest)?;
+    let runtime = runtime_for_open(&manifest).await?;
     let entry = runtime.web_frontend().map_err(|error| error.to_string())?;
     let mut frontend = subsystem.frontend.lock();
+    check_web_access(&subsystem.store.lock(), &manifest)?;
     if frontend.generation.is_none()
         || frontend.handshake_epoch != initial_epoch
         || entry.generation == 0
-        || subsystem
-            .store
-            .lock()
-            .is_plugin_blocked_or_disabled(&plugin_id)
     {
         return Err("插件网页会话已失效".into());
     }
@@ -1651,9 +1942,9 @@ pub async fn plugin_open_web_entry(
     drop(frontend);
     subsystem.close_web_sessions(previous);
     Ok(PluginWebEntryPayload {
-        title: plugin_name.clone(),
+        title: manifest.name.clone(),
         plugin_id,
-        plugin_name,
+        plugin_name: manifest.name,
         session_id,
         generation,
         runtime_generation: entry.generation,
@@ -1759,6 +2050,45 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn legacy_paid_identity_uses_unique_market_install_version_digest_and_runtime() {
+        let dir = TestDirectory::new();
+        let mut store = PluginStore::load(dir.state_file());
+        let sha = "ab".repeat(32);
+        let mut reply = json!({"plugin_id":"market","plugin_name":"clock","plugin_version_id":"v",
+            "plugin_version":"1","plugin_sha256_plain":sha,"manifest_id":null});
+        for id in [Value::Null, json!("")] {
+            reply["manifest_id"] = id;
+            let identity = PaidPlugin::from_reply(&reply, 12).unwrap();
+            assert_eq!(identity.local_key(), "clock");
+            assert!(identity.matches(None, "1", Some(&sha), 12));
+            assert!(!identity.matches(None, "1", None, 12));
+            assert!(!identity.matches(None, "2", Some(&sha), 12));
+            assert!(!identity.matches(None, "1", Some(&sha), 13));
+        }
+        reply["manifest_id"] = json!("clock.id");
+        assert!(
+            !PaidPlugin::from_reply(&reply, 12)
+                .unwrap()
+                .matches(None, "1", Some(&sha), 12)
+        );
+        assert!(!store.matches_market_install("clock", "market", &sha));
+        store
+            .record_market_install("clock", Some(("market", &sha)))
+            .unwrap();
+        assert!(
+            PluginStore::load(dir.state_file()).matches_market_install("clock", "market", &sha)
+        );
+        assert!(!store.matches_market_install("clock", "another", &sha));
+        store
+            .record_market_install("duplicate", Some(("market", &sha)))
+            .unwrap();
+        assert!(!store.matches_market_install("clock", "market", &sha));
+        store.clear_uninstalled("duplicate").unwrap();
+        store.record_market_install("clock", None).unwrap();
+        assert!(!store.matches_market_install("clock", "market", &sha));
+    }
+
+    #[test]
     fn reopening_stopped_ui_respects_both_saved_disable_keys() {
         let dir = TestDirectory::new();
         let mut store = PluginStore::load(dir.state_file());
@@ -1774,6 +2104,39 @@ mod tests {
             store.set_enabled(id, true).unwrap();
             assert!(check_ui_access(&store, &manifest).is_ok());
         }
+    }
+
+    #[test]
+    fn web_entry_reopens_after_unblock_but_respects_user_disable_and_waiting_runtime() {
+        let dir = TestDirectory::new();
+        let mut store = PluginStore::load(dir.state_file());
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "org.example.clock", "name": "Clock", "version": "2.0.0",
+            "icon": "", "description": "", "author": "", "website": "",
+            "entry": "clock.wasm", "web_entry": "index.html", "wasi_version": 2,
+            "api_level": 5, "permissions": [],
+        })).unwrap();
+        let id = key(&manifest);
+        let mut state = pluginsystem::plugin::PluginState { disabled: true, ..Default::default() };
+        assert!(check_ui_access(&store, &manifest).is_err());
+        for identity in [id, manifest.name.as_str()] {
+            store.set_kill_switch(identity, true).unwrap();
+            assert!(check_web_access(&store, &manifest).is_err());
+            store.set_kill_switch(identity, false).unwrap();
+            assert!(check_web_access(&store, &manifest).is_ok());
+            assert!(needs_start_for_open(id, 5, &manifest, &state).unwrap());
+            store.set_enabled(identity, false).unwrap();
+            assert!(check_web_access(&store, &manifest).is_err());
+            store.set_enabled(identity, true).unwrap();
+        }
+        assert!(needs_start_for_open(id, 4, &manifest, &state).is_err());
+        assert!(needs_start_for_open("other", 5, &manifest, &state).is_err());
+        state.waiting_runtime = true;
+        assert!(needs_start_for_open(id, 5, &manifest, &state).is_err());
+        state.waiting_runtime = false;
+        state.disabled = false;
+        state.loaded = true;
+        assert!(!needs_start_for_open(id, 5, &manifest, &state).unwrap());
     }
 
     #[test]

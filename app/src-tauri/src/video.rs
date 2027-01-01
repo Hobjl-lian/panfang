@@ -10,7 +10,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -113,14 +113,200 @@ fn temp_project_dir(state: &AppState, id: &str) -> Result<PathBuf, String> {
 
 static PROJECT_META: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    // 同一线程内实测首页读取的 (索引字节, 完整项目字节)，不混入并行测试。
+    static OVERVIEW_BYTES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn read_project_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let raw = std::fs::read(path)?;
+    #[cfg(test)]
+    OVERVIEW_BYTES.with(|bytes| {
+        let (index, meta) = bytes.get();
+        bytes.set(if path.ends_with(OVERVIEW_FILE) {
+            (index + raw.len(), meta)
+        } else {
+            (index, meta + raw.len())
+        });
+    });
+    Ok(raw)
+}
+
 fn read_meta(dir: &Path) -> Result<Value, String> {
-    let raw = std::fs::read(dir.join("meta.json")).map_err(|e| format!("读取项目失败: {e}"))?;
+    let raw = read_project_bytes(&dir.join("meta.json")).map_err(|e| format!("读取项目失败: {e}"))?;
     serde_json::from_slice(&raw).map_err(|e| format!("项目数据损坏: {e}"))
 }
 
 fn write_meta(dir: &Path, meta: &Value) -> Result<(), String> {
     let raw = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
-    paid::atomic_write(&dir.join("meta.json"), &raw).map_err(|e| format!("保存项目失败: {e}"))
+    paid::atomic_write(&dir.join("meta.json"), &raw).map_err(|e| format!("保存项目失败: {e}"))?;
+    maintain_overview(dir, Some(meta));
+    Ok(())
+}
+
+const OVERVIEW_FILE: &str = "overview-v1.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverviewEntry {
+    modified: SystemTime,
+    size: u64,
+    // 草稿只计数。明确列出允许落盘的字段，不能复制预览、素材或账号。
+    job: Option<OverviewJob>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverviewJob {
+    id: Option<String>,
+    job_id: String,
+    job_status: Option<String>,
+    has_bin: bool,
+    pending_submit: bool,
+    draft_changed: Option<bool>,
+    job_created_at: Option<i64>,
+    created_at: Option<i64>,
+    updated_at: Option<i64>,
+}
+
+impl OverviewEntry {
+    fn new(file: &std::fs::Metadata, meta: &Value) -> Result<Self, String> {
+        if !meta.is_object() {
+            return Err("作品数据损坏".into());
+        }
+        let job = meta["job_id"].as_str().filter(|id| !id.is_empty()).map(|id| OverviewJob {
+            id: meta["id"].as_str().map(str::to_owned),
+            job_id: id.to_owned(),
+            job_status: meta["job_status"].as_str().map(str::to_owned),
+            // 索引只记录归属，每次返回前另查成品是否仍在。
+            has_bin: bin_matches_job(meta),
+            pending_submit: meta["pending_submission"]["ready"] == true,
+            draft_changed: meta["draft_changed"].as_bool(),
+            job_created_at: meta["job_created_at"].as_i64(),
+            created_at: meta["created_at"].as_i64(),
+            updated_at: meta["updated_at"].as_i64(),
+        });
+        Ok(Self {
+            modified: file.modified().map_err(|e| format!("读取项目时间失败: {e}"))?,
+            size: file.len(),
+            job,
+        })
+    }
+}
+
+type OverviewEntries = BTreeMap<String, OverviewEntry>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverviewIndex<T> {
+    entries: T,
+    checksum: String,
+}
+
+fn load_overview(path: &Path) -> Option<OverviewEntries> {
+    let index: OverviewIndex<OverviewEntries> = serde_json::from_slice(&read_project_bytes(path).ok()?).ok()?;
+    let checksum = paid::sha256_hex(&serde_json::to_vec(&index.entries).ok()?);
+    (index.checksum == checksum).then_some(index.entries)
+}
+
+fn save_overview(path: &Path, entries: &OverviewEntries) -> std::io::Result<()> {
+    let checksum = paid::sha256_hex(&serde_json::to_vec(entries)?);
+    paid::atomic_write(path, &serde_json::to_vec(&OverviewIndex { entries, checksum })?)
+}
+
+// 调用方持有 PROJECT_META。作品是唯一数据源；索引写失败不可让已落盘的提交被重试。
+fn maintain_overview(dir: &Path, meta: Option<&Value>) {
+    let Some(root) = dir.parent() else { return };
+    let path = root.join(OVERVIEW_FILE);
+    let update = || -> Result<(), String> {
+        let cached = load_overview(&path);
+        let rebuild = cached.is_none();
+        let mut entries = cached.unwrap_or_default();
+        let key = dir.file_name().and_then(|s| s.to_str()).ok_or("项目目录名称无效")?;
+        if let Some(meta) = meta {
+            let file = std::fs::metadata(dir.join("meta.json")).map_err(|e| e.to_string())?;
+            entries.insert(key.to_owned(), OverviewEntry::new(&file, meta)?);
+        } else {
+            entries.remove(key);
+        }
+        if rebuild {
+            // 升级后首次操作也可能是保存。直接复用刚写入的摘要，补齐其余旧作品。
+            refresh_overview(root, entries, true)?;
+            Ok(())
+        } else {
+            save_overview(&path, &entries).map_err(|e| e.to_string())
+        }
+    };
+    if let Err(e) = update() {
+        let _ = std::fs::remove_file(path);
+        log::warn!("视频作品摘要待重建: {e}");
+    }
+}
+
+// 即使目录时间没变，手工覆盖 meta.json 也要生效。命中时只查文件属性，不打开作品。
+fn refresh_overview(
+    root: &Path,
+    mut cached: OverviewEntries,
+    mut dirty: bool,
+) -> Result<(OverviewEntries, Vec<String>), String> {
+    let previous_count = cached.len();
+    let mut entries = OverviewEntries::new();
+    let mut errors = Vec::new();
+    for item in std::fs::read_dir(root).map_err(|e| format!("读取作品目录失败: {e}"))? {
+        let read_entry = || -> Result<(), String> {
+            let item = item.map_err(|e| format!("读取作品目录失败: {e}"))?;
+            if !item.file_type().map_err(|e| e.to_string())?.is_dir() {
+                return Ok(());
+            }
+            let dir = item.path();
+            let key = item.file_name().into_string().map_err(|_| "项目目录名称无效")?;
+            let file = std::fs::metadata(dir.join("meta.json")).map_err(|e| format!("读取项目失败: {e}"))?;
+            let entry = match cached.remove(&key) {
+                Some(entry) if file.len() == entry.size && file.modified().ok() == Some(entry.modified) => entry,
+                _ => {
+                    let entry = OverviewEntry::new(&file, &read_meta(&dir)?)?;
+                    dirty = true;
+                    entry
+                }
+            };
+            entries.insert(key, entry);
+            Ok(())
+        };
+        if let Err(e) = read_entry() {
+            errors.push(e);
+        }
+    }
+    // 已删除或变得不可读的作品也要移出索引，下次仍按真实目录尝试恢复。
+    if dirty || entries.len() != previous_count {
+        if let Err(e) = save_overview(&root.join(OVERVIEW_FILE), &entries) {
+            log::warn!("保存视频作品摘要失败: {e}");
+        }
+    }
+    Ok((entries, errors))
+}
+
+fn read_project_overview(root: &Path) -> Result<Value, String> {
+    let _guard = PROJECT_META.lock();
+    if !root.try_exists().map_err(|e| format!("读取作品目录失败: {e}"))? {
+        return Ok(json!({ "items": [], "count": 0 }));
+    }
+    let cached = load_overview(&root.join(OVERVIEW_FILE));
+    let rebuild = cached.is_none();
+    let (entries, mut errors) = refresh_overview(root, cached.unwrap_or_default(), rebuild)?;
+    if entries.is_empty() && !errors.is_empty() {
+        return Err(errors.remove(0));
+    }
+    let count = entries.len();
+    let mut items = Vec::new();
+    for (key, entry) in entries {
+        if let Some(mut job) = entry.job {
+            job.has_bin = job.has_bin && root.join(key).join("bin.enc").is_file();
+            items.push(job);
+        }
+    }
+    items.sort_by_key(|job| std::cmp::Reverse(job.updated_at.unwrap_or(0)));
+    Ok(json!({ "items": items, "count": count, "read_errors": errors.len() }))
 }
 
 fn file_size(p: &Path) -> i64 {
@@ -456,15 +642,27 @@ fn cleanup_temp(state: &AppState) {
 #[tauri::command]
 pub async fn video_project_list(state: tauri::State<'_, AppState>) -> Result<Value, String> {
     cleanup_temp(&state);
-    let app = app_data(&state)?;
+    read_project_list(app_data(&state)?, false).await
+}
+
+#[tauri::command]
+pub async fn video_projects_overview(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    read_project_list(app_data(&state)?, true).await
+}
+
+async fn read_project_list(app: PathBuf, overview: bool) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let paid_dir = paid::paid_dir(&app);
         let root = app.join("video_projects");
+        if overview {
+            return read_project_overview(&root);
+        }
+        let paid_dir = paid::paid_dir(&app);
+        let mut count = 0usize;
         let mut out = Vec::new();
         let mut errors = Vec::new();
         let entries = match std::fs::read_dir(&root) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({ "items": [] })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({ "items": [], "count": 0 })),
             Err(e) => return Err(format!("读取作品目录失败: {e}")),
         };
         for entry in entries {
@@ -482,6 +680,7 @@ pub async fn video_project_list(state: tauri::State<'_, AppState>) -> Result<Val
                 Ok(_) => { errors.push("作品数据损坏".to_string()); continue; }
                 Err(e) => { errors.push(e); continue; }
             };
+            count += 1;
             if let Some(id) = dir.file_name().and_then(|name| name.to_str()) {
                 let lock = project_lock(id, ProjectOperation::Download);
                 if let Ok(_download) = lock.try_lock() {
@@ -508,10 +707,10 @@ pub async fn video_project_list(state: tauri::State<'_, AppState>) -> Result<Val
             out.push(summary(&dir, &meta));
         }
         out.sort_by_key(|item| std::cmp::Reverse(item["updated_at"].as_i64().unwrap_or(0)));
-        if out.is_empty() && !errors.is_empty() {
+        if count == 0 && !errors.is_empty() {
             return Err(errors.remove(0));
         }
-        Ok(json!({ "items": out, "read_errors": errors.len() }))
+        Ok(json!({ "items": out, "count": count, "read_errors": errors.len() }))
     }).await.map_err(|e| format!("读取作品列表失败: {e}"))?
 }
 
@@ -640,6 +839,7 @@ pub async fn video_project_install(
     recover_previous: Option<bool>,
 ) -> Result<String, String> {
     crate::diag::trace::run("install_video", serde_json::json!({"recover_previous": recover_previous == Some(true)}), async {
+        crate::diag::set_context("install", serde_json::json!({"source": "video", "phase": "read_video_project"}));
         crate::diag::trace::stage("read_video_project", Value::Null);
         let paid_dir = paid::paid_dir(&app_data(&state)?);
         let dir = project_dir(&state, &project_id)?;
@@ -679,10 +879,16 @@ pub async fn video_project_clear(
     kinds: Vec<String>,
 ) -> Result<Value, String> {
     let dir = project_dir(&state, &project_id)?;
+    let lock = project_lock(&project_id, ProjectOperation::Write);
+    let _operation = lock.lock().await;
     let _guard = PROJECT_META.lock();
-    let mut meta = read_meta(&dir)?;
+    clear_project_files(&dir, &project_id, &kinds)
+}
+
+fn clear_project_files(dir: &Path, project_id: &str, kinds: &[String]) -> Result<Value, String> {
+    let mut meta = read_meta(dir)?;
     let mut clear_bin = false;
-    for k in &kinds {
+    for k in kinds {
         let file = match k.as_str() {
             "video" => "video.enc",
             "frames" => "frames.enc",
@@ -690,21 +896,30 @@ pub async fn video_project_clear(
             "bg_photo" => "bg_photo.enc",
             "bin" => {
                 clear_bin = true;
-                "bin.enc"
+                continue;
             }
             _ => continue,
         };
-        let _ = std::fs::remove_file(archive_path(&dir, &meta, file));
+        remove_if_present(&archive_path(dir, &meta, file))?;
     }
     if clear_bin {
+        remove_if_present(&dir.join("bin.enc"))?;
         crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}"));
         if let Some(obj) = meta.as_object_mut() {
             obj.insert("job_status".into(), json!("cleared"));
         }
         touch(&mut meta);
-        write_meta(&dir, &meta)?;
+        write_meta(dir, &meta)?;
     }
-    Ok(summary(&dir, &meta))
+    Ok(summary(dir, &meta))
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("部分文件未能清理，请稍后重试".into()),
+    }
 }
 
 #[tauri::command]
@@ -718,11 +933,17 @@ pub async fn video_project_delete(
     let meta = read_meta(&dir)?;
     delete_project_jobs(&state, &meta).await?;
     let _guard = PROJECT_META.lock();
-    std::fs::remove_dir_all(dir).map_err(|e| format!("删除项目失败: {e}"))?;
+    remove_project(&dir)?;
     crate::binface_cmd::invalidate_bin_source(&format!("video:{project_id}"));
     if let Ok(tmp) = temp_project_dir(&state, &project_id) {
         let _ = std::fs::remove_dir_all(tmp);
     }
+    Ok(())
+}
+
+fn remove_project(dir: &Path) -> Result<(), String> {
+    std::fs::remove_dir_all(dir).map_err(|e| format!("删除项目失败: {e}"))?;
+    maintain_overview(dir, None);
     Ok(())
 }
 
@@ -1358,9 +1579,11 @@ fn project_lock(project_id: &str, operation: ProjectOperation) -> Arc<tokio::syn
 
 /// 已下载的成品必须属于当前任务。允许从没有任务标记的旧已完成作品安装。
 fn bin_ready(dir: &Path, meta: &Value) -> bool {
-    if !dir.join("bin.enc").is_file()
-        || matches!(meta["job_status"].as_str(), Some("cleared" | "deleted"))
-    {
+    dir.join("bin.enc").is_file() && bin_matches_job(meta)
+}
+
+fn bin_matches_job(meta: &Value) -> bool {
+    if matches!(meta["job_status"].as_str(), Some("cleared" | "deleted")) {
         return false;
     }
     match meta["bin_job_id"].as_str() {
@@ -1916,6 +2139,167 @@ async fn delete_project_jobs(state: &AppState, meta: &Value) -> Result<(), Strin
 #[cfg(test)]
 mod project_tests {
     use super::*;
+
+    fn measured_overview(root: &Path) -> (Value, usize, usize) {
+        OVERVIEW_BYTES.set((0, 0));
+        let result = read_project_overview(root).unwrap();
+        let (index, meta) = OVERVIEW_BYTES.get();
+        (result, index, meta)
+    }
+
+    #[test]
+    fn overview_reads_only_the_index_after_saves_job_updates_cleanup_and_deletes() {
+        let root = std::env::temp_dir().join(format!("video-index-{}", rand::random::<u64>()));
+        let path = root.join(OVERVIEW_FILE);
+        let mut total = 0;
+        for i in 0..5 {
+            let dir = root.join(i.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut meta = json!({
+                "id": i.to_string(), "updated_at": i, "job_account": "private",
+                "editor_preview_b64": "A".repeat(1024 * 1024)
+            });
+            if i != 0 {
+                meta["job_id"] = json!(format!("job-{i}"));
+                meta["job_status"] = json!("running");
+            }
+            write_meta(&dir, &meta).unwrap();
+            total += std::fs::metadata(dir.join("meta.json")).unwrap().len() as usize;
+        }
+        let (overview, index_bytes, meta_bytes) = measured_overview(&root);
+        assert_eq!(overview["count"], 5);
+        assert_eq!(overview["items"].as_array().unwrap().len(), 4);
+        assert_eq!(overview["items"][0]["id"], "4");
+        let index = std::fs::read_to_string(&path).unwrap();
+        assert!(!index.contains("preview") && !index.contains("private"));
+        assert_eq!(index_bytes, index.len());
+        assert!(index_bytes > 0 && index_bytes * 1000 < total);
+        assert_eq!(meta_bytes, 0);
+        println!("index_bytes={index_bytes} meta_bytes={meta_bytes} total_bytes={total}");
+
+        let dir = root.join("4");
+        let mut meta = read_meta(&dir).unwrap();
+        update_job_meta(&mut meta, &json!({"status":"done"}));
+        meta["bin_job_id"] = json!("job-4");
+        std::fs::write(dir.join("bin.enc"), b"bin").unwrap();
+        write_meta(&dir, &meta).unwrap();
+        let (done, _, bytes) = measured_overview(&root);
+        assert_eq!(bytes, 0);
+        assert_eq!(done["items"][0]["job_status"], "done");
+        assert_eq!(done["items"][0]["has_bin"], true);
+        std::fs::remove_file(dir.join("bin.enc")).unwrap();
+        assert_eq!(measured_overview(&root).0["items"][0]["has_bin"], false);
+        clear_project_files(&dir, "4", &["bin".into()]).unwrap();
+        let (cleared, _, bytes) = measured_overview(&root);
+        assert_eq!(bytes, 0);
+        assert_eq!(cleared["items"][0]["job_status"], "cleared");
+        for i in (0..5).rev() {
+            remove_project(&root.join(i.to_string())).unwrap();
+            assert_eq!(load_overview(&path).unwrap().len(), i);
+            let (remaining, _, bytes) = measured_overview(&root);
+            assert_eq!(remaining["count"], i);
+            assert_eq!(bytes, 0);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overview_repairs_legacy_corrupt_and_externally_changed_projects_once() {
+        let root = std::env::temp_dir().join(format!("video-rebuild-{}", rand::random::<u64>()));
+        let path = root.join(OVERVIEW_FILE);
+        let dir = root.join("old");
+        let meta = dir.join("meta.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = r#"{"id":"old","job_id":"a","job_status":"queued"}"#;
+        std::fs::write(&meta, original).unwrap();
+        for damage in [None, Some("{"), Some("valid-json")] {
+            if let Some(damage) = damage {
+                let broken = if damage == "valid-json" {
+                    std::fs::read_to_string(&path).unwrap().replace("queued", "failed")
+                } else {
+                    damage.to_owned()
+                };
+                std::fs::write(&path, broken).unwrap();
+            }
+            let (rebuilt, _, bytes) = measured_overview(&root);
+            assert_eq!(bytes, original.len());
+            assert_eq!(rebuilt["items"][0]["job_status"], "queued");
+            assert_eq!(measured_overview(&root).2, 0);
+        }
+        // 同长度覆盖，单靠目录时间和文件大小无法发现。
+        std::fs::write(&meta, original.replace("queued", "failed")).unwrap();
+        std::fs::File::options().write(true).open(&meta).unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        let (changed, _, bytes) = measured_overview(&root);
+        assert_eq!(bytes, original.len());
+        assert_eq!(changed["items"][0]["job_status"], "failed");
+        let new = root.join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("meta.json"), "{}").unwrap();
+        let (added, _, bytes) = measured_overview(&root);
+        assert_eq!(added["count"], 2);
+        assert_eq!(bytes, 2);
+        std::fs::write(&meta, "{").unwrap();
+        let (partial, _, bytes) = measured_overview(&root);
+        assert_eq!(partial["count"], 1);
+        assert_eq!(partial["read_errors"], 1);
+        assert_eq!(bytes, 1);
+        assert!(!load_overview(&path).unwrap().contains_key("old"));
+        std::fs::write(&meta, original).unwrap();
+        let (restored, _, bytes) = measured_overview(&root);
+        assert_eq!(restored["count"], 2);
+        assert_eq!(restored["read_errors"], 0);
+        assert_eq!(bytes, original.len());
+        std::fs::remove_dir_all(dir).unwrap();
+        let (removed, _, bytes) = measured_overview(&root);
+        assert_eq!(removed["count"], 1);
+        assert_eq!(bytes, 0);
+        assert_eq!(load_overview(&path).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn overview_counts_drafts_and_leaves_unreadable_legacy_bin_untouched() {
+        let app = std::env::temp_dir().join(format!("video-overview-{}", rand::random::<u64>()));
+        let root = app.join("video_projects");
+        let old = root.join("old");
+        let draft = root.join("draft");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&draft).unwrap();
+        write_meta(&old, &json!({"id":"old","job_id":"job","job_status":"done","job_account":"private"})).unwrap();
+        write_meta(&draft, &json!({"id":"draft","editor_preview_b64":"image"})).unwrap();
+        std::fs::write(old.join("bin.enc"), b"legacy").unwrap();
+        let result = read_project_list(app.clone(), true).await.unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["items"].as_array().unwrap().len(), 1);
+        let task = &result["items"][0];
+        assert_eq!(task["has_bin"], true);
+        assert_eq!(task["job_status"], "done");
+        assert!(task.get("preview_b64").is_none() && task.get("job_account").is_none());
+        assert_eq!(std::fs::read(old.join("bin.enc")).unwrap(), b"legacy");
+        assert!(!old.join("preview.bad").exists());
+        std::fs::remove_dir_all(app).unwrap();
+    }
+
+    #[test]
+    fn video_cleanup_does_not_claim_success_after_a_file_error() {
+        let root = std::env::temp_dir().join(format!("video-clean-{}", rand::random::<u64>()));
+        let dir = root.join("test");
+        std::fs::create_dir_all(dir.join("bin.enc")).unwrap();
+        write_meta(&dir, &json!({"job_status":"done"})).unwrap();
+        assert!(clear_project_files(&dir, "test", &["bin".into()]).is_err());
+        assert_eq!(read_meta(&dir).unwrap()["job_status"], "done");
+        std::fs::remove_dir(dir.join("bin.enc")).unwrap();
+        std::fs::write(dir.join("bin.enc"), b"sample").unwrap();
+        std::fs::create_dir(dir.join("video.enc")).unwrap();
+        let kinds = ["bin".into(), "video".into()];
+        assert!(clear_project_files(&dir, "test", &kinds).is_err());
+        assert!(dir.join("bin.enc").is_file());
+        std::fs::remove_dir(dir.join("video.enc")).unwrap();
+        assert_eq!(clear_project_files(&dir, "test", &kinds).unwrap()["job_status"], "cleared");
+        assert!(!dir.join("bin.enc").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn corrupt_oss_cipher_is_not_accepted_for_decryption() {

@@ -5,7 +5,7 @@
 //!
 //! 边界（与既定原则一致）：
 //!   · 界面上仍然只给一句操作指引，技术细节进 console；这里只是把同一份细节**也**送给开发者；
-//!   · 上报绝不能变成新的失败点：节流、短超时、失败静默丢弃、不重试、不冒泡；
+//!   · 上报绝不能变成新的失败点：节流、短超时、失败只进脱敏补发队列、不冒泡；
 //!   · 不采集与排障无关的东西（没有账号密码、没有表盘内容、没有照片）。
 
 use std::collections::HashMap;
@@ -79,7 +79,7 @@ pub fn init(dir: PathBuf) {
 
 /// 启动时登记手机型号/系统（安卓由 connkeep 插件读 Build.*；桌面不调）。
 pub fn set_phone_info(model: &str, os: &str) {
-    let _ = PHONE.set((model.to_string(), os.to_string()));
+    let _ = PHONE.set((redact_text(model), redact_text(os)));
 }
 
 /// 界面能正常显示所需的最低 WebView 主版本 —— 与前端 `App.tsx` 的 `WEBVIEW_MIN_MAJOR` 对齐。
@@ -174,7 +174,7 @@ pub(crate) fn report_authkey_preflight(
     model: Option<&str>,
 ) {
     // 使用现有事件结构。消息只含阶段和形态统计，机型走既有字段。
-    log::warn!("[connect] phase={phase} model={model:?} {shape}");
+    log::warn!("[connect] phase={phase} model={:?} {shape}", model.map(redact_text));
     report("connect", code, &format!("phase:{phase} {shape}"), model);
 }
 
@@ -192,12 +192,112 @@ pub fn info(step: &str, code: &str, message: &str, device_model: Option<&str>) {
     report_kind("info", step, code, message, device_model)
 }
 
+// 在截断和长串处理前识别凭据，避免 Authorization=Bearer 先被长串规则吞掉、留下短令牌。
+fn scrub_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let is_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    while let Some(start) = rest.find(is_word) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+        let key = &rest[..end];
+        rest = &rest[end..];
+        if !(3..=32).contains(&key.len()) {
+            out.push_str(key);
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if !matches!(lower.as_str(),
+            "bearer" | "basic" | "token" | "access_token" | "refresh_token" | "authorization"
+            | "cookie" | "set-cookie" | "secret" | "api_key" | "apikey" | "api-key" | "session"
+            | "session_id" | "sessionid" | "sid" | "password" | "ssecurity" | "ticket"
+            | "authkey" | "auth_key" | "auth-key" | "beaconkey" | "beacon_key" | "beacon-key"
+            | "servicetoken" | "service_token" | "service-token" | "passtoken" | "pass_token" | "pass-token"
+        ) {
+            out.push_str(key);
+            continue;
+        }
+        let after_key = rest.trim_start_matches('\\').strip_prefix(['"', '\'']).unwrap_or(rest);
+        let trimmed = after_key.trim_start();
+        let value = if let Some(tail) = trimmed.strip_prefix([':', '：', '=', '＝']) {
+            tail.trim_start()
+        } else if trimmed.len() < after_key.len() {
+            trimmed
+        } else {
+            out.push_str(key);
+            continue;
+        };
+        let header = matches!(lower.as_str(), "cookie" | "set-cookie" | "authorization");
+        let unescaped = value.trim_start_matches('\\');
+        let tail = if let Some(quote @ ('"' | '\'')) = unescaped.chars().next() {
+            // 嵌套 JSON 的左右引号有相同层数的反斜杠。值内转义的引号不能提前结束遮盖。
+            let depth = value.len() - unescaped.len();
+            let body = &unescaped[1..];
+            body.match_indices(quote)
+                .find(|(i, _)| body[..*i].bytes().rev().take_while(|&b| b == b'\\').count() == depth)
+                .map_or("", |(i, _)| &body[i + 1..])
+        } else if header {
+            // 请求头可包含多个空格或分号分隔的值。
+            &value[value.find(['\n', '\r']).unwrap_or(value.len())..]
+        } else {
+            let boundary = |c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '，' | '；' | '、' | '。' | '}')
+            };
+            let end = value.find(boundary).unwrap_or(value.len());
+            let (first, tail) = value.split_at(end);
+            if tail.starts_with(char::is_whitespace)
+                && (first.eq_ignore_ascii_case("bearer") || first.eq_ignore_ascii_case("basic"))
+            {
+                let token = tail.trim_start();
+                &token[token.find(boundary).unwrap_or(token.len())..]
+            } else {
+                tail
+            }
+        };
+        // ticket 也可能指排查工单，仅放行格式完整的排查码，链接里的票据仍隐藏。
+        let raw = &value[..value.len() - tail.len()];
+        if lower == "ticket" && !out.ends_with(['?', '&']) {
+            let code = if unescaped.starts_with(['"', '\'']) {
+                let delimiter = &value[..value.len() - unescaped.len() + 1];
+                raw[delimiter.len()..].strip_suffix(delimiter).unwrap_or("")
+            } else {
+                raw
+            };
+            if is_ticket_code(code) {
+                out.push_str(key);
+                out.push_str(&rest[..rest.len() - tail.len()]);
+                rest = tail;
+                continue;
+            }
+        }
+        // 补发时已有的遮盖标记不能再次被当成长凭据。
+        let long_assignment = raw != "[已隐藏]" && rest.starts_with('=') && key.len() + rest.len() - tail.len() >= 20;
+        if !header && !long_assignment {
+            out.push_str(key);
+            out.push('=');
+        }
+        out.push_str("[已隐藏]");
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 上报前把可能混进来的密钥长串与敏感参数洗掉（`authkey`/`serviceToken`/`ssecurity`/`passToken`/邮箱/长凭据 → [已隐藏]）。
 fn scrub_secretish(s: &str) -> String {
+    let s = scrub_credentials(s);
     let mut out = String::with_capacity(s.len());
     let mut run = String::new();
     let flush_run = |buf: &mut String, dest: &mut String| {
-        if buf.len() >= 20
+        // 只放行完整的固定故障码，带前后缀或凭据赋值的长串仍然隐藏。
+        if !matches!(buf.as_str(),
+            "authkey_refresh_reconnect_stopped"
+            | "market_download_authorize_timeout"
+            | "market_download_authorize_connect"
+            | "market_download_authorize_unknown"
+            | "install_quickapp_transfer_failed")
+            && buf.len() >= 20
             && (buf.len() >= 32
                 || buf.bytes().all(|b| b.is_ascii_hexdigit())
                 || (buf.contains('+') || buf.contains('/') || buf.contains('=')))
@@ -235,16 +335,21 @@ fn scrub_secretish(s: &str) -> String {
         while let Some(pos) = rest.find(key) {
             res.push_str(&rest[..pos + key.len()]);
             let after = &rest[pos + key.len()..];
+            if let Some(tail) = after.strip_prefix("[已隐藏]") {
+                res.push_str("[已隐藏]");
+                rest = tail;
+                continue;
+            }
             let end = after
                 .find(|c: char| {
-                    matches!(c, '&' | ' ' | '\n' | '\r' | '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                    matches!(c, '&' | ' ' | '\n' | '\r' | '"' | '\'' | ',' | ';' | '，' | '；' | '、' | '。' | ')' | ']' | '}')
                 })
                 .unwrap_or(after.len());
             let value = &after[..end];
-            let preserve_device_code = key == "code="
-                && !rest[..pos].ends_with(['?', '&'])
-                && is_device_error_code(value);
-            if preserve_device_code {
+            let preserve_code = !rest[..pos].ends_with(['?', '&'])
+                && ((key == "code=" && is_device_error_code(value))
+                    || (key == "ticket=" && is_ticket_code(value)));
+            if preserve_code {
                 res.push_str(value);
             } else {
                 res.push_str("[已隐藏]");
@@ -292,8 +397,10 @@ fn report_with_delivery(
     let trace_id = trace::current_id().or_else(|| trace::recent_failure(step));
     let ts_ms = unix_now_ms();
     let ts = (ts_ms / 1000) as i64;
-    let scrubbed = scrub_secretish(message);
+    // 先处理自由文本，保证日志、离线复制和首次上报拿到同一份脱敏结果。
+    let scrubbed = redact_text(message);
     let message: &str = &scrubbed;
+    let device_model = device_model.map(redact_text);
     // 1) console 永远有（logcat / app.log 是排障第一现场）
     log::warn!("[diag] {step} {code}: {message}");
     // 2) 内存里留一份（反馈页复制用；不落盘，重启即清空）
@@ -312,7 +419,13 @@ fn report_with_delivery(
         buf.truncate(RECENT_MAX);
     }
     // 3) 节流后发给服务器
-    if !throttled(ts, step, code) {
+    // 不同安装尝试、不同前端异常不能因为错误码相同互相吞掉。
+    let signature = match step {
+        "frontend_error" | "frontend_crash" => message,
+        _ if step.starts_with("install_") => trace_id.as_deref().unwrap_or(""),
+        _ => "",
+    };
+    if !throttled(ts, step, code, signature) {
         return;
     }
     let (phone_model, phone_os) = PHONE.get().map(|(m, o)| (Some(m), Some(o))).unwrap_or_default();
@@ -326,8 +439,8 @@ fn report_with_delivery(
 }
 
 /// 同一 (step, code) 在节流窗口内只上报一次；顺带清掉过期条目，避免 map 无限增长。
-fn throttled(ts: i64, step: &str, code: &str) -> bool {
-    let key = format!("{step}|{code}");
+fn throttled(ts: i64, step: &str, code: &str, signature: &str) -> bool {
+    let key = format!("{step}|{code}|{signature}");
     let m = LAST_SENT.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut g) = m.lock() else { return true };
     if let Some(last) = g.get(&key) {
@@ -364,8 +477,18 @@ fn context_buf() -> &'static Mutex<serde_json::Map<String, Value>> {
     CONTEXT.get_or_init(|| Mutex::new(serde_json::Map::new()))
 }
 
+#[cfg(test)]
+pub(crate) fn test_connection_context() -> Value {
+    context_buf().lock().unwrap()["connection"].clone()
+}
+
 /// 覆盖式写入一个上下文键（watch / connection / install）。
 pub fn set_context(key: &str, mut value: Value) {
+    if key == "watch" {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("name");
+        }
+    }
     if key == "install" {
         if let (Some(id), Some(object)) = (trace::current_id(), value.as_object_mut()) {
             object.insert("trace_id".to_string(), json!(id));
@@ -399,6 +522,14 @@ pub fn update_context(key: &str, mut patch: Value) {
     merge_context(entry, patch);
 }
 
+/// 底层阶段回调可能在其他任务里执行，只更新启动它的那次安装。
+pub(crate) fn update_install_stage(trace_id: Option<&str>, phase: &str) {
+    let Ok(mut context) = context_buf().lock() else { return };
+    if let Some(install) = context.get_mut("install").filter(|c| c["trace_id"].as_str() == trace_id) {
+        install["phase"] = json!(phase);
+    }
+}
+
 /// 后台安装采样只补到启动它的那次安装。
 pub(crate) fn update_install_failure_context(attempt: u64, patch: Value) {
     let Ok(mut m) = context_buf().lock() else { return };
@@ -410,7 +541,7 @@ pub(crate) fn update_install_failure_context(attempt: u64, patch: Value) {
 }
 
 /// A superseded worker can finish after a newer attempt has frozen its target.
-fn update_connection_attempt(trace_id: &str, patch: Value) {
+pub(crate) fn update_connection_attempt(trace_id: &str, patch: Value) {
     let Ok(mut context) = context_buf().lock() else { return };
     if let Some(connection) = context.get_mut("connection").filter(|entry| entry["trace_id"] == trace_id) {
         merge_context(connection, redact_json(patch));
@@ -581,6 +712,9 @@ fn is_sensitive_json_key(key: &str) -> bool {
         || matches!(
             norm.as_str(),
             "authorization"
+                | "ssecurity"
+                | "ticket"
+                | "sid"
                 | "redeemcode"
                 | "coupon"
                 | "cdkey"
@@ -600,8 +734,12 @@ fn redact_json(value: Value) -> Value {
         Value::Object(fields) => Value::Object(
             fields
                 .into_iter()
+                // 连接记录可能来自旧版缓存。不给服务端一个看似有效的占位机型。
+                .filter(|(k, _)| !matches!(k.as_str(), "target_name" | "device_name" | "targetName" | "deviceName"))
                 .map(|(k, v)| {
-                    let v = if is_sensitive_json_key(&k) && !v.is_null() {
+                    let v = if k == "ticket" && v.as_str().is_some_and(is_ticket_code) {
+                        v
+                    } else if is_sensitive_json_key(&k) && !v.is_null() {
                         Value::String("[已隐藏]".to_string())
                     } else {
                         redact_json(v)
@@ -652,6 +790,12 @@ pub fn diag_export(app: tauri::AppHandle, extra: Option<Value>) -> Result<Export
     })
 }
 
+fn install_cancelled(t: &Value) -> bool {
+    t["steps"].as_array().and_then(|steps| steps.last())
+        .is_some_and(|step| step["phase"] == "install_cancelled"
+            && step["details"]["error_code"] == "CANCELLED_BY_USER")
+}
+
 // 本机检查不打包日志、不发联网请求。只看最近半小时，同类操作以最后一次结果为准。
 fn has_recent_failure(events: &[Value], traces: &[Value], panic: Option<&str>, now: i64) -> bool {
     let recent = |ts: i64| (now - 1800..=now).contains(&ts);
@@ -665,10 +809,7 @@ fn has_recent_failure(events: &[Value], traces: &[Value], panic: Option<&str>, n
     traces.iter().any(|t| {
         let end = t["started_at_ms"].as_i64().unwrap_or(0)
             .saturating_add(t["duration_ms"].as_i64().unwrap_or(0));
-        let cancelled = t["steps"].as_array().and_then(|steps| steps.last())
-            .is_some_and(|step| step["phase"] == "install_cancelled"
-                && step["details"]["error_code"] == "CANCELLED_BY_USER");
-        t["outcome"] == "failed" && !cancelled && recent(end / 1000) && !recovered(t)
+        t["outcome"] == "failed" && !install_cancelled(t) && recent(end / 1000) && !recovered(t)
     }) || events.iter().any(|e| {
         matches!(e["kind"].as_str(), Some("fail" | "error" | "fatal" | "failed"))
             && e["ts"].as_i64().is_some_and(recent)
@@ -766,6 +907,7 @@ pub async fn diag_ticket_feedback(
         Duration::from_secs(12),
         access_token,
     )?;
+    let note = note.as_deref().map(redact_text);
     send_ticket_request(request.json(&json!({ "helpful": helpful, "note": note }))).await
 }
 
@@ -781,11 +923,14 @@ pub async fn diag_ticket_status(code: String, access_token: Option<String>) -> R
     send_ticket_request(request).await
 }
 
-fn ticket_path(code: &str) -> Result<String, String> {
-    let valid = code.strip_prefix("D-").is_some_and(|digits| {
+fn is_ticket_code(code: &str) -> bool {
+    code.strip_prefix("D-").is_some_and(|digits| {
         (4..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
-    });
-    if !valid {
+    })
+}
+
+fn ticket_path(code: &str) -> Result<String, String> {
+    if !is_ticket_code(code) {
         return Err("排查码格式有误".to_string());
     }
     Ok(format!("/v1/diag/tickets/{code}"))
@@ -1145,28 +1290,39 @@ fn mac_len_at(bytes: &[u8]) -> Option<usize> {
     Some(17)
 }
 
+// 已确定从一段数字的开头匹配。仅接收 3-4-4 组间分隔，避免把其他数字拼成手机号。
+fn mobile_span(bytes: &[u8]) -> Option<(usize, usize)> {
+    let start = if bytes.starts_with(b"861") { 2 } else { 0 };
+    let prefix = bytes.get(start..start + 3)?;
+    if prefix[0] != b'1' || !matches!(prefix[1], b'3'..=b'9') || !prefix[2].is_ascii_digit() {
+        return None;
+    }
+    let mut pos = start + 3;
+    for _ in 0..2 {
+        while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'-')) {
+            pos += 1;
+        }
+        if !bytes.get(pos..pos + 4)?.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        pos += 4;
+    }
+    (!bytes.get(pos).is_some_and(u8::is_ascii_digit)).then_some((start, pos))
+}
+
 fn redact_phones(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let len = j - i;
-            let tail_ok = j == bytes.len() || !bytes[j].is_ascii_digit();
-            if len == 11 && tail_ok && bytes[i] == b'1' && matches!(bytes[i + 1], b'3'..=b'9') {
-                out.push_str(&s[i..i + 3]);
+            if let Some((start, end)) = mobile_span(&bytes[i..]) {
+                out.push_str(&s[i..i + start + 3]);
                 out.push_str("****");
-                out.push_str(&s[i + 7..i + 11]);
-                i = j;
+                out.push_str(&s[i + end - 4..i + end]);
+                i += end;
                 continue;
             }
-            out.push_str(&s[i..j]);
-            i = j;
-            continue;
         }
         let ch = s[i..].chars().next().unwrap();
         out.push(ch);
@@ -1178,6 +1334,64 @@ fn redact_phones(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_redacts_grouped_phone_numbers_and_preserves_ticket_and_error_codes() {
+        assert_eq!(redact_text("WF-A138-0013-8000-ABCD 138-0013-8000 D-1234 code=5"),
+            "[已隐藏] 138****8000 D-1234 code=5");
+        for phone in ["138-0013-8000", "138 0013 8000", "138 00138000", "1380013-8000",
+            "+8613800138000", "+86 138 0013 8000", "+86-138-0013-8000"] {
+            let masked = redact_text(&format!("联系 {phone} demo@example.invalid D-1234 code=5"));
+            assert!(masked.ends_with("138****8000 [已隐藏] D-1234 code=5"));
+            assert!(!masked.contains("0013"));
+        }
+        assert_eq!(redact_phones("138001380001 D-1380013800"), "138001380001 D-1380013800");
+    }
+
+    #[test]
+    fn recent_event_redacts_contacts_before_copying_and_keeps_device_error() {
+        report("connect", "privacy_sample", "断连 demo@example.invalid 13800138000 code=5",
+            Some("watch demo@example.invalid"));
+        let event = recent().into_iter().find(|e| e["code"] == "privacy_sample").unwrap();
+        assert_eq!(event["message"], "断连 [已隐藏] 138****8000 code=5");
+        assert_eq!(event["device_model"], "watch [已隐藏]");
+        assert_eq!(event["step"], "connect");
+    }
+
+    #[test]
+    fn fixed_diagnostic_codes_survive_redaction_only_as_exact_values() {
+        for code in [
+            "market_download_authorize_timeout", "market_download_authorize_connect",
+            "market_download_authorize_unknown", "install_quickapp_transfer_failed",
+        ] {
+            let message = format!("{code}: 操作失败");
+            assert_eq!(redact_text(&message), message);
+            let event = redact_json(json!({"code": code, "error_code": code, "token": code}));
+            assert_eq!(event["code"], code);
+            assert_eq!(event["error_code"], code);
+            assert_eq!(event["token"], "[已隐藏]");
+            for secret in [format!("x{code}"), format!("{code}_extra"), format!("token={code}")] {
+                assert_eq!(redact_text(&secret), "[已隐藏]");
+            }
+        }
+        assert_eq!(redact_text(&"x".repeat(32)), "[已隐藏]");
+        assert_eq!(redact_text(&"ab".repeat(16)), "[已隐藏]");
+    }
+
+    #[test]
+    fn diagnostic_bundles_do_not_use_nicknames_as_device_models() {
+        let value = redact_json(json!({
+            "code": "authkey_refresh_reconnect_stopped",
+            "unknown": { "code": "authkey_refresh_reconnect_stopped_extra" },
+            "ui": { "device_name": "测试昵称", "device_model": "o65" },
+            "connection": { "target_name": "测试昵称", "target_model": "o65" },
+        }));
+        assert!(!value.to_string().contains("测试昵称"));
+        assert_eq!(value["code"], "authkey_refresh_reconnect_stopped");
+        assert_eq!(value["unknown"]["code"], "[已隐藏]");
+        assert_eq!(value["ui"]["device_model"], "o65");
+        assert_eq!(value["connection"]["target_model"], "o65");
+    }
 
     #[test]
     fn authkey_preflight_keeps_redacted_shape_in_recent_events() {
@@ -1234,6 +1448,68 @@ mod tests {
         );
         assert_eq!(mask_device_fp("01a3456789bcdeff"), "01a3***deff");
         assert_eq!(mask_device_fp("12345678"), "***");
+    }
+
+    #[test]
+    fn short_credentials_and_nested_headers_are_redacted_before_delivery() {
+        for key in ["Bearer", "bAsIc", "token", "access_token", "refresh_token", "Authorization",
+            "cookie", "secret", "api_key", "session", "sid", "ssecurity", "beaconKey", "beacon_key",
+            "ticket", "serviceToken", "service_token", "passToken", "pass_token", "authkey", "auth_key"] {
+            for separator in [" ", "\t", ":", " = ", "："] {
+                let safe = redact_text(&format!("{key}{separator}x!\nmarket_download_authorize_timeout"));
+                assert!(!safe.contains("x!"), "{key}");
+                assert!(safe.ends_with("market_download_authorize_timeout"));
+            }
+            let mut text = json!({(key): "stub1 \"stub2\", stub3"}).to_string();
+            for _ in 0..3 {
+                let safe = redact_text(&text);
+                assert!(!safe.contains("stub"), "{key}");
+                text = json!({"payload": text}).to_string();
+            }
+        }
+        let nested = json!({"authorization":"Bearer authStub","cookie":"sid=cookieStub; other=moreStub","token":"tokenStub"});
+        for step in ["frontend_crash", "plugin"] {
+            let message = format!("market_download_authorize_connect\nBearer bareStub token shortStub\n{}", json!({"payload":nested.to_string()}));
+            report(step, "credential_test", &message, None);
+            let events = recent();
+            let event = events.iter()
+                .find(|e| e["step"] == step && e["code"] == "credential_test")
+                .unwrap();
+            let safe = event["message"].as_str().unwrap();
+            assert!(!safe.contains("Stub"));
+            assert!(safe.contains("market_download_authorize_connect"));
+        }
+    }
+
+    #[test]
+    fn adjacent_credentials_end_at_sentence_and_query_boundaries() {
+        for separator in ["。", "&"] {
+            for second in ["ssecurity secondStub", "ticket=secondStub", "sid secondStub"] {
+                let safe = redact_text(&format!("token firstStub{separator}{second}"));
+                assert!(!safe.contains("Stub"));
+                assert!(safe.contains(separator));
+                assert_eq!(redact_text(&safe), safe);
+            }
+        }
+        let text = "ticket D-1234。ticket=D-5678。install_quickapp_transfer_failed。";
+        assert_eq!(redact_text(text), text);
+        assert!(!redact_text("token=firstStub&ticket=secondStub").contains("Stub"));
+        assert!(!redact_text("token=firstStub&ticket=D-5678。").contains("D-5678"));
+    }
+
+    #[test]
+    fn xiaomi_credentials_keep_only_diagnostic_identifiers() {
+        let codes = "ticket D-1234 market_download_authorize_timeout authkey_refresh_reconnect_stopped";
+        let raw = format!(r#"{codes} ssecurity oneStub beaconkey twoStub ticket 12345 sid sidStub {{\"ticket\":\"threeStub\",\\\"beaconkey\\\":\\\"fourStub\\\"}}"#);
+        let safe = redact_text(&raw);
+        assert!(safe.starts_with(codes));
+        assert!(!safe.contains("Stub") && !safe.contains("12345"));
+        let fields = redact_json(json!({"ssecurity":"oneStub","ticket":"twoStub","sid":"threeStub"}));
+        assert!(!fields.to_string().contains("Stub"));
+        assert_eq!(redact_text("ticket=D-123456"), "ticket=D-123456");
+        assert!(!redact_text("ticket \"D-1234x").contains("D-1234"));
+        assert!(!redact_text("ssecurity oneStub;beaconkey twoStub，ticket threeStub").contains("Stub"));
+        assert!(!redact_text("?ticket=D-123456").contains("D-123456"));
     }
 
     #[test]

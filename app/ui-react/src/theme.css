@@ -96,6 +96,7 @@
 
   /* 状态色（浅色错误红调至 #d92d20 以满足白底 4.5:1 可读对比度） */
   --pf-danger: #c6281e;
+  --pf-bundle-error: var(--pf-danger);
   --pf-danger-solid: #d92d20;
   --pf-danger-8: rgba(255, 59, 48, 0.08);
   --pf-danger-10: rgba(255, 59, 48, 0.1);
@@ -230,6 +231,7 @@
   --pf-primary-80: rgba(123, 144, 255, 0.85);
 
   --pf-danger: #ff6b61;
+  --pf-bundle-error: #ffaaa2;
   --pf-danger-solid: #ce3038;
   --pf-danger-8: rgba(255, 107, 97, 0.14);
   --pf-danger-10: rgba(255, 107, 97, 0.16);

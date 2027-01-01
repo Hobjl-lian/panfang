@@ -13,6 +13,7 @@ import { hasTauri, invoke } from "../tauri.ts";
 import {
   checkMarketPluginUpdates,
   fetchPluginKillSwitch,
+  PLUGIN_UPDATE_BATCH_SIZE,
   type InstalledPluginUpdateQueryItem,
 } from "./pluginMarketApi.ts";
 import type {
@@ -284,6 +285,15 @@ export function buildUpdatesQueryItems(
   }));
 }
 
+// 与原生端一致。旧请求也可能带回更新的规则，不能只按请求先后取舍。
+function newerSnapshot(a: PluginKillSwitchSnapshot, b: PluginKillSwitchSnapshot) {
+  return a.ruleVersion > b.ruleVersion || (a.ruleVersion === b.ruleVersion && a.fetchedAt > b.fetchedAt);
+}
+
+let syncSequence = 0;
+let completedSequence = 0;
+let applyQueue = Promise.resolve();
+
 /**
  * 同步插件在线更新与 Kill Switch 规则：
  * - 有已装插件：调用 `POST /v1/plugins/updates`（同时取回更新列表与最新规则）；
@@ -298,66 +308,63 @@ export async function syncPluginUpdatesAndKillSwitch(options: {
   fetchImpl?: typeof fetch;
 }): Promise<PluginUpdateAndKillSwitchSyncState> {
   const { installed, baseUrl, appVersion, signal, fetchImpl } = options;
+  const sequence = ++syncSequence;
   updateSyncState({ syncing: true, lastError: null });
 
-  let nextUpdates: PluginUpdateEntry[] = syncState.updates;
-  let nextSnapshot: PluginKillSwitchSnapshot =
-    syncState.killSwitch.fetchedAt > 0
-      ? syncState.killSwitch
-      : loadCachedKillSwitchSnapshot();
+  const nextUpdates: PluginUpdateEntry[] = [];
+  let nextSnapshot = syncState.killSwitch;
   let source: PluginUpdateAndKillSwitchSyncState["source"] = "offline_fallback";
   let lastError: string | null = null;
 
-  if (installed.length > 0) {
-    const res = await checkMarketPluginUpdates(buildUpdatesQueryItems(installed), {
-      baseUrl,
-      appVersion,
-      signal,
-      fetchImpl,
-    });
-    if (res.status === "ok") {
-      nextUpdates = res.data.updates;
-      nextSnapshot = res.data.killSwitch;
-      saveCachedKillSwitchSnapshot(nextSnapshot);
-      source = "online";
-    } else {
+  const request = { baseUrl, appVersion, signal, fetchImpl };
+  const items = buildUpdatesQueryItems(installed);
+  for (let i = 0; i < items.length; i += PLUGIN_UPDATE_BATCH_SIZE) {
+    const res = await checkMarketPluginUpdates(items.slice(i, i + PLUGIN_UPDATE_BATCH_SIZE), request);
+    if (res.status !== "ok") {
       lastError = res.message;
-      // 更新接口失败时尝试降级拉取独立 Kill Switch 端点
-      const ksRes = await fetchPluginKillSwitch({ baseUrl, appVersion, signal, fetchImpl });
-      if (ksRes.status === "ok") {
-        nextSnapshot = ksRes.data;
-        saveCachedKillSwitchSnapshot(nextSnapshot);
-        source = "online";
-      }
+      break;
     }
-  } else {
-    nextUpdates = [];
-    const ksRes = await fetchPluginKillSwitch({ baseUrl, appVersion, signal, fetchImpl });
+    nextUpdates.push(...res.data.updates);
+    if (newerSnapshot(res.data.killSwitch, nextSnapshot)) nextSnapshot = res.data.killSwitch;
+    source = "online";
+  }
+  if (!items.length || lastError !== null) {
+    const ksRes = await fetchPluginKillSwitch(request);
     if (ksRes.status === "ok") {
-      nextSnapshot = ksRes.data;
-      saveCachedKillSwitchSnapshot(nextSnapshot);
+      if (newerSnapshot(ksRes.data, nextSnapshot)) nextSnapshot = ksRes.data;
       source = "online";
-    } else {
+    } else if (!items.length) {
       lastError = ksRes.message;
     }
   }
 
-  const rustRes = await applyKillSwitchToRust(nextSnapshot);
-  const hits = rustRes.supported
-    ? rustRes.hits ?? []
-    : evaluateInstalledPluginsKillSwitch(installed, nextSnapshot.rules).hits;
+  // 仅串行提交结果，避免原生回执晚到时，界面与离线缓存各自保留不同版本。
+  const applying = applyQueue.then(async () => {
+    const stale = sequence < completedSequence;
+    const newer = newerSnapshot(nextSnapshot, syncState.killSwitch);
+    if (stale && !newer) return;
+    const snapshot = newer ? nextSnapshot : syncState.killSwitch;
+    if (newer) saveCachedKillSwitchSnapshot(snapshot);
+    const rustRes = await applyKillSwitchToRust(snapshot);
+    const hits = rustRes.supported
+      ? rustRes.hits ?? []
+      : evaluateInstalledPluginsKillSwitch(installed, snapshot.rules).hits;
 
-  updateSyncState({
-    syncing: false,
-    lastSyncedAt: Date.now(),
-    source,
-    updates: nextUpdates,
-    killSwitch: nextSnapshot,
-    hits,
-    rustSynced: rustRes.ok && rustRes.supported,
-    rustSupported: rustRes.supported,
-    lastError: rustRes.ok ? lastError : rustRes.error ?? lastError,
+    completedSequence = Math.max(sequence, completedSequence);
+    updateSyncState({
+      syncing: completedSequence < syncSequence,
+      lastSyncedAt: Date.now(),
+      source: stale ? syncState.source : source,
+      // 分批检查一旦中断，保留上次完整结果，不拿半份列表覆盖。
+      updates: stale || lastError !== null ? syncState.updates : nextUpdates,
+      killSwitch: snapshot,
+      hits,
+      rustSynced: rustRes.ok && rustRes.supported,
+      rustSupported: rustRes.supported,
+      lastError: !rustRes.ok && rustRes.error ? rustRes.error : stale ? syncState.lastError : lastError,
+    });
   });
-
+  applyQueue = applying.catch(() => {});
+  await applying;
   return syncState;
 }

@@ -1,0 +1,35 @@
+.pf-device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(8.5em, (100% - 12px) / 2)), 1fr));
+  gap: 12px;
+  font-size: var(--pf-fs-16);
+}
+.pf-device-grid > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+.pf-device-amount {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+/* 跨列卡和窄屏单列在同一行放下图标、标题与箭头。 */
+.pf-device-tool:last-child:nth-child(odd) > span:last-child {
+  width: auto;
+  order: 1;
+}
+.pf-device-tool:last-child:nth-child(odd) > span:first-of-type { order: 2; }
+@media (max-width: 343px) {
+  .pf-device-grid { grid-template-columns: minmax(0, 1fr); }
+  .pf-device-tool > span:last-child { width: auto; order: 1; }
+  .pf-device-tool > span:first-of-type { order: 2; }
+}
+
+/* 名称只在设备工具中改为单行横滑，保留其他列表的两行布局。 */
+.pf-scroll-name.pf-device-name {
+  display: block;
+  -webkit-line-clamp: unset;
+  white-space: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+}

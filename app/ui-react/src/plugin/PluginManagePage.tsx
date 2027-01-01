@@ -1,4 +1,7 @@
+import { reportFailure } from "../app/diagnosticEvents.ts";
+import { pluginErrorText } from "./displayError";
 import { installPluginPackage } from "./usePluginInstallSheet";
+import { useScrollMemory } from "../useScrollMemory";
 import { TopBar } from "../components/TopBar";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import {
@@ -6,7 +9,7 @@ import {
 } from "@phosphor-icons/react";
 import { PfButton, PfTextButton, PfSwitch } from "../components/Button";
 import { ConfirmDialog } from "../components/ModalSheet";
-import { BoundedScroll, EmptyState } from "../components/PageElements";
+import { BoundedScroll, EmptyState, LoadingState } from "../components/PageElements";
 import { affectedWorksForPlugin } from "../app/resourceRecords";
 import { hasTauri } from "../tauri";
 import {
@@ -57,6 +60,7 @@ export function PluginManagePage({
   );
 
   const [plugins, setPlugins] = useState<InstalledPluginInfo[]>([]);
+  const scroll = useScrollMemory("plugin/installed", { active: true, itemCount: plugins.length, ready: plugins.length > 0 });
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -117,8 +121,9 @@ export function PluginManagePage({
         }
       });
       if (result) await loadPlugins();
-    } catch {
-      onToast?.("无法导入，请检查插件文件", "error");
+    } catch (error) {
+      reportFailure("plugin", "import", error);
+      onToast?.(pluginErrorText(error, "无法导入，请检查插件文件"), "error");
     } finally {
       setImporting(false);
     }
@@ -133,8 +138,9 @@ export function PluginManagePage({
       await setPluginEnabled(plugin.pluginId, nextEnabled);
       await loadPlugins();
       onToast?.(nextEnabled ? `已启用「${plugin.name}」` : `已停用「${plugin.name}」`);
-    } catch {
-      onToast?.("未能更改插件状态，请重试", "error");
+    } catch (error) {
+      reportFailure("plugin", nextEnabled ? "enable" : "disable", error);
+      onToast?.(pluginErrorText(error, "未能更改插件状态，请重试"), "error");
     } finally {
       setBusyPluginId(null);
     }
@@ -163,7 +169,8 @@ export function PluginManagePage({
     try {
       const res = await installPluginPackage(plugin.name, onStage => downloadAndInstallMarketPlugin({
         marketId: updateEntry.pluginId,
-        versionIdOverride: updateEntry.versionId,
+        expectedVersionId: updateEntry.versionId,
+        onMarketChanged: () => void loadPlugins(),
         onStage,
       }));
       if (res?.ok) {
@@ -182,22 +189,18 @@ export function PluginManagePage({
           <FolderOpen size={17} />{importing ? "导入中" : "导入"}
         </PfTextButton>
       } />
-      <BoundedScroll data-rb-always="1" className="flex-1 no-scrollbar pf-gutter subpage-top pb-12">
-        <div className="flex min-h-full flex-col gap-4 pt-2">
+      <BoundedScroll {...scroll} data-rb-always="1" className="pf-state-layout flex-1 no-scrollbar pf-gutter subpage-top pb-12">
+        <>
           {loadFailed && !loading ? (
-            <EmptyState title="暂时无法读取插件" icon={<Plug size={36} />}>
+            <EmptyState title="暂时无法读取插件" icon={<Plug />} alert>
               <PfButton size="sm" onClick={() => void loadPlugins()}>重试</PfButton>
             </EmptyState>
-          ) : plugins.length === 0 ? (
-            <section role="status" className="my-auto flex flex-col items-center text-center py-6">
-              <div className="grid size-16 place-items-center rounded-3xl bg-[var(--pf-primary-10)] text-[var(--pf-primary)]">
-                <PuzzlePiece aria-hidden="true" weight="duotone" size={32} />
-              </div>
-              <h2 className="mt-4 pf-fs-17 font-semibold">{loading ? "正在读取插件…" : "暂无插件"}</h2>
-              {!loading && <p className="mt-1.5 pf-note">从插件市场安装，或点右上角导入</p>}
-            </section>
+          ) : !plugins.length && loading ? (
+            <LoadingState label="正在读取插件…" />
+          ) : !plugins.length ? (
+            <EmptyState title="暂无插件" note="从插件市场安装，或点右上角导入" icon={<PuzzlePiece />} />
           ) : (
-            <section aria-label="已安装插件" className="rounded-3xl bg-[var(--pf-card)] pf-card-border px-4 divide-y divide-[var(--pf-bd-5)]">
+            <section aria-label="已安装插件" className="mt-2 rounded-3xl bg-[var(--pf-card)] pf-card-border px-4 divide-y divide-[var(--pf-bd-5)]">
               {plugins.map(plugin => {
                 const blocked = plugin.blocked || (!syncState.rustSupported && syncState.hits.some(h => h.pluginId === plugin.pluginId));
                 const update = findUpdateEntryForPlugin(syncState.updates, plugin);
@@ -230,7 +233,7 @@ export function PluginManagePage({
               })}
             </section>
           )}
-        </div>
+        </>
       </BoundedScroll>
       <ConfirmDialog
         open={!!disableConfirm}

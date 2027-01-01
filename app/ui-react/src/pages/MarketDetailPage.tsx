@@ -1,7 +1,13 @@
+import { paidSupplementRecord } from "../app/resourceRecords";
+import { assetUrl } from "../app/marketDiscovery";
+import { useCoverMotionAllowed } from "../components/CollectionCover";
+import { bundleStatusLabel } from "../plugin/bundledResources";
+import { bundleQueryMessage } from "../app/bundleCatalogue";
+import { bundleKey } from "../plugin/bundleSpec";
 import { localCheckState } from "../app/localInstall";
 import { resourceInstructions, resourceProfile, type ResourceProfile } from "../app/resourceProfile";
 import { createPortal } from "react-dom";
-import { BottomSheet } from "../components/ModalSheet";
+import { BottomSheet, SheetHeader } from "../components/ModalSheet";
 import { isMarketQuickAppInstalled, marketInstallLabel, marketUsesDial } from "../app/marketUtils";
 import React from "react";
 import afdianIcon from "../assets/afdian-icon.svg";
@@ -14,32 +20,34 @@ import {
 } from "../app/firmwareResources";
 import { normalizeResourcePluginExt } from "../plugin";
 import { formatBytes, type MarketFace } from "../tauri";
-import { PfButton } from "../components";
-import { QuickAppGallery } from "../components/QuickAppGallery";
+import { BottomBar, PfButton } from "../components";
+import { ResourceGallery } from "../components/ResourceGallery";
 import MarketCollection from "../components/MarketCollection";
 import {
   MarketShowcase,
   useMarketShowcase,
 } from "../components/MarketShowcase";
-import { PfCheckbox, PF_LARGE_ACTION_CLASS, SheetCloseButton, PfTextButton } from "../components/Button";
+import { PfCheckbox, PF_LARGE_ACTION_CLASS, PfTextButton } from "../components/Button";
 import { Circle, CheckCircle, Watch, ArrowsClockwise, FileText, Stack, VideoCamera, Images, CaretRight, Package } from "@phosphor-icons/react";
-import { deviceCodeLabel } from "../app/constants";
+import { deviceCodeLabel, LEGAL_BASE } from "../app/constants";
+import { nativeAlbum, photoLayers } from "../app/photoTemplates";
 import { isAlbumFace, marketAuthorName, marketInstallState, visibleMarketTags } from "../app/marketUtils";
-import { BoundedScroll } from "../components/PageElements";
-import { HistoryPreview } from "../components/ResourceHistory";
+import { BoundedScroll, EmptyState } from "../components/PageElements";
+import { HistoryRow } from "../components/ResourceHistory";
 import { useAppCtx } from "../app/AppContext";
 
-function DetailCover({ src, fallback, scale }: { src?: string; fallback?: string; scale: number }) {
+function DetailCover({ src, animation, fallback, scale }: { animation?: string; src?: string; fallback?: string; scale: number }) {
   const [useFallback, setUseFallback] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
-  const activeSrc = useFallback ? fallback : src;
+  const play = useCoverMotionAllowed(!!animation);
+  const activeSrc = useFallback ? fallback : play && animation ? animation : src;
   if (!activeSrc || failed) {
     return <div role="img" aria-label="暂无预览" className="grid h-full place-items-center text-white/50">
       <Watch className="size-6" />
     </div>;
   }
   return <img src={activeSrc} alt="" onError={() => {
-    if (!useFallback && fallback && fallback !== src) setUseFallback(true);
+    if (!useFallback && fallback && fallback !== activeSrc) setUseFallback(true);
     else setFailed(true);
   }}
     style={scale > 1 ? { transform: `scale(${scale})` } : undefined}
@@ -66,20 +74,76 @@ function SourceInformation({ source, version }: { source: NonNullable<ResourcePr
     <PfTextButton aria-haspopup="dialog" onClick={() => setOpen(true)}>开源信息</PfTextButton>
     {createPortal(
       <BottomSheet plainMask open={open} labelledBy={heading} onClose={close} zIndexClass="z-[135]">
-        <div className="flex items-center justify-between shrink-0 pl-5 pr-3 pt-3 pb-2">
-          <h2 id={heading} className="pf-title">开源信息</h2>
-          <SheetCloseButton onClick={close} />
+        <div className="shrink-0 px-5 pt-3 pb-2">
+          <SheetHeader id={heading} onClose={close}>开源信息</SheetHeader>
         </div>
         <div data-rb="y" className="px-5 pb-5 overflow-y-auto pf-note [overflow-wrap:anywhere]">
           <p>原作者　{source.author}</p>
           {version && <p>版本　{version}</p>}
           <p>许可　{source.license}</p>
-          <div className="flex gap-5">{link("项目主页", source.homepage)}{link("查看源码", source.repository)}</div>
+          <div className="flex justify-center gap-5">{link("项目主页", source.homepage)}{link("查看源码", source.repository)}</div>
           {source.build && <p className="whitespace-pre-line">构建说明　{source.build}</p>}
           {source.changes && <p className="mt-2 whitespace-pre-line">修改记录　{source.changes}</p>}
         </div>
       </BottomSheet>, document.body)}
   </>;
+}
+
+function BundleCards({ face }: { face: MarketFace }) {
+  const { loadBundle, resourceBucket, paidProducts, marketScreen, quickApps, marketApps, marketFaces } = useAppCtx();
+  const paid = isPaidMarketFace(face);
+  const id = face.paidProductId || face.id;
+  const specs = normalizeResourcePluginExt(face.ext).bundledResources;
+  const fingerprint = JSON.stringify(specs);
+  const [data, setData] = React.useState<Awaited<ReturnType<typeof loadBundle>>>();
+  const [failed, setFailed] = React.useState<string>();
+  const [attempt, retry] = React.useReducer(n => n + 1, 0);
+  React.useEffect(() => {
+    if (!specs.length) return;
+    let active = true;
+    setFailed(undefined);
+    void loadBundle(id, paid, specs).then(value => { if (active) setData(value); })
+      .catch(error => { if (active) setFailed(bundleQueryMessage(error)); });
+    return () => { active = false; };
+  }, [id, paid, fingerprint, resourceBucket, paidProducts, marketScreen, quickApps, marketApps, marketFaces, attempt]);
+  if (!specs.length) return null;
+  const direct = new Set(specs.map(bundleKey));
+  const rows = data?.plan.ordered.filter(node => direct.has(node.key))
+    .sort((a, b) => Number(b.isRequired) - Number(a.isRequired));
+  return <section className="my-4" aria-label="捆绑资源">
+    <h3 className="pf-fs-16 font-semibold mb-2">捆绑资源</h3>
+    <div className="rounded-[20px] bg-[var(--pf-card)] pf-card-border px-4">
+      {(failed || data?.queryError) && <button type="button" className="pf-note py-4 text-left [overflow-wrap:anywhere]"
+        onClick={() => { setData(undefined); setFailed(undefined); retry(); }}>
+        {failed || data?.queryError} <span className="text-[var(--pf-primary)]">点此重试</span>
+      </button>}
+      {!data ? !failed && <p className="pf-note py-4">正在核对安装状态…</p> :
+        !data.plan.ok ? <p className="pf-note py-4">{data.plan.error}</p> :
+        rows?.map(node => {
+          const plugin = node.type === "plugin";
+          const Icon = plugin ? Package : Watch;
+          const status = data.choices.get(node.key)!;
+          return <button key={node.key} type="button" onClick={() => data.view(node)}
+            className="w-full flex items-center gap-3 py-3 text-left border-b border-[var(--pf-bd-10)] last:border-b-0">
+            <span className="size-11 shrink-0 grid place-items-center rounded-xl bg-[var(--pf-bg-4)] overflow-hidden">
+              {node.iconUrl ? <img alt="" src={node.iconUrl.startsWith("/") ? LEGAL_BASE + node.iconUrl : node.iconUrl} className="size-11 object-contain" /> : <Icon className="size-6 text-[var(--pf-muted)]" />}
+            </span>
+            <span className="min-w-0 flex-1 flex flex-col gap-1">
+              <span className="line-clamp-2 font-medium pf-fs-15 [overflow-wrap:anywhere]">{node.name}</span>
+              <span className="flex flex-wrap items-center gap-1.5 pf-fs-12 text-[var(--pf-muted)]">
+                <span className={node.isRequired ? "text-[var(--pf-primary)] bg-[var(--pf-primary-10)] px-1 rounded" : "bg-[var(--pf-bg-6)] px-1 rounded"}>
+                  {node.isRequired ? "必装" : "推荐"}
+                </span>
+                {plugin ? "手机插件" : "手表资源"}
+                <span className="bg-[var(--pf-bg-4)] px-1 rounded">{bundleStatusLabel(node, status)}</span>
+              </span>
+              {status.state === "unavailable" && status.reason && <span className="pf-note [overflow-wrap:anywhere]">{status.reason}</span>}
+            </span>
+            <CaretRight className="size-4 shrink-0 text-[var(--pf-muted)]" />
+          </button>;
+        })}
+    </div>
+  </section>;
 }
 
 function ResourceGuide({ face, problem }: { face: MarketFace; problem?: string | null }) {
@@ -104,10 +168,6 @@ function ResourceGuide({ face, problem }: { face: MarketFace; problem?: string |
     const exact = face.officialComponent?.component === "corona" && dep.name === "Canopus 模块管理器";
     needs.add(device + when + " " + dep.name + (dep.minVersion ? " " + dep.minVersion + (exact ? "" : " 及以上版本") : ""));
   }
-  for (const item of bundledResources) {
-    const name = item.name || item.manifestName || item.id;
-    if (!names.has(name)) needs.add((item.mode === "required" ? "还需安装 " : "可选 ") + name);
-  }
   if (pluginInstall?.deliveryMode === "companion" || profile?.installMode === "supplement") {
     needs.add("装好本体后，需用" + (pluginName ? "「" + pluginName + "」" : "手机插件") + "补传素材");
   } else if (pluginInstall || profile?.installMode === "plugin") {
@@ -120,13 +180,25 @@ function ResourceGuide({ face, problem }: { face: MarketFace; problem?: string |
   if (!featurePlugin && profile?.pluginUse === "feature" && !pluginName) {
     needs.add((profile.pluginFeature || "使用相关功能") + "时需要手机插件，暂不可用");
   }
-  const optional = [...needs].filter(text => text.startsWith("可选") || text.includes("时需要"));
+  const optional = [...needs].filter(text => /^(?:手环|手机)?可选/.test(text) || text.includes("时需要"));
+  if (method === "快应用") {
+    const pluginId = featurePlugin?.pluginId || face.ext?.requiredPlugin?.pluginId || pluginInstall?.pluginId;
+    if (!problem && !pluginId && !needs.size && !profile?.impact && !profile?.restore) return null;
+    return <section aria-label="安装与使用" className="mt-4 pf-note [overflow-wrap:anywhere]">
+      {problem && <p role="status" className="text-[var(--pf-warn-ink)]">{problem}</p>}
+      {[...needs].map(text => <p key={text}>{text}</p>)}
+      {pluginId && <PfTextButton onClick={() => openMarketPluginDetail(pluginId)}
+        aria-label={`查看配套插件 ${pluginName ?? ""}`}>查看插件<CaretRight aria-hidden className="size-3" /></PfTextButton>}
+      {profile?.impact && <p>影响范围　{profile.impact}</p>}
+      {profile?.restore && <p>恢复方法　{profile.restore}</p>}
+    </section>;
+  }
   const status = !isDeviceConnected ? "连接设备后检查适配情况" : problem || (isFirmwareBound(face) ? "设备与固件匹配" : "适配当前设备");
   return (
     <section aria-label="安装与使用" className="mt-4 rounded-3xl bg-[var(--pf-card)] pf-card-border p-4 [overflow-wrap:anywhere]">
       <h2 className="pf-fs-14 font-semibold">{method}</h2>
       {[...needs].filter(text => !optional.includes(text)).map(text => <p className="mt-1 pf-note" key={text}>{text}</p>)}
-      {[...needs].map(text => <p className="mt-1 pf-note" key={text}>{text}</p>)}
+      <p className="mt-1 pf-note" role="status">{status}</p>
       {featurePlugin && (
         <PfTextButton onClick={() => openMarketPluginDetail(featurePlugin.pluginId)}
           aria-label={`查看配套插件 ${featurePlugin.pluginName}`}>查看插件<CaretRight aria-hidden className="size-3" /></PfTextButton>
@@ -198,7 +270,7 @@ export function MarketDetailPage() {
     marketDetail &&
     !isMarketQuickApp(marketDetail) &&
     !isFirmwareBound(marketDetail) &&
-    isPaidMarketFace(marketDetail)
+    (isPaidMarketFace(marketDetail) || isAlbumFace(marketDetail))
       ? marketDetail.showcaseUrl
       : null;
   const showcaseManifest = useMarketShowcase(activeShowcaseUrl);
@@ -271,7 +343,9 @@ export function MarketDetailPage() {
                   select: () => ctx.openVideoFlow({ templateId }),
                 });
               }
-              if (isAlbumFace(face)) creatorActions.push({
+              if (deviceVendor() !== "vivo" && isAlbumFace(face) && !face.maintenance &&
+                  !face.securityDisabled && !face.security_disabled &&
+                  (nativeAlbum(face) || !!photoLayers(showcaseManifest, face.screen).length)) creatorActions.push({
                 Icon: Images, name: "相册换图", label: "选张照片试看",
                 description: "选一张照片预览表盘",
                 select: () => ctx.openPhotoTrial(face),
@@ -296,7 +370,10 @@ export function MarketDetailPage() {
             const detected = !recorded && isDeviceConnected && (isRpkApp
               ? !!pkg && ctx.quickAppsLive && ctx.quickApps.some(app => app.packageName === pkg)
               : !!installedDial);
-            const showUpdate = isInstalled && (face.has_update || !!ownedVariant?.has_update);
+            // 同名提示、维护、适配和未解锁流程都需要完整承托，长内容可在栏内滚动。
+            const needsPanel = detected || ownedVariant?.maintenance || problem || blockedHere ||
+              (isPaid && !canInstall);
+            const showUpdate = !ownedVariant?.maintenance && isInstalled && (isPaid ? !!ownedVariant?.has_update : !!face.has_update);
             const previewH = 200;
             const previewW = Math.max(
               1,
@@ -321,7 +398,7 @@ export function MarketDetailPage() {
                   onScroll={handleDetailScroll}
                   data-rb-always="1"
                   data-rb-soft="1"
-                  className="flex-1 no-scrollbar pf-gutter subpage-top pb-6 [overflow-wrap:anywhere]"
+                  className={`flex-1 no-scrollbar pf-gutter subpage-top [overflow-wrap:anywhere] ${needsPanel ? "pb-6" : "pf-action-scroll"}`}
                   style={{ overscrollBehaviorY: "contain" }}
                 >
                   {/* 预览：付费表盘有动态展柜时走统一动态展柜；manifest 加载前先按展柜等高占位防跳动 */}
@@ -330,7 +407,7 @@ export function MarketDetailPage() {
                       <ShowcaseView
                         key={`${face.id}-${face.variantId}`}
                         manifest={showcaseManifest}
-                        scrollPaused={detailScrolling}
+                        scrollPaused={detailScrolling || !!ctx.routeMotion.slide}
                       />
                     </div>
                   ) : (
@@ -340,6 +417,8 @@ export function MarketDetailPage() {
                           : <Package className="size-14 text-[var(--pf-muted)]" />
                       ) : isAppVisual ? (
                         <AppIconFrame src={face.coverUrl} size={112} />
+                      ) : !face.coverUrl && !activeShowcaseUrl ? (
+                        <Watch className="size-14 text-[var(--pf-muted)]" />
                       ) : (
                         <DialPreviewFrame
                           screen={face.screen}
@@ -358,6 +437,7 @@ export function MarketDetailPage() {
                             return (
                               <DetailCover
                                 key={`${posterSrc}|${face.coverUrl}`}
+                                animation={assetUrl(face.animationUrl)}
                                 src={posterSrc}
                                 fallback={face.coverUrl}
                                 scale={detailScale}
@@ -373,14 +453,8 @@ export function MarketDetailPage() {
                     {face.name}
                   </h1>
 
-                  {(authorName || showUpdate) && (
-                    <div className="mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-center">
-                      {authorName && <span className="pf-note min-w-0 [overflow-wrap:anywhere]">{source ? "原作者" : "作者"}　{authorName}</span>}
-                      {source && <SourceInformation key={face.id} source={source} version={face.officialComponent?.version ?? face.appVersion} />}
-                      {showUpdate && (
-                        <span className="pf-fs-14 text-[var(--pf-amber)]">可更新</span>
-                      )}
-                    </div>
+                  {authorName && (
+                    <p className="mt-2 pf-note text-center [overflow-wrap:anywhere]">{source ? "原作者" : "作者"}　{authorName}</p>
                   )}
 
                   {(() => {
@@ -412,11 +486,17 @@ export function MarketDetailPage() {
                     );
                   })()}
 
-                  <ResourceGuide face={displayFace} problem={problem} />
+                  <ResourceGallery key={face.id} items={face.gallery} name={face.name} />
 
-                  {isAppVisual && (
-                    <QuickAppGallery items={face.gallery} appName={face.name} />
+                  {source && (
+                    <section className="mt-3 flex items-center justify-between gap-3 px-4 rounded-2xl bg-[var(--pf-card)] pf-card-border">
+                      <h2 className="pf-fs-14 font-medium">资源来源</h2>
+                      <SourceInformation key={face.id} source={source} version={face.officialComponent?.version ?? face.appVersion} />
+                    </section>
                   )}
+                  <BundleCards key={JSON.stringify([ctx.resourceBucket, isPaid, face.id, face.variantId])} face={displayFace} />
+                  <ResourceGuide face={displayFace} problem={problem ||
+                    (isPaid && ownedPaid && !canInstall ? "暂无适用于当前设备的已购安装包" : null)} />
 
                   {creatorActions.length === 1 && (() => {
                     const { Icon, label, description, select } = creatorActions[0];
@@ -452,29 +532,25 @@ export function MarketDetailPage() {
                     </section>
                   )}
 
-                  {latest && (
-                    <HistoryPreview latest={latest} onOpen={() =>
-                      ctx.openResourceHistory(paidId ? "products" : "market", paidId || face.id, face.name)
-                    } />
-                  )}
-
-                  {canTrial && (
-                    <button type="button" className="min-h-11 inline-flex items-center pf-note pf-press"
-                      onClick={() => ctx.openResourceHistory("products", paidId || face.id, face.name, "trial")}>
-                      试用版更新历史<CaretRight aria-hidden className="ml-1 size-3.5" />
-                    </button>
-                  )}
-
                   {descriptionText && (
-                    <p className="pf-fs-15 font-normal text-[var(--pf-muted)] leading-[1.8] mt-7 whitespace-pre-wrap text-left [overflow-wrap:anywhere]">
+                    <p className="pf-fs-15 font-normal text-[var(--pf-muted)] leading-[1.8] mt-4 whitespace-pre-wrap text-left [overflow-wrap:anywhere]">
                       {descriptionText}
                     </p>
                   )}
+
+                  {(latest || canTrial) && <div className="mt-1">
+                    {latest && <HistoryRow version={latest.version} onOpen={() =>
+                      ctx.openResourceHistory(paidId ? "products" : "market", paidId || face.id, face.name)
+                    } />}
+                    {canTrial && <HistoryRow label="试用版更新历史" onOpen={() =>
+                      ctx.openResourceHistory("products", paidId || face.id, face.name, "trial")
+                    } />}
+                  </div>}
                 </BoundedScroll>
 
-                <div
-                  data-pf-bottombar
-                  className="shrink-0 max-h-[48%] overflow-y-auto bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] pf-gutter pt-3 safe-bottom-panel z-20"
+                <BottomBar
+                  variant={needsPanel ? "panel" : "floating"}
+                  className={needsPanel ? "pf-detail-panel max-h-[48%] overflow-y-auto" : undefined}
                 >
                   {detected && (
                     <p role="status" className="pf-note text-center pb-2">
@@ -483,6 +559,8 @@ export function MarketDetailPage() {
                   )}
                   {!isDeviceConnected ? (
                     <PfButton fullWidth size="lg" onClick={ctx.openDeviceDrawer}>连接设备</PfButton>
+                  ) : ownedVariant?.maintenance ? (
+                    <PfButton fullWidth size="lg" disabled>该机型暂时维护中</PfButton>
                   ) : problem && !blockedHere ? (
                     <PfButton fullWidth size="lg" disabled>暂不适配</PfButton>
                   ) : blockedHere ? (
@@ -529,6 +607,7 @@ export function MarketDetailPage() {
                           我已购买
                         </PfButton>
                       )}
+                      {!buyUrl && isAlbumFace(face) && <p className="pf-note text-center">作者暂未提供购买链接，已购买可绑定或同步</p>}
                       {buyUrl && (
                         <a aria-label="去爱发电"
                           href={buyUrl}
@@ -557,6 +636,12 @@ export function MarketDetailPage() {
                     }
                     if (uninstalling) {
                       return <PfButton fullWidth size="lg" variant="secondary" disabled>卸载中</PfButton>;
+                    }
+                    const asset = ownedVariant?.ext?.paidSupplement ?? ownedPaid?.ext?.paidSupplement;
+                    const pending = asset && ownedPaid && ownedVariant &&
+                      paidSupplementRecord(selectedDevice.id, ownedPaid.product_id, ownedVariant.variant_id, asset);
+                    if (pending?.stage === "supplement" && !ownedVariant?.has_update) {
+                      return <PfButton fullWidth size="lg" onClick={() => void ctx.paidSupplement.transfer(pending)}>补传素材</PfButton>;
                     }
                     if (!isInstalled) {
                       return <PfButton fullWidth size="lg" onClick={triggerInstall}>{isPack ? "导入" : "安装"}</PfButton>;
@@ -620,22 +705,19 @@ export function MarketDetailPage() {
                         : "我已购买，同步已购"}
                     </button>
                   )}
-                </div>
+                </BottomBar>
               </div>
             );
           })()}
 
           {currentStep === "market_detail" && !marketDetail && (
-            <div className="flex-1 flex flex-col items-center justify-center px-6">
-              <p className="pf-fs-16 font-medium text-[var(--pf-muted)]">这个内容已经不在集市里了</p>
-              <button aria-label="返回集市"
-                type="button"
-                onClick={() => resetStackTo("main/market")}
-                className="mt-4 h-[44px] px-5 rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 pf-press cursor-pointer"
-              >
-                返回
-              </button>
-            </div>
+            <BoundedScroll className="pf-state-layout flex-1 subpage-top pf-gutter no-scrollbar">
+              <EmptyState title="这个内容已经不在集市里了">
+                <PfButton aria-label="返回集市" size="sm" variant="secondary" onClick={() => resetStackTo("main/market")}>
+                  返回
+                </PfButton>
+              </EmptyState>
+            </BoundedScroll>
           )}
 
           {currentStep === "install_confirm" && pendingLocal && (() => {
@@ -653,7 +735,7 @@ export function MarketDetailPage() {
             const Icon = p.kind === "watchface" && !native ? Watch : FileText;
             return (
               <div className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)]">
-                <BoundedScroll className="flex-1 pf-gutter subpage-top">
+                <BoundedScroll className="flex-1 pf-gutter subpage-top pf-action-scroll">
                   <section className="mt-4 bg-[var(--pf-card)] pf-card-border rounded-2xl p-5 [overflow-wrap:anywhere]">
                     <h2 className="pf-fs-20 font-semibold leading-snug">{p.name}</h2>
                     <div className="mt-2 flex flex-wrap items-center gap-2 pf-fs-13 text-[var(--pf-muted)]">
@@ -667,7 +749,7 @@ export function MarketDetailPage() {
                       {native && <p className="pf-note mt-1">系统版本 {firmware || "未读取，请重新连接设备"}</p>}
                     </div>
                   </section>
-                  <div role="status" className="mt-4 px-1 pb-6 pf-fs-14 leading-relaxed">
+                  <div role="status" className="mt-4 px-1 pf-fs-14 leading-relaxed">
                     {unknown ? <p>无法识别文件类型或表盘信息，不能安装。请重新选择完整的安装文件。</p>
                       : native ? <>
                         <p className="text-[var(--pf-warn-ink)]">本地文件未写明适用的机型和系统版本，请对照下载来源确认适用于当前设备，刷错可能导致手环重启或无法开机。</p>
@@ -695,10 +777,10 @@ export function MarketDetailPage() {
                       </fieldset> : <p className="pf-note">请只安装来自可信来源的文件。</p>}
                   </div>
                 </BoundedScroll>
-                <div data-pf-bottombar className="shrink-0 pf-gutter safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] pt-3">
+                <BottomBar variant="floating">
                   {unknown ? <PfButton fullWidth size="lg" onClick={handleLocalInstall}>重新选择文件</PfButton>
                     : <PfButton fullWidth size="lg" onClick={confirmLocalInstall} disabled={disabled}>开始安装</PfButton>}
-                </div>
+                </BottomBar>
               </div>
             );
           })()}

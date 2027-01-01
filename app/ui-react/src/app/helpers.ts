@@ -1,5 +1,6 @@
 import type { GenPhoto, ScreenInfo } from "../tauri";
 import type { DeviceItem } from "./types";
+import { DEVICE_CODE_LABELS, smallRoundCanvas, xiaomiCodeFromSources } from "./xiaomiModels.ts";
 
 export function formatShortDeviceLabel(raw: string): string {
   const parts = raw
@@ -11,8 +12,13 @@ export function formatShortDeviceLabel(raw: string): string {
   let lastSeries: "Mi" | "RW" | "MiS" | "vW" | "" = "";
 
   const shortenOne = (name: string): string => {
-    const s = name.replace(/\s+/g, " ").trim();
+    const s = name.replace(/\s+/g, " ").trim().replace(/((?:手环|band)\s*1[01])\s*NFC\s*版?$/i, "$1");
     let m: RegExpMatchArray | null;
+    if (/NFC|eSIM|Sport|\d+mm|周年|玄戒|透明/i.test(s)) {
+      return s.replace(/^(?:小米|Xiaomi)\s*(?:手表|Watch)\s*/i, "Mi ")
+        .replace(/^(?:小米|Xiaomi)\s*(?:手环|Smart\s*Band)\s*/i, "Mi")
+        .replace(/^(?:红米|Redmi)\s*(?:手表|Watch)\s*/i, "RW");
+    }
     if ((m = s.match(/(?:小米|Xiaomi)?\s*(?:智能)?(?:手环|Smart\s*Band|Band)\s*(\d+)\s*Pro/i))) {
       lastSeries = "Mi";
       return `Mi${m[1]}P`;
@@ -76,6 +82,11 @@ export function isUnsupportedRedmiWatchName(raw: string): boolean {
   return normalized.includes("q65acn") || REDMI_WATCH_VARIANT.test(normalized);
 }
 
+function displayCode(model?: string | null, name?: string | null) {
+  // 蓝牙广播名称可能带有四位设备尾号，仅在显示和预览时去掉。
+  return xiaomiCodeFromSources([model, name?.replace(/\s+[0-9a-f]{4}$/i, "")]);
+}
+
 /** 归类为简短的标准设备名，保留会改变兼容性或用于区分机型的后缀。 */
 export function formatCleanDeviceName(name?: string | null, model?: string | null): string {
   const src = `${name || ""} ${model || ""}`.replace(/\s+/g, " ").trim();
@@ -87,6 +98,8 @@ export function formatCleanDeviceName(name?: string | null, model?: string | nul
     const suffix = /^(?:活力|active)/.test(variant[2]) ? "活力版" : "青春版";
     return `红米手表 ${variant[1]} ${suffix}`;
   }
+  const code = displayCode(model, name);
+  if (code) return DEVICE_CODE_LABELS[code];
   const rules: Array<[RegExp, string]> = [
     [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*10\s*pro|\bp67/i, "小米手环 10 Pro"],
     [/(?:小米|xiaomi)?\s*(?:智能)?(?:手环|smart\s*band|band)\s*9\s*pro|\bm2402|\bn67/i, "小米手环 9 Pro"],
@@ -99,8 +112,9 @@ export function formatCleanDeviceName(name?: string | null, model?: string | nul
     [/(?:红米|redmi)\s*(?:手表|watch)\s*5\s*esim|\bo65m(?:cn)?\b|\bxmrw5xring\b/i, "红米手表 5 eSIM"],
     [/(?:红米|redmi)\s*(?:手表|watch)\s*5\b|\bm2428|\bo65|\bxmrw5\b/i, "红米手表 5"],
     [/(?:红米|redmi)\s*(?:手表|watch)\s*4\b|\bm2315|\bn65/i, "红米手表 4"],
-    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s?5\b|\bp62|\bxmws5\b|\bxms5\b/i, "小米 Watch S5"],
-    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s4\b|\bo62|\bxmws4\b/i, "Xiaomi Watch S4"],
+    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s5\b|\bp62|\bxmws5\b|\bxms5\b/i, "小米 Watch S5 46mm"],
+    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*5\b|\bo61|\bxmw5\b/i, "小米 Watch 5"],
+    [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s4\b|\bo62|\bxmws4\b/i, "Xiaomi Watch S4 47mm"],
     [/(?:小米|xiaomi)\s*(?:手表|watch)\s*s3\b|\bn62|\bxmws3\b/i, "Xiaomi Watch S3"],
     [/iqoo\s*watch\s*gt\s*2/i, "iQOO Watch GT 2"],
     [/iqoo\s*watch\s*gt/i, "iQOO Watch GT"],
@@ -131,6 +145,12 @@ export function inferDeviceScreen(
     return { width: 410, height: 502, radius: 116, shape: "square" };
   }
   if (variant) return null;
+  const code = displayCode(device?.model, device?.name);
+  if (smallRoundCanvas(code)) return { width: 464, height: 464, radius: 232, shape: "circle" };
+  if (code === "xmws5" || code === "xmw5") return { width: 480, height: 480, radius: 240, shape: "circle" };
+  if (code === "xmb10" || code === "xmb10nfc" || code === "xmb11" || code === "xmb11nfc") {
+    return { width: 212, height: 520, radius: 106, shape: "run" };
+  }
   if (/(?:vivo|iqoo)\s*watch\s*gt\s*2|wa2536/.test(raw)) {
     return { width: 432, height: 514, radius: 104, shape: "square" };
   }

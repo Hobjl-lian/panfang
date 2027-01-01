@@ -2,7 +2,7 @@ import { CaretLeft } from "@phosphor-icons/react"
 import { useLayoutEffect, useRef, type ReactNode } from "react"
 import { PfIconButton, PfPillButton } from "./Button"
 
-export const TOPBAR_H = "calc(var(--pf-status-bar-h, 38px) + 48px)"
+export const TOPBAR_H = "calc(var(--pf-safe-top) + 48px)"
 
 export interface TopBarProps {
   title: string
@@ -65,7 +65,7 @@ export function TopBar({
       </div>
       <div
         className="relative z-40 h-full pf-gutter"
-        style={{ paddingTop: "var(--pf-status-bar-h, 38px)" }}
+        style={{ paddingTop: "var(--pf-safe-top)" }}
       >
         <div className="relative flex h-11 items-center">
           <div ref={start} className="flex shrink-0 items-center">{leftNode}</div>

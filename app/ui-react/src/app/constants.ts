@@ -11,7 +11,7 @@ import wp10 from "../assets/wallpapers/wp-10.svg";
 import wp11 from "../assets/wallpapers/wp-11.svg";
 import wp12 from "../assets/wallpapers/wp-12.svg";
 import type { MarketFace } from "../tauri";
-import type { SpotlightStep } from "../SpotlightTour";
+import { DEVICE_CODE_LABELS } from "./xiaomiModels.ts";
 import type { ContainerCard, DeviceItem, FlowStep, TabKey } from "./types";
 
 export const DIAG_BANNER_TIMEOUT_MS = 10_000;
@@ -27,19 +27,7 @@ export const DIAG_SUPPORT_TRAILING = "size-5 text-[var(--pf-i-50)] group-hover:t
 export const DIALOG_ACTION_PAIR = "grid shrink-0 grid-cols-2 gap-3 px-5 pb-5";
 
 
-export const DEVICE_CODE_LABELS: Record<string, string> = {
-  xmb9p: "小米手环 9 Pro",
-  xmb10p: "小米手环 10 Pro",
-  xmb11: "小米手环 11",
-  xmb10: "小米手环 10",
-  xmb9: "小米手环 9",
-  xmrw5: "红米手表 5",
-  xmrw5xring: "红米手表 5 eSIM",
-  xmrw6: "红米手表 6",
-  xmws3: "Xiaomi Watch S3",
-  xmws4: "Xiaomi Watch S4",
-  xmws5: "小米 Watch S5"
-};
+export { DEVICE_CODE_LABELS };
 
 /** 代号 → 展示名；认不出回落到「当前设备」（只用于文案，不参与任何匹配） */
 export const deviceCodeLabel = (code?: string | null) =>
@@ -65,9 +53,9 @@ export const BEIAN_URL = "https://beian.miit.gov.cn/";
 
 export const MOCK_DEVICES: DeviceItem[] = [
   // id 就是蓝牙地址（真机也是这么用的）：演示态写成 MAC 形状，界面上的地址行才是真样式
-  { id: "74:FB:17:AD:FF:A6", name: "Xiaomi 手环 10", model: "主力设备", battery: 78 },
-  { id: "3C:AF:B7:F4:C6:75", name: "Xiaomi 手环 9 Pro", model: "备用", battery: 45 },
-  { id: "E8:E6:09:10:46:FD", name: "Redmi Watch 5", model: "家庭", battery: 92 }
+  { id: "02:00:00:00:01:01", name: "Xiaomi 手环 10", model: "主力设备", battery: 78 },
+  { id: "02:00:00:00:01:02", name: "Xiaomi 手环 9 Pro", model: "备用", battery: 45 },
+  { id: "02:00:00:00:01:03", name: "Redmi Watch 5", model: "家庭", battery: 92 }
 ];
 
 /** 管理页的「视频表盘 ID → 本地作品」映射（一个作品可能对应多个历史成品 ID） */
@@ -198,7 +186,6 @@ export const VIDEO_NOTICE_ACK_KEY = "panfang.videoNoticeAck.v1";
 export const TAB_TITLES: Record<TabKey, string | null> = {
   home: null,
   market: "集市",
-  plugins: "插件",
   manage: "设备管理",
   settings: "设置",
 };
@@ -208,11 +195,10 @@ export const TAB_TITLES: Record<TabKey, string | null> = {
  *   顶栏高 82；内容起点 = 顶栏高 + 12 = 94；收起后小标题顶 = 54（19px 字，下沿 73）。
  * 2026-11-24：整体下移 12px，给系统状态栏多留一点距离。
  * 标题只有两态：大标题在起点、小标题在顶部居中；中间不做位移与缩放。
- * 不用 env(safe-area-inset-top)：这台机器的 WebView 会把它报成整个状态栏高度，
- * 叠加后会多出一大截空白（2026-10-30 试过，页面被顶下去太多）。
+ * 原生和系统的安全区在 --pf-safe-top 统一取值，避免重复相加。
  */
-export const TOPBAR_H = "calc(var(--pf-status-bar-h, 38px) + 48px)";
-export const TITLE_END_TOP = "calc(var(--pf-status-bar-h, 38px) + 12px)";
+export const TOPBAR_H = "calc(var(--pf-safe-top) + 48px)";
+export const TITLE_END_TOP = "calc(var(--pf-safe-top) + 12px)";
 /** 大标题回归滚动流后，scrollTop 与橡皮筋上推之和超过 44px（迟滞 32px）自动切换为小标题 */
 export const TITLE_SWITCH_AT = 44;
 
@@ -228,16 +214,22 @@ export const SECONDARY_PAGES: Record<string, { title: string; back: string }> = 
   settings_appearance: { title: "个性化", back: "main/settings" },
   settings_account: { title: "账号", back: "main/settings" },
   settings_device: { title: "设备与连接", back: "main/settings" },
-  connect_help: { title: "怎么连上手环", back: "main/home" },
+  connect_help: { title: "连接帮助", back: "main/home" },
   onboarding_guide: { title: "使用指引", back: "main/home" },
   paid_bind: { title: "绑定爱发电", back: "main/home" },
   paid_dials: { title: "我的资源", back: "main/home" },
-  photo_templates: { title: "相册表盘", back: "main/home" },
+  device_music: { title: "手表音乐", back: "device/detail" },
+  device_playlist: { title: "歌单详情", back: "device/music" },
+  device_recordings: { title: "手表录音", back: "device/detail" },
   device_detail: { title: "设备详情", back: "main/manage" },
+  market_quick: { title: "全部作品", back: "main/market" },
+  market_categories: { title: "更多分类", back: "main/market" },
+  market_category: { title: "分类作品", back: "main/market" },
+  market_updates: { title: "可更新资源", back: "main/market" },
+  market_ranking: { title: "排行榜", back: "main/market" },
   market_detail: { title: "资源详情", back: "main/market" },
   install_confirm: { title: "确认安装", back: "main/home" },
   about_app: { title: "关于应用", back: "main/settings" },
-  about_developer: { title: "关于开发者", back: "about" },
   open_source_licenses: { title: "开源许可与致谢", back: "about" }
 };
 
@@ -247,7 +239,7 @@ export const ECOSYSTEM_PARTNER = {
   name: "SIXONE",
   badge: "SIXONE 生态成员",
   roleLabel: "生态阵营",
-  summary: "盘坊已加入 SIXONE 生态阵营，携手拓展可穿戴设备体验，产品研发与技术支持由 Hobjl 独立负责。"
+  summary: "盘坊已加入 SIXONE 生态阵营，携手拓展可穿戴设备体验。"
 } as const;
 
 /** 界面态持久化的键（登录凭证由 Rust 侧本地文件持久化，这里只存界面） */
@@ -261,15 +253,14 @@ export const UI_STORE_KEY = "panfang.ui";
 export const HIDDEN_DEVICES_KEY = "panfang.hiddenDevices";
 
 /**
- * 本机记住的 vivo 设备（扫描发现、连接成功后写入）。
+ * 本机记住的 vivo 设备（点选时写入，不能作为已连接的凭据）。
  * vivo 没有云端设备列表，刷新账号设备时不能被冲掉，所以单独存一份。
  * 只记地址与名字，openId 由 Rust 侧按地址保存在应用数据目录，前端不碰。
  */
 export const VIVO_DEVICES_KEY = "panfang.vivoDevices";
 
 /**
- * 首次启动在首屏选了哪一类手表（"xiaomi" / "vivo"）。
- * 只影响「启动时该不该强制登录」：vivo 不需要小米账号，选过 vivo 且本机有表就允许直接进主界面。
+ * 尚无成功连接记录时用户明确选择的品牌（"xiaomi" / "vivo"），也用于恢复旧版接入状态。
  */
 export const ONBOARDING_KEY = "panfang.onboarding";
 
@@ -281,14 +272,15 @@ export const ROUTES = {
   devices: { step: "device_select", tab: "home", persist: true },
   paid: { step: "paid_bind", tab: "home", persist: true },
   "paid/dials": { step: "paid_dials", tab: "home", persist: true },
+  "photo-home": { step: "photo_home", tab: "home", persist: true },
   "photo-trial": { step: "photo_trial", tab: "home", persist: false },
   "photo-templates": { step: "photo_templates", tab: "home", persist: true },
   "settings/account": { step: "settings_account", tab: "settings", persist: true },
   "settings/device": { step: "settings_device", tab: "settings", persist: true },
   "settings/appearance": { step: "settings_appearance", tab: "settings", persist: true },
-  "plugin/installed": { step: "plugin_manage", tab: "plugins", persist: false },
-  "plugin/detail": { step: "plugin_detail", tab: "plugins", persist: false },
-  "plugin/run": { step: "plugin_run", tab: "plugins", persist: false },
+  "plugin/installed": { step: "plugin_manage", tab: "market", persist: false },
+  "plugin/detail": { step: "plugin_detail", tab: "market", persist: false },
+  "plugin/run": { step: "plugin_run", tab: "market", persist: false },
   "connect-help": { step: "connect_help", tab: "home", persist: true },
   guide: { step: "onboarding_guide", tab: "home", persist: true },
   // 安装本身不再占路由（底部浮层呈现）；确认页仍是页面，重启后回到进来之前那一页
@@ -298,13 +290,19 @@ export const ROUTES = {
   video: { step: "video_watchface", tab: "home", persist: true },
   "depth-watchface": { step: "depth_watchface", tab: "home", persist: true },
   about: { step: "about_app", tab: "settings", persist: true },
-  "about/developer": { step: "about_developer", tab: "settings", persist: true },
   "about/licenses": { step: "open_source_licenses", tab: "settings", persist: true },
   // 集市表盘详情：从集市列表进来，重启后回集市列表
+  "market/quick": { step: "market_quick", tab: "market", persist: false },
+  "market/categories": { step: "market_categories", tab: "market", persist: false },
+  "market/category": { step: "market_category", tab: "market", persist: false },
+  "market/updates": { step: "market_updates", tab: "market", persist: false },
+  "market/ranking": { step: "market_ranking", tab: "market", persist: false },
   "market/item": { step: "market_detail", tab: "market", persist: false },
   "main/home": { step: "main", tab: "home", persist: true },
   "main/market": { step: "main", tab: "market", persist: true },
-  "main/plugins": { step: "main", tab: "plugins", persist: true },
+  "device/music": { step: "device_music", tab: "manage", persist: false },
+  "device/music/playlist": { step: "device_playlist", tab: "manage", persist: false },
+  "device/recordings": { step: "device_recordings", tab: "manage", persist: false },
   "device/detail": { step: "device_detail", tab: "manage", persist: false },
   "main/manage": { step: "main", tab: "manage", persist: true },
   "main/settings": { step: "main", tab: "settings", persist: true }
@@ -334,47 +332,6 @@ export const PREVIEW_MAX_H = 200;
  * 服务端的价格已经是「3.9」这种短字符串；没填就只显示「付费」。
  */
 
-export const MARKET_ROTATE_MS = 60 * 60 * 1000;
-
-/** 本机安装标识（一次性随机后落盘）：让不同手机排出来的顺序不同 */
-
 export const WEBVIEW_MIN_MAJOR = 83;
 
-/**
- * 切换设备的排序：**当前设备永远排第一条**，其余保持账号里的原顺序。
- * 列表只有几台，稳定排序比按最近使用更好理解（用户要找的就是「现在这台」）。
- */
-
-export const SPOTLIGHT_STEPS: SpotlightStep[] = [
-  {
-    id: "device",
-    selector: '[data-tour="device"]',
-    title: "先看设备状态",
-    desc: "这里显示电量和连接状态，点一下可以切换或重连设备。"
-  },
-  {
-    id: "paid",
-    selector: '[data-tour="paid"]',
-    title: "已购资源从这里装",
-    desc: "绑定爱发电后同步已购资源。"
-  },
-  {
-    id: "creative",
-    selector: '[data-tour="creative"]',
-    title: "制作自己的表盘",
-    desc: "选一段视频或一张照片开始制作。"
-  },
-  {
-    id: "market",
-    selector: '[data-tour="market"]',
-    title: "逛逛表盘集市",
-    desc: "在这里搜索适合设备的表盘和快应用。"
-  },
-  {
-    id: "manage",
-    selector: '[data-tour="manage"]',
-    title: "在管理里编辑表盘",
-    desc: "设备上已装的表盘都在这里，可以切换、卸载或自定义样式。"
-  }
-];
 

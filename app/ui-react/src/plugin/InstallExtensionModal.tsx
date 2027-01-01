@@ -47,6 +47,7 @@ function InstallExtensionPromptCard({
 
   const handleCancel = async () => {
     if (busy) return;
+    setBusy(true);
     if (prompt.request.temporary) {
       await cleanupStagedExternalFile(prompt.request.uriOrPath).catch(() => {});
     }
@@ -100,7 +101,7 @@ function InstallExtensionPromptCard({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in"
+        className="w-full max-w-sm bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col text-center pf-sheet-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="p-5 flex flex-col gap-4">
@@ -119,7 +120,7 @@ function InstallExtensionPromptCard({
                 return (
                   <button key={plugin.pluginId} type="button" role="radio" aria-checked={active}
                     disabled={busy} onClick={() => setSelectedPluginId(plugin.pluginId)}
-                    className="flex gap-3 items-center justify-between w-full min-h-12 py-2 text-left">
+                    className="flex gap-3 items-center justify-between w-full min-h-12 py-2 text-center text-balance">
                     <span className="min-w-0 [overflow-wrap:anywhere]">
                       <span className="block pf-fs-15 font-medium">{plugin.name}</span>
                       {plugin.manifest.author && <span className="block pf-meta">{plugin.manifest.author}</span>}

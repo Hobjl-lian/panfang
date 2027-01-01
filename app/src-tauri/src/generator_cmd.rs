@@ -210,6 +210,9 @@ pub async fn watchface_generator_plan(
         }
     }
 
+    if !missing.is_empty() {
+        return Ok(json!({ "enabled": false, "code": "assets", "reason": "相框素材还没下载好" }));
+    }
     Ok(json!({
         "enabled": true,
         "watchfaceId": wfid,
@@ -375,7 +378,7 @@ pub async fn watchface_generator_frame(
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             Ok(Some(format!("data:image/png;base64,{b64}")))
         }
-        Err(_) => Ok(None),
+        Err(_) => Err("相框素材还没下载好".into()),
     }
 }
 

@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { Check } from "@phosphor-icons/react";
-import { PfButton, SheetCloseButton } from "./Button";
-import { BottomSheet } from "./ModalSheet";
+import { PfButton } from "./Button";
+import { BottomSheet, SheetHeader } from "./ModalSheet";
 
 export type SecondaryOptionGuardKind = "order_claim" | "mi_key";
 
@@ -18,13 +18,13 @@ const GUARD_COPY: Record<
 > = {
   order_claim: {
     title: "建议先绑定爱发电账号",
-    body: "直接用订单号仅激活当前这一笔，后续新购资源不会自动同步，卸载重装或换机后也需要重新绑定账号找回。",
+    body: "订单号只激活本单。新购资源不会自动同步。重装或换机后需绑定原账号找回。",
     primaryLabel: "去绑定爱发电账号",
     confirmLabel: "仍要用订单号激活",
   },
   mi_key: {
     title: "建议先登录小米账号",
-    body: "导入手环 Key 仅对当前设备生效，换机或重新配对后需要重新导出日志；登录小米账号可直接自动同步全部设备。",
+    body: "手环 Key 仅限当前设备。换机或重新配对需重新导出日志。登录小米账号可同步全部设备。",
     primaryLabel: "去登录小米账号",
     confirmLabel: "仍要导入手环 Key",
   },
@@ -75,19 +75,9 @@ export function SecondaryOptionGuardSheet({
     >
       {copy && (
         <div className="relative px-6 pt-6 pb-5 safe-bottom text-center [overflow-wrap:anywhere]">
-          <SheetCloseButton
-            onClick={onClose}
-            className="absolute right-3 top-3"
-          />
+          <SheetHeader id={titleId} onClose={onClose}>{copy.title}</SheetHeader>
 
-          <h2
-            id={titleId}
-            className="px-6 pf-fs-18 font-semibold leading-snug tracking-tight text-[var(--pf-ink)] text-balance"
-          >
-            {copy.title}
-          </h2>
-
-          <p className="mt-3 rounded-2xl bg-[var(--pf-bg-4)] px-3.5 py-3 text-left pf-note leading-relaxed">
+          <p className="mt-3 rounded-2xl bg-[var(--pf-bg-4)] px-3.5 py-3 text-center text-balance pf-note leading-relaxed">
             {copy.body}
           </p>
 
@@ -97,7 +87,7 @@ export function SecondaryOptionGuardSheet({
             aria-checked={confirmed}
             disabled={reading}
             onClick={() => setConfirmed((prev) => !prev)}
-            className={`mt-4 inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-2xl px-2 py-1.5 text-center transition-colors ${
+            className={`mt-4 inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-2xl px-2 py-1.5 text-center transition-colors ${
               reading
                 ? "cursor-default opacity-60"
                 : "cursor-pointer active:bg-[var(--pf-bg-5)]"

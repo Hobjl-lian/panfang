@@ -353,6 +353,7 @@ pub async fn device_connect(
     target_model: Option<String>,
     request_id: Option<String>,
     transport: Option<String>,
+    restore_addr: Option<String>,
 ) -> Result<DeviceConnectionInfo, String> {
     let deadline = Instant::now() + CONNECT_BUDGET;
     let vivo = brand.as_deref() == Some("vivo");
@@ -382,7 +383,7 @@ pub async fn device_connect(
     });
     let (attempt, preference) = match preflight.and_then(|preference| {
         supervisor
-            .begin_manual(&addr, request_id.clone(), brand)
+            .begin_manual(&addr, request_id.clone(), brand, restore_addr.as_deref())
             .map(|attempt| (attempt, preference))
     }) {
         Ok(selection) => selection,
@@ -1614,9 +1615,18 @@ async fn connect_xiaomi(
 }
 
 #[tauri::command]
-pub async fn device_cancel_connect(addr: String, request_id: String) -> Result<(), String> {
+pub fn device_confirm_connect(addr: String, request_id: String) {
     if let Some(sup) = crate::conn::get() {
-        if sup.cancel_manual(&addr, &request_id) {
+        sup.confirm_manual(&addr, &request_id);
+    }
+}
+
+#[tauri::command]
+pub async fn device_cancel_connect(
+    addr: String, request_id: String, restore_addr: Option<String>,
+) -> Result<(), String> {
+    if let Some(sup) = crate::conn::get() {
+        if sup.cancel_manual(&addr, &request_id, restore_addr.as_deref()) {
             release_cancelled_device(sup, addr);
         }
     }
@@ -1684,7 +1694,14 @@ pub(crate) async fn connect_vivo(
     #[cfg(not(target_os = "android"))]
     let _ = attempt_id;
     ensure_native_cleanup_finished(addr)?;
-    let result = crate::vivo::connect(app, core, name, addr, None, attempt).await;
+    let connect = crate::vivo::connect(app, core, name, addr, None, attempt);
+    let result = if trace::current_id().is_some() {
+        connect.await
+    } else {
+        // 自动重连没有手动连接的外层轨迹，也要保留各通道的原始失败原因。
+        let metadata = attempt_metadata(None, "vivo", None, name, "auto");
+        trace::run("device_connect", metadata, connect).await
+    };
     if attempt.is_cancelled() {
         Err(attempt.cancellation_code().into())
     } else {
@@ -1813,7 +1830,11 @@ pub async fn device_get_data(
                     .await
                     .map_err(|error| classify_device_info_error(&format!("{error:#}")).message());
             }
+            let link = crate::conn::get().and_then(|s| s.plugin_link(&addr).ok());
             let v = xiaomi_device_info(&addr).await?;
+            if let Some(link) = link {
+                crate::device_tools::remember_model(&link, &v.model, &v.product_device);
+            }
             if let Ok(mut target)=DIAG_TARGET.lock(){
                 *target=Some((addr.clone(),v.model.clone(),v.firmware_version.clone()));
             }
@@ -1923,24 +1944,31 @@ fn xiaomi_hardware_token(value: &str) -> Option<String> {
 
 fn xiaomi_code_from_hardware_token(token: &str) -> Option<&'static str> {
     let mut base = token;
-    while let Some(stripped) = ["lte", "cn", "gl", "tc", "in", "lj", "ys", "u", "nfc"]
+    while let Some(stripped) = ["lte", "cn", "gl", "tc", "in", "lj", "ys", "u"]
         .into_iter()
         .find_map(|suffix| base.strip_suffix(suffix))
     {
         base = stripped;
     }
     match base {
-        "n66" | "m2345b1" | "m2346b1" => Some("xmb9"),
-        "n67" | "m2401b1" | "m2402b1" => Some("xmb9p"),
-        "o66" | "m2456b1" | "m2457b1" | "m2458b1" | "m2459b1" => Some("xmb10"),
-        "p67" | "m2551b1" | "m2552b1" | "m2553b1" => Some("xmb10p"),
-        "q66" | "m2616b1" | "m2617b1" | "m2618b1" | "m2619b1" => Some("xmb11"),
+        "n66" | "n66nfc" | "m2345b1" | "m2346b1" => Some("xmb9"),
+        "n67" | "n67nfc" | "m2401b1" | "m2402b1" => Some("xmb9p"),
+        "o66" | "m2457b1" | "m2458b1" | "m2459b1" => Some("xmb10"),
+        "o66nfc" | "m2456b1" => Some("xmb10nfc"),
+        "p67" | "p67nfc" | "m2551b1" | "m2552b1" | "m2553b1" => Some("xmb10p"),
+        "q66" | "m2616b1" | "m2618b1" | "m2619b1" => Some("xmb11"),
+        "q66nfc" | "m2617b1" => Some("xmb11nfc"),
         "o65" | "m2427w1" => Some("xmrw5"),
         "o65m" | "m2428w1" => Some("xmrw5xring"),
         "p65" | "m2445w1" | "m2523w1" | "m2560w1" => Some("xmrw6"),
-        "n62" | "n62s" => Some("xmws3"),
-        "o62" | "o62m" => Some("xmws4"),
-        "p62" => Some("xmws5"),
+        "n62" | "m2313w1" | "m2311w1" | "m2323w1" => Some("xmws3"),
+        "n62s" | "n62sw" | "m2312w1" => Some("xmws4sport"),
+        "o62" | "m2425w1" | "m2424w1" => Some("xmws4"),
+        "o62m" | "m2426w1" => Some("xmws4xring"),
+        "o63" | "o63w" | "m2502w1" => Some("xmws441"),
+        "p62" | "m2530w1" | "m2517w1" => Some("xmws5"),
+        "q63" | "m2606w1" | "m2607w1" => Some("xmws541"),
+        "o61" | "o61w" | "m2501w1" | "m2505w1" => Some("xmw5"),
         _ => None,
     }
 }
@@ -1950,14 +1978,21 @@ fn xiaomi_firmware_code_for_device_code(code: &str) -> Option<&'static str> {
         "xmb9" => Some("n66"),
         "xmb9p" => Some("n67"),
         "xmb10" => Some("o66"),
+        "xmb10nfc" => Some("o66nfc"),
         "xmb10p" => Some("p67"),
         "xmb11" => Some("q66"),
+        "xmb11nfc" => Some("q66nfc"),
         "xmrw5" => Some("o65"),
         "xmrw5xring" => Some("o65m"),
         "xmrw6" => Some("p65"),
         "xmws3" => Some("n62"),
         "xmws4" => Some("o62"),
+        "xmws4sport" => Some("n62s"),
+        "xmws4xring" => Some("o62m"),
+        "xmws441" => Some("o63"),
         "xmws5" => Some("p62"),
+        "xmws541" => Some("q63"),
+        "xmw5" => Some("o61"),
         _ => None,
     }
 }
@@ -1977,12 +2012,40 @@ fn is_xiaomi_cm_model_token(value: &str) -> bool {
 pub(crate) fn xiaomi_hardware_device_code(model: &str, product_device: &str) -> Option<&'static str> {
     match (xiaomi_hardware_token(model), xiaomi_hardware_token(product_device)) {
         (Some(model), Some(product_device)) => {
-            let model = xiaomi_code_from_hardware_token(&model)?;
-            (xiaomi_code_from_hardware_token(&product_device) == Some(model)).then_some(model)
+            let a = xiaomi_code_from_hardware_token(&model)?;
+            let b = xiaomi_code_from_hardware_token(&product_device)?;
+            // NFC 手环也会上报同代通用产品代号。只有通用代号可细化，两个具体硬件型号冲突时拒绝。
+            match (a, b) {
+                ("xmb10", "xmb10nfc") | ("xmb11", "xmb11nfc") if !is_xiaomi_cm_model_token(&model) => Some(b),
+                ("xmb10nfc", "xmb10") | ("xmb11nfc", "xmb11") if !is_xiaomi_cm_model_token(&product_device) => Some(a),
+                _ => (a == b).then_some(a),
+            }
         }
         (Some(token), None) | (None, Some(token)) => xiaomi_code_from_hardware_token(&token),
         (None, None) => None,
     }
+}
+
+/// 仅用于扫描配对与屏幕预览。安装原生包时不能以蓝牙商品名替代硬件型号。
+pub(crate) fn xiaomi_watch_name_code(value: &str) -> Option<&'static str> {
+    let compact = value.to_ascii_lowercase().replace(|c: char| c.is_whitespace() || matches!(c, '_' | '-'), "");
+    let name = ["小米手表", "小米watch", "xiaomiwatch", "miwatch"]
+        .into_iter().find_map(|prefix| compact.strip_prefix(prefix))?;
+    match name {
+        n if n.starts_with("s4") && n.contains("41mm") => Some("xmws441"),
+        n if n.starts_with("s4") && (n.contains("15周年") || n.contains("15th") || n.contains("玄戒")) => Some("xmws4xring"),
+        n if n.starts_with("s4sport") => Some("xmws4sport"),
+        n if n.starts_with("s4") => Some("xmws4"),
+        n if n.starts_with("s5") && (n.contains("41mm") || n.contains("透明版")) => Some("xmws541"),
+        n if n.starts_with("s5") => Some("xmws5"),
+        n if n.starts_with('5') => Some("xmw5"),
+        _ => None,
+    }
+}
+
+pub(crate) fn supports_native_bin(code: &str) -> bool {
+    matches!(code, "xmb9" | "xmb9p" | "xmb10" | "xmb10nfc" | "xmb10p" | "xmb11" | "xmb11nfc"
+        | "xmrw5" | "xmrw5xring" | "xmrw6")
 }
 
 #[derive(serde::Deserialize)]
@@ -2017,15 +2080,14 @@ impl FirmwareTarget {
         let expected_code = match self.device_code.as_str() {
             "xmb9nfc" | "xmb9tc" => "xmb9",
             "xmb9pnfc" | "xmb9ptc" => "xmb9p",
-            "xmb10nfc" | "xmb10tc" => "xmb10",
+            "xmb10tc" => "xmb10",
             "xmb10pnfc" | "xmb10ptc" => "xmb10p",
-            "xmb11nfc" | "xmb11tc" => "xmb11",
+            "xmb11tc" => "xmb11",
             code => code,
         };
         let resolved = xiaomi_hardware_device_code(model, product_device);
         match resolved {
-            Some(code @ ("xmb9" | "xmb9p" | "xmb10" | "xmb10p" | "xmb11" | "xmrw5" | "xmrw5xring" | "xmrw6"))
-                if code == expected_code => Ok(()),
+            Some(code) if supports_native_bin(code) && code == expected_code => Ok(()),
             _ => Err(format!(
                 "原生应用包体不适配当前设备型号（resolved={resolved:?}, expected={expected_code}, model={model}, product_device={product_device}）"
             )),
@@ -2036,16 +2098,16 @@ impl FirmwareTarget {
     /// 若蓝牙只返回 MxxxxB1/W1 硬件型号码且 product_device 为空，归一为内部固件代号，
     /// 保证在旧版服务端尚未收录该 Mxxxx 型号码时也能正常通过下载校验。
     pub(crate) fn download_device_model(&self) -> &str {
-        if xiaomi_hardware_device_code("", &self.product_device).is_some()
+        let resolved = xiaomi_hardware_device_code(&self.model, &self.product_device);
+        if resolved.is_some() && xiaomi_hardware_device_code("", &self.product_device) == resolved
             && !is_xiaomi_cm_model_token(&self.product_device)
         {
             &self.product_device
-        } else if xiaomi_hardware_device_code(&self.model, "").is_some()
+        } else if resolved.is_some() && xiaomi_hardware_device_code(&self.model, "") == resolved
             && !is_xiaomi_cm_model_token(&self.model)
         {
             &self.model
-        } else if let Some(code) = xiaomi_hardware_device_code(&self.model, &self.product_device)
-            .and_then(xiaomi_firmware_code_for_device_code)
+        } else if let Some(code) = resolved.and_then(xiaomi_firmware_code_for_device_code)
         {
             code
         } else if xiaomi_hardware_device_code("", &self.product_device).is_some() {
@@ -2077,7 +2139,7 @@ fn check_native_battery(battery: Option<u32>) -> Result<(), String> {
     Ok(())
 }
 
-fn check_native_storage(free_bytes: Option<u64>, package_bytes: usize) -> Result<(), String> {
+pub(crate) fn check_native_storage(free_bytes: Option<u64>, package_bytes: usize) -> Result<(), String> {
     if let Some(free) = free_bytes {
         let need = package_bytes as u64;
         if package_bytes > 0 && free < need {
@@ -2116,13 +2178,13 @@ mod firmware_target_tests {
             ("miwear.watch.n66tc", Some("xmb9")),
             ("miwear.watch.n67nfc", Some("xmb9p")),
             ("miwear.watch.o66cn", Some("xmb10")),
-            ("miwear.watch.o66nfc", Some("xmb10")),
+            ("miwear.watch.o66nfc", Some("xmb10nfc")),
             ("miwear.watch.o66tc", Some("xmb10")),
             ("miwear.watch.o66lj", Some("xmb10")),
             ("miwear.watch.p67cn", Some("xmb10p")),
             ("miwear.watch.p67tc", Some("xmb10p")),
             ("miwear.watch.q66cn", Some("xmb11")),
-            ("miwear.watch.q66nfc", Some("xmb11")),
+            ("miwear.watch.q66nfc", Some("xmb11nfc")),
             ("miwear.watch.q66tc", Some("xmb11")),
             ("miwear.watch.q66u", Some("xmb11")),
             ("miwear.watch.q66ys", Some("xmb11")),
@@ -2130,14 +2192,29 @@ mod firmware_target_tests {
             ("miwear.watch.o65m", Some("xmrw5xring")),
             ("miwear.watch.o65mcn", Some("xmrw5xring")),
             ("miwear.watch.p65gl", Some("xmrw6")),
-            ("miwear.watch.n62s", Some("xmws3")),
+            ("miwear.watch.n62s", Some("xmws4sport")),
+            ("M2312W1", Some("xmws4sport")),
             ("mijia.watch.o62", Some("xmws4")),
-            ("mijia.watch.o62m", Some("xmws4")),
+            ("M2425W1", Some("xmws4")),
+            ("M2424W1", Some("xmws4")),
+            ("mijia.watch.o62m", Some("xmws4xring")),
+            ("M2426W1", Some("xmws4xring")),
+            ("miwear.watch.o63gl", Some("xmws441")),
+            ("M2502W1", Some("xmws441")),
             ("miwear.watch.p62", Some("xmws5")),
             ("miwear.watch.p62lte", Some("xmws5")),
+            ("M2530W1", Some("xmws5")),
+            ("M2517W1", Some("xmws5")),
+            ("miwear.watch.q63", Some("xmws541")),
+            ("miwear.watch.q63gl", Some("xmws541")),
+            ("M2606W1", Some("xmws541")),
+            ("M2607W1", Some("xmws541")),
+            ("miwear.watch.o61", Some("xmw5")),
+            ("miwear.watch.o61lte", Some("xmw5")),
+            ("M2501W1", Some("xmw5")),
+            ("M2505W1", Some("xmw5")),
             ("miwear.watch.q65acn", None),
-            ("miwear.watch.q63", None),
-            ("miwear.watch.o61", None),
+            ("miwear.watch.q63mystery", None),
             ("lchz.watch.m67", None),
             ("lchz.watch.m66", None),
             ("miwear.watch.p623", None),
@@ -2151,7 +2228,13 @@ mod firmware_target_tests {
         assert_eq!(xiaomi_hardware_device_code("miwear.watch.o65cn", "o65m"), None);
         assert_eq!(xiaomi_hardware_device_code("miwear.watch.q63", "q66"), None);
         assert_eq!(xiaomi_hardware_device_code("Xiaomi Smart Band 11", "Q66YS"), Some("xmb11"));
-        assert_eq!(xiaomi_hardware_device_code("miwear.watch.q66nfccn", "q66"), Some("xmb11"));
+        assert_eq!(xiaomi_hardware_device_code("miwear.watch.q66nfccn", "q66"), Some("xmb11nfc"));
+        assert_eq!(xiaomi_hardware_device_code("q66", "M2617B1"), Some("xmb11nfc"));
+        assert_eq!(xiaomi_hardware_device_code("M2456B1", "o66"), Some("xmb10nfc"));
+        assert_eq!(xiaomi_hardware_device_code("M2457B1", "o66nfc"), None);
+        assert_eq!(xiaomi_hardware_device_code("M2617B1", "M2616B1"), None);
+        assert_eq!(xiaomi_hardware_device_code("M2606W1", "p62"), None);
+        assert_eq!(xiaomi_hardware_device_code("Xiaomi Watch S5", "q63"), Some("xmws541"));
     }
 
     #[test]
@@ -2160,7 +2243,12 @@ mod firmware_target_tests {
         for (device_code, model, product_device, accepted) in [
             ("xmb9nfc", "miwear.watch.n66nfccn", "n66", true),
             ("xmb10nfc", "miwear.watch.o66nfc", "o66", true),
-            ("xmb11nfc", "Xiaomi Smart Band 11", "q66ys", true),
+            ("xmb11nfc", "Xiaomi Smart Band 11", "q66ys", false),
+            ("xmb11nfc", "M2617B1", "q66", true),
+            ("xmb11", "M2617B1", "q66", false),
+            ("xmb10", "miwear.watch.o66nfc", "o66", false),
+            ("xmb10nfc", "M2457B1", "o66", false),
+            ("xmws541", "M2606W1", "q63", false),
             ("xmrw5xring", "miwear.watch.o65mcn", "o65m", true),
             ("xmrw5", "miwear.watch.o65mcn", "o65m", false),
             ("xmb11", "miwear.watch.q66ys", "o66", false),
@@ -2178,7 +2266,8 @@ mod firmware_target_tests {
             };
             assert_eq!(target.verify_info(model, product_device, version).is_ok(), accepted, "{device_code} {model}");
             if accepted {
-                assert_eq!(target.download_device_model(), product_device);
+                let download = target.download_device_model();
+                assert_eq!(xiaomi_hardware_device_code(download, ""), xiaomi_hardware_device_code(model, product_device));
             }
             assert!(target.verify_info(model, product_device, "3.101.044").is_err());
             assert!(target.verify_info("changed model", product_device, version).is_err());
@@ -2199,12 +2288,12 @@ mod firmware_target_tests {
             ("xmb9", "M2346B1", "n66"),
             ("xmb9p", "M2401B1", "n67"),
             ("xmb9p", "M2402B1", "n67"),
-            ("xmb10", "M2456B1", "o66"),
+            ("xmb10nfc", "M2456B1", "o66nfc"),
             ("xmb10", "M2457B1", "o66"),
             ("xmb10p", "M2551B1", "p67"),
             ("xmb10p", "M2553B1", "p67"),
             ("xmb11", "M2616B1", "q66"),
-            ("xmb11", "M2617B1", "q66"),
+            ("xmb11nfc", "M2617B1", "q66nfc"),
             ("xmrw5", "M2427W1", "o65"),
             ("xmrw5xring", "M2428W1", "o65m"),
             ("xmrw6", "M2523W1", "p65"),
@@ -2643,11 +2732,14 @@ async fn install_vivo_payload(
 
 /// vivo 安装进度事件（与小米同一条 `wf-install-progress`）。
 /// 节流：每 1% 或最后一条才发（vivo 分片多，不节流会把 WebView 淹掉）。
-fn vivo_progress_sink(app: &tauri::AppHandle) -> Option<Arc<dyn Fn(u64, u64) + Send + Sync>> {
-
+fn vivo_progress_sink(
+    app: &tauri::AppHandle,
+    stats: Arc<parking_lot::Mutex<(u64, u64)>>,
+) -> Option<Arc<dyn Fn(u64, u64) + Send + Sync>> {
     let app_handle = app.clone();
     let last_emit = std::sync::atomic::AtomicU64::new(0);
     Some(Arc::new(move |sent, total| {
+        *stats.lock() = (sent, total);
         let pct = if total > 0 {
             (sent as f64 / total as f64) as f32
         } else {
@@ -2672,11 +2764,11 @@ fn vivo_progress_sink(app: &tauri::AppHandle) -> Option<Arc<dyn Fn(u64, u64) + S
 /// 不带这一份就看不到到底卡在 push / trigger / wait 哪一步。
 fn vivo_stage_sink(
     app: &tauri::AppHandle,
-    base: serde_json::Value,
     last_stage: Arc<std::sync::Mutex<Option<&'static str>>>,
 ) -> corelib::device::watchface::VivoStageCb {
     use corelib::device::watchface::VivoInstallStage;
     let app = app.clone();
+    let trace_id = trace::current_id();
     Arc::new(move |stage| {
         let name = match stage {
             VivoInstallStage::PushStarted => "push",
@@ -2688,11 +2780,7 @@ fn vivo_stage_sink(
         if let Ok(mut slot) = last_stage.lock() {
             *slot = Some(name);
         }
-        let mut ctx = base.clone();
-        if let Some(obj) = ctx.as_object_mut() {
-            obj.insert("phase".to_string(), serde_json::json!(name));
-        }
-        crate::diag::set_context("install", ctx);
+        crate::diag::update_install_stage(trace_id.as_deref(), name);
         emit_install_event(
             &app,
             "wf-install-stage",
@@ -2722,6 +2810,11 @@ fn humanize_vivo_install_error(err: &str) -> String {
             "传输阶段"
         };
         return format!("传输中断，手表在{stage}没有回复。请重新连接手表后重试");
+    }
+    if err.contains("Vivo dial install response not received")
+        || err.contains("Vivo BleAppInstallReq response not received")
+    {
+        return "安装未确认，手表没有及时回复。请先在手表上查看是否已装上，避免重复安装".into();
     }
     if err.contains("vivo_install:result_timeout") {
         if err.contains("(quickapp)") {
@@ -2771,6 +2864,22 @@ pub(crate) fn vivo_install_error_kind(raw: &str) -> Option<&'static str> {
     None
 }
 
+pub(crate) fn record_vivo_dial_result(
+    stage: &str,
+    (sent, total): (u64, u64),
+    error: Option<&str>,
+) {
+    let details = json!({
+        "ok": error.is_none(), "last_stage": stage, "sent_bytes": sent, "total_bytes": total,
+        "error": error.map(|raw| trace::safe_text(raw, 450)),
+    });
+    trace::stage("vivo_dial_result", details.clone());
+    let mut context = details;
+    context["phase"] = json!(if error.is_some() { "failed" } else { "done" });
+    context["error_code"] = json!(error.map(|raw| vivo_install_error_kind(raw).unwrap_or("vivo_install_failed")));
+    crate::diag::update_context("install", context);
+}
+
 /// vivo 表盘安装：只吃 rpk（manifest 里有 router.watchfaces），走 file_v2 + DialInstall。
 async fn install_vivo_dial(
     app: &tauri::AppHandle,
@@ -2782,9 +2891,14 @@ async fn install_vivo_dial(
     if rewrite_watchface_id.is_some() {
         return Err("vivo 表盘不支持复写表盘 ID".to_string());
     }
+    let bytes = file_data.len() as u64;
     let (dial_id, package, version_name, version_code) =
-        crate::vivo::inspect_dial(&file_data).map_err(|e| format!("表盘文件解析失败：{e:#}"))?;
+        crate::vivo::inspect_dial(&file_data).map_err(|e| {
+            record_vivo_dial_result("inspect", (0, bytes), Some(&format!("{e:#}")));
+            format!("表盘文件解析失败：{e:#}")
+        })?;
     if dial_id == 0 {
+        record_vivo_dial_result("inspect", (0, bytes), Some("dial_id resolved to 0"));
         return Err("表盘文件缺少有效的表盘 ID".to_string());
     }
     log::info!(
@@ -2801,31 +2915,20 @@ async fn install_vivo_dial(
         "bytes": file_data.len(),
         "phase": "push",
     });
-    crate::diag::set_context("install", base.clone());
-
-    let progress = vivo_progress_sink(app);
+    crate::diag::update_context("install", base);
+    trace::stage("vivo_dial_push", json!({"bytes": bytes}));
+    let stats = Arc::new(parking_lot::Mutex::new((0, bytes)));
+    let progress = vivo_progress_sink(app, stats.clone());
     let last_stage: Arc<std::sync::Mutex<Option<&'static str>>> =
         Arc::new(std::sync::Mutex::new(None));
-    let stage = Some(vivo_stage_sink(
-        app,
-        base.clone(),
-        Arc::clone(&last_stage),
-    ));
-    crate::vivo::install_dial(addr, file_data, progress, stage)
-        .await
-        .map_err(|e| {
-            let mapped = humanize_vivo_install_error(&format!("{e:#}"));
-            let mut ctx = base.clone();
-            if let Some(obj) = ctx.as_object_mut() {
-                obj.insert("phase".to_string(), serde_json::json!("failed"));
-                obj.insert("error_code".to_string(), serde_json::json!(mapped));
-                if let Some(stage) = last_stage.lock().ok().and_then(|g| *g) {
-                    obj.insert("last_stage".to_string(), serde_json::json!(stage));
-                }
-            }
-            crate::diag::set_context("install", ctx);
-            format!("安装失败：{mapped}")
-        })?;
+    let stage = Some(vivo_stage_sink(app, Arc::clone(&last_stage)));
+    let result = crate::vivo::install_dial(addr, file_data, progress, stage).await;
+    let phase = last_stage.lock().ok().and_then(|g| *g).unwrap_or("push");
+    let raw = result.err().map(|e| format!("{e:#}"));
+    record_vivo_dial_result(phase, *stats.lock(), raw.as_deref());
+    if let Some(error) = raw {
+        return Err(format!("安装失败：{}", humanize_vivo_install_error(&error)));
+    }
     Ok(Some(dial_id.to_string()))
 }
 
@@ -2868,14 +2971,8 @@ async fn install_vivo_quick_app(
         "version_code": manifest.version_code, "bytes": file_data.len(),
     }));
     let stats = Arc::new(parking_lot::Mutex::new((0, 0)));
-    let progress = vivo_progress_sink(app);
-    let progress_stats = stats.clone();
-    let result = crate::vivo::install_quick_app(addr, file_data, Some(Arc::new(move |sent, total| {
-        *progress_stats.lock() = (sent, total);
-        if let Some(report) = &progress {
-            report(sent, total);
-        }
-    }))).await;
+    let progress = vivo_progress_sink(app, stats.clone());
+    let result = crate::vivo::install_quick_app(addr, file_data, progress).await;
     let (sent, total) = *stats.lock();
     crate::diag::trace::stage("vivo_quickapp_result", serde_json::json!({
         "ok": result.is_ok(), "sent_bytes": sent, "total_bytes": total,
@@ -3218,14 +3315,12 @@ async fn install_file_bytes_inner(
             .map(str::trim)
             .unwrap_or_default();
         let code = xiaomi_hardware_device_code(model, product);
-        let native_supported = matches!(
-            code,
-            Some("xmb9" | "xmb9p" | "xmb10" | "xmb10p" | "xmb11" | "xmrw5" | "xmrw5xring" | "xmrw6")
-        );
-        if !native_supported || fw.is_empty() {
-            return Err(
-                "当前设备暂不支持表盘原生应用，或未能读取精确型号与固件，已暂停本地安装".to_string(),
-            );
+        let code = code.ok_or("暂时无法读取手环硬件型号和固件")?;
+        if !supports_native_bin(code) {
+            return Err("当前设备暂不支持表盘原生应用".into());
+        }
+        if fw.is_empty() {
+            return Err("暂时无法读取手环硬件型号和固件".into());
         }
         check_native_battery_ready(addr).await?;
         check_native_storage(free_before, install_bytes)?;
@@ -3585,7 +3680,7 @@ const INSTALL_PREPARE_FAILED: &str = "install prepare failed with status:";
 
 fn install_transfer_lost(reason: &str) -> bool {
     let reason = reason.to_ascii_lowercase();
-    if reason.contains(MASS_PREPARE_NOT_READY) {
+    if reason.contains(MASS_PREPARE_NOT_READY) || reason.contains("install_result_unknown:") {
         return false;
     }
     [
@@ -3696,6 +3791,7 @@ mod install_error_tests {
             assert!(prepare_retry_delays(error).is_empty(), "{error}");
         }
 
+        assert!(!install_transfer_lost("install_result_unknown: install connection interrupted"));
         assert!(!install_transfer_lost("third-party app install failed: InstallFailed"));
         assert!(!mass_prepare_can_retry("third-party app install failed: InstallFailed"));
 
@@ -3820,6 +3916,7 @@ async fn send_xiaomi_install(
 
     let transfer = tokio::time::timeout(std::time::Duration::from_secs(600), install_future);
     tokio::pin!(transfer);
+    let mut sent = false;
     let result = loop {
         tokio::select! {
             result = &mut transfer => {
@@ -3829,6 +3926,7 @@ async fn send_xiaomi_install(
                 };
             }
             Some(payload) = progress_rx.recv() => {
+                sent |= payload.progress >= 1.0;
                 if let Ok(payload) = serde_json::to_value(payload) {
                     crate::diag::trace::progress("xiaomi_mass_progress", payload.clone());
                     emit_install_event(app, "wf-install-progress", payload);
@@ -3838,6 +3936,7 @@ async fn send_xiaomi_install(
     };
     progress_rx.close();
     while let Ok(payload) = progress_rx.try_recv() {
+        sent |= payload.progress >= 1.0;
         if let Ok(payload) = serde_json::to_value(payload) {
             crate::diag::trace::progress("xiaomi_mass_progress", payload.clone());
             emit_install_event(app, "wf-install-progress", payload);
@@ -3846,6 +3945,15 @@ async fn send_xiaomi_install(
     if let Some(profiler) = transport_profiler.as_ref() {
         record_transport_profile(&profiler.stop(), profile_file_len, result.is_ok());
     }
+    // 同一个断连错误可能发生在准备、传输或收尾。仅收完全部进度后标记结果未知。
+    let result = result.map_err(|error| {
+        if sent && (error.contains("install connection interrupted")
+            || error.contains("install session reset") || error.contains("表盘传输超时")) {
+            format!("install_result_unknown: {error}")
+        } else {
+            error
+        }
+    });
     let error = result.as_ref().err();
     let prepare_code = error.and_then(|reason| {
         let (_, response) = reason.split_once("Mass data prepare was not READY")?;
@@ -3949,6 +4057,11 @@ pub(crate) async fn uninstall_xiaomi_watchface_checked(
 
 fn replacement_error(removed: bool, backup: bool, detail: &str) -> String {
     let status = if removed { "旧表盘已从手表卸载。" } else { "请在手表上确认旧表盘是否仍在。" };
+    if detail.contains("install_result_unknown:") || detail.contains("waiting for install result")
+        || detail.contains("install result message missing") {
+        return format!("dial_replacement_interrupted: {status}install_result_unknown: {}",
+            if backup { "本机保留了旧表盘备份。" } else { "" });
+    }
     let action = if backup {
         "重连后可到作品详情点「恢复旧版到手表」，或重试安装新版。"
     } else {
@@ -4158,19 +4271,32 @@ pub struct ArchiveData {
 }
 
 fn latest_archive(dir: &std::path::Path, face_id: &str) -> Option<std::path::PathBuf> {
-    if dir.join(format!("{face_id}.native")).is_file() {
-        return None;
+    find_archive(dir, face_id).ok().flatten()
+}
+
+// 预览允许没有缓存，主动编辑则要区分没有留档和无法读取。
+fn find_archive(dir: &std::path::Path, face_id: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+    if dir.join(format!("{face_id}.native")).try_exists()? {
+        return Ok(None);
     }
-    std::fs::read_dir(dir).ok().into_iter().flatten().filter_map(|entry| {
-        let entry = entry.ok()?;
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let mut latest = None;
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
         if path.file_stem().and_then(|s| s.to_str()) != Some(face_id)
             || matches!(path.extension().and_then(|s| s.to_str()), Some("lua" | "native")) {
-            return None;
+            continue;
         }
-        let meta = entry.metadata().ok()?;
-        meta.is_file().then(|| (meta.modified().ok(), path))
-    }).max().map(|(_, path)| path)
+        let meta = entry.metadata()?;
+        if meta.is_file() {
+            latest = std::cmp::max(latest, Some((meta.modified().ok(), path)));
+        }
+    }
+    Ok(latest.map(|(_, path)| path))
 }
 
 /// 在 Rust 侧解密指定设备的留档 `.bin` 字节（仅内部命令消费，不跨 IPC 暴露给 JS）。
@@ -4190,17 +4316,22 @@ fn read_archive_plain_impl(
 ) -> Result<(Vec<u8>, String), String> {
     let dir = archive_dir(app, addr).map_err(|e| e.to_string())?;
     let _guard = ARCHIVE_WRITE.lock();
-    let hit = latest_archive(&dir, face_id);
-    let path = hit.ok_or_else(|| {
-        format!("本地没有 {face_id} 的留档（该表盘不是通过本应用安装的，请用「选择 .bin 文件」打开它）")
-    })?;
-    let raw = std::fs::read(&path).map_err(|e| format!("读取留档失败: {e}"))?;
+    let path = find_archive(&dir, face_id).map_err(|_| "读取留档失败")?
+        .ok_or("archive_missing: 本机没有这张表盘的留档")?;
+    let raw = std::fs::read(&path).map_err(|_| "读取留档失败")?;
+    if raw.is_empty() {
+        return Err("留档数据损坏".into());
+    }
     let was_plain = !crate::paid::is_sealed(&raw);
     let bytes = match paid_dir(app).and_then(|d| crate::paid::open_archive_owned(&d, raw)) {
         Ok(v) => v,
         Err(e) => {
             log::warn!("[archive] 留档解密失败 {}: {e:#}", path.display());
-            return Err("本地留档无法解密（通常是重装过应用）。到「我的资源」或「本地表盘安装」重装一次这个表盘，之后就能编辑了".into());
+            return Err(if e.to_string().contains("留档数据损坏") {
+                "留档数据损坏"
+            } else {
+                "本地留档无法解密"
+            }.into());
         }
     };
     if was_plain && upgrade_legacy {
@@ -5411,6 +5542,89 @@ pub async fn watchface_apply_edit(
     clear_album: Option<bool>,
     set_current: Option<bool>,
 ) -> Result<ApplyEditReport, String> {
+    with_edit_lock(&addr, watchface_apply_edit_locked(app, addr.clone(), face_id, style,
+        style_color_index, slot_choices, slot_defaults, photo_png_b64, photos_png_b64,
+        album_mode, clear_album, set_current)).await
+}
+
+async fn with_edit_lock<T>(
+    addr: &str,
+    edit: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let _lock = crate::plugin::device_transfer_lock(addr).try_lock_owned()
+        .map_err(|_| "设备正在传输，请稍后再编辑".to_string())?;
+    edit.await
+}
+
+// 对没有回传标识的设备，底层按连接隔离超时回执。若回传，必须与这次声明一致。
+fn check_uploaded_image(
+    result: &corelib::device::watchface::BgImageResultInfo,
+    face_id: &str,
+    md5: &str,
+) -> Result<(), String> {
+    if result.code == 0
+        && ((!result.id.is_empty() && result.id != face_id)
+            || (!result.background_image.is_empty()
+                && !result.background_image.eq_ignore_ascii_case(md5)))
+    {
+        return Err("手表回报的表盘或背景图与本次上传不符，请刷新后重试".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn background_success_must_match_the_declared_image_when_identified() {
+    use corelib::device::watchface::BgImageResultInfo;
+    let result = |id: &str, image: &str| BgImageResultInfo {
+        code: 0, id: id.into(), background_image: image.into(),
+    };
+    assert!(check_uploaded_image(&result("A", "ab"), "B", "ab").is_err());
+    assert!(check_uploaded_image(&result("B", "aa"), "B", "ab").is_err());
+    assert!(check_uploaded_image(&result("B", "AB"), "B", "ab").is_ok());
+    assert!(check_uploaded_image(&result("", ""), "B", "ab").is_ok());
+}
+
+fn edit_error(stage: &str, error: &str) -> String {
+    if error.contains("timed out") {
+        format!("{stage}超时，请检查手表连接后重试")
+    } else {
+        format!("{stage}失败，{error}")
+    }
+}
+
+#[tokio::test]
+async fn edit_timeout_releases_device_for_immediate_retry() {
+    let addr = "edit-timeout-test";
+    for stage in ["表盘编辑", "背景图上传"] {
+        let result = with_edit_lock(addr, async {
+            assert!(crate::plugin::device_transfer_lock(addr).try_lock_owned().is_err());
+            tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
+                .await.map_err(|_| edit_error(stage, "timed out after 30 seconds"))
+        }).await;
+        assert_eq!(result.unwrap_err(), format!("{stage}超时，请检查手表连接后重试"));
+        let pending = with_edit_lock(addr, async {
+            Err::<(), _>(edit_error(stage, "上一笔操作仍在等待手表回执，请稍候或重连手表后再试"))
+        }).await.unwrap_err();
+        assert!(pending.contains("重连手表"));
+        with_edit_lock(addr, async { Ok(()) }).await.unwrap();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watchface_apply_edit_locked(
+    app: tauri::AppHandle,
+    addr: String,
+    face_id: String,
+    style: Option<String>,
+    style_color_index: Option<u32>,
+    slot_choices: Option<std::collections::HashMap<u32, u32>>,
+    slot_defaults: Option<std::collections::HashMap<u32, u32>>,
+    photo_png_b64: Option<String>,
+    photos_png_b64: Option<Vec<String>>,
+    album_mode: Option<String>,
+    clear_album: Option<bool>,
+    set_current: Option<bool>,
+) -> Result<ApplyEditReport, String> {
     use corelib::device::watchface::{
         self, WatchfaceEditParams, EditImageGroup, EditSlotItem,
     };
@@ -5648,7 +5862,7 @@ pub async fn watchface_apply_edit(
     }
     let first = watchface::edit_watchface(addr.clone(), params)
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| edit_error("表盘编辑", &format!("{e:#}")))?;
     log::info!(
         "[edit] response: code={} can_accept={} slice={} (support_group={}) order={:?}",
         first.code,
@@ -5699,7 +5913,7 @@ pub async fn watchface_apply_edit(
             })),
         )
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| edit_error("背景图上传", &format!("{e:#}")))?;
         log::info!(
             "[edit] bg image #{idx} result: code={} id={} md5={} (声明 md5={})",
             result.code,
@@ -5707,6 +5921,7 @@ pub async fn watchface_apply_edit(
             result.background_image,
             md5
         );
+        check_uploaded_image(&result, &face_id, &md5)?;
         image_code = Some(result.code);
         if !result.background_image.is_empty() {
             image_md5 = result.background_image.clone();
@@ -6037,9 +6252,11 @@ pub async fn watchface_sync_slots(
 
     // 5) 复用现有编辑通道下发；设备未上报 / 刚装完表盘列表还没刷新等失败
     //    先等 900ms 自动重试一次，仍失败才降级返回，绝不影响已经成功的安装结果。
+    // 安装完成后的独立命令，重试与核对共用同一把锁，内部编辑不能重复加锁。
+    let _lock = crate::plugin::device_transfer_lock(&addr).lock_owned().await;
     let mut last_err = String::new();
     for attempt in 0..2 {
-        match watchface_apply_edit(
+        match watchface_apply_edit_locked(
             app.clone(),
             addr.clone(),
             target_face_id.clone(),
@@ -6376,7 +6593,7 @@ mod rpk_tests {
         };
         assert_eq!(check(&vivo, true).unwrap(), name);
         assert!(crate::vivo::is_quick_app_rpk(&vivo));
-        // vivo 允许带连字符的包名，不能套用小米的包名规则。
+        // vivo 快应用仍走独立的安装包检查。
         let hyphen = make_rpk(&[
             ("manifest.json", r#"{"package":"com.wristry.vivo-demo","versionCode":1}"#),
             ("com.wristry.vivo-demo.vru", "vivo union file"),
@@ -6384,6 +6601,28 @@ mod rpk_tests {
         let expected = "com.wristry.vivo-demo";
         assert_eq!(super::paid_quick_app_package(&hyphen, true, Some(expected), None).unwrap(), expected);
         assert_eq!(check(&xiaomi, false).unwrap(), name);
+        for package in [
+            "com.SkillMan.Xiaomi-Vela.watch.happy-match",
+            "com.deathagain.vela.212x520",
+            "com.SkillMan.wrist-chessroom",
+            "com.openblack.mahjong-next",
+            "com.openblack.24point",
+            "cn.waijade.Isotope.2048",
+        ] {
+            let manifest = serde_json::json!({ "package": package, "versionCode": 1 }).to_string();
+            let data = make_rpk(&[("manifest.json", &manifest), ("app.js", "")]);
+            assert_eq!(rpk_package_name(&data).as_deref(), Some(package));
+            assert_eq!(
+                super::paid_quick_app_package(&data, false, Some(package), Some(package)).unwrap(),
+                package
+            );
+        }
+        for (declared, selected) in [(name, "com.other.app"), ("com.other.app", name)] {
+            assert_eq!(
+                super::paid_quick_app_package(&xiaomi, false, Some(declared), Some(selected)).unwrap_err(),
+                "快应用安装包的包名不匹配"
+            );
+        }
         assert!(check(&vivo, false).is_err());
         assert!(check(&xiaomi, true).is_err());
         for is_vivo in [true, false] {
@@ -6392,6 +6631,24 @@ mod rpk_tests {
         }
         assert!(super::paid_quick_app_package(&vivo, true, Some("other"), Some(name)).is_err());
         assert!(super::paid_quick_app_package(&vivo, true, Some(name), Some("other")).is_err());
+    }
+
+    #[test]
+    fn rpk_package_name_trims_manifest_and_rejects_invalid_names() {
+        let raw = " com.SkillMan.wrist-chessroom ";
+        assert!(!pluginsystem::device_transfer::valid_quickapp_package_name(raw));
+        let manifest = serde_json::json!({ "package": raw }).to_string();
+        let data = make_rpk(&[("manifest.json", &manifest)]);
+        assert_eq!(rpk_package_name(&data).as_deref(), Some(raw.trim()));
+        assert_eq!(super::paid_quick_app_package(&data, false, Some(raw.trim()), None).unwrap(), raw.trim());
+
+        let too_long = format!("a.{}", "b".repeat(159));
+        for name in ["../com.app", "com.a/b", "com.a\\b", "com.a\0b", "com.a\nb", &too_long] {
+            let manifest = serde_json::json!({ "package": name }).to_string();
+            let data = make_rpk(&[("manifest.json", &manifest)]);
+            assert_eq!(rpk_package_name(&data), None, "{name:?}");
+            assert!(super::paid_quick_app_package(&data, false, None, None).is_err());
+        }
     }
 
     #[test]

@@ -277,26 +277,14 @@ async fn transport_connect(addr: &str, ct: ConnectType, attempt: &ConnectionAtte
         return Err(crate::bridge::CONNECT_CANCELLED.into());
     }
     let addr_owned = addr.to_string();
-    let display_addr = addr.to_string();
     let native_attempt = attempt.clone();
-    let mut fut = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    let mut fut = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         if native_attempt.is_cancelled() {
             return Err(crate::bridge::CONNECT_CANCELLED.into());
         }
         let iface = bt().map_err(|e| e.to_string())?;
         // Some(false)=保留已有配对直接连接
-        iface.connect(addr_owned, ct, vec![], Some(false)).map_err(|e| match e {
-            btinterface::ConnectError::DeviceNotFound => format!(
-                "手机没有发现这台手表（{display_addr}）。\
-                 请确认：① 手表已用「vivo 健康」连接过；\
-                 ② vivo 健康已从最近任务退出、没占着手表；\
-                 ③ 本应用的「附近的设备」与「定位」权限已允许"
-            ),
-            btinterface::ConnectError::TargetRejected => format!(
-                "手表没有接受连接（{display_addr}）。请确认 vivo 健康没有正在连接它"
-            ),
-            other => format!("蓝牙连接失败（{display_addr}）：{other}"),
-        })
+        Ok(iface.connect(addr_owned, ct, vec![], Some(false)))
     });
     let result = attempt.run(async {
         tokio::time::timeout(Duration::from_secs(20), &mut fut).await
@@ -307,7 +295,26 @@ async fn transport_connect(addr: &str, ct: ConnectType, attempt: &ConnectionAtte
         let _ = fut.await;
         transport_close(addr).await;
     }
-    result?.map_err(|e| e.to_string())?
+    // 回到连接任务后再翻译，阻塞线程里没有当前操作轨迹。
+    let connected = result?.map_err(|e| e.to_string())??;
+    connected.map_err(|e| {
+        diag::trace::stage("vivo_transport_failed", serde_json::json!({
+            "transport": if ct == ConnectType::BLE { "ble" } else { "spp" },
+            "error": diag::trace::safe_text(&format!("{e:?}"), 450),
+        }));
+        match e {
+            btinterface::ConnectError::DeviceNotFound => format!(
+                "手机没有发现这台手表（{addr}）。\
+                 请确认：① 手表已用「vivo 健康」连接过；\
+                 ② vivo 健康已从最近任务退出、没占着手表；\
+                 ③ 本应用的「附近的设备」与「定位」权限已允许"
+            ),
+            btinterface::ConnectError::TargetRejected => format!(
+                "手表没有接受连接（{addr}）。请确认 vivo 健康没有正在连接它"
+            ),
+            other => format!("蓝牙连接失败（{addr}）：{other}"),
+        }
+    })
 }
 
 fn attempts_for(mode: &str) -> Vec<&'static str> {
@@ -605,7 +612,7 @@ async fn connect_session(
         log::info!("[vivo] 本地没有 openId，先做只读探测 addr={addr}");
         let info = probe_bind_info(name, addr, "auto", generation)
             .await
-            .map_err(|e| humanize_connect_error(&e))?;
+            .map_err(|e| connection_failure("vivo_bind_probe_failed", &e))?;
         save_device_meta(app, addr, Some(info.state), None);
         if info.open_id.is_empty() {
             if info.state == 0 {
@@ -655,15 +662,16 @@ async fn connect_session(
                             }),
                         );
                     }
-                    diag::set_context(
-                        "connection",
-                        serde_json::json!({ "stage": "done", "transport": attempt }),
-                    );
+                    diag::trace::stage("vivo_connected", serde_json::json!({"transport": attempt}));
                     log::info!("[vivo] 连接成功 addr={addr} mode={attempt}");
                     return Ok(info);
                 }
                 Err(err) => {
-                    log::warn!("[vivo] pass={pass} mode={attempt} 失败: {err}");
+                    let safe = diag::trace::safe_text(&err, 450);
+                    diag::trace::stage("vivo_connect_attempt_failed", serde_json::json!({
+                        "pass": pass, "transport": attempt, "error": safe,
+                    }));
+                    log::warn!("[vivo] pass={pass} mode={attempt} 失败: {safe}");
                     last_err = err;
                     transport_close(addr).await;
                     watch_open_id = snoop.watch_open_id();
@@ -683,16 +691,41 @@ async fn connect_session(
         // openId 没有变化就不再重跑第二轮：通道回退已经在上面这一轮里试过了。
         break;
     }
-    let humanized = humanize_connect_error(&last_err);
-    diag::set_context(
-        "connection",
-        serde_json::json!({ "stage": "failed", "last_error": humanized.clone() }),
-    );
-    Err(humanized)
+    Err(connection_failure("vivo_connect_failed", &last_err))
+}
+
+fn connection_failure(stage: &'static str, error: &str) -> String {
+    let safe = diag::trace::safe_text(error, 450);
+    diag::trace::stage(stage, serde_json::json!({"error": safe}));
+    if let Some(id) = diag::trace::current_id() {
+        diag::update_connection_attempt(&id, serde_json::json!({"stage": "failed", "raw_error": safe}));
+    }
+    humanize_connect_error(error)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn binding_failure_preserves_private_diagnostics_and_user_hint() {
+    let raw = "vivo watch openId does not match local openId; demo@example.invalid\nopen_id=fixture";
+    let mut id = String::new();
+    let result = diag::trace::run("device_connect", serde_json::json!({"target_brand": "vivo"}), async {
+        id = diag::trace::current_id().unwrap();
+        Err::<(), _>(connection_failure("vivo_connect_failed", raw))
+    }).await;
+    let hint = result.unwrap_err();
+    assert!(hint.contains("绑定信息与预期不一致"));
+    assert!(!hint.contains("openId"));
+    let context = diag::test_connection_context();
+    assert_eq!(context["trace_id"], id);
+    assert_eq!(context["last_error"], hint);
+    assert_eq!(context["raw_error"], "vivo watch openId does not match local openId; [已隐藏]");
 }
 
 fn humanize_connect_error(err: &str) -> String {
-    if err.contains("openId") || err.contains("open_id") || err.contains("bind reset") {
+    let lower = err.to_ascii_lowercase();
+    if ((lower.contains("openid") || lower.contains("open_id"))
+        && (lower.contains("does not match") || lower.contains("mismatch")))
+        || err.contains("bind reset") {
         return "连接被拒：手表的绑定信息与预期不一致。请确认手表是用「vivo 健康」正常绑定过的，然后重试"
             .to_string();
     }

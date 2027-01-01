@@ -1,14 +1,18 @@
+import { reportFailure } from "../app/diagnosticEvents.ts";
+import { guideUpgrade } from "../app/errorDisplay";
+import { pluginErrorText } from "./displayError";
 import { installPluginPackage } from "./usePluginInstallSheet";
 /**
  * 盘坊创作者插件系统 — 统一全屏「插件详情」页（`plugin/detail`）
  *
  * 采用经典三卡片 + 固定底部操作栏结构：
- * 1. 顶部身份区（图标、名称、作者与版本、状态标签）+ 功能介绍卡（及可选适用设备、更新说明卡）；
+ * 1. 顶部身份区（图标、名称、作者）+ 功能介绍卡（及可选适用设备、更新说明卡）；
  * 2. 权限管理折叠卡（已授权项优先，按授权范围撤销）；
  * 3. 更多信息折叠卡（统一左右对齐键值行与全宽等宽标识/校验值）；
  * 4. 固定底部大号操作栏 + 右上角更多操作菜单与返回手势保护。
  */
 import { TOPBAR_H, TopBar } from "../components/TopBar";
+import { BottomBar } from "../components/BottomBar";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import {
   ArrowSquareOut,
@@ -21,10 +25,13 @@ import {
   WarningOctagon,
 } from "@phosphor-icons/react";
 import { PfButton, PfButtonGroup, PfIconButton, PfTextButton } from "../components/Button";
-import { ActionSheet, ConfirmDialog, type ActionSheetAction } from "../components/ModalSheet";
+import { createPortal } from "react-dom";
+import { HistoryRow } from "../components/ResourceHistory";
+import { ResourceGallery } from "../components/ResourceGallery";
+import { ActionSheet, BottomSheet, SheetHeader, ConfirmDialog, type ActionSheetAction } from "../components/ModalSheet";
 import { BoundedScroll, EmptyState, LoadError, LoadingState } from "../components/PageElements";
 import { affectedWorksForPlugin } from "../app/resourceRecords";
-import { withLocalFallback } from "./pluginDetailLoader";
+import { matchingPluginVersion, withLocalFallback } from "./pluginDetailLoader";
 import { formatBytes, hasTauri } from "../tauri";
 import {
   fetchInstalledPlugins,
@@ -75,13 +82,24 @@ export interface PluginDetailPageProps {
   installedResourceName?: string | null;
   onBack: () => void;
   onOpenRun: (pluginId: string) => void;
-  onUninstalled: () => void;
+  onUninstalled: (pluginId: string) => void;
   onOpenExternalUrl: (url: string) => Promise<void>;
   backGuardRef: RefObject<(() => boolean) | null>;
   onToast?: (msg: string, kind?: "success" | "info" | "error") => void;
 }
 
-type ModalState = "menu" | "revoke-all" | "disable" | "uninstall" | null;
+type ModalState = "history" | "menu" | "revoke-all" | "disable" | "uninstall" | null;
+
+function CapabilityNotice({ notes, title = "可能使用的其他功能" }: { notes?: string[]; title?: string }) {
+  if (!notes?.length) return null;
+  return (
+    <div className="flex flex-col gap-1 [overflow-wrap:anywhere]">
+      <h3 className="pf-fs-14 font-medium">{title}</h3>
+      <p className="pf-fs-14 text-[var(--pf-i-80)] leading-relaxed">{notes.join("、")}</p>
+      <p className="pf-meta">根据插件包检测，实际使用和授权情况以操作时为准。</p>
+    </div>
+  );
+}
 
 // 仅淡出滑到标题下的插件正文，避免居中的大字与导航标题重叠。
 const detailFade = `linear-gradient(to bottom, transparent, rgba(0,0,0,.12) calc(${TOPBAR_H} - 17px), #000 calc(${TOPBAR_H} + 8px))`;
@@ -113,7 +131,6 @@ export function PluginDetailPage({
   const [busy, setBusy] = useState(false);
   const [permsExpanded, setPermsExpanded] = useState(false);
   const [techExpanded, setTechExpanded] = useState(false);
-  const [historyExpanded, setHistoryExpanded] = useState(false);
   const [modal, setModal] = useState<ModalState>(null);
 
   useEffect(() => {
@@ -131,7 +148,6 @@ export function PluginDetailPage({
   useEffect(() => {
     setPermsExpanded(false);
     setTechExpanded(false);
-    setHistoryExpanded(false);
     setModal(null);
   }, [pluginId, cleanMarketId]);
 
@@ -145,8 +161,17 @@ export function PluginDetailPage({
       try {
         // 能确定市场 ID 时，在线资料与本机状态并行获取。
         const online = cleanMarketId ? pluginDetails.load(cleanMarketId, refresh) : null;
-        const installedList = hasTauri ? await fetchInstalledPlugins().catch(() => []) : [];
+        const installedList = hasTauri ? await fetchInstalledPlugins().catch(() => null) : [];
         if (seq !== requestSeq.current) return;
+        if (!installedList) {
+          // 本机状态未知，不能让在线介绍或上次的操作栏误导用户重新安装。
+          setLocalPlugin(null);
+          setMarketDetail(null);
+          setPermSnap(null);
+          setModal(null);
+          setMarketError("无法读取本机插件，请重试");
+          return;
+        }
         let local = installedList.find(item => item.pluginId === targetLocalId)
           ?? installedList.find(item => item.name === targetLocalId) ?? null;
         const lookupId = cleanMarketId || (local
@@ -168,7 +193,8 @@ export function PluginDetailPage({
         setLocalPlugin(local);
         setMarketDetail(detail);
         setPermSnap(grants);
-        if (!detail && !local && lookupId) setMarketError("暂时无法加载插件详情，请稍后重试");
+        const upgrade = result?.status === "error" && guideUpgrade(result);
+        if (upgrade || (!detail && !local && lookupId)) setMarketError(upgrade || "暂时无法加载插件详情，请稍后重试");
       } catch {
         if (seq === requestSeq.current) setMarketError("无法读取插件详情，请稍后重试");
       } finally {
@@ -318,6 +344,13 @@ export function PluginDetailPage({
   const techWebsite =
     localPlugin?.manifest.website?.trim() || marketDetail?.website?.trim() || "";
   const techRepoUrl = marketDetail?.sourceRepoUrl?.trim() || "";
+  const viewedVersion = matchingPluginVersion(marketDetail, localPlugin);
+  const privacyUrl = viewedVersion?.privacyPolicyUrl;
+  const updateVersion = hasUpdate ? matchingPluginVersion(marketDetail, null) : null;
+  const updateNotes = updateVersion && updateVersion.id !== viewedVersion?.id &&
+    (!updateEntry?.versionId || updateEntry.versionId === updateVersion.id)
+    ? updateVersion.capabilityNotes?.filter(note => !viewedVersion?.capabilityNotes?.includes(note))
+    : undefined;
 
   const totalGrantCount = permSnap?.grants.length ?? 0;
   const hasPermissions = permissionRows.length > 0 || unknownPermissions.length > 0;
@@ -350,8 +383,8 @@ export function PluginDetailPage({
     try {
       const res = await installPluginPackage(displayName, onStage => downloadAndInstallMarketPlugin({
         marketId: targetMarketId,
-        detailOverride: marketDetail,
-        versionIdOverride: overrideVersionId ?? updateEntry?.versionId ?? null,
+        expectedVersionId: overrideVersionId ?? updateEntry?.versionId ?? marketDetail?.currentVersionId,
+        onMarketChanged: () => void loadData(),
         onStage,
       }));
       if (!res) return;
@@ -368,8 +401,9 @@ export function PluginDetailPage({
       await setPluginEnabled(localPlugin.pluginId, next);
       await loadData();
       onToast?.(next ? `已启用「${localPlugin.name}」` : `已停用「${localPlugin.name}」`);
-    } catch {
-      onToast?.("未能更改插件状态，请重试", "error");
+    } catch (error) {
+      reportFailure("plugin", next ? "enable" : "disable", error);
+      onToast?.(pluginErrorText(error, "未能更改插件状态，请重试"), "error");
     } finally {
       setBusy(false);
     }
@@ -388,8 +422,9 @@ export function PluginDetailPage({
       await loadData();
       const rule = resolvePermissionRule(grant.permission);
       onToast?.(`已撤销「${rule.name_zh}」权限`);
-    } catch {
-      onToast?.("未能撤销授权，请重试", "error");
+    } catch (error) {
+      reportFailure("plugin", "revoke", error);
+      onToast?.(pluginErrorText(error, "未能撤销授权，请重试"), "error");
     } finally {
       setBusy(false);
     }
@@ -403,8 +438,9 @@ export function PluginDetailPage({
       await revokeAllPluginPermissions(localPlugin.pluginId);
       await loadData();
       onToast?.(`已撤销「${localPlugin.name}」的全部授权`);
-    } catch {
-      onToast?.("未能撤销授权，请重试", "error");
+    } catch (error) {
+      reportFailure("plugin", "revoke_all", error);
+      onToast?.(pluginErrorText(error, "未能撤销授权，请重试"), "error");
     } finally {
       setBusy(false);
     }
@@ -417,9 +453,10 @@ export function PluginDetailPage({
     try {
       await uninstallPlugin(localPlugin.pluginId);
       onToast?.(`已卸载插件「${localPlugin.name}」`);
-      onUninstalled();
-    } catch {
-      onToast?.("未能卸载插件，请重试", "error");
+      onUninstalled(localPlugin.pluginId);
+    } catch (error) {
+      reportFailure("plugin", "uninstall", error);
+      onToast?.(pluginErrorText(error, "未能卸载插件，请重试"), "error");
     } finally {
       setBusy(false);
     }
@@ -517,7 +554,7 @@ export function PluginDetailPage({
       <BoundedScroll
         data-rb-always="1"
         data-rb-soft="1"
-        className="flex-1 no-scrollbar pf-gutter subpage-top pb-6 [overflow-wrap:anywhere]"
+        className={`pf-state-layout flex-1 no-scrollbar pf-gutter subpage-top [overflow-wrap:anywhere] ${hasContent ? "pf-action-scroll" : "pb-6"}`}
         style={{
           overscrollBehaviorY: "contain",
           scrollPaddingTop: TOPBAR_H,
@@ -526,14 +563,14 @@ export function PluginDetailPage({
         }}
       >
         {loading && !hasContent ? (
-          <LoadingState label="正在加载插件详情…" centered />
+          <LoadingState label="正在加载插件详情…" />
         ) : !hasContent ? (
           marketError ? (
             <LoadError message={marketError} onRetry={() => void loadData(undefined, true)} />
           ) : (
             <EmptyState
               title="未找到该插件"
-              icon={<Plug className="size-9" />}
+              icon={<Plug />}
               note="该插件可能已卸载或暂未上架。"
             >
               <PfButton size="md" variant="secondary" onClick={onBack}>
@@ -566,6 +603,19 @@ export function PluginDetailPage({
               </section>
             )}
 
+            <section className="flex flex-col items-center text-center pt-3 px-2">
+              <PluginIconFrame
+                src={localPlugin?.iconUrl || marketDetail?.iconUrl}
+                size={72}
+              />
+              <h1 className="mt-3.5 pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight leading-snug max-w-full [overflow-wrap:anywhere]">
+                {displayName}
+              </h1>
+              <p className="mt-1.5 pf-note max-w-full [overflow-wrap:anywhere]">{authorName}</p>
+            </section>
+
+            <ResourceGallery key={resolvedMarketId} name={displayName} items={marketDetail?.screenshots} spacing="my-1" />
+
             {/* 安全停用（Kill Switch）提醒条 */}
             {isBlocked && (
               <section
@@ -576,53 +626,11 @@ export function PluginDetailPage({
                 <div className="min-w-0 flex-1">
                   <p className="pf-fs-14 font-semibold leading-snug">该插件已触发安全停用</p>
                   <p className="pf-meta text-[var(--pf-danger)] opacity-90 mt-1 leading-relaxed">
-                    {killSwitchReason || "命中平台安全策略，已禁止安装或运行。"}
+                    {pluginErrorText(killSwitchReason, "为保护设备，已暂停此插件的安装和运行。")}
                   </p>
                 </div>
               </section>
             )}
-
-            {/* 顶部身份区：图标、名称、作者、版本与状态胶囊 */}
-            <section className="flex flex-col items-center text-center pt-3 pb-3 px-2">
-              <PluginIconFrame
-                src={localPlugin?.iconUrl || marketDetail?.iconUrl}
-                size={72}
-              />
-              <h1 className="mt-3.5 pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight leading-snug max-w-full [overflow-wrap:anywhere]">
-                {displayName}
-              </h1>
-              <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 pf-note">
-                <span>{authorName}</span>
-                {currentVersion && <span className="tabular-nums">版本 {currentVersion}</span>}
-              </div>
-
-              {(isBlocked || (localPlugin && !localPlugin.enabled) || hasUpdate) && (
-                <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
-                  {localPlugin && (
-                    <span
-                      className={`inline-flex items-center h-6 px-2.5 rounded-full pf-fs-12 font-medium leading-none ${
-                        isBlocked
-                          ? "bg-[var(--pf-danger-10)] text-[var(--pf-danger)]"
-                          : !localPlugin.enabled
-                            ? "bg-[var(--pf-bg-6)] text-[var(--pf-muted)]"
-                            : "bg-[var(--pf-ok-12)] text-[var(--pf-ok)]"
-                      }`}
-                    >
-                      {isBlocked
-                        ? "已安全停用"
-                        : !localPlugin.enabled
-                          ? "已停用"
-                          : "已安装"}
-                    </span>
-                  )}
-                  {hasUpdate && latestMarketVersion && (
-                    <span className="inline-flex items-center h-6 px-2.5 rounded-full bg-[var(--pf-amber-10)] text-[var(--pf-amber)] pf-fs-12 font-medium leading-none tabular-nums">
-                      可更新至 v{latestMarketVersion}
-                    </span>
-                  )}
-                </div>
-              )}
-            </section>
 
             {/* 卡片 1：功能介绍 */}
             {featureDescription && (
@@ -634,6 +642,17 @@ export function PluginDetailPage({
                   {featureDescription}
                 </p>
               </section>
+            )}
+
+            {currentVersion && (
+              <section className="flex items-baseline justify-between gap-3 bg-[var(--pf-card)] pf-card-border rounded-2xl px-4 py-3">
+                <h2 className="pf-fs-14 font-medium shrink-0">插件版本</h2>
+                <span className="pf-note text-right tabular-nums [overflow-wrap:anywhere]">{currentVersion}</span>
+              </section>
+            )}
+
+            {(latestChangelogText || olderVersions.length > 0) && (
+              <HistoryRow version={latestChangelogVersion?.version || latestMarketVersion} onOpen={() => setModal("history")} />
             )}
 
             {/* 可选卡片：适用设备 */}
@@ -727,73 +746,26 @@ export function PluginDetailPage({
                   )}
                 </div>
               )}
-            </section>
-
-            {/* 可选卡片：更新说明 */}
-            {(latestChangelogText || olderVersions.length > 0) && (
-              <section className="bg-[var(--pf-card)] pf-card-border rounded-3xl px-4 py-4 flex flex-col gap-2">
-                <div className="flex items-baseline justify-between gap-3">
-                  <h2 className="pf-fs-16 font-semibold text-[var(--pf-ink)] leading-snug">
-                    更新说明
-                  </h2>
-                  {latestChangelogVersion && (
-                    <span className="pf-meta tabular-nums shrink-0">
-                      v{latestChangelogVersion.version}
-                      {formatShortDate(latestChangelogVersion.createdAt)
-                        ? ` ${formatShortDate(latestChangelogVersion.createdAt)}`
-                        : ""}
-                    </span>
-                  )}
+              {Boolean(viewedVersion?.capabilityNotes?.length || updateNotes?.length) && (
+                <div className="px-4 py-3 border-t border-[var(--pf-bd-5)] flex flex-col gap-3">
+                  <CapabilityNotice notes={viewedVersion?.capabilityNotes} />
+                  <CapabilityNotice notes={updateNotes} title={`版本 ${updateVersion?.version} 可能使用的其他功能`} />
                 </div>
-
-                <p className="pf-fs-14 text-[var(--pf-i-80)] leading-relaxed whitespace-pre-line">
-                  {latestChangelogText || "暂无更新说明。"}
-                </p>
-
-                {olderVersions.length > 0 && (
-                  <div className="pt-1 border-t border-[var(--pf-bd-5)]">
-                    <PfTextButton
-                      className="w-full justify-between px-0"
-                      aria-expanded={historyExpanded}
-                      onClick={() => setHistoryExpanded((v) => !v)}
-                    >
-                      <span>
-                        {historyExpanded
-                          ? "收起历史版本"
-                          : `查看历史版本（${olderVersions.length}）`}
-                      </span>
-                      <CaretDown
-                        className={`size-4 transition-transform duration-200 ${
-                          historyExpanded ? "rotate-180" : ""
-                        }`}
-                      />
-                    </PfTextButton>
-
-                    {historyExpanded && (
-                      <div className="mt-1 rounded-2xl bg-[var(--pf-bg-4)] divide-y divide-[var(--pf-bd-5)]">
-                        {olderVersions.map((ver) => (
-                          <div key={ver.id || ver.version} className="px-3.5 py-3">
-                            <div className="flex items-baseline justify-between gap-3">
-                              <span className="pf-fs-14 font-semibold text-[var(--pf-ink)] tabular-nums">
-                                v{ver.version}
-                              </span>
-                              {formatShortDate(ver.createdAt) && (
-                                <span className="pf-meta tabular-nums shrink-0">
-                                  {formatShortDate(ver.createdAt)}
-                                </span>
-                              )}
-                            </div>
-                            <p className="pf-meta mt-1 leading-relaxed whitespace-pre-line">
-                              {ver.changelog?.trim() || "无补充说明"}
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </section>
-            )}
+              )}
+              {privacyUrl && (
+                <button
+                  type="button"
+                  onClick={() => openExternalSafely(privacyUrl)}
+                  className="w-full min-h-[48px] px-4 py-3 border-t border-[var(--pf-bd-5)] flex items-center justify-between gap-3 text-left active:bg-[var(--pf-bg-4)]"
+                >
+                  <span className="pf-fs-14 shrink-0">隐私说明</span>
+                  <span className="pf-note min-w-0 flex items-center gap-2">
+                    <span className="truncate">版本 {currentVersion}</span>
+                    <ArrowSquareOut className="size-4 shrink-0" />
+                  </span>
+                </button>
+              )}
+            </section>
 
             {/* 卡片 3：更多信息（受控折叠，统一键值对齐与全宽技术码） */}
             {hasMoreInfoContent && (
@@ -888,10 +860,7 @@ export function PluginDetailPage({
 
       {/* 固定底部操作栏 */}
       {hasContent && (
-        <div
-          data-pf-bottombar
-          className="shrink-0 bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] pf-gutter pt-3 safe-bottom-panel z-20"
-        >
+        <BottomBar variant="floating">
           {!localPlugin ? (
             isBlocked ? (
               <PfButton fullWidth size="lg" variant="secondary" disabled>
@@ -938,7 +907,7 @@ export function PluginDetailPage({
                 打开
               </PfButton>
               <PfButton
-                variant="primary"
+                variant="update"
                 disabled={busy || !resolvedMarketId}
                 onClick={() => void handleInstallOrUpdate()}
               >
@@ -956,8 +925,45 @@ export function PluginDetailPage({
               打开
             </PfButton>
           )}
-        </div>
+        </BottomBar>
       )}
+
+      {createPortal(
+        <BottomSheet plainMask open={modal === "history"} labelledBy="plugin-history-title" onClose={() => setModal(null)}
+          zIndexClass="z-[135]" maxWidthClass="max-w-md">
+          <div className="shrink-0 px-5 py-3">
+            <SheetHeader id="plugin-history-title" onClose={() => setModal(null)}>更新历史</SheetHeader>
+            <p className="pf-meta mt-0.5 pf-scroll-name pf-confirm-name no-scrollbar">{displayName}</p>
+          </div>
+          <div data-rb="y" className="min-h-0 overflow-y-auto overscroll-contain px-5 pb-4">
+            {[latestChangelogVersion, ...olderVersions].map((ver, idx) => (
+              <div key={ver?.id || idx} className="py-4 border-t border-[var(--pf-bd-5)] [overflow-wrap:anywhere]">
+                <div className="flex flex-wrap items-baseline justify-center gap-3">
+                  <span className="pf-fs-14 font-semibold tabular-nums">{ver?.version || latestMarketVersion}</span>
+                  {ver && <span className="pf-meta shrink-0">{formatShortDate(ver.createdAt)}</span>}
+                </div>
+                <p className="pf-note mt-1 leading-relaxed whitespace-pre-line">
+                  {(idx === 0 ? latestChangelogText : ver?.changelog?.trim()) || "暂无更新说明"}
+                </p>
+                {Boolean(ver?.capabilityNotes?.length) && (
+                  <div className="mt-3">
+                    <CapabilityNotice notes={ver?.capabilityNotes} />
+                  </div>
+                )}
+                {ver?.privacyPolicyUrl && (
+                  <PfTextButton
+                    className="-ml-2"
+                    aria-label={`查看版本 ${ver.version} 的隐私说明`}
+                    onClick={() => openExternalSafely(ver.privacyPolicyUrl!)}
+                  >
+                    隐私说明
+                    <ArrowSquareOut className="size-3.5 shrink-0" />
+                  </PfTextButton>
+                )}
+              </div>
+            ))}
+          </div>
+        </BottomSheet>, document.body)}
 
       {/* 更多操作菜单 */}
       <ActionSheet

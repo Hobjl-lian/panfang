@@ -32,9 +32,23 @@ body {
   color: var(--pf-ink);
   margin: 0;
   padding: 0;
+  -webkit-tap-highlight-color: transparent;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overscroll-behavior: none;
+}
+
+/* 编辑控件保留系统选择与复制。插件表单可能带行内字号，统一兜住小字号。 */
+input:read-write, textarea:read-write, [contenteditable="true"] {
+  font-size: var(--pf-input-font-size, max(16px, var(--pf-fs-16))) !important;
+}
+input:read-write, textarea, [contenteditable="true"], a[href], .select-text {
+  -webkit-user-select: text;
+  user-select: text;
+}
+img:is([alt=""], [aria-hidden="true"]):not([draggable="true"]) {
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
 }
 
 /* 交由 Miuix 物理橡皮筋接管边界拉伸，关闭 Android 12+ 系统自带的 scaleY 拉伸形变 */
@@ -69,6 +83,15 @@ body {
   box-shadow: var(--pf-dial-shadow);
 }
 
+/* 部分圆形图标的方形原图带有黑底，向圆框外多铺一点，裁掉边缘的黑色像素。 */
+.pf-round-icon-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scale(1.04);
+}
+
 /* 盖板玻璃：纯斜向反光（描边高光由 SVG 沿平滑圆角路径绘制） */
 .pf-market-dial-sheen {
   background: var(--pf-dial-glare);
@@ -91,11 +114,97 @@ body {
   --pf-enter: 280ms;
   --pf-sheet-exit: 170ms;
 }
-@keyframes pageEnter {
-  from { opacity: 0; transform: translateY(6px) scale(.985); }
-  to { opacity: 1; transform: none; }
+:root {
+  --pf-slide: cubic-bezier(.22,.80,.24,1);
+  --pf-page-curve: cubic-bezier(.28,.76,.28,1);
+  --pf-push: 280ms var(--pf-page-curve);
+  --pf-pop: 250ms var(--pf-page-curve);
+  --pf-tab-slide: 260ms var(--pf-page-curve);
 }
-.page-enter-anim, .page-return-anim { animation: pageEnter var(--pf-enter) var(--pf-glide); }
+.pf-page {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--pf-page);
+}
+[data-pf-exit], [data-pf-exit] *, [data-tab-exit], [data-tab-exit] * {
+  pointer-events: none !important;
+}
+@keyframes pageEnter { from { transform: translateX(20%); } to { transform: none; } }
+@keyframes pageExit { from { transform: none; } to { transform: translateX(20%); } }
+@keyframes pageRecede { from { transform: none; } to { transform: translateX(-10%); } }
+@keyframes pageReveal { from { transform: translateX(-10%); } to { transform: none; } }
+/* 位移全程连续。旧字已很淡时新字才起显，短暂交接避免闪出空白帧。 */
+@keyframes pageFadeOut { from { opacity: 1; } 38%, to { opacity: 0; } }
+@keyframes pageFadeIn { from, 20% { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: no-preference) {
+  .page-enter-anim, .page-exit-anim, [data-studio-motion="enter"], [data-studio-motion="exit"] {
+    z-index: 20;
+  }
+  .page-enter-anim, [data-studio-motion="enter"] {
+    animation: pageEnter var(--pf-push) both, pageFadeIn var(--pf-push) both;
+  }
+  .page-exit-anim, [data-studio-motion="exit"] {
+    animation: pageExit var(--pf-pop) both, pageFadeOut var(--pf-pop) both;
+  }
+  .page-recede-anim, [data-studio-motion="recede"], [data-main-motion="recede"] > [data-main-content] {
+    animation: pageRecede var(--pf-push) both, pageFadeOut var(--pf-push) both;
+  }
+  .page-reveal-anim, [data-studio-motion="reveal"], [data-main-motion="reveal"] > [data-main-content] {
+    animation: pageReveal var(--pf-pop) both, pageFadeIn var(--pf-pop) both;
+  }
+  .pf-tab-dock[data-dock-motion="recede"], [data-main-motion="recede"] > .pf-title-small[data-show="1"],
+  [data-main-motion="recede"] > .market-return:enabled {
+    animation: pageFadeOut var(--pf-push) both;
+  }
+  .pf-tab-dock[data-dock-motion="reveal"], [data-main-motion="reveal"] > .pf-title-small[data-show="1"],
+  [data-main-motion="reveal"] > .market-return:enabled {
+    animation: pageFadeIn var(--pf-pop) both;
+  }
+  [data-main-motion] > .pf-title-small, [data-main-motion] > .market-return { transition: none; }
+  .page-enter-anim, .page-exit-anim, .page-recede-anim, .page-reveal-anim, [data-studio-motion],
+  [data-main-motion] > [data-main-content], [data-tab-motion] > [data-main-content], [data-tab-motion] > [data-tab-exit] {
+    will-change: transform, opacity;
+  }
+  /* 仅移动中的子页暂停实时采样，保留两层节点和主界面的模糊缓存。 */
+  .page-enter-anim .pf-topbar-blur, .page-exit-anim .pf-topbar-blur,
+  .page-recede-anim .pf-topbar-blur, .page-reveal-anim .pf-topbar-blur, [data-studio-motion] .pf-topbar-blur {
+    background: linear-gradient(to bottom, var(--pf-page) 0%, var(--pf-page-veil) 52%, var(--pf-page-veil-0));
+  }
+  .page-enter-anim [class*="backdrop-blur-"], .page-exit-anim [class*="backdrop-blur-"],
+  .page-recede-anim [class*="backdrop-blur-"], .page-reveal-anim [class*="backdrop-blur-"],
+  [data-studio-motion] [class*="backdrop-blur-"] {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .page-enter-anim .pf-frost, .page-exit-anim .pf-frost,
+  .page-recede-anim .pf-frost, .page-reveal-anim .pf-frost, [data-studio-motion] .pf-frost {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
+[data-studio-screen][inert], [data-studio-screen][inert] * { pointer-events: none !important; }
+@keyframes guideForward { from { transform: translateX(100%); } }
+@keyframes guideBack { from { transform: translateX(-100%); } }
+@media (prefers-reduced-motion: no-preference) {
+  [data-guide-motion="forward"] { animation: guideForward 240ms var(--pf-slide) both; }
+  [data-guide-motion="back"] { animation: guideBack 210ms var(--pf-slide) both; }
+  .pf-gallery {
+    opacity: 0;
+    transform: scale(.965);
+    transition: opacity 180ms ease-out, transform 180ms var(--pf-slide);
+  }
+  .pf-gallery[data-shown] {
+    opacity: 1;
+    transform: none;
+    transition-duration: 220ms;
+  }
+}
 
 /* 小按钮与大卡片的按压幅度分开，避免大卡片边缘移动太远。 */
 .pf-press, .pf-press-card {
@@ -244,14 +353,24 @@ body {
   background-color: var(--pf-bd-15);
 }
 
-/* 主标签切换。translate 与触摸回弹写入的 transform 独立，旧内核只淡入。 */
+/* 只移动相邻两个标签的正文，常驻模糊层和底栏不参与变换。 */
+[data-tab-exit]:not(.market-tools) { position: absolute; inset: 0; }
 @media (prefers-reduced-motion: no-preference) {
+  [data-tab-motion="1"] { --pf-tab-x: 15%; }
+  [data-tab-motion="-1"] { --pf-tab-x: -15%; }
   @keyframes pfTabEnter {
-    from { opacity: 0; translate: 0 6px; scale: .985; }
-    to { opacity: 1; translate: none; scale: none; }
+    from { transform: translateX(var(--pf-tab-x)); }
+    to { transform: none; }
   }
-  [data-tab-motion] [data-rb-tab] {
-    animation: pfTabEnter var(--pf-enter) var(--pf-glide);
+  @keyframes pfTabExit {
+    from { transform: none; }
+    to { transform: translateX(calc(-1 * var(--pf-tab-x))); }
+  }
+  [data-tab-motion] > [data-rb-tab], [data-tab-motion] > .market-tools:not([hidden]) {
+    animation: pfTabEnter var(--pf-tab-slide) both, pageFadeIn var(--pf-tab-slide) both;
+  }
+  [data-tab-motion] > [data-tab-exit], [data-tab-motion] > .market-tools[data-tab-exit] {
+    animation: pfTabExit var(--pf-tab-slide) both, pageFadeOut var(--pf-tab-slide) both;
   }
   @keyframes pfCardIn {
     from { opacity: 0; transform: translateY(12px); }
@@ -267,38 +386,7 @@ body {
   .pf-device-card:nth-child(4) { --pf-delay: 96ms; }
   .pf-device-card:nth-child(5) { --pf-delay: 120ms; }
 
-  @keyframes pfTabSelect {
-    0% { transform: scale(.95); }
-    48% { transform: translateY(-2px) scale(1.08); }
-    100% { transform: scale(1); }
-  }
-  .pf-bottombar[data-pf-bottombar] button svg {
-    transition: transform 140ms var(--pf-ease-out);
-  }
-  .pf-bottombar[data-pf-bottombar] button:active svg {
-    transform: scale(.95);
-    transition-duration: 70ms;
-  }
-  [data-tab-motion] .pf-bottombar[data-pf-bottombar] [aria-current="page"] svg {
-    animation: pfTabSelect 260ms ease-out;
-  }
 }
-
-/* 新画面实时渲染，旧画面在上层淡出。Tab 底栏单独合成，避免旧选中态重影。 */
-:root[data-pf-nav]::view-transition { pointer-events: none; }
-:root[data-pf-nav]::view-transition-group(*) { animation: none; }
-:root[data-pf-nav]::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
-:root[data-pf-nav]::view-transition-old(root) {
-  z-index: 1;
-  mix-blend-mode: normal;
-  animation: pfRecede 180ms var(--pf-ease-out) both;
-}
-:root[data-pf-nav="back"]::view-transition-old(root) { animation-name: pfRetreat; }
-:root[data-pf-nav="tab"] .pf-bottombar[data-pf-bottombar] { view-transition-name: pf-nav-bar; }
-:root[data-pf-nav]::view-transition-old(pf-nav-bar) { display: none; }
-:root[data-pf-nav]::view-transition-new(pf-nav-bar) { animation: none; }
-@keyframes pfRecede { to { opacity: 0; transform: scale(.982); } }
-@keyframes pfRetreat { to { opacity: 0; transform: translateY(12px) scale(.99); } }
 
 @keyframes pfTabFade {
   0% {
@@ -377,7 +465,7 @@ body {
     transition: scale 260ms var(--pf-settle), background-color 180ms ease-out,
                 color 160ms ease-out, box-shadow 180ms ease-out;
   }
-  .pf-segments button[aria-pressed="true"] { animation: pfSelect 240ms var(--pf-settle); }
+  .pf-selection[data-moving] { transition: transform 200ms var(--pf-glide), width 200ms var(--pf-glide); }
   .pf-segments button:active { scale: .96; transition-duration: 80ms; }
   .pf-choice[aria-pressed="true"] > :first-child { animation: pfSelect 260ms var(--pf-settle); }
   @keyframes pfSelect { from { scale: .92; opacity: .8; } }
@@ -406,9 +494,12 @@ body {
    底部固定栏要让开手势条。env(safe-area-inset-*) 在多数安卓 WebView 上只反映刘海/挖孔
    （普通机型为 0），所以每个都带最小兜底值，取不到 env() 时也不会贴住系统栏。 */
 
-/* 各页顶部内边距（优先使用 Native 注入的真实状态栏高度 --pf-status-bar-h） */
+/* 原生与系统上报的顶部遮挡只取一份。 */
+:root {
+  --pf-safe-top: var(--pf-status-bar-h, env(safe-area-inset-top, 38px));
+}
 .safe-top {
-  padding-top: max(var(--pf-status-bar-h, 38px), calc(env(safe-area-inset-top, 0px) + 8px));
+  padding-top: var(--pf-safe-top);
 }
 
 /* 顶栏空条（旧版兜底样式，页面里已不再使用；一级页顶栏现在由 App.tsx 渲染 .pf-topbar-blur）。
@@ -426,7 +517,7 @@ body {
 
 /* 一级页（首页/集市/管理/设置）内容起点：status bar + 56px。 */
 .safe-top-tab {
-  padding-top: calc(var(--pf-status-bar-h, 38px) + 56px);
+  padding-top: calc(var(--pf-safe-top) + 56px);
 }
 
 /* 顶栏：无遮罩 2 层裁切高度纯渐进模糊（相比 3 层减少一级串行 backdrop-filter GPU 读回，
@@ -488,13 +579,27 @@ body {
 
 
 /* 二级页内容起点：status bar + 56px（留白在滚动容器内部，内容照常从顶栏下面滚过）。 */
-.subpage-top {
-  padding-top: calc(var(--pf-status-bar-h, 38px) + 56px);
+/* 固定工具栏和实际内容保持自然高度，只有状态提示用自动边距平分余量。 */
+.pf-state-layout:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+.pf-state-layout > * { flex-shrink: 0 }
+/* 列表间距不计入空态上沿，空态自身已有对称的上下留白。 */
+.pf-state-layout > :has(+ .pf-state),
+.pf-state-layout > :has(+ [data-device-apps] > .pf-state) { margin-bottom: 0 }
+.pf-state-layout.pf-main-scroll:has(.pf-state) { padding-bottom: var(--pf-main-bar) }
+.pf-tool-page:has(> .pf-tool-content > .pf-state),
+.pf-state-layout.subpage-top:has(> .pf-state:last-child) {
+  padding-bottom: var(--pf-bottom-inset);
 }
 
-/* 底部 Tab 栏顶边的 0.5px 发丝线（Miuix 那种贴着页面的一条细线）。 */
-.pf-hairline-top {
-  border-top: 0.5px solid var(--pf-hairline);
+/* 工具栏之间留间距，空态两侧由自动边距均分，避免额外间距挤偏中心。 */
+.pf-tool-content > :first-child:not(.pf-state),
+.pf-tool-content > :not(.pf-state) + :not(.pf-state) { margin-top: 1rem }
+
+.subpage-top {
+  padding-top: calc(var(--pf-safe-top) + 56px);
 }
 
 /* 卡片统一描边：和搜索框、胶囊同一档（--pf-bd-5），避免「有的有边有的没边」。
@@ -503,21 +608,270 @@ body {
   border: 1px solid var(--pf-bd-5);
 }
 
-/* 底部 Tab 栏：半透明卡片底 + 均匀模糊。
-   这里**不做**渐变模糊（顶栏那套是自上而下衰减的），底栏只要一层平铺的模糊：
-   渐变放在底栏会像顶栏的倒影，反而更花；平铺模糊足够让滚动内容透一点过来。
-   底色 alpha 压到 0.82：能看见一点背景，又不会让图标和文字失去对比。 */
-.pf-bottombar {
-  background: var(--pf-bar-fill);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+.pf-bottom-panel {
+  background: var(--pf-card);
+  border-top: 1px solid var(--pf-bd-2);
 }
 
-/* 设备托盘覆盖底栏时，省去下面一层全宽的背景模糊。 */
-.pf-bottombar[data-drawer-covered] {
+/* 首页和详情共用同一个外壳，透明的安全区和两侧空隙允许操作正文。 */
+.pf-dock {
+  --edge: 16px;
+  --gap: clamp(5px, calc(50px - var(--pf-bottom-inset)), 8px);
+  --pill-height: 64px;
+  --pill-padding: 6px;
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 5;
+  pointer-events: none;
+  padding: 0 max(var(--edge), env(safe-area-inset-right, 0px))
+    calc(var(--pf-bottom-inset) + var(--gap)) max(var(--edge), env(safe-area-inset-left, 0px));
+}
+@media (max-width: 359px) {
+  .pf-dock { --edge: 12px; }
+}
+@media (max-height: 640px) {
+  .pf-dock { --gap: 5px; --pill-height: 60px; }
+}
+.pf-island {
+  --edge-color: rgba(0, 0, 0, .07);
+  position: relative;
+  display: flex;
+  margin-inline: auto;
+  max-width: 420px;
+  min-height: max(var(--pill-height), calc(60px * var(--pf-fs-scale)));
+  padding: var(--pill-padding);
+  border-radius: 999px;
   background: var(--pf-card);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+  box-shadow: inset 0 0 0 1px var(--edge-color), 0 1px 3px #101a3012, 0 6px 22px #101a301a;
+}
+.pf-dock:not([inert]) > .pf-island { pointer-events: auto; }
+[data-theme=dark] .pf-island { --edge-color: var(--pf-hairline); }
+.pf-action-dock { z-index: 30; }
+.pf-action-scroll {
+  padding-bottom: calc(var(--pf-action-height, 0px) + 16px);
+  scroll-padding-bottom: calc(var(--pf-action-height, 0px) + 16px);
+}
+.pf-action-pill { gap: 8px; }
+.pf-action-pill > [data-pf-button-group] { width: 100%; }
+.pf-action-pill button {
+  min-height: calc(var(--pill-height) - 2 * var(--pill-padding));
+  min-width: 0;
+}
+.pf-action-pill button:disabled {
+  background: #e9eaee;
+  box-shadow: none;
+}
+[data-theme=dark] .pf-action-pill button:disabled { background: #30343b; }
+/* 单按钮不套外层白托盘，让按钮本身居中在同坐标槽位里独立悬浮。 */
+.pf-action-pill[data-solo="1"] {
+  align-items: center;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.pf-dock:not([inert]) > .pf-action-pill[data-solo="1"] { pointer-events: none; }
+.pf-dock:not([inert]) > .pf-action-pill[data-solo="1"] button { pointer-events: auto; }
+.pf-action-pill[data-solo="1"] button {
+  width: 100%;
+  min-height: max(56px, calc(54px * var(--pf-fs-scale)));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .22), inset 0 0 0 1px rgba(16, 26, 48, .08), 0 2px 6px rgba(16, 26, 48, .12), 0 8px 22px rgba(16, 26, 48, .18);
+}
+@media (max-height: 640px) {
+  .pf-action-pill[data-solo="1"] button {
+    min-height: max(52px, calc(50px * var(--pf-fs-scale)));
+  }
+}
+[data-theme=dark] .pf-action-pill[data-solo="1"] button {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .14), inset 0 0 0 1px rgba(255, 255, 255, .12), 0 2px 6px rgba(0, 0, 0, .30), 0 8px 22px rgba(0, 0, 0, .42);
+}
+.pf-action-pill[data-solo="1"] button[data-pf-variant="secondary"] {
+  background: var(--pf-card);
+  box-shadow: inset 0 0 0 1px var(--edge-color), 0 1px 3px #101a3012, 0 6px 22px #101a301a;
+}
+.pf-action-pill[data-solo="1"] button[data-pf-variant="danger-soft"] {
+  background: #fcebec;
+  box-shadow: inset 0 0 0 1px rgba(220, 38, 38, .14), 0 2px 6px rgba(16, 26, 48, .08), 0 6px 20px rgba(16, 26, 48, .12);
+}
+[data-theme=dark] .pf-action-pill[data-solo="1"] button[data-pf-variant="danger-soft"] {
+  background: #2f1f22;
+  box-shadow: inset 0 0 0 1px rgba(248, 113, 113, .22), 0 2px 6px rgba(0, 0, 0, .28), 0 6px 20px rgba(0, 0, 0, .4);
+}
+.pf-action-pill[data-solo="1"] button[data-pf-variant="primary-soft"] {
+  background: #edf1fe;
+  box-shadow: inset 0 0 0 1px rgba(67, 97, 238, .16), 0 2px 6px rgba(16, 26, 48, .08), 0 6px 20px rgba(16, 26, 48, .12);
+}
+[data-theme=dark] .pf-action-pill[data-solo="1"] button[data-pf-variant="primary-soft"] {
+  background: #202740;
+  box-shadow: inset 0 0 0 1px rgba(152, 170, 255, .2), 0 2px 6px rgba(0, 0, 0, .28), 0 6px 20px rgba(0, 0, 0, .4);
+}
+.pf-action-pill[data-solo="1"] button:disabled,
+.pf-action-pill[data-solo="1"] button[aria-disabled="true"] {
+  background: #e9eaee;
+  box-shadow: inset 0 0 0 1px rgba(16, 26, 48, .08), 0 1px 4px rgba(16, 26, 48, .08), 0 4px 14px rgba(16, 26, 48, .1);
+}
+[data-theme=dark] .pf-action-pill[data-solo="1"] button:disabled,
+[data-theme=dark] .pf-action-pill[data-solo="1"] button[aria-disabled="true"] {
+  background: #272b33;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .1), 0 1px 4px rgba(0, 0, 0, .26), 0 4px 14px rgba(0, 0, 0, .34);
+}
+@media (max-width: 359px) {
+  .pf-action-pill button { padding-inline: 6px; gap: 4px; }
+}
+.pf-detail-panel {
+  border: 1px solid var(--pf-bd-5);
+  border-bottom: none;
+  border-radius: 24px 24px 0 0;
+}
+.pf-tab-pill {
+  --tint: rgba(67, 97, 238, .09);
+  --glint: radial-gradient(ellipse 78% 48% at 37% 0%, #fff, transparent),
+    linear-gradient(172deg, #f6fdffba, #a5d6ff33 43%, #88bfff21 65%, #679aff61);
+  --rim: inset 0 1.5px 1px #fff, inset 0 0 0 1px #709eff80, inset 0 -2px 4px #80bfff66;
+  --lift: 0 0 0 1px #689aff47, 0 2px 4px #386cdc29, 0 5px 12px #345ab836;
+  touch-action: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+[data-theme=dark] .pf-tab-pill {
+  --tint: var(--pf-primary-7);
+  --glint: radial-gradient(ellipse 78% 48% at 37% 0%, #e9f6ff47, transparent),
+    linear-gradient(172deg, #c5e4ff38, #7bbfff10 43%, #709bff0d 65%, #699bff47);
+  --rim: inset 0 1.5px 1px #edfbffbd, inset 0 0 0 1px #b4dbff70, inset 0 -2px 4px #659bff52;
+  --lift: 0 0 0 1px #82baff47, 0 2px 5px #0005, 0 5px 14px #0006;
+}
+/* 透镜本身就是裁切窗口。内层以同样的宽度和曲线反向平移，蓝色图文始终对齐按钮。 */
+.pf-tab-selection {
+  --offset: var(--drag-offset, var(--rest-offset));
+  --dl: 0px;
+  --dr: 0px;
+  --dy: 0px;
+  position: absolute;
+  inset: var(--pill-padding) auto var(--pill-padding) var(--pill-padding);
+  width: calc((100% - 2 * var(--pill-padding)) / 4);
+  border-radius: inherit;
+  pointer-events: none;
+  transform: translateX(var(--offset));
+}
+.pf-tab-glass {
+  position: absolute;
+  inset: calc(-1 * var(--dy)) calc(-1 * var(--dr)) calc(-1 * var(--dy)) calc(-1 * var(--dl));
+  border-radius: inherit;
+  overflow: hidden;
+  background: linear-gradient(var(--tint), var(--tint)), var(--pf-card);
+}
+.pf-tab-glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--glint);
+  box-shadow: var(--rim);
+  opacity: 0;
+}
+.pf-tab-ink {
+  position: absolute;
+  inset: var(--dy) var(--dr) var(--dy) var(--dl);
+  display: flex;
+  transform: translateX(calc(-1 * var(--offset)));
+}
+.pf-tab-item {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: inherit;
+  font-size: var(--pf-fs-12);
+  line-height: 1.25;
+  font-weight: 500;
+  color: var(--pf-muted);
+}
+.pf-tab-pill button { cursor: pointer; }
+.pf-tab-ink .pf-tab-item { flex: 0 0 100%; color: var(--pf-primary); font-weight: 600; }
+.pf-tab-ink .pf-tab-item::after { content: attr(data-label); }
+.pf-tab-pill button:focus-visible::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 2px var(--pf-primary);
+}
+@keyframes pfTabBounce {
+  from { transform: none; }
+  38% { transform: scale(1.10); }
+  to { transform: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pf-tab-pill {
+    --travel: var(--pf-tab-slide);
+    --shape: 250ms cubic-bezier(.22, 1.36, .38, 1);
+    transition: transform 160ms ease-out;
+  }
+  .pf-tab-pill[data-pressed] {
+    transform: scale(.9895);
+    transition: transform 72ms ease-out;
+  }
+  .pf-tab-pill[data-pressed="hold"] { transform: scale(.98); transition-duration: 110ms; }
+  /* 从松手时的实际尺寸回稳，完整轻点和长按分别越过原尺寸约 0.55% 和 1.14%。 */
+  .pf-tab-pill[data-rebound="tap"] { transition: transform 210ms cubic-bezier(.24, 2.7, .5, 1); }
+  .pf-tab-pill[data-rebound="hold"] { transition: transform 300ms cubic-bezier(.24, 2.8, .5, 1); }
+  .pf-tab-pill[data-landing] { --travel: var(--tap-travel, 300ms cubic-bezier(.22, 1.36, .38, 1)); }
+  .pf-tab-pill [data-bounce] {
+    transform-origin: center;
+    animation: pfTabBounce 250ms ease-in-out;
+  }
+  .pf-tab-pill[data-tracking] {
+    --travel: 0ms;
+    --shape: 0ms;
+  }
+  .pf-tab-pill[data-tracking] .pf-tab-selection {
+    --dl: var(--grow-l, 0px);
+    --dr: var(--grow-r, 0px);
+    --dy: var(--grow-y, 0px);
+  }
+  .pf-tab-selection { transition: transform var(--travel); }
+  /* 前端保持圆润，尾端沿滑动方向延长弧线。反向时两边自然交换，停下恢复正圆端盖。 */
+  .pf-tab-pill[data-tracking] .pf-tab-glass,
+  .pf-tab-pill[data-landing] .pf-tab-glass {
+    --cap: calc(max(var(--pill-height), 60px * var(--pf-fs-scale)) / 2 - var(--pill-padding) + var(--dy));
+    --left-cap: calc(var(--cap) + max(0px, (var(--dr) - var(--dl)) * 2));
+    --right-cap: calc(var(--cap) + max(0px, (var(--dl) - var(--dr)) * 2));
+    border-radius: var(--left-cap) var(--right-cap) var(--right-cap) var(--left-cap) / 50%;
+  }
+  .pf-tab-pill[data-landing] .pf-tab-glass { --round: var(--shape); }
+  .pf-tab-glass, .pf-tab-ink {
+    transition: top var(--shape), bottom var(--shape), left var(--shape), right var(--shape),
+      transform var(--travel), box-shadow 160ms ease-out, border-radius var(--round, 0ms);
+  }
+  .pf-tab-glass::before { transition: opacity 160ms ease-out; }
+  .pf-tab-pill[data-tracking][data-pressed=""] .pf-tab-glass::before {
+    opacity: var(--glide-glint, 0);
+    transition: none;
+  }
+  .pf-tab-pill[data-tracking][data-pressed=""] .pf-tab-glass {
+    box-shadow: 0 3px 9px rgba(61, 117, 224, calc(.36 * var(--glide-glint, 0)));
+    transition: none;
+  }
+  .pf-tab-pill[data-tracking][data-pressed="hold"] .pf-tab-glass { box-shadow: var(--lift); }
+  .pf-tab-pill[data-tracking][data-pressed="hold"] .pf-tab-glass::before { opacity: 1; }
+}
+.pf-tab-dot {
+  position: absolute;
+  z-index: 1;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pf-amber-solid);
+  box-shadow: 0 0 0 2px var(--pf-card);
+}
+.pf-main-scroll {
+  padding-bottom: calc(var(--pf-main-bar) + 16px);
+  scroll-padding-bottom: var(--pf-main-bar);
 }
 
 /* 部分 WebView 不上报系统按键高度。取较大值避免重复留白，手势区沿用原有比例。 */
@@ -540,7 +894,20 @@ body {
 
 /* 底部弹层外层：safe-bottom 只给 Tab 栏留 4px 贴底缝，
    弹层需要 20px 起步的悬浮底距，再叠加手势条安全区（必须写在 .safe-bottom 之后覆盖它）。 */
+.pf-app-viewport {
+  max-width: 480px;
+  margin-left: env(safe-area-inset-left, 0px);
+  margin-right: env(safe-area-inset-right, 0px);
+}
+.pf-safe-sides {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
 .pf-sheet-layer {
+  /* 固定遮罩不参与父容器的 space-y-* 间距。 */
+  margin: 0 !important;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
   padding-bottom: calc(20px + var(--pf-bottom-inset));
 }
 
@@ -644,9 +1011,38 @@ body {
   -webkit-line-clamp: unset;
   overflow: visible;
 }
-.pf-segments button[aria-pressed="true"] {
-  color: var(--pf-primary);
+.pf-sheet-in .pf-confirm-name {
+  white-space: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+}
+.pf-segments { position: relative; isolation: isolate; }
+.pf-segments button { position: relative; font-weight: 500; }
+.pf-segments button[aria-pressed="true"] { color: var(--pf-primary); }
+.pf-selection { position: absolute; left: 0; pointer-events: none; }
+.pf-segments > .pf-selection {
+  top: 4px;
+  bottom: 4px;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--pf-seg-on);
   box-shadow: inset 0 0 0 1px var(--pf-primary-25), 0 1px 3px var(--pf-bd-8);
+}
+.pf-settings-group > button { position: relative; }
+.pf-settings-group > button:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset: auto var(--pf-gutter) 0 calc(var(--pf-gutter) + 3rem);
+  height: 1px;
+  background: var(--pf-bd-15);
+  transform-origin: bottom;
+}
+@media (min-resolution: 2dppx) {
+  .pf-settings-group > button::after { transform: scaleY(.5); }
+}
+@media (min-resolution: 3dppx) {
+  .pf-settings-group > button::after { transform: scaleY(.3333); }
 }
 .pf-panel {
   padding: 16px;
@@ -654,7 +1050,9 @@ body {
   background: var(--pf-card);
   border: 1px solid var(--pf-bd-5);
 }
+.pf-sheet-layer [data-pf-button-group] { gap: 12px; }
 .pf-sheet-layer > .pf-sheet-in {
+  width: min(100%, 480px);
   max-height: min(84vh, 100%);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -664,12 +1062,18 @@ body {
 .pf-sheet-layer > .pf-sheet-in > .min-h-0,
 .pf-sheet-layer > .pf-sheet-in > .shrink { flex-shrink: 1; }
 .pf-sheet-layer > .pf-sheet-in > .safe-bottom { padding-bottom: 20px; }
-button:focus-visible, input:focus-visible, [tabindex]:focus-visible, a:focus-visible {
+button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:focus-visible, a:focus-visible {
   outline: 2px solid var(--pf-primary);
   outline-offset: -2px;
 }
 @media (prefers-reduced-motion: reduce) {
-  .page-enter-anim, .page-return-anim, .pf-tab-fade, .pf-mask-in, .pf-mask-out,
+  .pf-tab-pill, .pf-tab-selection, .pf-tab-glass, .pf-tab-glass::before,
+  .pf-tab-ink, .pf-tab-pill [data-tab-icon] {
+    transition: none !important;
+    animation: none !important;
+  }
+  .pf-tab-pill, .pf-tab-pill [data-tab-icon] { transform: none !important; }
+  .page-enter-anim, .pf-tab-fade, .pf-mask-in, .pf-mask-out,
   .pf-pop-in, .wf-scan-beam, .wf-shimmer, .wf-indeterminate, .animate-pulse {
     animation: none !important;
   }
@@ -677,6 +1081,10 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible, a:focus-vis
   .pf-device-handle, .pf-press, .pf-press-card, .transition-transform {
     transition: none !important;
   }
-  :root[data-pf-nav]::view-transition-old(root) { animation: none; opacity: 0; }
+  [data-studio-screen] *, .pf-spotlight *, .pf-editor-panel, .pf-editor-panel * {
+    transition: none !important;
+    animation: none !important;
+  }
+  [data-pf-exit], [data-tab-exit] { display: none !important; }
   .pf-press:active:not(:disabled), .pf-press-card:active:not(:disabled) { opacity: .78; }
 }

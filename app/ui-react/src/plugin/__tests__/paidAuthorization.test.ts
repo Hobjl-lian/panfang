@@ -27,3 +27,30 @@ test("授权须同时匹配作品、审核版本和插件，不允许按名称�
   }
   assert.throws(() => verifiedInstaller({ ...grant, plugin_version_id: "changed" }, required, [local], "local"));
 });
+
+import { redeemPaidInstaller } from "../paidAuthorization.ts";
+
+test("许可保留五秒余量，过期先续准备再兑换，充足时只兑换一次", async () => {
+  for (const expires of [94, 95, 96]) {
+    const initial = { ...grant, delivery_permit: "initial", delivery_permit_expires_at: expires,
+      delivery_config_digest: "config", min_runtime: { canopusFrameworkRevision: 3 } };
+    const calls: unknown[] = [];
+    await redeemPaidInstaller(initial, async (prepare, permit) => {
+      calls.push([prepare, permit]);
+      return { ...initial, delivery_permit: "renewed", delivery_permit_expires_at: 180 };
+    }, () => 90000);
+    assert.deepEqual(calls, expires > 95 ? [[false, "initial"]] : [[true, undefined], [false, "renewed"]]);
+  }
+});
+
+test("续准备发现作品、插件或运行环境变化时，不消耗正式许可", async () => {
+  const initial = { ...grant, delivery_permit: "first", delivery_permit_expires_at: 90,
+    delivery_config_digest: "snapshot", min_runtime: { canopusFrameworkRevision: 3 } };
+  for (const patch of [{ delivery_config_digest: "new" }, { plugin_id: "new" }, { plugin_version_id: "new" },
+    { plugin_sha256_plain: "b".repeat(64) }, { resource_kind: "native_bin" }, { min_runtime: { canopusFrameworkRevision: 4 } }]) {
+    await assert.rejects(redeemPaidInstaller(initial, async prepare => {
+      assert.equal(prepare, true);
+      return { ...initial, ...patch, delivery_permit_expires_at: 180 };
+    }, () => 90000), /已变更/);
+  }
+});

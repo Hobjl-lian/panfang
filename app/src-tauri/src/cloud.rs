@@ -1063,7 +1063,7 @@ pub async fn xiaomi_logout(
     let _account = XIAOMI_ACCOUNT.lock().await;
     let supervisor = crate::conn::get();
     if let Some(sup) = &supervisor {
-        if let Some(addr) = sup.xiaomi_session_addr() {
+        if let Some(addr) = sup.prepare_xiaomi_logout() {
             crate::bridge::disconnect_device(&addr).await;
         }
     }

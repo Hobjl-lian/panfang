@@ -1,3 +1,4 @@
+import { reportFailure } from "../app/diagnosticEvents.ts";
 /**
  * 盘坊创作者插件系统 — Phase 2 完整 API 5 宿主运行时控制器
  *
@@ -517,6 +518,7 @@ export class Api5HostController {
       }
 
       if (!status.supported) {
+        reportFailure("plugin", "webview_unsupported", status.message || status.platform);
         this.clearHandshakeTimer();
         this.updateSnapshot({
           phase: "error",
@@ -548,6 +550,7 @@ export class Api5HostController {
         this.snapshot.phase === "timeout" ||
         this.snapshot.phase === "idle";
       if (!sessionInvalidated) {
+        reportFailure("plugin", "webview_open", err);
         this.clearHandshakeTimer();
         const message = err instanceof Error ? err.message : String(err);
         this.updateSnapshot({
@@ -575,6 +578,7 @@ export class Api5HostController {
           pending.closedBeforeOpen = true;
         }
       }
+      reportFailure("plugin", "webview_timeout", "handshake timeout");
       this.rpcScheduler.abortSession(sessionId, "HANDSHAKE_TIMEOUT_30S");
       this.updateSnapshot({
         phase: "timeout",
@@ -589,12 +593,19 @@ export class Api5HostController {
 
   /** 消费来自 `pluginwebview://lifecycle` 的生命周期事件 */
   handleLifecycleEvent(ev: PluginWebViewLifecycleEvent): void {
-    if (!this.isActiveSession(ev.sessionId) || ev.generation !== this.snapshot.generation ||
-        ev.pluginId !== this.snapshot.pluginId) {
+    const finishing = this.snapshot.phase === "closing" && (ev.event === "closed" || ev.event === "destroyed");
+    if (ev.sessionId !== this.snapshot.sessionId || ev.generation !== this.snapshot.generation ||
+        ev.pluginId !== this.snapshot.pluginId || (!finishing && !this.isActiveSession(ev.sessionId))) {
       return;
     }
 
     switch (ev.event) {
+      case "closing": {
+        // 原生仍持有画面。停掉握手超时和新请求，等动画结束的 closed 再清理在途任务。
+        this.clearHandshakeTimer();
+        this.updateSnapshot({ phase: "closing", handshakeDeadlineAt: null, canGoBack: false });
+        break;
+      }
       case "ready":
       case "connected": {
         this.clearHandshakeTimer();
@@ -634,6 +645,7 @@ export class Api5HostController {
       }
 
       case "error": {
+        reportFailure("plugin", "webview_runtime", ev.detail);
         this.clearHandshakeTimer();
         const errText =
           typeof ev.detail === "string"
@@ -655,6 +667,7 @@ export class Api5HostController {
         this.rpcScheduler.abortSession(ev.sessionId, "WEBVIEW_CLOSED");
         // 安卓创建窗口失败时也会先发 closed，保留重试入口。
         const failed = (ev.detail as { reason?: string } | null)?.reason === "open_failed";
+        if (failed && this.snapshot.phase !== "error") reportFailure("plugin", "webview_open", "open_failed");
         this.updateSnapshot({
           phase: failed ? "error" : "closed",
           handshakeDeadlineAt: null,
@@ -663,6 +676,21 @@ export class Api5HostController {
         break;
       }
     }
+  }
+
+  /** 运行页卸载时新页面已经提交，留出一次完整绘制，再通知仍在等待的同一窗口。 */
+  releaseRunPage(exitingSession: string | null): void {
+    if (!exitingSession) {
+      void this.closeSession("run_page_unmounted");
+      return;
+    }
+    const { sessionId, generation, phase } = this.snapshot;
+    if (sessionId !== exitingSession || phase !== "closing") return;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (this.snapshot.sessionId !== sessionId || this.snapshot.generation !== generation ||
+          this.snapshot.phase !== "closing") return;
+      void this.adapter?.postEvent(sessionId, "host-exit-ready", "null").catch(() => undefined);
+    }));
   }
 
   /** 同步安全区参数到原生隔离 WebView */
@@ -691,11 +719,7 @@ export class Api5HostController {
     }
   }
 
-  /**
-   * 拦截 Android 系统返回键 / 侧滑手势：
-   * - 若插件声明 `canGoBack: true`，向插件派发 `navigate-back` 并返回 `"delegated"`；
-   * - 否则返回 `"confirm_exit"`，交由宿主弹出退出确认框。
-   */
+  /** 已创建的窗口统一交给原生判断内部返回、未完成操作与退出确认。 */
   async handleBackGesture(): Promise<"delegated" | "confirm_exit" | "inactive"> {
     const sid = this.snapshot.sessionId;
     if (
@@ -705,9 +729,10 @@ export class Api5HostController {
     ) {
       return "inactive";
     }
-    if (this.snapshot.phase === "ready" && this.snapshot.canGoBack && this.adapter) {
+    if (this.snapshot.phase === "closing") return "delegated";
+    if (this.isActiveSession(sid) && this.adapter) {
       try {
-        await this.adapter.postEvent(sid, "navigate-back", "null");
+        await this.adapter.postEvent(sid, "host-request-back", "null");
         return "delegated";
       } catch {
         return "confirm_exit";

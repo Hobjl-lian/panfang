@@ -6,14 +6,29 @@ import {
   isNativeBinSupportedDevice,
   matchesBlockedModel,
   matchesXiaomiDeviceCode,
+  paidMaintenanceNotice,
   paidQuickAppStatus,
+  paidVariantPaused,
   resolvePaidResources,
   selectFirmwareVariant,
   selectPaidVariant,
 } from "./firmwareResources.ts"
-import { formatCleanDeviceName, inferDeviceScreen } from "./helpers.ts"
+import { formatCleanDeviceName, formatShortDeviceLabel, inferDeviceScreen } from "./helpers.ts"
 
-const band11 = { model: "miwear.watch.q66nfccn", firmwareVersion: "1.0.2" }
+const band11 = { model: "miwear.watch.q66cn", firmwareVersion: "1.0.2" }
+
+test("只有同名试用包或正式版已经卸载时，不显示正式版已安装或可更新", () => {
+  const row = { installed: false, installed_version: "1.0", has_update: true }
+  for (const status of [
+    paidQuickAppStatus(row, 41, { versionCode: 41 }),
+    paidQuickAppStatus(row, 42, { versionCode: 41 }),
+    paidQuickAppStatus({ ...row, installed: true }, 42),
+  ]) {
+    assert.equal(status.installed, false)
+    assert.equal(status.installed_version, null)
+    assert.equal(status.has_update, false)
+  }
+})
 
 test("快应用保留展示版本，同编号修订仅对有本机安装记录且包已变化的设备提示", () => {
   const row = { installed: true, installed_version: '1.2', latest_version: '1.3', has_update: true }
@@ -29,6 +44,39 @@ test("快应用保留展示版本，同编号修订仅对有本机安装记录�
   assert.equal(paidQuickAppStatus({ ...row, has_update: false }, 42, live).has_update, true)
 })
 const matchBand11 = p => ({ variant: selectPaidVariant(p, [212, 520], "xiaomi", band11) })
+
+test("同一作品 S4 维护时不回退到同屏老包，S5 41mm 和恢复后的 S4 仍可更新", () => {
+  const base = { screen: [466, 466], has_update: true, resource_kind: "watchface" }
+  const s4 = { ...base, variant_id: "s4", device_code: "xmws4", maintenance: true, packages: [] }
+  const s5 = { ...base, variant_id: "s5", device_code: "xmws541" }
+  const product = { product_id: "shared", variants: [base, s5, s4] }
+  const resolve = model => resolvePaidResources([product], true, p => ({
+    variant: selectPaidVariant(p, base.screen, "xiaomi", { model })
+  }))
+  const paused = resolve("mijia.watch.o62")
+  assert.equal(paused.rows[0].v, s4)
+  assert.equal(paused.rows[0].firmwareReason, paidMaintenanceNotice)
+  assert.equal(paused.updates.all, 0)
+  assert.equal(resolve("miwear.watch.q63").rows[0].v, s5)
+  assert.equal(resolve("miwear.watch.q63").updates.all, 1)
+  assert.equal(paidVariantPaused([product], product.product_id, { ...s4, maintenance: false }), true)
+  assert.equal(paidVariantPaused([product], product.product_id, s5), false)
+  s4.maintenance = false
+  assert.equal(resolve("mijia.watch.o62").updates.all, 1)
+})
+
+test("维护仅拦截对应固件的安装更新，快应用保留已安装记录", () => {
+  const current = { resource_kind: "native_bin", device_code: "xmb11", firmware_version: band11.firmwareVersion, maintenance: true, has_update: true }
+  const other = { ...current, firmware_version: "1.0.1", maintenance: false }
+  const resolve = device => resolvePaidResources([{ variants: [other, current] }], true,
+    p => selectFirmwareVariant(p, p.variants, device, true, "xiaomi"))
+  assert.equal(resolve(band11).rows[0].firmwareReason, paidMaintenanceNotice)
+  assert.equal(resolve(band11).updates.all, 0)
+  assert.equal(resolve({ ...band11, firmwareVersion: "1.0.1" }).updates.all, 1)
+  const app = paidQuickAppStatus({ installed: true, maintenance: true }, 42, { versionCode: 41 })
+  assert.equal(app.installed, true)
+  assert.equal(app.has_update, false)
+})
 
 test("手环 11 首页只计已购列表当前匹配行，同屏手环 10 和旧通用行不产生提示", () => {
   const other = { screen: [212, 520], device_code: "xmb10", has_update: true }
@@ -75,19 +123,19 @@ test("已购列表按实际可安装状态计数，固件受限或本机已最�
   }
 })
 
-test("getXiaomiDeviceCode covers production prefixes, band merges, Watch 5 eSIM and rejects unsupported variants", () => {
+test("getXiaomiDeviceCode covers production prefixes, band variants, Watch 5 eSIM and rejects unsupported variants", () => {
   for (const [device, expected] of [
     [{ model: "miwear.watch.n66nfccn", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb9"],
     [{ model: "小米手环 9 NFC 版", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb9"],
     [{ model: "miwear.watch.n66tc", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb9"],
     [{ model: "miwear.watch.n67cn", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb9p"],
-    [{ model: "miwear.watch.o66nfccn", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb10"],
-    [{ model: "小米手环 10 NFC 版", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb10"],
+    [{ model: "miwear.watch.o66nfccn", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb10nfc"],
+    [{ model: "小米手环 10 NFC 版", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb10nfc"],
     [{ model: "miwear.watch.o66tc", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb10"],
     [{ model: "miwear.watch.o66lj", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb10"],
     [{ model: "miwear.watch.p67tc", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb10p"],
-    [{ model: "miwear.watch.q66nfccn", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb11"],
-    [{ model: "小米手环 11 NFC 版", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb11"],
+    [{ model: "miwear.watch.q66nfccn", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb11nfc"],
+    [{ model: "小米手环 11 NFC 版", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb11nfc"],
     [{ model: "miwear.watch.q66tc", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb11"],
     [{ model: "miwear.watch.q66u", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb11"],
     [{ model: "miwear.watch.q66ys", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmb11"],
@@ -101,8 +149,8 @@ test("getXiaomiDeviceCode covers production prefixes, band merges, Watch 5 eSIM 
     [{ model: "miwear.watch.p62lte", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmws5"],
     [{ model: "小米 Watch S5", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmws5"],
     [{ model: "miwear.watch.q65acn", productDevice: "", firmwareVersion: "", serialNumber: "" }, null],
-    [{ model: "miwear.watch.q63", productDevice: "", firmwareVersion: "", serialNumber: "" }, null],
-    [{ model: "miwear.watch.o61", productDevice: "", firmwareVersion: "", serialNumber: "" }, null],
+    [{ model: "miwear.watch.q63", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmws541"],
+    [{ model: "miwear.watch.o61", productDevice: "", firmwareVersion: "", serialNumber: "" }, "xmw5"],
     [{ model: "lchz.watch.m67", productDevice: "", firmwareVersion: "", serialNumber: "" }, null],
   ]) {
     assert.equal(getXiaomiDeviceCode(device), expected)
@@ -113,7 +161,7 @@ test("native_bin allowlist blocks round watches and matchesBlockedModel inherits
   for (const ok of ["xmb9", "xmb9p", "xmb10", "xmb10p", "xmb11", "xmrw5", "xmrw5xring", "xmrw6"]) {
     assert.equal(isNativeBinSupportedDevice(ok), true)
   }
-  for (const blocked of ["xmws3", "xmws4", "xmws5", null, ""]) {
+  for (const blocked of ["xmws3", "xmws4", "xmws5", "xmws4xring", "xmws441", "xmws4sport", "xmws541", "xmw5", null, ""]) {
     assert.equal(isNativeBinSupportedDevice(blocked), false)
   }
 
@@ -135,9 +183,9 @@ test("native_bin allowlist blocks round watches and matchesBlockedModel inherits
 })
 
 test("helpers formatCleanDeviceName and inferDeviceScreen keep round watches distinct from bands", () => {
-  assert.equal(formatCleanDeviceName("", "mijia.watch.o62"), "Xiaomi Watch S4")
+  assert.equal(formatCleanDeviceName("", "mijia.watch.o62"), "Xiaomi Watch S4 47mm")
   assert.equal(formatCleanDeviceName("", "miwear.watch.n62"), "Xiaomi Watch S3")
-  assert.equal(formatCleanDeviceName("", "miwear.watch.p62lte"), "小米 Watch S5")
+  assert.equal(formatCleanDeviceName("", "miwear.watch.p62lte"), "小米 Watch S5 46mm")
   assert.equal(formatCleanDeviceName("", "miwear.watch.n66cn"), "小米手环 9")
   assert.equal(formatCleanDeviceName("", "miwear.watch.o66cn"), "小米手环 10")
   assert.equal(formatCleanDeviceName("", "miwear.watch.q66ys"), "小米手环 11")
@@ -150,12 +198,12 @@ test("helpers formatCleanDeviceName and inferDeviceScreen keep round watches dis
   assert.deepEqual(inferDeviceScreen({ name: "vivo WATCH 5" }), { width: 466, height: 466, radius: 233, shape: "circle" })
 })
 
-test("matchesXiaomiDeviceCode merges band NFC into standard model and isolates Redmi Watch 5 eSIM", () => {
+test("matchesXiaomiDeviceCode isolates band NFC and Redmi Watch 5 eSIM", () => {
   const nfc10 = { model: "miwear.watch.o66nfccn", productDevice: "", firmwareVersion: "3.1.33", serialNumber: "" }
   const esim5 = { model: "miwear.watch.o65mcn", productDevice: "", firmwareVersion: "3.110.078", serialNumber: "" }
   const base5 = { model: "miwear.watch.o65cn", productDevice: "", firmwareVersion: "3.100.105", serialNumber: "" }
 
-  assert.equal(matchesXiaomiDeviceCode(nfc10, "xmb10", false), true)
+  assert.equal(matchesXiaomiDeviceCode(nfc10, "xmb10", false), false)
   assert.equal(matchesXiaomiDeviceCode(nfc10, "xmb10nfc", false), true)
 
   assert.equal(matchesXiaomiDeviceCode(esim5, "xmrw5xring", false), true)
@@ -165,7 +213,7 @@ test("matchesXiaomiDeviceCode merges band NFC into standard model and isolates R
   assert.equal(matchesXiaomiDeviceCode(base5, "xmrw5xring", true), false)
 })
 
-test("selectFirmwareVariant matches unified band firmware and strict Watch 5 eSIM firmware", () => {
+test("selectFirmwareVariant matches NFC firmware and strict Watch 5 eSIM firmware", () => {
   const band10Nfc = {
     model: "miwear.watch.o66nfccn",
     productDevice: "小米手环 10 NFC 版",
@@ -180,9 +228,17 @@ test("selectFirmwareVariant matches unified band firmware and strict Watch 5 eSI
     { id: "b10-old", resource_kind: "native_bin", device_code: "xmb10", firmware_version: "3.1.28" },
     { id: "b10-hit", resource_kind: "native_bin", device_code: "xmb10", firmware_version: "3.1.33" },
   ]
-  const bandHit = selectFirmwareVariant(resource, bandVariants, band10Nfc, true, "xiaomi")
+  assert.equal(selectFirmwareVariant(resource, bandVariants, band10Nfc, true, "xiaomi").variant, bandVariants[1])
+  const nfcRows = bandVariants.map(row => ({ ...row, device_code: "xmb10nfc" }))
+  const bandHit = selectFirmwareVariant(resource, nfcRows, band10Nfc, true, "xiaomi")
   assert.equal(bandHit.variant?.id, "b10-hit")
   assert.equal(bandHit.reason, null)
+  assert.equal(selectFirmwareVariant(resource, [...bandVariants, ...nfcRows], band10Nfc, true, "xiaomi").variant, nfcRows[1])
+  assert.equal(selectFirmwareVariant(resource, nfcRows, { ...band10Nfc, model: "M2457B1" }, true, "xiaomi").variant, nfcRows[1])
+  for (const model of ["小米手环 10 NFC", "miwear.watch.o66unknown"]) {
+    const live = { ...band10Nfc, model, productDevice: "" }
+    assert.equal(selectFirmwareVariant(resource, nfcRows, live, true, "xiaomi", "o66nfc").variant, null)
+  }
 
   const watch5Esim = {
     model: "miwear.watch.o65mcn",
@@ -308,4 +364,120 @@ test("已购快应用兼容旧小米规格，不能凭 rpk 后缀或小米机型
   assert.equal(selectPaidVariant(coded, screen, "xiaomi", null, "xmrw6"), byCode)
   assert.equal(selectPaidVariant(coded, screen, "xiaomi", null, "xmrw5"), null)
   assert.equal(selectPaidVariant(coded, screen, "vivo", null), null)
+})
+
+test("同名手表按硬件显示版本与屏幕，设备行短标签保留版本", () => {
+  for (const [model, sku, code, name, version, width] of [
+    ["o62", "M2425W1", "xmws4", "Xiaomi Watch S4", "S4", 464],
+    ["o62lte", "M2424W1", "xmws4", "Xiaomi Watch S4", "S4", 464],
+    ["o62m", "M2426W1", "xmws4xring", "Xiaomi Watch S4", "15 周年", 464],
+    ["o63w", "M2502W1", "xmws441", "Xiaomi Watch S4", "41mm", 464],
+    ["n62sw", "M2312W1", "xmws4sport", "Xiaomi Watch S4", "Sport", 464],
+    ["p62", "M2530W1", "xmws5", "Xiaomi Watch S5", "46mm", 480],
+    ["p62lte", "M2517W1", "xmws5", "Xiaomi Watch S5", "46mm", 480],
+    ["q63gl", "M2606W1", "xmws541", "Xiaomi Watch S5", "41mm", 464],
+    ["q63", "M2607W1", "xmws541", "Xiaomi Watch S5", "41mm", 464],
+    ["o61w", "M2501W1", "xmw5", "Xiaomi Watch 5", "Watch 5", 480],
+    ["o61lte", "M2505W1", "xmw5", "Xiaomi Watch 5", "Watch 5", 480],
+    ["o66nfccn", "M2456B1", "xmb10nfc", "小米手环 10", "10", 212],
+    ["q66nfccn", "M2617B1", "xmb11nfc", "小米手环 11", "11", 212],
+  ]) {
+    for (const id of ["miwear.watch." + model, sku, code]) {
+      assert.equal(getXiaomiDeviceCode({ model: id, productDevice: name }), code, id)
+      assert.equal(getXiaomiDeviceCode({ productDevice: id, model: name }), code, id)
+      const label = formatCleanDeviceName(name, id)
+      assert.ok(label.includes(version), label)
+      assert.ok(formatShortDeviceLabel(label).includes(version), label)
+      if (code.endsWith("nfc")) {
+        assert.equal(label, name)
+        assert.equal(formatShortDeviceLabel(name + " / " + name + " NFC 版"), "Mi" + version)
+      } else assert.equal(getXiaomiDeviceCode(null, label), code, label)
+      assert.equal(inferDeviceScreen({ name, model: id })?.width, width, id)
+    }
+  }
+  assert.equal(getXiaomiDeviceCode(null, "小米 Watch S5 透明版"), "xmws541")
+  assert.equal(formatCleanDeviceName("Xiaomi Watch S4 41mm 8A2F"), "Xiaomi Watch S4 41mm")
+  assert.equal(getXiaomiDeviceCode({ productDevice: "小米 Watch S5" }, "miwear.watch.q63"), "xmws541")
+  const live = getXiaomiDeviceCode({ productDevice: "miwear.watch.q63" }, "Xiaomi Watch S5")
+  assert.equal(inferDeviceScreen({ model: live })?.width, 464)
+  assert.equal(getXiaomiDeviceCode({ productDevice: "miwear.watch.p62" }, "miwear.watch.q63"), "xmws5")
+  assert.equal(getXiaomiDeviceCode({ productDevice: "miwear.watch.p62", model: "M2606W1" }), null)
+  assert.equal(getXiaomiDeviceCode({ productDevice: "q66", model: "M2617B1" }), "xmb11nfc")
+  assert.equal(getXiaomiDeviceCode({ productDevice: "xmb10nfc", model: "o66" }), "xmb10nfc")
+  assert.equal(getXiaomiDeviceCode({ productDevice: "M2457B1", model: "o66nfc" }), null)
+})
+
+test("专用优先，圆表只按额外授权使用旧版，手环同代双向共用表盘和快应用", () => {
+  for (const [model, code, base, screen] of [
+    ["o62m", "xmws4xring", "xmws4", [464, 464]],
+    ["o63", "xmws441", "xmws4", [464, 464]],
+    ["n62s", "xmws4sport", "xmws4", [464, 464]],
+    ["o61", "xmw5", "xmws5", [480, 480]],
+    ["o66nfc", "xmb10nfc", "xmb10", [212, 520]],
+    ["q66nfc", "xmb11nfc", "xmb11", [212, 520]],
+  ]) {
+    const band = code.endsWith("nfc")
+    const shared = { screen, device_code: base, compatible_devices: band ? [] : [code] }
+    const specific = { screen: base === "xmws4" ? [466, 466] : screen, device_code: code }
+    const pick = (variants, kind = "watchface", active = model) =>
+      selectPaidVariant({ variants, resource_kind: kind }, screen, "xiaomi", { model: active })
+    assert.equal(pick([{ screen }, shared, specific]), specific)
+    assert.equal(pick([shared]), shared)
+    assert.equal(pick([{ screen }, shared]), shared)
+    const generic = { screen: specific.screen }
+    assert.equal(pick([generic]), generic)
+    assert.equal(pick([specific], "watchface", base), band ? specific : null)
+    assert.equal(pick([specific], "quickapp", base), band ? specific : null)
+    assert.equal(pick([shared], "quickapp"), shared)
+    if (!band) {
+      assert.equal(pick([{ screen, device_code: base }]), null)
+      assert.equal(pick([{ ...shared, compatible_devices: ["xmws3"] }], "quickapp"), null)
+      assert.equal(pick([generic, { screen, device_code: base }]), generic)
+    }
+    assert.equal(pick([shared], "native_bin"), null)
+    assert.equal(pick([shared], "canopus_module"), null)
+    assert.equal(pick([shared], "resource_pack"), null)
+    assert.equal(matchesBlockedModel(base, code), code !== "xmw5")
+    assert.equal(matchesBlockedModel(code, base), false)
+  }
+})
+
+test("S5 41mm 仅可用明确允许的旧 480 快应用，更新也跟随专用包", () => {
+  const old = { device_code: "xmws5", screen: [480, 480], has_update: true, compatible_devices: ["xmws541"] }
+  for (const width of [464, 466]) {
+    const screen = [width, width]
+    const pick = (variants, resource_kind = "quickapp") =>
+      selectPaidVariant({ variants, resource_kind }, screen, "xiaomi", { model: "q63" })
+    const exact = { device_code: "xmws541", screen }
+    assert.equal(pick([old]), old)
+    assert.equal(pick([{ ...old, compatible_devices: undefined }]), null)
+    assert.equal(pick([old], "watchface"), null)
+    assert.equal(pick([{ ...old, screen }], "watchface"), null)
+    assert.equal(pick([{ ...old, device_code: "xmws4", screen }]), null)
+    assert.equal(pick([old, exact]), exact)
+    assert.equal(resolvePaidResources([{ variants: [old, exact] }], true,
+      p => ({ variant: pick(p.variants) })).updates.all, 0)
+  }
+})
+
+test("手环 NFC 原生应用精确固件，模块与资源包不共用", () => {
+  const device = { model: "q66nfc", firmwareVersion: "1.0" }
+  for (const resource_kind of ["native_bin", "resource_pack", "canopus_module"]) {
+    const row = { resource_kind, device_code: "xmb11", firmware_version: "1.0", compatible_devices: ["xmb11nfc"] }
+    const pick = v => selectFirmwareVariant(row, [v], device, true, "xiaomi").variant
+    assert.equal(pick(row), resource_kind === "native_bin" ? row : null)
+    assert.equal(pick({ ...row, firmware_version: "1.1" }), null)
+    assert.equal(pick({ ...row, device_code: "xmb10" }), null)
+  }
+})
+
+test("S5 小表款可用精确标注的 466 表盘，不能选 S4、S5 大表或 Watch 5 专属包", () => {
+  const pick = (model, screen, device_code) =>
+    selectPaidVariant({ variants: [{ screen, device_code }] }, [464, 464], "xiaomi", { model })
+  assert.equal(pick("q63", [466, 466], "xmws541")?.device_code, "xmws541")
+  assert.equal(pick("q63", [464, 464], "xmws4"), null)
+  assert.equal(pick("q63", [480, 480], "xmws5"), null)
+  assert.equal(pick("q63", [464, 464], "xmws5"), null)
+  assert.equal(matchesXiaomiDeviceCode({ model: "o61" }, "xmws5", true, undefined, true), false)
+  assert.equal(matchesXiaomiDeviceCode({ model: "p62" }, "xmw5", true, undefined, true), false)
 })

@@ -43,6 +43,20 @@ fn allowed(url: &Url) -> bool {
                 && url.host_str() == Some("127.0.0.1")))
 }
 
+fn market_origin(url: &Url) -> bool {
+    allowed(url)
+        && (url.host_str() == Some(MARKET_API_HOST)
+            || (cfg!(debug_assertions) && url.host_str() == Some("127.0.0.1")))
+}
+
+fn market_redirect(url: &Url) -> bool {
+    market_origin(url)
+        || (allowed(url)
+            && url
+                .host_str()
+                .is_some_and(|host| host == "dl.hobjl-shop.top" || host.ends_with(".aliyuncs.com")))
+}
+
 pub(super) fn parse_url(value: &str) -> Result<Url, String> {
     Url::parse(value)
         .ok()
@@ -59,9 +73,14 @@ pub(super) fn parse_hash(value: &str) -> Result<[u8; 32], String> {
 /// Read once so installation and Kill Switch use the digest of the exact same plaintext.
 pub(super) async fn read_abp(path: &Path) -> Result<(Vec<u8>, [u8; 32]), String> {
     use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path).await.map_err(|err| err.to_string())?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|err| err.to_string())?;
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes).await.map_err(|err| err.to_string())?;
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| err.to_string())?;
     if bytes.is_empty() || bytes.len() as u64 > LIMIT {
         return Err("请选择不超过 128 MiB 的 .abp 插件文件".into());
     }
@@ -75,8 +94,84 @@ pub(super) async fn download_verified(
     extension: &str,
     expected: [u8; 32],
     expected_bytes: Option<u64>,
+    progress: impl FnMut(u64, bool),
+) -> Result<TemporaryFile, String> {
+    download_with_policy(
+        urls,
+        directory,
+        DownloadKind::Runtime(extension),
+        expected,
+        expected_bytes,
+        progress,
+    )
+    .await
+}
+
+enum DownloadKind<'a> {
+    Runtime(&'a str),
+    Market,
+}
+
+pub(super) async fn download_market_verified(
+    urls: &[Url],
+    directory: &Path,
+    expected: [u8; 32],
+    cipher_size: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    if !urls.iter().all(market_origin) {
+        return Err("插件下载地址不在允许范围内".into());
+    }
+    if cipher_size.is_some_and(|size| !(17..=LIMIT + 16).contains(&size)) {
+        return Err("插件密文大小无效".into());
+    }
+    let file = download_with_policy(
+        urls,
+        directory,
+        DownloadKind::Market,
+        expected,
+        cipher_size,
+        |_, _| {},
+    )
+    .await?;
+    let bytes = tokio::fs::read(&file.0).await.map_err(|e| e.to_string())?;
+    drop(file);
+    Ok(bytes)
+}
+
+pub(super) fn decrypt_market_package(
+    secret: &x25519_dalek::StaticSecret,
+    key_wrap: &serde_json::Value,
+    file_nonce: &str,
+    cipher: Vec<u8>,
+    expected: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let plain = crate::paid::unwrap_and_decrypt_owned(secret, key_wrap, file_nonce, cipher)
+        .map_err(|e| format!("插件解密失败：{e}"))?;
+    if plain.is_empty() || plain.len() as u64 > LIMIT {
+        return Err("插件安装包大小无效".into());
+    }
+    if <[u8; 32]>::from(Sha256::digest(&plain)) != expected {
+        return Err("插件安装包 SHA-256 校验失败".into());
+    }
+    Ok(plain)
+}
+
+async fn download_with_policy(
+    urls: &[Url],
+    directory: &Path,
+    kind: DownloadKind<'_>,
+    expected: [u8; 32],
+    expected_bytes: Option<u64>,
     mut progress: impl FnMut(u64, bool),
 ) -> Result<TemporaryFile, String> {
+    let (extension, bounds, redirect_allowed) = match kind {
+        DownloadKind::Runtime(ext) => (
+            ext,
+            1..=expected_bytes.unwrap_or(LIMIT),
+            allowed as fn(&Url) -> bool,
+        ),
+        DownloadKind::Market => ("enc", 17..=LIMIT + 16, market_redirect as fn(&Url) -> bool),
+    };
     tokio::fs::create_dir_all(directory)
         .await
         .map_err(|e| e.to_string())?;
@@ -84,8 +179,8 @@ pub(super) async fn download_verified(
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(600))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() < 8 && allowed(attempt.url()) {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() < 8 && redirect_allowed(attempt.url()) {
                 attempt.follow()
             } else {
                 attempt.error("invalid download redirect")
@@ -103,6 +198,7 @@ pub(super) async fn download_verified(
             &file.0,
             expected,
             expected_bytes,
+            bounds.clone(),
             &mut progress,
         )
         .await
@@ -120,6 +216,7 @@ async fn download_one(
     path: &Path,
     expected: [u8; 32],
     expected_bytes: Option<u64>,
+    bounds: std::ops::RangeInclusive<u64>,
     progress: &mut impl FnMut(u64, bool),
 ) -> Result<(), String> {
     crate::integrity::resource_check()?;
@@ -129,9 +226,9 @@ async fn download_one(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|_| "下载请求失败")?;
-    let limit = expected_bytes.unwrap_or(LIMIT);
+    let limit = expected_bytes.unwrap_or(*bounds.end()).min(*bounds.end());
     if response.content_length().is_some_and(|bytes| {
-        bytes > limit || expected_bytes.is_some_and(|expected| expected != bytes)
+        !bounds.contains(&bytes) || expected_bytes.is_some_and(|expected| expected != bytes)
     }) {
         return Err("下载文件大小不符".into());
     }
@@ -153,7 +250,7 @@ async fn download_one(
         progress(size, false);
     }
     progress(size, true);
-    if size == 0 || expected_bytes.is_some_and(|bytes| bytes != size) {
+    if !bounds.contains(&size) || expected_bytes.is_some_and(|bytes| bytes != size) {
         return Err("下载文件大小不符".into());
     }
     if <[u8; 32]>::from(hash.finalize()) != expected {
@@ -203,7 +300,27 @@ fn parse_market_api_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-async fn execute_market_http(req: PluginMarketHttpRequest) -> Result<PluginMarketHttpResponse, String> {
+fn download_body(body: Option<&str>, fp: String, public_key: String) -> Result<String, String> {
+    let mut data = match body.map(str::trim) {
+        None | Some("") => serde_json::Map::new(),
+        Some(raw) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+            .map_err(|_| "插件下载请求必须是 JSON 对象")?,
+    };
+    data.insert("device_pubkey".into(), public_key.into());
+    if !data
+        .get("device_fp")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        data.insert("device_fp".into(), fp.into());
+    }
+    Ok(serde_json::Value::Object(data).to_string())
+}
+
+async fn execute_market_http(
+    mut req: PluginMarketHttpRequest,
+    identity: impl FnOnce() -> Result<(String, String), String>,
+) -> Result<PluginMarketHttpResponse, String> {
     let url = parse_market_api_url(&req.url)?;
     let method = match req.method.trim().to_ascii_uppercase().as_str() {
         "GET" => reqwest::Method::GET,
@@ -225,15 +342,21 @@ async fn execute_market_http(req: PluginMarketHttpRequest) -> Result<PluginMarke
 
     if url.path().ends_with("/download") {
         crate::integrity::resource_check()?;
+        if method == reqwest::Method::POST {
+            let (fp, public_key) = identity()?;
+            req.body = Some(download_body(req.body.as_deref(), fp, public_key)?);
+            req.headers
+                .retain(|key, _| !key.trim().eq_ignore_ascii_case("content-type"));
+            req.headers
+                .insert("content-type".into(), "application/json".into());
+        }
     }
-    let mut builder = client.request(method, url)
+    let mut builder = client
+        .request(method, url)
         .header("X-Panfang-App-Version", env!("CARGO_PKG_VERSION"));
     for (k, v) in &req.headers {
         let key = k.trim().to_ascii_lowercase();
-        let allowed_header = matches!(
-            key.as_str(),
-            "accept" | "content-type" | "if-none-match"
-        );
+        let allowed_header = matches!(key.as_str(), "accept" | "content-type" | "if-none-match");
         if allowed_header {
             builder = builder.header(key.as_str(), v.trim());
         }
@@ -281,10 +404,16 @@ async fn execute_market_http(req: PluginMarketHttpRequest) -> Result<PluginMarke
 #[tauri::command]
 pub async fn plugin_market_request(
     window: super::MainWindow,
+    state: tauri::State<'_, crate::AppState>,
     req: PluginMarketHttpRequest,
 ) -> Result<PluginMarketHttpResponse, String> {
     super::require_main(&window)?;
-    execute_market_http(req).await
+    execute_market_http(req, || {
+        let (_, fp, public_key) =
+            crate::paid::device_identity(&state).map_err(|e| e.to_string())?;
+        Ok((fp, public_key))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -435,6 +564,209 @@ mod tests {
     }
 
     #[test]
+    fn market_download_hosts_are_narrower_than_runtime_hosts() {
+        let api = parse_url("https://api.hobjl-shop.top/file").unwrap();
+        assert!(market_origin(&api) && market_redirect(&api));
+        for url in [
+            "https://dl.hobjl-shop.top/file",
+            "https://bucket.oss-cn.aliyuncs.com/file",
+        ] {
+            let url = parse_url(url).unwrap();
+            assert!(!market_origin(&url));
+            assert!(market_redirect(&url));
+        }
+        for url in [
+            "http://api.hobjl-shop.top/file",
+            "https://user@dl.hobjl-shop.top/file",
+            "https://aliyuncs.com/file",
+            "https://bucket.aliyuncs.com.example.org/file",
+            "https://github.com/releases/file",
+            "https://api.hobjl-shop.top.example.org/file",
+        ] {
+            let url = Url::parse(url).unwrap();
+            assert!(!market_origin(&url) && !market_redirect(&url));
+        }
+        assert!(parse_url("https://github.com/releases/file").is_ok());
+    }
+
+    fn serve_raw(response: String) -> Url {
+        let (listener, url) = server();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.read(&mut [0; 4096]);
+            conn.write_all(response.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn market_rejects_bad_redirect_and_forged_sizes() {
+        let dir = TestDir::new();
+        let hash = Sha256::digest(b"012345678901234567").into();
+        for invalid in [0, 16, LIMIT + 17, u64::MAX] {
+            assert!(
+                download_market_verified(&[], &dir.0, hash, Some(invalid))
+                    .await
+                    .unwrap_err()
+                    .contains("大小")
+            );
+        }
+        let bad = parse_url("https://github.com/file").unwrap();
+        assert!(
+            download_market_verified(&[bad], &dir.0, hash, None)
+                .await
+                .unwrap_err()
+                .contains("地址")
+        );
+        let redirect = serve_raw(
+            "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/f\r\nContent-Length: 0\r\n\r\n"
+                .into(),
+        );
+        assert!(
+            download_market_verified(&[redirect], &dir.0, hash, None)
+                .await
+                .is_err()
+        );
+        let huge = serve_raw(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            LIMIT + 17
+        ));
+        assert!(
+            download_market_verified(&[huge], &dir.0, hash, None)
+                .await
+                .unwrap_err()
+                .contains("大小")
+        );
+        for size in [17, 19] {
+            let chunked = serve_raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n12\r\n012345678901234567\r\n0\r\n\r\n".into());
+            assert!(
+                download_market_verified(&[chunked], &dir.0, hash, Some(size))
+                    .await
+                    .unwrap_err()
+                    .contains("大小")
+            );
+        }
+        let wrong = serve(vec![b"012345678901234568"]);
+        assert!(
+            download_market_verified(&[wrong], &dir.0, hash, None)
+                .await
+                .unwrap_err()
+                .contains("SHA-256")
+        );
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn market_fallback_verifies_cipher_and_decrypts_only_in_memory() {
+        use super::super::lifecycle::validate_market_key_wrap;
+        use aes_gcm::{
+            Aes256Gcm, KeyInit, Nonce,
+            aead::{Aead, Payload},
+        };
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let dir = TestDir::new();
+        let plain = b"fixture plugin bytes";
+        let secret = StaticSecret::random_from_rng(rand::thread_rng());
+        let ephemeral = StaticSecret::random_from_rng(rand::thread_rng());
+        let shared = ephemeral.diffie_hellman(&PublicKey::from(&secret));
+        let mut kek = [0; 32];
+        let salt = [9; 16];
+        hkdf::Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
+            .expand(b"wf-cek-wrap-v1", &mut kek)
+            .unwrap();
+        let cek = [3; 32];
+        let wrapped = Aes256Gcm::new_from_slice(&kek)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&[4; 12]), cek.as_slice())
+            .unwrap();
+        let wrap = serde_json::json!({
+            "epk": STANDARD.encode(PublicKey::from(&ephemeral).as_bytes()),
+            "salt": STANDARD.encode(salt),
+            "wrap_nonce": STANDARD.encode([4; 12]),
+            "cipher": STANDARD.encode(wrapped),
+        });
+        let nonce = STANDARD.encode([5; 12]);
+        validate_market_key_wrap(&nonce, &wrap).unwrap();
+        let mut invalid = wrap.clone();
+        invalid["salt"] = STANDARD.encode([9; 32]).into();
+        assert!(validate_market_key_wrap(&nonce, &invalid).is_err());
+        let cipher = Aes256Gcm::new_from_slice(&cek)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&[5; 12]),
+                Payload {
+                    msg: plain,
+                    aad: b"wf-file-v1",
+                },
+            )
+            .unwrap();
+        let hash = Sha256::digest(&cipher).into();
+        let size = cipher.len() as u64;
+        let (listener, url) = server();
+        let direct = url.join("?direct=1").unwrap();
+        let server = std::thread::spawn(move || {
+            for direct in [false, true] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut req = [0; 4096];
+                let len = conn.read(&mut req).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&req[..len]).contains("?direct=1"),
+                    direct
+                );
+                if !direct {
+                    conn.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").unwrap();
+                conn.write_all(&cipher).unwrap();
+            }
+        });
+        let bytes = download_market_verified(&[url, direct], &dir.0, hash, Some(size))
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        assert!(
+            decrypt_market_package(&secret, &wrap, &nonce, bytes.clone(), [0; 32])
+                .unwrap_err()
+                .contains("SHA-256")
+        );
+        let expected = Sha256::digest(plain).into();
+        assert_eq!(
+            decrypt_market_package(&secret, &wrap, &nonce, bytes, expected).unwrap(),
+            plain
+        );
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_request_overrides_public_key_and_preserves_pinned_fields() {
+        use serde_json::{Value, json};
+        let merge = |raw| {
+            download_body(raw, "device".into(), "public".into())
+                .map(|s| serde_json::from_str::<Value>(&s).unwrap())
+        };
+        for raw in [None, Some(""), Some(r#"{"device_fp":"  "}"#)] {
+            assert_eq!(
+                merge(raw).unwrap(),
+                json!({"device_fp":"device","device_pubkey":"public"})
+            );
+        }
+        let body = r#"{"require_current":true,"device_fp":"original","device_pubkey":"ignored"}"#;
+        assert_eq!(
+            merge(Some(body)).unwrap(),
+            json!({
+                "require_current": true, "device_fp":"original", "device_pubkey":"public"
+            })
+        );
+        for bad in ["[]", "null", "false", "invalid"] {
+            assert!(merge(Some(bad)).is_err());
+        }
+    }
+
+    #[test]
     fn validates_market_api_urls_strictly() {
         assert!(parse_market_api_url("https://api.hobjl-shop.top/v1/plugins/list?page=1").is_ok());
         assert!(parse_market_api_url("https://api.hobjl-shop.top/v1/plugins/updates").is_ok());
@@ -443,6 +775,51 @@ mod tests {
         assert!(parse_market_api_url("https://api.hobjl-shop.top/v1/plugins/../admin").is_err());
         assert!(parse_market_api_url("https://evil.example/v1/plugins/list").is_err());
         assert!(parse_market_api_url("https://u:p@api.hobjl-shop.top/v1/plugins/list").is_err());
+    }
+
+    #[tokio::test]
+    async fn market_download_post_sends_device_identity_even_without_a_body() {
+        use std::io::{BufRead, BufReader};
+        let (listener, mut url) = server();
+        url.set_path("/v1/plugins/v1/download");
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&conn);
+            let mut size = 0;
+            let mut json = false;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(len) = line.strip_prefix("content-length: ") {
+                    size = len.parse().unwrap();
+                }
+                json |= line == "content-type: application/json";
+            }
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            assert!(json);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"device_fp":"device","device_pubkey":"public"})
+            );
+        });
+        execute_market_http(
+            PluginMarketHttpRequest {
+                url: url.to_string(),
+                method: "POST".into(),
+                headers: HashMap::new(),
+                body: None,
+            },
+            || Ok(("device".into(), "public".into())),
+        )
+        .await
+        .unwrap();
+        handle.join().unwrap();
     }
 
     #[tokio::test]
@@ -461,15 +838,15 @@ mod tests {
             )
             .unwrap();
         });
-        let resp = execute_market_http(PluginMarketHttpRequest {
-            url: format!("http://{addr}/v1/plugins/list"),
-            method: "GET".into(),
-            headers: HashMap::from([(
-                "X-Panfang-App-Version".into(),
-                "0.6.0".into(),
-            )]),
-            body: None,
-        })
+        let resp = execute_market_http(
+            PluginMarketHttpRequest {
+                url: format!("http://{addr}/v1/plugins/list"),
+                method: "GET".into(),
+                headers: HashMap::from([("X-Panfang-App-Version".into(), "0.6.0".into())]),
+                body: None,
+            },
+            || panic!("列表请求不应读取设备身份"),
+        )
         .await
         .unwrap();
         handle.join().unwrap();

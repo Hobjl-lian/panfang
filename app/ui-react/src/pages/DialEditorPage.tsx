@@ -31,6 +31,7 @@ export function DialEditorPage() {
     selectedColorName,
     setSelectedColorName,
     dialSessionState,
+    dialLoadIssue,
     wallpapers,
     currentWallpaperIndex,
     setCurrentWallpaperIndex,
@@ -70,7 +71,6 @@ export function DialEditorPage() {
     visibleColors,
     visibleContainers,
     wallCacheKeyOf,
-    dialPoppedHistoryRef,
     selectContainerAt,
     handleRemoveWallpaper,
     handleAddWallpaper,
@@ -548,8 +548,8 @@ export function DialEditorPage() {
               <SubPageTopBar
                 title={editingDial.name}
                 onBack={() => {
-                  if (dialEditDirty) {
-                    dialPoppedHistoryRef.current = false;
+                  if (editParamsExpanded) setEditParamsExpanded(false);
+                  else if (dialEditDirty) {
                     setDialExitAsk(true);
                   } else {
                     goBackOr("main/manage");
@@ -582,18 +582,18 @@ export function DialEditorPage() {
                   ) : (
                     <>
                       <div className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-                        非盘坊安装的表盘暂不支持编辑
+                        {dialLoadIssue.reason}
                       </div>
                       <div className="pf-fs-13 font-normal text-[var(--pf-muted)] mt-1.5 leading-relaxed">
-                        这个表盘不是通过盘坊安装的，本地没有可编辑的文件。用盘坊重新安装后即可编辑。
+                        {dialLoadIssue.hint}
                       </div>
-                      <button aria-label="去我的资源"
+                      {dialLoadIssue.action !== "close" && <button aria-label="去我的资源"
                         type="button"
                         onClick={() => pushRoute("paid/dials")}
                         className="w-full mt-4 h-[44px] rounded-full bg-[var(--pf-primary-solid)] text-white font-semibold pf-fs-16 pf-press cursor-pointer"
                       >
                         我的资源
-                      </button>
+                      </button>}
                     </>
                   )}
                 </div>
@@ -606,8 +606,8 @@ export function DialEditorPage() {
               <SubPageTopBar
                 title={editingDial.name}
                 onBack={() => {
-                  if (dialEditDirty) {
-                    dialPoppedHistoryRef.current = false;
+                  if (editParamsExpanded) setEditParamsExpanded(false);
+                  else if (dialEditDirty) {
                     setDialExitAsk(true);
                   } else {
                     goBackOr("main/manage");
@@ -1166,7 +1166,7 @@ export function DialEditorPage() {
                 <div
                   inert={!editParamsExpanded}
                   aria-hidden={!editParamsExpanded}
-                  className={`absolute inset-x-0 bottom-0 z-40 will-change-transform ${
+                  className={`pf-editor-panel absolute inset-x-0 bottom-0 z-40 will-change-transform ${
                     editParamsExpanded ? "pointer-events-auto" : "pointer-events-none"
                   }`}
                   style={{
@@ -1184,7 +1184,7 @@ export function DialEditorPage() {
               )}
 
               {/* 3. 底部固定主按钮「应用」（不透明纯色底 + 原有分隔线） */}
-              <div inert={isPhotoMainMode && editParamsExpanded} data-pf-bottombar className="absolute bottom-0 left-0 right-0 p-5 safe-bottom-bar bg-[var(--pf-card)] border-t border-[var(--pf-bd-5)] flex flex-col pt-3 z-30">
+              <div inert={isPhotoMainMode && editParamsExpanded} data-pf-bottombar className="absolute bottom-0 left-0 right-0 pf-gutter safe-bottom-bar pf-bottom-panel flex flex-col pt-3 z-30">
                 <button aria-label={isApplying ? "同步中" : appliedSuccess ? "已应用到手表" : "应用到手表"}
                   type="button"
                   onClick={handleApplyDialConfig}

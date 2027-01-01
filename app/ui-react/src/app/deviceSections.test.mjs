@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { affectedWorks, buildDeviceInventory } from "./deviceInventory.ts"
 import {
   deviceSection, deviceSections, forgetDeviceSection, moduleAction, moduleStatus, parseDevicePacks,
-  parseDeviceRuntime, recordTime, selectDeviceSection,
+  parseDeviceRuntime, recordTime, selectDeviceSection, runtimeForDisplay, repairCommand,
 } from "./deviceSections.ts"
 
 const engine = { moduleId: "corona", version: 1, state: 9, active: true, enabled: true, activationError: 0 }
@@ -150,4 +150,53 @@ test("手动标记可撤销且不改变回执阶段，覆盖、单件移除和�
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else delete globalThis.window
   }
+})
+
+
+test("安全模式保留上次清单与当前故障状态，普通模式不能跳过清单", () => {
+  const safe = { ...runtime, safeMode: true, errorCode: 9, modules: [], modulesSkipped: true };
+  assert.equal(parseDeviceRuntime(safe), safe);
+  assert.deepEqual(runtimeForDisplay(safe, runtime), { ...safe, modules: runtime.modules });
+  assert.equal(runtime.safeMode, false);
+  assert.deepEqual(runtimeForDisplay(safe).modules, []);
+  assert.equal(parseDeviceRuntime({ ...safe, safeMode: false }), undefined);
+  assert.equal(runtimeForDisplay(runtime, safe), runtime);
+});
+
+test("修复与开机保持都绑定目标设备和明确确认", () => {
+  for (const action of ["scan", "safe_keep", "safe_disable_all", "safe_rollback_all"]) {
+    assert.deepEqual(repairCommand("A", action), { command: "resource_canopus_repair",
+      args: { action, deviceAddr: "A", confirmed: true } });
+  }
+  for (const action of ["pin", "unpin"]) {
+    assert.deepEqual(repairCommand("B", action), { command: "resource_set_boot_persistence",
+      args: { pinned: action === "pin", deviceAddr: "B", confirmed: true } });
+  }
+});
+
+test("打开应用时拦截连点和卸载，换表后丢弃旧回复", async () => {
+  const { loadController } = await import("./controllerTestHarness.mjs")
+  const { sameInstalledApp } = await import("./deviceRemoval.ts")
+  const app = { name: "阅读", packageName: "demo.reader" }
+  const pending = Promise.withResolvers()
+  const sent = [], toasts = []
+  let current = true
+  const ctx = loadController(["openQuickApp", "setUninstallConfirmApp"], {
+    launchRef: { current: null }, uninstallingQuickAppPkg: null, quickApps: [app], sameInstalledApp,
+    displayedSession: { addr: "A" }, quickAppsAddr: { current: "A" }, validRemovalSession: () => current,
+    launchQuickApp: (...args) => { sent.push(args); return pending.promise },
+    setLaunching: () => {}, showToast: msg => toasts.push(msg),
+    showUninstallApp: () => assert.fail("打开期间不能卸载"), invoke: true,
+  })
+  const opening = ctx.openQuickApp(app)
+  await ctx.openQuickApp(app)
+  ctx.setUninstallConfirmApp(app)
+  assert.deepEqual(sent, [["A", "demo.reader"]])
+  current = false
+  pending.resolve()
+  await opening
+  assert.deepEqual(toasts, [])
+  current = true
+  await ctx.openQuickApp(app)
+  assert.deepEqual(toasts, ["已向手表发送打开指令"])
 })

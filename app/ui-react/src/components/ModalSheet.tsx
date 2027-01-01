@@ -1,11 +1,13 @@
-import { CircleNotch, X } from "@phosphor-icons/react"
-import { cloneElement, isValidElement, useLayoutEffect, useRef, useState } from "react"
+import { registerLayer } from "../app/visibleLayers"
+import { CircleNotch } from "@phosphor-icons/react"
+import { cloneElement, createContext, useContext, isValidElement, useLayoutEffect, useRef, useState } from "react"
 import type { ReactElement, ReactNode } from "react"
-import { PfButton, PfButtonGroup, PfIconButton } from "./Button"
+import { PfButton, PfButtonGroup, SheetCloseButton } from "./Button"
 import type { PfButtonVariant } from "./Button"
 
 // 与 index.css 中的 --pf-sheet-exit 同步。保留最后一次有效内容，业务状态和焦点立即释放。
 const SHEET_EXIT_MS = 170
+const ExitingSheet = createContext(false)
 
 export function SheetPresence({ children }: { children: ReactNode }) {
   const child = isValidElement<{ exiting?: boolean }>(children) ? children : null
@@ -33,8 +35,11 @@ export function SheetPresence({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer)
   }, [open, mounted])
 
-  if (child) return child
-  return mounted && last.current ? cloneElement(last.current, { exiting: true }) : null
+  // 包装组件不一定转发 exiting，退场中的子层也必须立即释放返回与焦点。
+  const parentExiting = useContext(ExitingSheet)
+  return <ExitingSheet.Provider value={parentExiting || !open}>
+    {child ?? (mounted && last.current ? cloneElement(last.current, { exiting: true }) : null)}
+  </ExitingSheet.Provider>
 }
 
 /** 共用悬浮层。焦点按视觉层级约束，避免叠加排查面板时 Tab 回到底层。 */
@@ -46,6 +51,8 @@ export function SheetLayer({ children, className, onClick, onEscape = onClick, e
   exiting?: boolean
   label?: string
 }) {
+  const leaving = useContext(ExitingSheet)
+  exiting = exiting || leaving
   const layer = useRef<HTMLDivElement>(null)
   const dismiss = useRef(onEscape)
   dismiss.current = onEscape
@@ -53,6 +60,7 @@ export function SheetLayer({ children, className, onClick, onEscape = onClick, e
   useLayoutEffect(() => {
     const el = layer.current
     if (!el || exiting) return
+    const unregister = registerLayer(el, () => dismiss.current?.())
     const panel = el.querySelector<HTMLElement>('[role="dialog"]') ?? el
     if (!panel.hasAttribute("aria-labelledby") && !panel.hasAttribute("aria-label")) {
       const heading = panel.querySelector("h2,h3")
@@ -69,7 +77,7 @@ export function SheetLayer({ children, className, onClick, onEscape = onClick, e
       "button, a[href], input, select, textarea, summary, [tabindex]"
     )).filter(node => node.tabIndex >= 0 && !node.matches(":disabled") && node.getClientRects().length)
     const focus = (target?: HTMLElement) => (target ?? el).focus({ preventScroll: true })
-    if (topmost()) focus(controls()[0])
+    if (topmost() && !el.contains(document.activeElement)) focus(controls()[0])
     function keydown(event: KeyboardEvent) {
       if (event.isComposing || !topmost()) return
       if (event.key === "Escape") {
@@ -95,11 +103,21 @@ export function SheetLayer({ children, className, onClick, onEscape = onClick, e
       el.style.bottom = Math.max(0, rect.bottom + (parseFloat(el.style.bottom) || 0)
         - viewport.offsetTop - viewport.height) + "px"
     }
-    resize()
-    viewport?.addEventListener("resize", resize)
+    const reveal = () => {
+      const field = document.activeElement
+      if (field instanceof HTMLElement && el.contains(field) && field.matches("input,textarea")) {
+        field.scrollIntoView({ block: "nearest" })
+      }
+    }
+    const fit = () => { resize(); reveal() }
+    fit()
+    viewport?.addEventListener("resize", fit)
+    viewport?.addEventListener("scroll", resize)
     document.addEventListener("keydown", keydown, true)
     return () => {
-      viewport?.removeEventListener("resize", resize)
+      unregister()
+      viewport?.removeEventListener("resize", fit)
+      viewport?.removeEventListener("scroll", resize)
       document.removeEventListener("keydown", keydown, true)
       if (trigger instanceof HTMLElement && trigger.isConnected &&
           (el.contains(document.activeElement) || document.activeElement === document.body)) focus(trigger)
@@ -159,7 +177,7 @@ export function BottomSheet({
             role="dialog"
             aria-modal="true"
             aria-labelledby={labelledBy}
-            className={`w-full ${maxWidthClass} bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col pf-sheet-in ${cardClassName}`}
+            className={`w-full ${maxWidthClass} bg-[var(--pf-card)] pf-card-border rounded-3xl shadow-2xl overflow-y-auto max-h-[84vh] flex flex-col text-center pf-sheet-in ${cardClassName}`}
             onClick={(event) => event.stopPropagation()}
           >
             {children}
@@ -170,13 +188,19 @@ export function BottomSheet({
   )
 }
 
-function isLongOrMultiLine(text: string) {
-  return text.length > 22 || /[\r\n]/.test(text) ||
-    /[。；！？;!?]\s*[\p{L}\p{N}]|[，,].*[，,]/u.test(text)
-}
-
-function descriptionAlignment(text: string) {
-  return isLongOrMultiLine(text) ? "text-left whitespace-pre-line" : "text-center text-balance"
+export function SheetHeader({ children, onClose, closeLabel, disabled, id }: {
+  children: ReactNode
+  onClose: () => void
+  closeLabel?: string
+  disabled?: boolean
+  id?: string
+}) {
+  return (
+    <div className="relative flex items-center justify-center min-h-11 px-11 text-center">
+      <h2 id={id} className="min-w-0 max-w-full pf-fs-17 font-semibold leading-snug text-[var(--pf-ink)] text-center text-balance [overflow-wrap:anywhere]">{children}</h2>
+      <SheetCloseButton className="absolute right-0" aria-label={closeLabel} disabled={disabled} onClick={onClose} />
+    </div>
+  )
 }
 
 /** 编辑器退出时统一使用相同的标题区和操作顺序。未完成的内容不能保存时只允许继续或放弃。 */
@@ -190,12 +214,9 @@ export function UnsavedChangesSheet({ open, title = "保存更改？", descripti
 }) {
   return (
     <BottomSheet open={open} onClose={onCancel}>
-      <div className="relative p-5 text-center">
-        <PfIconButton className="absolute top-2 right-2" aria-label="继续编辑" onClick={onCancel}>
-          <X className="size-5" />
-        </PfIconButton>
-        <h3 className="px-8 pf-fs-17 font-semibold text-[var(--pf-ink)]">{title}</h3>
-        <p className={`pf-note mt-2 leading-relaxed max-h-[38vh] overflow-y-auto overscroll-contain ${descriptionAlignment(description)}`}>{description}</p>
+      <div className="px-5 pt-3 pb-5 text-center">
+        <SheetHeader closeLabel="继续编辑" onClose={onCancel}>{title}</SheetHeader>
+        <p className="pf-note mt-2 leading-relaxed max-h-[38vh] overflow-y-auto overscroll-contain text-center text-balance whitespace-pre-line">{description}</p>
         <PfButtonGroup columns={2} className="mt-5">
           <PfButton variant="danger-soft" onClick={onDiscard}>放弃</PfButton>
           <PfButton onClick={onSave ?? onCancel}>{onSave ? "保存" : "继续"}</PfButton>
@@ -230,13 +251,11 @@ export function ConfirmDialog({
   onCancel,
 }: ConfirmDialogProps) {
   return (
-    <BottomSheet open={open} onClose={onCancel}>
-      <div className="p-5 text-center [overflow-wrap:anywhere]">
-        <h3 className="pf-fs-17 font-semibold text-[var(--pf-ink)] text-center">
-          {title}
-        </h3>
-        {itemName && <p className="mt-2 pf-scroll-name no-scrollbar pf-fs-15 font-medium text-[var(--pf-ink)]">{itemName}</p>}
-        {description && <p className={`pf-note mt-2 leading-relaxed max-h-[38vh] overflow-y-auto overscroll-contain ${descriptionAlignment(description)}`}>{description}</p>}
+    <BottomSheet plainMask open={open} onClose={onCancel}>
+      <div className="px-5 pt-3 pb-5 text-center [overflow-wrap:anywhere]">
+        <SheetHeader onClose={onCancel}>{title}</SheetHeader>
+        {itemName && <p className="mt-2 pf-scroll-name pf-confirm-name no-scrollbar pf-fs-15 font-medium text-[var(--pf-ink)]">{itemName}</p>}
+        {description && <p className="pf-note mt-2 leading-relaxed max-h-[38vh] overflow-y-auto overscroll-contain text-center text-balance whitespace-pre-line">{description}</p>}
         <PfButtonGroup columns={2} className="mt-5">
           <PfButton variant="secondary" onClick={onCancel}>
             {cancelLabel}
@@ -288,11 +307,9 @@ export function ActionSheet({
 }: ActionSheetProps) {
   return (
     <BottomSheet open={open} onClose={onClose}>
-      <div className="p-5 flex flex-col gap-2.5">
-        <h3 className="pf-fs-18 font-semibold text-[var(--pf-ink)] text-center mb-1.5">
-          {title}
-        </h3>
-        {description && <p className={`pf-note leading-relaxed ${descriptionAlignment(description)}`}>{description}</p>}
+      <div className="px-5 pt-3 pb-5 flex flex-col gap-3">
+        <SheetHeader onClose={onClose}>{title}</SheetHeader>
+        {description && <p className="pf-note leading-relaxed text-center text-balance whitespace-pre-line">{description}</p>}
         {actions.map((action) => (
           <PfButton
             key={action.key}
@@ -329,9 +346,9 @@ export function BusyOverlay({ text }: BusyOverlayProps) {
       aria-live="polite"
       className="pf-mask-in fixed inset-0 z-[110] bg-[var(--pf-mask-soft)] flex items-center justify-center px-8"
     >
-      <div className="pf-pop-in bg-[var(--pf-card)] pf-card-border rounded-2xl px-5 py-4 flex items-center gap-3 shadow-xl">
+      <div className="pf-pop-in bg-[var(--pf-card)] pf-card-border rounded-2xl px-5 py-4 flex items-center gap-3 text-center text-balance shadow-xl">
         <CircleNotch className="w-5 h-5 text-[var(--pf-primary)] animate-spin" />
-        <span className="pf-fs-14 font-medium text-[var(--pf-ink)]">{text}</span>
+        <span className="pf-fs-14 font-medium text-[var(--pf-ink)] tabular-nums">{text}</span>
       </div>
     </div>
   )

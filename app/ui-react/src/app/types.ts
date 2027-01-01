@@ -1,5 +1,5 @@
 import type { DiagScene, DiagTicket } from "../smartDiag";
-import type { FirmwareResource, LatestChangelog, MarketFace } from "../tauri";
+import type { FirmwareResource, PhotoDetection, LatestChangelog, MarketFace } from "../tauri";
 
 export type SmartDiagRequest = {
   scene: DiagScene;
@@ -8,10 +8,10 @@ export type SmartDiagRequest = {
 };
 
 
-export type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "about_developer" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "device_detail" | "plugin_manage" | "plugin_detail" | "plugin_run" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_templates" | "photo_trial";
+export type FlowStep = "welcome" | "vivo_scan" | "login" | "device_select" | "main" | "paid_bind" | "paid_dials" | "connect_help" | "onboarding_guide" | "dial_edit" | "about_app" | "open_source_licenses" | "install_confirm" | "photo_generator" | "settings_account" | "settings_device" | "settings_appearance" | "device_detail" | "device_music" | "device_playlist" | "device_recordings" | "plugin_manage" | "plugin_detail" | "plugin_run" | "market_quick" | "market_categories" | "market_category" | "market_ranking" | "market_updates" | "market_detail" | "video_watchface" | "depth_watchface" | "photo_home" | "photo_templates" | "photo_trial";
 
 /** 逐包更新状态（服务端 packages + App 安装快照逐包比较后补上 needs_update/new） */
-export interface PaidPackageStatus {
+export interface PaidPackageStatus extends PhotoDetection {
   file_id: string;
   file_name?: string;
   watchface_id?: string | null;
@@ -25,6 +25,8 @@ export interface PaidPackageStatus {
 /** 付费资源（服务端 /v1/me 的返回，只含有包体的设备行） */
 export interface PaidVariant extends FirmwareResource {
   variant_id: string;
+  /** 保留已购记录和设备匹配，维护期间暂停下载与更新。 */
+  maintenance?: boolean;
   watchface_id?: string | null;
   name: string;
   device_models: string[];
@@ -46,6 +48,8 @@ export interface PaidVariant extends FirmwareResource {
   has_update?: boolean;
 }
 export interface PaidProduct extends FirmwareResource {
+  block9Pro?: boolean;
+  blockModels?: string | null;
   latestChangelog?: LatestChangelog | null;
   product_id: string;
   name: string;
@@ -184,7 +188,7 @@ export type AccordionSection = "style" | "color" | `container-${number}` | null;
 
 /** 读取本地持久化开关（无 localStorage / 无值时退回默认值） */
 
-export type TabKey = "home" | "market" | "plugins" | "manage" | "settings";
+export type TabKey = "home" | "market" | "manage" | "settings";
 
 /**
  * 一级页的标题（首页没有大标题，只有设备胶囊）。

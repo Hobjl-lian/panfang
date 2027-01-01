@@ -1,6 +1,6 @@
 import { CircleNotch } from "@phosphor-icons/react"
-import { BottomSheet } from "./ModalSheet"
-import { PfButton, PfButtonGroup, SheetCloseButton } from "./Button"
+import { BottomSheet, SheetHeader } from "./ModalSheet"
+import { PfButton, PfButtonGroup } from "./Button"
 import { StopFitnessAppIllustration } from "./GuideIllustrations"
 import { useFitnessAppStatus, type FitnessAppVendor } from "./useFitnessAppStatus"
 
@@ -36,8 +36,8 @@ export function FlapRescueSheet({
     : detected
       ? stopped
         ? `「${appName}」已停止，可以重新连接。`
-        : `「${appName}」可能占用连接。请在应用信息中点「强行停止」，如有「自启动」也请关闭。`
-      : `本机未检测到健康应用。如果${devWord}还连着其他手机，请先在那台手机上断开连接。`
+        : `「${appName}」可能占用连接。请在应用信息中点「强行停止」，并关闭「自启动」（如有）。`
+      : `未检测到健康应用。若${devWord}还连着其他手机，请先在那台手机上断开连接。`
 
   const openSettings = async () => {
     const ok = await fitness.openSettings()
@@ -59,20 +59,14 @@ export function FlapRescueSheet({
   return (
     <BottomSheet open={open} onClose={onClose}>
       <div className="max-h-[86vh] overflow-y-auto no-scrollbar px-5 pt-4 pb-5 safe-bottom text-center">
-        <header className="grid grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2">
-          <span aria-hidden="true" className="w-11" />
-          <h2 className="text-center pf-fs-18 font-semibold text-[var(--pf-ink)] tracking-tight leading-snug">
-            {devWord}反复断开
-          </h2>
-          <SheetCloseButton onClick={onClose} />
-        </header>
+        <SheetHeader onClose={onClose}>{devWord}反复断开</SheetHeader>
         {checking || (detected && stopped) ? (
           <p role="status" className="pf-note mt-3 flex items-center justify-center gap-2 px-1 text-center text-balance leading-relaxed">
             {checking && <CircleNotch className="size-4 animate-spin shrink-0" />}
             <span>{subtitle}</span>
           </p>
         ) : (
-          <p role="status" className="pf-note mt-3 rounded-2xl bg-[var(--pf-bg-4)] px-3.5 py-2.5 text-left leading-relaxed">
+          <p role="status" className="pf-note mt-3 rounded-2xl bg-[var(--pf-bg-4)] px-3.5 py-2.5 text-center text-balance leading-relaxed">
             {subtitle}
           </p>
         )}

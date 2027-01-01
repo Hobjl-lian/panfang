@@ -1,3 +1,5 @@
+import { reportFailure } from "../app/diagnosticEvents.ts";
+import { pluginErrorText } from "./displayError";
 /** 仅在用户打开缺少运行组件的插件时展示。 */
 import { useCallback, useEffect, useState } from "react";
 import { PfButton } from "../components/Button";
@@ -33,6 +35,7 @@ export function CpythonRuntimeCard({ onReady, onToast }: CpythonRuntimeCardProps
     let unsub: (() => void) | null = null;
     void subscribeCpythonRuntimeProgress((ev) => {
       if (disposed) return;
+      if (ev.stage === "error") reportFailure("plugin", "runtime_download", ev.error || ev.message);
       setStatus((prev) => {
         const total =
           typeof ev.totalBytes === "number" && ev.totalBytes > 0
@@ -83,9 +86,15 @@ export function CpythonRuntimeCard({ onReady, onToast }: CpythonRuntimeCardProps
       setStatus(next);
       if (next.stage === "ready") {
         onReady?.();
-      } else if (next.error) {
-        onToast?.("下载失败，请重试", "error");
+      } else if (next.stage === "error" || next.error) {
+        reportFailure("plugin", "runtime_download", next.error || next.message || next.stage);
+        onToast?.(pluginErrorText(next.error, "运行组件下载失败，请稍后重试"), "error");
       }
+    } catch (error) {
+      reportFailure("plugin", "runtime_download", error);
+      const message = pluginErrorText(error, "运行组件下载失败，请稍后重试");
+      setStatus(prev => ({ ...prev, stage: "error", error: message }));
+      onToast?.(message, "error");
     } finally {
       setBusy(false);
     }
@@ -127,7 +136,7 @@ export function CpythonRuntimeCard({ onReady, onToast }: CpythonRuntimeCardProps
           {downloading && <p className="mt-2 pf-note">{formatBytes(status.downloadedBytes)} / {formatBytes(status.expectedBytes)}</p>}
         </div>
       ) : failed ? (
-        <p className="pf-note">{status.stage === "unsupported" ? "当前手机暂不支持此插件" : "请检查网络后重试"}</p>
+        <p className="pf-note">{status.stage === "unsupported" ? "当前手机暂不支持此插件" : pluginErrorText(status.error, "运行组件下载失败，请稍后重试")}</p>
       ) : !ready && (
         <p className="pf-note">约 {formatBytes(status.expectedBytes)}，下载后自动打开插件。</p>
       )}

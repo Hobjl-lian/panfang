@@ -59,7 +59,7 @@ export default function MarketFilterPopover({ anchor, label, compact, onClose, c
           role="dialog"
           aria-modal="true"
           aria-label={label}
-          className={`pointer-events-auto pf-pop-in ${compact ? "origin-top-right" : "origin-top-left"} max-w-full overflow-y-auto overscroll-contain rounded-2xl bg-[var(--pf-card)] p-2.5 pf-card-border outline-none ${compact ? "" : "w-full"}`}
+          className={`pointer-events-auto text-center pf-pop-in ${compact ? "origin-top-right" : "origin-top-left"} max-w-full overflow-y-auto overscroll-contain rounded-2xl bg-[var(--pf-card)] p-2.5 pf-card-border outline-none ${compact ? "" : "w-full"}`}
           style={{ maxHeight: position.maxHeight, boxShadow: "var(--pf-popover-shadow)" }}
           onKeyDown={(event) => {
             if (event.key === "Escape") {

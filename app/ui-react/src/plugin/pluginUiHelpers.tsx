@@ -1,3 +1,4 @@
+import { DEVICE_CODE_LABELS } from "../app/xiaomiModels";
 /**
  * 盘坊创作者插件系统 — 插件页面共享辅助模块
  *
@@ -13,8 +14,8 @@ import { createPluginDetailLoader } from "./pluginDetailLoader";
 import { useEffect, useState } from "react";
 import { Plug } from "@phosphor-icons/react";
 import { deviceCodeLabel } from "../app/constants";
-import { installPluginFromUrl } from "./frontbridge";
-import { getPluginSyncState, matchKillSwitchRule } from "./killSwitchSync";
+import { fetchInstalledPlugins, installPluginFromUrl } from "./frontbridge";
+import { getPluginSyncState, matchKillSwitchRule, syncPluginUpdatesAndKillSwitch } from "./killSwitchSync";
 import {
   fetchMarketPluginDetail,
   parseSemverTriple,
@@ -40,19 +41,7 @@ export const PLUGIN_CATEGORIES = [
   { id: "other", label: "其他" },
 ] as const;
 
-export const FALLBACK_XIAOMI_DEVICE_NAMES = [
-  "小米手环 9",
-  "小米手环 9 Pro",
-  "小米手环 10",
-  "小米手环 10 Pro",
-  "小米手环 11",
-  "红米手表 5",
-  "红米手表 5 eSIM",
-  "红米手表 6",
-  "Xiaomi Watch S3",
-  "Xiaomi Watch S4",
-  "小米 Watch S5",
-];
+export const FALLBACK_XIAOMI_DEVICE_NAMES = [...new Set(Object.values(DEVICE_CODE_LABELS))];
 
 // ---------------------------------------------------------------- 最近使用记录
 
@@ -319,33 +308,33 @@ export interface DownloadAndInstallResult {
 
 /**
  * 市场插件下载安装闭环：
- * 1. 拉取或复用市场详情，校验平台 Kill Switch（服务端响应 + 本地缓存规则双检）；
+ * 1. 重新确认当前上架版本，校验平台 Kill Switch（服务端响应 + 本地缓存规则双检）；
  * 2. 申请签名下载清单（处理 403 plugin_kill_switched）；
  * 3. 调用 Rust `plugin_install_from_url` 下载、核验 SHA-256 并完成安装。
  */
 export async function downloadAndInstallMarketPlugin(options: {
   marketId: string;
-  detailOverride?: MarketPluginDetail | null;
-  versionIdOverride?: string | null;
+  expectedVersionId: string | null | undefined;
+  onMarketChanged: () => void;
   onStage?: (label: string) => void;
 }): Promise<DownloadAndInstallResult> {
-  const { marketId, detailOverride, versionIdOverride, onStage } = options;
-
-  let detail = detailOverride ?? null;
-  if (!detail) {
-    onStage?.("获取信息…");
-    const detailRes = await fetchMarketPluginDetail(marketId);
-    if (detailRes.status !== "ok") {
-      return {
-        ok: false,
-        supported: true,
-        message: detailRes.message,
-      };
-    }
-    detail = detailRes.data;
+  const { marketId, expectedVersionId, onMarketChanged, onStage } = options;
+  const refresh = () => {
+    void fetchInstalledPlugins()
+      .then(installed => syncPluginUpdatesAndKillSwitch({ installed }))
+      .catch(() => {});
+    onMarketChanged();
+  };
+  onStage?.("确认当前版本…");
+  const checked = await pluginDetails.confirmVersion(marketId, expectedVersionId);
+  if (!checked.ok) {
+    refresh();
+    return { ok: false, supported: true, message: checked.message };
   }
+  const { detail, versionId: targetVersionId } = checked;
 
   if (detail.killSwitch) {
+    refresh();
     return {
       ok: false,
       supported: true,
@@ -377,20 +366,12 @@ export async function downloadAndInstallMarketPlugin(options: {
     };
   }
 
-  const targetVersionId =
-    versionIdOverride?.trim() || detail.currentVersionId || detail.versions[0]?.id;
-  if (!targetVersionId) {
-    return {
-      ok: false,
-      supported: true,
-      detail,
-      message: `「${detail.displayName}」暂无可安装版本`,
-    };
-  }
-
   onStage?.("准备下载…");
-  const dlRes = await requestPluginDownloadManifest(targetVersionId);
+  // 查详情和申请下载是两次请求，平台可能在此期间切换当前版本。
+  const dlRes = await requestPluginDownloadManifest(targetVersionId, { requireCurrent: true });
   if (dlRes.status === "kill_switched") {
+    pluginDetails.invalidate(marketId);
+    refresh();
     return {
       ok: false,
       supported: true,
@@ -400,6 +381,12 @@ export async function downloadAndInstallMarketPlugin(options: {
     };
   }
   if (dlRes.status !== "ok") {
+    if (dlRes.status === "not_deployed" ||
+        (dlRes.status === "error" && dlRes.code === "plugin_version_changed")) {
+      pluginDetails.invalidate(marketId);
+      refresh();
+      return { ok: false, supported: true, message: "插件版本已变化或下架，请核对当前版本后再试" };
+    }
     return {
       ok: false,
       supported: true,
@@ -409,17 +396,19 @@ export async function downloadAndInstallMarketPlugin(options: {
   }
 
   const manifest = dlRes.data;
+  if (manifest.versionId !== targetVersionId || (manifest.pluginId && manifest.pluginId !== marketId)) {
+    refresh();
+    return { ok: false, supported: true, message: "插件版本不一致，请核对当前版本后再试" };
+  }
   const safeSlug =
     (detail.manifestName || detail.id).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "plugin";
   const fileName = `${safeSlug}-${manifest.version || detail.version || "latest"}.abp`;
 
   onStage?.("下载安装…");
   const installRes = await installPluginFromUrl({
+    ...manifest,
     pluginId: manifest.pluginId || detail.id,
     versionId: manifest.versionId || targetVersionId,
-    downloadUrl: manifest.downloadUrl,
-    fallbackUrl: manifest.fallbackUrl ?? null,
-    sha256Plain: manifest.sha256Plain,
     fileName,
   });
 
@@ -468,7 +457,7 @@ export function PluginIconFrame({
           loading="lazy"
           decoding="async"
           onError={() => setFailed(true)}
-          className="w-full h-full block object-cover"
+          className="pf-round-icon-image"
         />
       ) : (
         <Plug

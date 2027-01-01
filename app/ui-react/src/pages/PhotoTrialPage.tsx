@@ -1,10 +1,16 @@
-import { useEffect, useState, useRef } from "react"
+import { PagePlaceholder } from "../components/PagePlaceholder"
+import { StudioScreens } from "../components/StudioScreens"
+import { usePageMotion } from "../hooks/usePageMotion"
+import { photoBackTarget, photoChanged } from "../app/photoTrialState"
+import { reportFailure } from "../app/diagnosticEvents.ts"
+import { guideUpgrade, safeMessage } from "../app/errorDisplay";
+import { lazy, Suspense, useEffect, useLayoutEffect, useState, useRef } from "react"
 import { CaretDown, Images } from "@phosphor-icons/react"
 import { AppContext, useAppCtx } from "../app/AppContext"
 import { PREVIEW_MAX_H } from "../app/constants"
 import {
   findOwnedPaidForMarketFace,
-  marketInstallState,
+  marketInstallState, marketAuthorName,
 } from "../app/marketUtils"
 import { isPaidMarketFace } from "../app/firmwareResources"
 import {
@@ -13,6 +19,7 @@ import {
 } from "../components/MarketShowcase"
 import {
   ConfirmDialog,
+  UnsavedChangesSheet,
   StyleGallery,
   TopBar,
   UnlockSheet,
@@ -21,6 +28,7 @@ import {
 import { PreviewGrid, Reveal } from "../components/PageElements"
 import DialPreviewFrame, { previewCornerRadius } from "../DialPreviewFrame"
 import type { MarketFace } from "../tauri"
+import { nativeAlbum, photoLayers } from "../app/photoTemplates"
 import catalog from "../app/albumCatalog.json"
 import {
   SlotCanvasOverlay,
@@ -28,7 +36,6 @@ import {
   SlotPreviewPanel,
   type PreviewSlot,
 } from "../components/SlotPreviewPicker"
-import { WallpaperGenPage } from "./WallpaperGenPage"
 
 type AlbumStyle = {
   id: string
@@ -63,9 +70,9 @@ async function readStyles(id: string) {
   const lists = await Promise.all(
     ids.map(async (key) => {
       const response = await fetch("/album-trials/" + key + ".json")
-      if (!response.ok) throw Error()
+      if (!response.ok) throw Error("HTTP " + response.status)
       const data: AlbumStyle[] = await response.json()
-      if (data.length !== packs[key].count) throw Error()
+      if (data.length !== packs[key].count) throw Error("style count mismatch")
       return data.map((style) => ({ ...style, watchfaceId: key }))
     }),
   )
@@ -94,11 +101,16 @@ async function store<T>(
     req.onerror = () => reject(req.error)
     req.onsuccess = () => {
       const db = req.result
-      const tx = db.transaction("albums", mode)
-      tx.onabort = () => reject(tx.error)
-      const result = run(tx.objectStore("albums"))
-      tx.oncomplete = () => resolve(result.result)
-      db.close()
+      try {
+        const tx = db.transaction("albums", mode)
+        tx.onabort = () => reject(tx.error)
+        const result = run(tx.objectStore("albums"))
+        tx.oncomplete = () => resolve(result.result)
+      } catch (error) {
+        reject(error)
+      } finally {
+        db.close()
+      }
     }
   })
 }
@@ -106,7 +118,7 @@ async function store<T>(
 export function PhotoWorks() {
   const ctx = useAppCtx()
   const [works, setWorks] = useState<Work[]>([])
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(ctx.photoDraftsOpen.current)
   useEffect(() => {
     void store<Work[]>("readonly", (s) => s.getAll())
       .then((rows) =>
@@ -116,23 +128,25 @@ export function PhotoWorks() {
             .map((w) => ({ ...w, images: w.images.slice(0, 1) })),
         ),
       )
-      .catch(() => ctx.showToast("无法读取本地作品", "error"))
+      .catch(error => {
+        reportFailure("album", "list", error)
+        ctx.showToast("无法读取本地作品", "error")
+      })
   }, [])
   if (!works.length) return null
   return (
-    <section className="mt-6 rounded-3xl bg-[var(--pf-card)] pf-card-border overflow-hidden">
+    <section className="mt-6 rounded-[20px] bg-[var(--pf-card)] pf-card-border overflow-hidden">
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => { ctx.photoDraftsOpen.current = !open; setOpen(!open) }}
         className="w-full px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer pf-press"
       >
         <span className="flex items-center gap-2.5 pf-fs-15 font-semibold text-[var(--pf-ink)]">
           <Images aria-hidden="true" className="size-5 text-[var(--pf-primary)]" />
-          我的作品
+          本地草稿（{works.length}）
         </span>
         <span className="flex items-center gap-2 pf-fs-13 text-[var(--pf-muted)] tabular-nums">
-          {works.length} 个
           <CaretDown aria-hidden="true" className={`size-3.5 motion-safe:transition-transform ${open ? "rotate-180" : ""}`} />
         </span>
       </button>
@@ -174,6 +188,9 @@ export function PhotoWorks() {
   )
 }
 
+// 相册试做与独立壁纸编辑器共享模块和首次加载结果。
+export const WallpaperGenPage = lazy(() => import("./WallpaperGenPage").then(module => ({ default: module.WallpaperGenPage })))
+
 export default function PhotoTrialPage({ face }: { face: MarketFace }) {
   const ctx = useAppCtx()
   const { ownedPaid, ownedVariant, compatible, blockedHere, firmwareReason } =
@@ -203,17 +220,28 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
   const [detail, setDetail] = useState(!!ctx.trialWorkId)
   const [manifest, setManifest] = useState<ShowcaseManifest | null>(null)
   const [w, h] = face.screen
-  const back = () => ctx.goBackOr("photo-templates")
+  const [exitAsk, setExitAsk] = useState(false)
+  const [fromDetail, setFromDetail] = useState(false)
+  const motion = usePageMotion(detail ? "detail" : "edit", detail && fromDetail ? "back" : "forward")
+  const renderStudio = (page: React.ReactNode) => <StudioScreens motion={motion}>{page}</StudioScreens>
+  const saving = useRef(false)
+  const [resetVersion, setResetVersion] = useState(0)
+  const [defaultsApplied, setDefaultsApplied] = useState(-1)
+  const draft = { styleIndex, picks, editor: ctx.snapshotAlbumLayers() }
+  const saved = useRef<typeof draft | null>(null)
+  const leave = () => ctx.goBackOr("photo-templates")
   useEffect(() => {
     let stale = false
-    void readStyles(face.watchfaceId || "")
+    void readStyles(nativeAlbum(face) ? face.watchfaceId! : "")
       .then((list) => {
         if (!stale) setNative(list)
       })
-      .catch(() => {
-        if (!stale) setFailed(true)
+      .catch(error => {
+        if (stale) return
+        reportFailure("album", "styles", error)
+        setFailed(true)
       })
-    if (!packs[face.watchfaceId || ""])
+    if (!nativeAlbum(face))
       void prefetchMarketShowcase(face.showcaseUrl).then((m) => {
         if (!stale && m?.screen[0] === w && m.screen[1] === h) setManifest(m)
       })
@@ -226,10 +254,11 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
             setStyleIndex(work.styleIndex ?? 0)
           }
         })
-        .catch(() => {
+        .catch(error => {
           if (!stale) {
+            reportFailure("album", "read", error)
             ctx.showToast("作品读取失败", "error")
-            back()
+            leave()
           }
         })
     return () => {
@@ -240,17 +269,17 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
     if (!locked) setUnlock(false)
   }, [locked])
   useEffect(() => {
-    if (!detail && ready && ctx.genPlan) ctx.drawGenPreview()
-  }, [detail, ready, native, ctx.genPlan])
+    if (ctx.currentStep === "photo_trial" && !detail && ready && ctx.genPlan) ctx.drawGenPreview()
+  }, [ctx.currentStep, detail, ready, native, ctx.genPlan])
   const pane =
     manifest?.panes.find((p) => p.kind === "photo") ??
     manifest?.panes.find((p) => p.kind === "gallery") ??
     manifest?.panes.find((p) => p.kind === "video")
-  const fallback = pane?.styles.filter((s) => s.plate || s.timeUrl) ?? []
+  const fallback = photoLayers(manifest, face.screen)
   const style = fallback[styleIndex]
   const current = native[styleIndex]
   const packId = current?.watchfaceId || face.watchfaceId || ""
-  const isZeroUi = packs[packId]?.group === "零UI-照片表盘"
+  const isZeroUi = nativeAlbum(face) && packs[packId]?.group === "零UI-照片表盘"
   const zeroUiSpec = isZeroUi ? ZERO_UI_STYLES[styleIndex] ?? ZERO_UI_STYLES[0] : null
   const prevZeroUiStyle = useRef<number | null>(null)
   const applyZeroUiStyle = (targetIdx: number, prevIdx: number | null) => {
@@ -289,11 +318,22 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
     }
     if (Object.keys(patch).length > 0) ctx.setGenParam(bgIdx, patch)
   }
-  useEffect(() => {
-    if (!ready || !isZeroUi) return
-    applyZeroUiStyle(styleIndex, prevZeroUiStyle.current)
-    prevZeroUiStyle.current = styleIndex
-  }, [ready, isZeroUi, styleIndex])
+  // 先让模板自动填色和默认参数提交，再记录初始状态。仅成功写入后重置基准。
+  const stylesReady = !nativeAlbum(face) || !!current || failed
+  useLayoutEffect(() => {
+    if (!ready || !stylesReady || detail) return
+    if (isZeroUi) {
+      applyZeroUiStyle(styleIndex, prevZeroUiStyle.current)
+      prevZeroUiStyle.current = styleIndex
+    }
+    setDefaultsApplied(resetVersion)
+  }, [ready, stylesReady, detail, isZeroUi, styleIndex, resetVersion])
+  useLayoutEffect(() => {
+    if (!detail && ready && stylesReady && defaultsApplied === resetVersion && !saved.current) {
+      saved.current = draft
+    }
+  })
+
   useEffect(() => {
     let stale = false
     setReady(false)
@@ -414,16 +454,65 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
       />
     ),
   }
+  const dirty = !!saved.current && photoChanged(saved.current, draft)
+  const blocked = () => saving.current || ctx.processingPhotoRef.current
+  const discard = () => {
+    if (blocked()) return
+    setExitAsk(false)
+    if (!fromDetail) return leave()
+    const prior = saved.current
+    if (prior) {
+      settings.current.clear()
+      lastPack.current = ""
+      const originalPack = native[prior.styleIndex]?.watchfaceId || face.watchfaceId || ""
+      settings.current.set(originalPack, prior.editor)
+      ctx.restoreAlbumLayers(prior.editor)
+      setStyleIndex(prior.styleIndex)
+      setPicks(prior.picks)
+      prevZeroUiStyle.current = null
+    }
+    setEditing(false)
+    setDetail(true)
+  }
+  const intercept = () => {
+    const target = photoBackTarget({ busy: blocked(), detail, editing, dirty, fromDetail })
+    if (target === "source") return false
+    if (target === "panel") setEditing(false)
+    if (target === "confirm") setExitAsk(true)
+    if (target === "detail") setDetail(true)
+    return true
+  }
+  const back = () => { if (!intercept()) leave() }
+  useLayoutEffect(() => {
+    ctx.photoBackGuardRef.current = intercept
+    return () => { ctx.photoBackGuardRef.current = null }
+  })
+
   const finish = async (show: boolean) => {
-    if (busy || !ctx.genPlan?.config) return
-    if (ctx.genPartial)
+    if (blocked()) return
+    if (!ready || !ctx.genPlan?.config) {
+      ctx.showToast(ctx.genPlanError || "请等待模板加载完成", "info")
+      return
+    }
+    setExitAsk(false)
+    if (show && !dirty && images.length) {
+      setDetail(true)
+      return
+    }
+    const addedPhoto = ctx.genLayers.some(layer => !!layer.full)
+    const changedFill = ctx.genPartial && saved.current?.styleIndex === styleIndex &&
+      ctx.genEffParams.some((params, i) => params.fill !== saved.current?.editor.params[i]?.fill)
+    if (ctx.genPartial && (addedPhoto || changedFill || !images.length))
       return ctx.showToast("还有图层未完成，请补齐照片或颜色", "info")
+    saving.current = true
     setBusy(true)
+    let stage = "generate"
     try {
       const png = ctx.genPendingEdit ? await ctx.genRenderOnce() : null
-      if (ctx.genPendingEdit && !png) throw Error()
+      if (ctx.genPendingEdit && !png) throw Error("empty render")
       const next = png ? ["data:image/png;base64," + png, ...images] : images
-      if (!next.length) return
+      if (!next.length) return ctx.showToast("请先选择照片", "info")
+      stage = "cover"
       const canvas = document.createElement("canvas")
       canvas.width = w
       canvas.height = h
@@ -436,6 +525,7 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
         painter?.drawImage(img, 0, 0, w, h)
       }
       const cover = canvas.toDataURL("image/webp", 0.9)
+      stage = "save"
       await store("readwrite", (s) =>
         s.put({
           id,
@@ -447,34 +537,59 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
           updated: Date.now(),
         }),
       )
+      ctx.setTrialWorkId(id)
       setImages(next)
       setIndex(0)
-      if (png) {
-        settings.current.clear()
-        ctx.resetGenEditing(ctx.genPlan.config)
-        if (isZeroUi) {
-          prevZeroUiStyle.current = null
-          setTimeout(() => applyZeroUiStyle(styleIndex, null), 0)
-        }
-      }
+      settings.current.clear()
+      saved.current = null
+      prevZeroUiStyle.current = null
+      if (png) ctx.resetGenEditing(ctx.genPlan.config)
+      setResetVersion(v => v + 1)
       if (show) {
         setEditing(false)
         setDetail(true)
       }
-    } catch {
-      ctx.showToast("壁纸未保存，请检查存储空间和相框素材后重试", "error")
+    } catch (error) {
+      reportFailure("album", stage, error)
+      const message = /相框素材/.test(String(error)) ? "相框素材未下载完整，请联网重新打开作品" :
+        /QuotaExceeded|存储空间/.test(String(error)) ? "手机存储空间不足，请清理后重新保存" :
+        safeMessage(error, "壁纸未保存，请重新打开作品后再试")
+      ctx.showToast(guideUpgrade(error) || message, "error")
     } finally {
+      saving.current = false
       setBusy(false)
     }
   }
+  const deleteWork = async () => {
+    if (blocked()) return
+    saving.current = true
+    try {
+      await store("readwrite", s => s.delete(id))
+      setRemove(false)
+      ctx.leaveDeletedPhoto()
+    } catch (error) {
+      saving.current = false
+      reportFailure("album", "delete", error)
+      ctx.showToast("删除失败", "error")
+    }
+  }
+  const confirmExit = (
+    <UnsavedChangesSheet
+      open={exitAsk}
+      description="尚未保存的相册改动会在离开后丢失。"
+      onCancel={() => setExitAsk(false)}
+      onDiscard={discard}
+      onSave={() => void finish(true)}
+    />
+  )
   if (
     !detail &&
     ready &&
     !ctx.genPlanError &&
     ctx.genPlan?.config &&
-    (!packs[packId] || current || failed)
+    stylesReady
   )
-    return (
+    return renderStudio(
       <AppContext.Provider
         value={{
           ...ctx,
@@ -482,23 +597,31 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
           wallpapers: images,
           genSessionMade: images.length,
           genOverlayUrl: overlay,
-          genRendering: busy,
-          genDirty: !!images.length || ctx.genPendingEdit,
+          genRendering: busy || ctx.processingPhoto,
+          genDirty: dirty,
           goBackOr: back,
           handleGenerateWallpaper: () => finish(false),
           saveGenWallpapers: () => finish(true),
         }}
       >
-        <WallpaperGenPage trial tools={tools} />
+        <div className="contents" inert={busy || ctx.processingPhoto}>
+          <Suspense fallback={<PagePlaceholder title="制作壁纸" onBack={back} />}>
+            <WallpaperGenPage trial tools={tools} />
+          </Suspense>
+        </div>
+        {confirmExit}
       </AppContext.Provider>
     )
   if (!detail || !images.length)
-    return (
+    return renderStudio(
       <div className="flex-1 flex flex-col">
-        <TopBar title={face.name} onBack={back} />
-        <p className="m-auto pf-note px-6">
-          {ctx.genPlanError || "正在读取作品…"}
-        </p>
+        {ctx.genPlanError ? (
+          <>
+            <TopBar title={face.name} onBack={back} />
+            <p className="m-auto pf-note px-6">{ctx.genPlanError}</p>
+          </>
+        ) : <PagePlaceholder title={face.name} onBack={back} label="正在读取作品…" />}
+        {confirmExit}
       </div>
     )
   const previewLayers = (image: string, alt = "") => (
@@ -553,6 +676,15 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
   const thumbW = Math.max(20, Math.round((thumbH * w) / h))
   const ringRadius = previewCornerRadius(face.screen, thumbW) + 3
   const proceed = () => {
+    if (ctx.deviceVendor() === "vivo") return
+    if (face.maintenance || face.securityDisabled || face.security_disabled || face.supportsPhoto === false ||
+        face.supports_photo === false || ownedVariant?.securityDisabled || ownedVariant?.security_disabled) {
+      return ctx.showToast("当前款式暂不可安装，草稿仍保留在本机", "info")
+    }
+    if (locked && ctx.photoAccess !== "ready") {
+      if (ctx.photoAccess === "retry") void ctx.retryPhotoAccess()
+      return ctx.showToast("正在确认购买记录，请稍候", "info")
+    }
     if (locked) return setUnlock(true)
     if (!ctx.isDeviceConnected) return ctx.openDeviceDrawer()
     if (
@@ -582,9 +714,10 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
       ownedPaid,
       ownedVariant: ownedVariant ?? undefined,
       reinstall: false,
+      preferred: packId,
     })
   }
-  return (
+  return renderStudio(
     <WorkDetailPage
       title={face.name}
       onBack={back}
@@ -626,8 +759,8 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
             </div>
           )}
           <span className="pf-note">
-            {!overlay && !urls.length ? "仅展示合成壁纸 · " : ""}
-            已保存至我的作品
+            {!overlay && !urls.length ? "仅展示合成壁纸，" : ""}
+            已保存到本地草稿
           </span>
         </>
       }
@@ -636,7 +769,12 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
       }
       onPrimaryClick={proceed}
       secondaryLabel="继续制作"
-      onSecondaryClick={() => setDetail(false)}
+      onSecondaryClick={() => {
+        setFromDetail(true)
+        saved.current = null
+        setResetVersion(v => v + 1)
+        setDetail(false)
+      }}
       storageTitle="相册作品"
       storageTotalText={images.length + " 张壁纸"}
       storageRows={[]}
@@ -650,33 +788,33 @@ export default function PhotoTrialPage({ face }: { face: MarketFace }) {
             title="删除这组壁纸？"
             confirmLabel="删除"
             danger
-            onCancel={() => setRemove(false)}
-            onConfirm={() =>
-              void store("readwrite", (s) => s.delete(id))
-                .then(back)
-                .catch(() => ctx.showToast("删除失败", "error"))
-            }
+            onCancel={() => { if (!blocked()) setRemove(false) }}
+            onConfirm={() => void deleteWork()}
           />
-          <UnlockSheet
-            open={unlock}
-            title={face.name}
-            paidBound={ctx.paidBound}
-            preview={unlock && preview(124)}
-            onClose={() => setUnlock(false)}
-            onBuy={() => ctx.openMarketPurchase(face)}
-            onOpenPaid={() => {
-              ctx.afterBindRef.current = "photo"
-              ctx.goPaidBindPage()
-            }}
-            onRefresh={async () => {
-              const products = await ctx.refreshPaidProductsBg()
-              if (!products) throw Error()
-              return !!findOwnedPaidForMarketFace(face, products)
-            }}
-            showToast={ctx.showToast}
-          />
+          <PhotoUnlock open={unlock} face={face} preview={unlock && preview(124)} onClose={() => setUnlock(false)} />
         </>
       }
     />
   )
+}
+
+export function PhotoUnlock({ face, preview, onClose, open = true }: {
+  face: MarketFace; preview?: React.ReactNode; onClose: () => void; open?: boolean
+}) {
+  const ctx = useAppCtx()
+  const direct = !!face.buyUrl?.trim()
+  const author = marketAuthorName(face) || "未署名作者"
+  return <UnlockSheet open={open} title={face.name} preview={preview}
+    description={author + (direct ? " 的作品，解锁后即可安装到手表" : " 暂未提供购买链接，可查看作品详情")}
+    paidBound={ctx.paidBound} onClose={onClose}
+    buyLabel={direct ? "去爱发电购买" : "查看作品详情"}
+    onBuy={() => direct ? ctx.openMarketPurchase(face) : ctx.openMarketFace(face)}
+    onOpenPaid={() => ctx.goPaidBindPage()}
+    onRefresh={async () => {
+      const products = await ctx.refreshPaidProductsBg()
+      if (!products) throw Error()
+      return !!findOwnedPaidForMarketFace(face, products)
+    }}
+    showToast={ctx.showToast}
+  />
 }

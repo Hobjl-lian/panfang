@@ -85,7 +85,8 @@ const SCREEN_RULES: &[ScreenRule] = &[
         screen: (212, 520),
     },
     ScreenRule { hit: &["xmrw4"], need: &[], not: &[], screen: (390, 450) },
-    ScreenRule { hit: &["xms5", "xmws5"], need: &[], not: &[], screen: (480, 480) },
+    ScreenRule { hit: &["xmws541"], need: &[], not: &[], screen: (464, 464) },
+    ScreenRule { hit: &["xms5", "xmws5", "xmw5"], need: &[], not: &[], screen: (480, 480) },
     ScreenRule { hit: &["xmws3", "xmws4", "watch s3", "watch s4"], need: &[], not: &[], screen: (464, 464) },
     ScreenRule { hit: &["xmh1"], need: &[], not: &[], screen: (466, 466) },
 ];
@@ -100,6 +101,14 @@ pub fn device_screen(model: &str) -> Option<(u32, u32)> {
         return None;
     }
     let compact = compact_device_name(&m);
+    let code = crate::bridge::xiaomi_hardware_device_code(model, "")
+        .or_else(|| crate::bridge::xiaomi_watch_name_code(&compact));
+    match code {
+        Some("xmws3" | "xmws4" | "xmws441" | "xmws4xring" | "xmws4sport" | "xmws541") => return Some((464, 464)),
+        Some("xmws5" | "xmw5") => return Some((480, 480)),
+        Some("xmb10" | "xmb10nfc" | "xmb11" | "xmb11nfc") => return Some((212, 520)),
+        _ => {}
+    }
     if ["红米手表", "redmiwatch", "xmrw"].iter().any(|prefix| {
         compact.match_indices(prefix).any(|(i, _)| {
             let suffix = &compact[i + prefix.len()..];
@@ -532,6 +541,20 @@ mod tests {
             ("miwear.watch.o66cn", Some((212, 520))),
             ("miwear.watch.n66cn", Some((192, 490))),
             ("miwear.watch.q61cn", Some((480, 480))),
+            ("miwear.watch.q63gl", Some((464, 464))),
+            ("M2606W1", Some((464, 464))),
+            ("M2607W1", Some((464, 464))),
+            ("M2502W1", Some((464, 464))),
+            ("M2530W1", Some((480, 480))),
+            ("M2501W1", Some((480, 480))),
+            ("M2456B1", Some((212, 520))),
+            ("M2617B1", Some((212, 520))),
+            ("xmws541", Some((464, 464))),
+            ("xmws5", Some((480, 480))),
+            ("xmw5", Some((480, 480))),
+            ("小米手表 S5 41 mm", Some((464, 464))),
+            ("Xiaomi Watch S5 46mm", Some((480, 480))),
+            ("Xiaomi Watch 5", Some((480, 480))),
             // AstroBox 代号
             ("xmb10p", Some((336, 480))),
             ("xmb11", Some((212, 520))),

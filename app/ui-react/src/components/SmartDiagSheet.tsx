@@ -4,8 +4,8 @@ import {
 } from "@phosphor-icons/react"
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { DIAG_FEEDBACK_NOTE_MAX_LENGTH, getDiagTicket, sendDiagFeedback, type DiagTicket, type SavedDiagTicket } from "../smartDiag"
-import { PfButton, PfIconButton, SheetCloseButton } from "./Button"
-import { BottomSheet } from "./ModalSheet"
+import { PfButton, PfIconButton } from "./Button"
+import { useAppCtx } from "../app/AppContext"
 
 const TICKET_STATUSES = {
   waiting_human: { label: "系统正在跟进", Icon: Clock },
@@ -25,7 +25,6 @@ const ACTION_LABELS = {
 type Action = keyof typeof ACTION_LABELS
 
 interface SmartDiagSheetProps {
-  open: boolean
   onClose: () => void
   result: Promise<DiagTicket | null>
   startedAt: number
@@ -43,7 +42,6 @@ interface SmartDiagSheetProps {
 }
 
 export default function SmartDiagSheet({
-  open,
   onClose,
   result,
   startedAt,
@@ -58,7 +56,8 @@ export default function SmartDiagSheet({
   exportBusy,
   notify,
 }: SmartDiagSheetProps) {
-  const titleId = useId()
+  // 面板退场时保留原内容，异步回调仍须立即知道排查已经关闭。
+  const open = !!useAppCtx().smartDiag?.open
   const noteId = useId()
   const feedbackNote = useRef<HTMLTextAreaElement>(null)
   const copyOfflineButton = useRef<HTMLButtonElement>(null)
@@ -160,7 +159,7 @@ export default function SmartDiagSheet({
     if (open && draftCode) feedbackNote.current?.focus()
   }, [open, draftCode])
   const unresolvedFeedback = ticket && (draft ? (
-    <div className="grid gap-2 text-left">
+    <div className="grid gap-2 text-center text-balance">
       <label htmlFor={noteId} className="pf-fs-14 leading-relaxed">
         你试过哪些步骤，重试后遇到了什么？（选填）
       </label>
@@ -223,13 +222,7 @@ export default function SmartDiagSheet({
   const showOffline = offline || (!loading && !ticket && !savedCode)
 
   return (
-    <BottomSheet open={open} onClose={onClose} zIndexClass="z-[140]" maxWidthClass="max-w-md" labelledBy={titleId}>
       <div className="min-h-0 flex flex-col text-center">
-        <header className="grid shrink-0 grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2 px-4 pt-4 pb-3">
-          <span aria-hidden="true" className="w-11" />
-          <h2 id={titleId} className="text-center pf-fs-17 font-semibold leading-tight tracking-tight text-[var(--pf-ink)]">智能排查</h2>
-          <SheetCloseButton aria-label="关闭智能排查" onClick={onClose} className="focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]" />
-        </header>
         <div className="min-h-0 overflow-y-auto overscroll-contain px-5 pb-5 text-center pf-fs-14 leading-relaxed text-[var(--pf-ink)] [overflow-wrap:anywhere]">
           {xiaomiRecovery && (
             <div className="mb-3.5 grid gap-3 rounded-2xl bg-[var(--pf-bg-5)] p-4 text-center">
@@ -293,7 +286,7 @@ export default function SmartDiagSheet({
               </PfButton>
               {offlineText && (
                 <textarea readOnly aria-label="排查信息" value={offlineText} rows={5}
-                  className="w-full resize-none select-text rounded-xl bg-[var(--pf-bg-5)] p-3 text-left pf-fs-12 leading-relaxed" />
+                  className="w-full resize-none select-text rounded-xl bg-[var(--pf-bg-5)] p-3 text-center text-balance pf-fs-12 leading-relaxed" />
               )}
             </div>
           )}
@@ -345,7 +338,7 @@ export default function SmartDiagSheet({
                 <>
                   <h3 className="break-words px-2 text-center pf-fs-18 font-semibold leading-snug text-balance" aria-live="polite">{ticket.user_title}</h3>
                   {ticket.user_steps.length > 0 && (
-                    <ol role="list" className="space-y-2 list-none rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-left">
+                    <ol role="list" className="space-y-2 list-none rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-center text-balance">
                       {ticket.user_steps.map((step, index) => (
                         <li key={index} className="wrap-anywhere pf-fs-14 leading-relaxed text-[var(--pf-i-75)]">
                           {ticket.user_steps.length > 1 ? `${index + 1}. ` : ""}{step}
@@ -368,22 +361,22 @@ export default function SmartDiagSheet({
                 </>
               )}
 
-              {ticket.progress && <p role="status" className={`rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 leading-relaxed ${ticket.progress.length > 22 || ticket.progress.includes("\n") ? "text-left whitespace-pre-line" : "text-center text-balance"}`}>{ticket.progress}</p>}
+              {ticket.progress && <p role="status" className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3.5 leading-relaxed text-center text-balance whitespace-pre-line">{ticket.progress}</p>}
               {needsMoreEvidence && (
-                <p role="status" className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-left pf-fs-13 leading-relaxed text-[var(--pf-i-75)]">
+                <p role="status" className="rounded-2xl bg-[var(--pf-bg-5)] px-4 py-3 text-center text-balance pf-fs-13 leading-relaxed text-[var(--pf-i-75)]">
                   当前收集到的连接记录较少，建议先重新尝试一次连接或安装，再点击下方按钮继续排查。
                 </p>
               )}
               {hasHumanReply && (
                 <section
-                  className={`rounded-2xl p-4 text-left ${isHumanReplied ? "bg-[var(--pf-primary-10)]" : "bg-[var(--pf-bg-5)]"}`}
+                  className={`rounded-2xl p-4 text-center text-balance ${isHumanReplied ? "bg-[var(--pf-primary-10)]" : "bg-[var(--pf-bg-5)]"}`}
                   aria-live="polite"
                 >
                   {!isHumanReplied && <h3 className="flex items-center gap-1.5 pf-fs-15 font-semibold">
                     <ChatCircleText aria-hidden="true" className="size-4 shrink-0 text-[var(--pf-primary)]" weight="bold" />
                     {replyLabel}
                   </h3>}
-                  <p className={`whitespace-pre-wrap text-left [overflow-wrap:anywhere] leading-relaxed ${isHumanReplied ? "" : "mt-2"}`}>{replyText}</p>
+                  <p className={`whitespace-pre-wrap text-center text-balance [overflow-wrap:anywhere] leading-relaxed ${isHumanReplied ? "" : "mt-2"}`}>{replyText}</p>
                 </section>
               )}
 
@@ -430,7 +423,7 @@ export default function SmartDiagSheet({
                         <CaretDown aria-hidden="true" className={`size-4 shrink-0 transition-transform ${tipsOpen ? "rotate-180" : ""}`} />
                       </button>
                       {tipsOpen && (
-                        <ul role="list" className="mt-2.5 space-y-2 list-none pt-1 text-left pf-fs-13 text-[var(--pf-i-75)]">
+                        <ul role="list" className="mt-2.5 space-y-2 list-none pt-1 text-center text-balance pf-fs-13 text-[var(--pf-i-75)]">
                           {ticket.general_tips.slice(0, 3).map((tip, index) => (
                             <li key={index} className="break-words leading-relaxed">{index + 1}. {tip}</li>
                           ))}
@@ -458,6 +451,5 @@ export default function SmartDiagSheet({
           )}
         </div>
       </div>
-    </BottomSheet>
   )
 }

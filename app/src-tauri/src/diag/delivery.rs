@@ -2,6 +2,29 @@
 use super::*;
 static QUEUE: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
 
+// 旧版可能用蓝牙昵称填充 device_model。仅发送新版从型号字段单独保存的值。
+fn pending_event(mut event: Value) -> Value {
+    if let Some(fields) = event.as_object_mut() {
+        if let Some(model) = fields.remove("device_model") {
+            fields.insert("hardware_model".into(), model);
+        }
+    }
+    event
+}
+
+fn retry_event(mut event: Value) -> Value {
+    if let Some(fields) = event.as_object_mut() {
+        let model = fields.remove("hardware_model").unwrap_or(Value::Null);
+        fields.insert("device_model".into(), model);
+        for key in ["message", "device_model", "phone_model", "phone_os"] {
+            if let Some(Value::String(text)) = fields.get_mut(key) {
+                *text = redact_text(text);
+            }
+        }
+    }
+    event
+}
+
 fn update(f: impl FnOnce(&mut Vec<Value>)) {
     let Some(dir) = DIR.get() else { return };
     let path = dir.join("diag_pending.json");
@@ -70,18 +93,41 @@ pub(super) async fn send(event: Value, delivered: Option<Box<dyn FnOnce() + Send
         }
     } else if delivered.is_none() {
         // 崩溃日志已有独立的确认与重试机制。
-        let mut safe = redact_json(event.clone());
-        for field in ["device_fp", "trace_id", "event_id"] {
-            safe[field] = event[field].clone();
-        }
-        update(|q| q.push(safe));
+        // 与首发共用已清洗的自由文本，保留事件、追踪及故障码原值。
+        log::debug!("[diag] event delivery deferred");
+        update(|q| q.push(pending_event(event)));
     }
 }
 
 pub(super) async fn flush() {
     let mut batch = vec![];
-    update(|q| batch.extend(q.iter().take(32).cloned()));
+    update(|q| batch.extend(q.iter().take(32).cloned().map(retry_event)));
     if !batch.is_empty() && post(&batch, false).await {
         update(|q| q.retain(|v| !batch.iter().any(|b| b["event_id"] == v["event_id"])));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_removes_legacy_nickname_and_keeps_identifiers_and_codes() {
+        let old = json!({
+            "device_model":"测试昵称", "message":"demo@example.invalid 13800138000 code=5",
+            "phone_model":"demo@example.invalid", "step":"connect",
+            "code":"authkey_refresh_reconnect_stopped",
+            "trace_id":"sample-trace", "event_id":"sample-event", "device_fp":"sample-device",
+        });
+        let safe = retry_event(old.clone());
+        assert!(safe["device_model"].is_null());
+        assert_eq!(safe["message"], "[已隐藏] 138****8000 code=5");
+        assert_eq!(safe["phone_model"], "[已隐藏]");
+        for field in ["step", "code", "trace_id", "event_id", "device_fp"] {
+            assert_eq!(safe[field], old[field]);
+        }
+        let mut current = safe;
+        current["device_model"] = json!("miwear.watch.q66nfccn");
+        assert_eq!(retry_event(pending_event(current.clone())), current);
     }
 }

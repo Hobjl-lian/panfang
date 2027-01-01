@@ -1,3 +1,5 @@
+import { beginPackCheck } from "../plugin/resourceInstallBridge";
+import { safeMessage } from "./errorDisplay";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "../tauri";
 import { useAppCtx } from "./AppContext";
@@ -5,7 +7,7 @@ import { readDeviceSnapshot, saveDeviceResources } from "./deviceStore";
 import { buildDeviceInventory, type DeviceWork } from "./deviceInventory";
 import {
   deviceSection, deviceSections, parseDevicePacks, parseDeviceRuntime, recordTime,
-  selectDeviceSection, subscribeDeviceSection,
+  selectDeviceSection, subscribeDeviceSection, runtimeForDisplay, repairCommand, type RepairAction, type DeviceRuntime,
 } from "./deviceSections";
 import { getXiaomiDeviceCode, isNativeBinSupportedDevice } from "./firmwareResources";
 import { readResourceRecords, pruneResourceRecords } from "./resourceRecords";
@@ -15,6 +17,7 @@ export type ModuleAction = "enable" | "activate" | "disable" | "remove";
 type Detection = {
   id: string;
   packView?: boolean;
+  safeRuntime?: DeviceRuntime;
   runtime: boolean;
   packs: boolean;
   busy?: boolean;
@@ -32,6 +35,7 @@ type ProbeCache = {
   coronaInstalled: boolean;
   absent?: boolean;
   runtimeError?: string;
+  safeRuntime?: DeviceRuntime;
   packsError?: string;
 };
 
@@ -78,26 +82,35 @@ export function useDeviceResources(visible: boolean) {
   const wantsPacks = section === "resource_pack" || section === "extension" || section === "watchface";
   const scope = section === "resource_pack";
   const status = detected.id === id && shouldRead && !!detected.packView === scope ? detected : unknown(id);
+  const runtime = status.safeRuntime ? runtimeForDisplay(status.safeRuntime, snapshot?.runtime) : snapshot?.runtime;
   const deviceRef = useRef(id);
+  const generation = useRef(0);
   useLayoutEffect(() => {
+    generation.current++;
     deviceRef.current = id;
     probeCacheRef.current = null;
     setDetail(null);
-    setAllModules(false);
     setDetected(unknown(id));
-  }, [id, online, visible]);
+    return () => { generation.current++; };
+  }, [id, online, visible, connectedId]);
+  // 进入配套插件只会暂时隐藏列表，返回时要以原筛选范围恢复滚动位置。
+  useLayoutEffect(() => {
+    setAllModules(false);
+  }, [id, section]);
   useLayoutEffect(() => {
     setActionNotice("");
     setRebootRequired(false);
   }, [id, online]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const call = invoke;
     if (!call || !shouldRead || writing || !connectedId) {
       setDetected(unknown(id));
       return;
     }
     const cacheKey = `${id}::${connectedId}::${revision}::${retry}`;
-    const cached = probeCacheRef.current;
+    // 结果待核实时，即使同一连接已有旧清单也必须重新读表。
+    const checked = scope ? beginPackCheck(connectedId) : undefined;
+    const cached = checked ? null : probeCacheRef.current;
     // 同一次连接内刚刚探测过且未检测到 Canopus，或已拿齐所需数据时，切栏直接复用结果，避免反复卡「读取中」。
     if (cached && cached.key === cacheKey) {
       if (cached.absent) {
@@ -105,7 +118,7 @@ export function useDeviceResources(visible: boolean) {
         return;
       }
       if (cached.runtimeError) {
-        setDetected({ ...unknown(id), message: cached.runtimeError });
+        setDetected({ ...unknown(id), message: cached.runtimeError, safeRuntime: cached.safeRuntime });
         return;
       }
       if (cached.runtime && (!wantsPacks || !cached.coronaActive || cached.packs || cached.packsError)) {
@@ -132,25 +145,38 @@ export function useDeviceResources(visible: boolean) {
       if (!current()) return;
       // 排队期间前一个探针可能已完成并写入缓存，先复查一次避免重复超时。
       const latest = probeCacheRef.current;
-      if (latest && latest.key === cacheKey && latest.absent) {
+      if (!checked && latest && latest.key === cacheKey && latest.absent) {
         setDetected({ ...unknown(id), absent: true });
         return;
       }
       const next = unknown(id);
+      const markAbsent = () => {
+        next.absent = true;
+        probeCacheRef.current = {
+          key: cacheKey, runtime: false, packs: false, coronaActive: false, coronaInstalled: false, absent: true,
+        };
+        setDetected(next);
+      };
       const startedAt = Date.now();
       let coronaInstalled = false;
       let coronaActive = false;
       try {
-        const runtime = parseDeviceRuntime(await call("resource_runtime", { deviceAddr: connectedId }));
+        const result = await call("resource_runtime", { deviceAddr: connectedId });
         if (!current()) return;
+        if (result && typeof result === "object" && (result as { absent?: unknown }).absent === true) {
+          return markAbsent();
+        }
+        const runtime = parseDeviceRuntime(result);
         if (!runtime) throw new Error("未读到完整的模块清单");
         // 异常启动时手环也可能返回空清单。只有明确正常的清单才能替换快照、清除记录或开放操作。
         if (runtime.safeMode || runtime.errorCode !== 0) {
-          const msg = runtime.safeMode ? "手环处于安全模式，请先恢复 Canopus。" :
-            "Canopus 运行异常，请在手环恢复后重试。";
+          const msg = runtime.safeMode ? "手环处于安全模式，请先到扩展页修复。" :
+            "扩展管理器运行异常，请在手环上恢复后重试。";
           next.message = msg;
+          if (runtime.safeMode) next.safeRuntime = runtime;
           probeCacheRef.current = {
-            key: cacheKey, runtime: false, packs: false, coronaActive: false, coronaInstalled: false, runtimeError: msg,
+            key: cacheKey, runtime: false, packs: false, coronaActive: false, coronaInstalled: false,
+            runtimeError: msg, safeRuntime: next.safeRuntime,
           };
           setDetected(next);
           return;
@@ -168,6 +194,7 @@ export function useDeviceResources(visible: boolean) {
           saveDeviceResources(id, { packs, packsAt: Date.now() });
           pruneResourceRecords(id, "themeId", new Set(packs.map(p => p.themeId)), startedAt);
           next.packs = true;
+          checked?.();
         } else if (section === "resource_pack") {
           next.absent = true;
           next.hint = coronaInstalled
@@ -178,6 +205,7 @@ export function useDeviceResources(visible: boolean) {
           key: cacheKey, runtime: true, packs: next.packs, coronaActive, coronaInstalled,
         };
       } catch (error) {
+        if (!current()) return;
         const raw = String(error);
         if (next.runtime) {
           const msg = "暂时无法读取资源包，请确认 Corona 已启用后刷新。";
@@ -187,14 +215,11 @@ export function useDeviceResources(visible: boolean) {
           };
         } else if (raw.includes("正在传输")) {
           next.message = "设备正在传输，请稍后点刷新。";
-        } else if (/未读到完整|断开|失败|异常|disconnected|invalid|malformed/i.test(raw) && !/超时|timeout/i.test(raw)) {
+        } else if (!/超时|timeout|timed out|未安装|未启动/i.test(raw)) {
           next.message = section === "resource_pack" ? "资源包读取失败，请检查设备连接后刷新。" : "扩展读取失败，请检查设备连接后刷新。";
         } else {
           // 手环未安装或未启动 Canopus 时不会回包，属正常空态而非应用报错。
-          next.absent = true;
-          probeCacheRef.current = {
-            key: cacheKey, runtime: false, packs: false, coronaActive: false, coronaInstalled: false, absent: true,
-          };
+          return markAbsent();
         }
       }
       if (current()) setDetected(next);
@@ -214,7 +239,6 @@ export function useDeviceResources(visible: boolean) {
   const change = (value: ResourcePurpose) => {
     if (section === value) return;
     setManageEditing(false);
-    setAllModules(false);
     close();
     selectDeviceSection(id, value);
   };
@@ -224,7 +248,7 @@ export function useDeviceResources(visible: boolean) {
     expected?: { version: number; state: number },
   ) => {
     const call = invoke;
-    if (!call || !work.mod || !status.runtime || writingRef.current || status.busy ||
+    if (!call || !work.mod || runtime?.safeMode || !status.runtime || writingRef.current || status.busy ||
       rebootRequired || !isActiveConnection(id) || id !== deviceRef.current || !connectedId) return;
     writingRef.current = true;
     setWriting(true);
@@ -244,22 +268,55 @@ export function useDeviceResources(visible: boolean) {
       if (result.rebootRequired) setRebootRequired(true);
       else showToast("已收到设备回复，正在重新检测", "info");
     } catch (error) {
-      if (deviceRef.current === id) setActionNotice("操作结果待确认，请重新检测。" + String(error));
+      if (deviceRef.current === id) setActionNotice(safeMessage(error, "操作结果待确认，请重新检测。"));
     } finally {
       writingRef.current = false;
       setWriting(false);
       setRetry(n => n + 1);
     }
   };
-  const selectedTime = section === "resource_pack" ? snapshot?.packsAt :
-    section === "extension" ? snapshot?.runtimeAt : snapshot?.updatedAt;
-  const lastTime = selectedTime || Math.max(0, ...records.map(r => r.updatedAt));
+  const readBoot = async () => {
+    if (!invoke || !status.runtime || !connectedId || !isActiveConnection(id)) throw new Error();
+    const reply = await invoke("resource_boot_persistence", { deviceAddr: connectedId });
+    if (typeof reply?.supported !== "boolean" || typeof reply.pinned !== "boolean") throw new Error();
+    return reply.supported ? Boolean(reply.pinned) : null;
+  };
+  const runRepair = async (action: RepairAction) => {
+    if (!invoke || writingRef.current || rebootRequired || status.busy || !connectedId ||
+      !isActiveConnection(id) || !(action.startsWith("safe_") ? status.safeRuntime : status.runtime)) return;
+    const session = generation.current;
+    const current = () => session === generation.current && isActiveConnection(id);
+    writingRef.current = true;
+    setWriting(true);
+    setActionNotice("");
+    probeCacheRef.current = null;
+    try {
+      const { command, args } = repairCommand(connectedId, action);
+      const result = await invoke(command, args);
+      if (!current()) return;
+      if (result?.status === "reboot_required") setRebootRequired(true);
+      else if (result?.status === "pending") {
+        showToast("手环正在处理，稍后自动检测", "info");
+        await new Promise(resolve => setTimeout(resolve, 2500));
+      } else if (result?.status === "completed") showToast("操作完成，正在重新检测", "success");
+      else throw new Error("结果待确认，请重连后重新检测");
+    } catch (error) {
+      if (current()) setActionNotice(safeMessage(error, "结果待确认，请重连后重新检测"));
+    } finally {
+      writingRef.current = false;
+      setWriting(false);
+      if (current()) setRetry(n => n + 1);
+    }
+  };
+  const lastTime = Math.max(snapshot?.updatedAt || 0, snapshot?.runtimeAt || 0, snapshot?.packsAt || 0,
+    ...records.map(r => r.updatedAt));
   return {
-    section, available, change, works, selected, reveal, close, online, dialsLive, appsLive,
+    section, available, change, works, selected, reveal, close, online, dialsLive, appsLive, vivo,
+    runtime, readBoot, runRepair, connectedId,
     status, refresh: () => { probeCacheRef.current = null; setActionNotice(""); setRetry(n => n + 1); },
     allModules, setAllModules, runAction, writing, rebootRequired, capable,
     actionNotice: rebootRequired ? "请重启手环并重新激活 Canopus，重连后再确认结果。" : actionNotice,
-    lastTime: recordTime(lastTime), snapshot,
+    lastTime: recordTime(lastTime, true), snapshot,
     carrier: (dialId: string) => works.find(w => w.dial?.id === dialId),
     quick: (pkg: string) => works.find(w => w.app?.packageName === pkg),
   };

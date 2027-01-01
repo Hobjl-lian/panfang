@@ -149,18 +149,18 @@ export function usePluginInstallSheet(
       clearTwoStageProgress();
       if (nativePhase === "done") closeNative();
     };
-    const base = { kind: "device" as const, title: stage.resourceName, progress: 0, onClose };
+    const base = { kind: "device" as const, title: stage.resourceName, progress: 0, onClose,
+      queueCancel: stage.taskId && stage.queueStatus === "queued" && cancelError !== stage.taskId
+        ? { pending: canceling === stage.taskId, run: () => cancelTask(stage.taskId!) } : undefined };
     switch (stage.phase) {
       case "failed":
         return { ...base, phase: "error", statusText: "安装未完成", recovery: manageError(stage.error, onClose), error: pluginErrorText(stage.error, "请重新打开插件后再试") };
       case "stage2_handed_off":
-        return { ...base, phase: "notice", statusText: stage.detail === rebootNotice || stage.detail === unknownInstall ? stage.detail : "已交给插件处理，请在插件或手表上确认安装结果" };
+        return { ...base, phase: "notice", statusText: stage.detail === rebootNotice || stage.detail === unknownInstall || stage.detail?.includes("结果待确认") ? stage.detail : "已交给插件处理，请在插件或手表上确认安装结果" };
       case "completed":
         return nativePhase === "done" ? null : { ...base, phase: "done", statusText: "安装完成", progress: 100 };
       default:
         return { ...base, phase: "installing", progress: (stage.progress ?? 0) * 100,
-          queueCancel: stage.taskId && stage.queueStatus === "queued" && cancelError !== stage.taskId
-            ? { pending: canceling === stage.taskId, run: () => cancelTask(stage.taskId!) } : undefined,
           statusText: stage.queueStatus === "queued" ? "正在排队…" : stage.queueStatus === "running" ? "正在安装，请保持连接"
             : stage.phase === "stage1_installing" ? "正在安装主程序"
             : stage.deliveryMode === "companion" ? "正在传送配套素材" : "正在安装到手表…" };
@@ -172,7 +172,7 @@ export function usePluginInstallSheet(
   const base = { kind: "device" as const, title: task.name, progress: 0, onClose };
   if (task.status === "unknown") return { ...base, phase: "notice", statusText: unknownInstall };
   if (task.status === "failed") {
-    return { ...base, phase: "error", statusText: "安装未完成", error: pluginErrorText(task.error, "请检查设备连接后重试"),
+    return { ...base, phase: "error", statusText: "安装未完成", error: pluginErrorText(task.error, "安装任务未完成，请重新打开插件后再试"),
       recovery: manageError(task.error, onClose) ?? (task.needsManageCleanup ? {
         kind: "manage", label: "去设备管理清理", run: () => { onClose(); onManage(); },
       } : undefined) };

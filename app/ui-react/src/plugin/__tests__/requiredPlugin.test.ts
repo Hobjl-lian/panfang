@@ -1,10 +1,11 @@
 import { it } from "node:test";
 import assert from "node:assert/strict";
+import { encryptedDownload } from "./encryptedDownload.ts";
 import { indexAppRequirements, matchingPlugin, validateDownload, linkKey } from "../requiredPlugin.ts";
 
 const required = {pluginId: "market-a", versionId: "v2", pluginName: "星夜", version: "2", sha256Plain: "a".repeat(64)};
 const plugin = {pluginId: "local-a", name: "星夜", enabled: true, blocked: false, packageSha256: "A".repeat(64)};
-const manifest = {...required, downloadUrl: "https://example.invalid/plugin", size: 64};
+const manifest = {...required, ...encryptedDownload, downloadUrl: "https://api.hobjl-shop.top/v1/plugins/download/v2/file", size: 64};
 
 it("按已购版本包名找回配套插件，机型审核声明优先且不串到其他版本", () => {
   const other = {...required, pluginId: "other"};

@@ -1,3 +1,5 @@
+import { reportFailure } from "../app/diagnosticEvents.ts";
+import { pluginErrorText } from "./displayError";
 /**
  * 盘坊创作者插件系统 — 正式「插件运行」页（`plugin/run`）
  *
@@ -6,7 +8,7 @@
  *   15s 渲染响应超时预警 + React ErrorBoundary）；
  * - **API 5**：托管独立无 Tauri IPC 隔离 WebView（30s 启动握手超时、并发 8 排队限流、
  *   15s 单请求超时、安全区参数实时同步、标题 120 字符截断、Android 返回手势拦截与退出确认）；
- * - **离开与卸载保证**：页面离开或组件卸载时自动销毁原生隔离 WebView、取消全部挂起 RPC。
+ * - **离开与卸载保证**：正常返回先恢复宿主，原生退场后释放窗口。异常卸载立即清理。
  *
  * 严格遵循盘坊视觉风格：简体中文、Phosphor 图标、--pf-* 主题变量、零毛玻璃。
  */
@@ -14,11 +16,11 @@
 import { TopBar } from "../components/TopBar";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
-  CircleNotch,
   Info,
   WarningCircle,
   WarningOctagon,
 } from "@phosphor-icons/react";
+import { EmptyState, LoadingState, LoadError } from "../components/PageElements";
 import { PfButton, PfButtonGroup, PfIconButton } from "../components/Button";
 import { BottomSheet, SheetLayer, SheetPresence } from "../components/ModalSheet";
 import { hasTauri } from "../tauri";
@@ -63,6 +65,7 @@ const API24_EXEC_TIMEOUT_MS = 15_000;
 export interface PluginRunPageProps {
   pluginId: string | null;
   onBack: () => void;
+  onNativeExit: () => void;
   onOpenDetail: (pluginId: string) => void;
   /** 注册 Android 系统返回键拦截器（返回 true 表示已拦截并消化此次返回） */
   backGuardRef?: React.MutableRefObject<(() => boolean) | null>;
@@ -72,6 +75,7 @@ export interface PluginRunPageProps {
 export function PluginRunPage({
   pluginId,
   onBack,
+  onNativeExit,
   onOpenDetail,
   backGuardRef,
   onToast,
@@ -116,6 +120,7 @@ export function PluginRunPage({
   /** 退出/切换/重拉起代次守卫：防止卸载或退出后迟到的异步响应继续调用 startSession */
   const sessionEpochRef = useRef(0);
   const leavingRef = useRef(false);
+  const nativeExitRef = useRef<string | null>(null);
   const autoLaunchedRef = useRef<string | null>(null);
   const onToastRef = useRef(onToast);
 
@@ -130,16 +135,17 @@ export function PluginRunPage({
     }
   }, []);
 
-  // 离开 / 卸载时强制清理 API 5 隔离容器与定时任务
+  // 只有原生已确认退出时保留窗口遮挡，其他离开路径仍立即清理。
   useEffect(() => {
     mountedRef.current = true;
     leavingRef.current = false;
+    nativeExitRef.current = null;
     return () => {
       mountedRef.current = false;
       leavingRef.current = true;
       sessionEpochRef.current += 1;
       clearApi24Timer();
-      void api5HostController.closeSession("run_page_unmounted");
+      api5HostController.releaseRunPage(nativeExitRef.current);
     };
   }, [clearApi24Timer, pluginId]);
 
@@ -173,6 +179,7 @@ export function PluginRunPage({
       setLoadedPlugin({ requestedId: pluginId, info: found });
     } catch {
       if (mountedRef.current && !leavingRef.current && sessionEpochRef.current === epoch) {
+        setLoadedPlugin(null);
         onToastRef.current?.("读取插件失败，请稍后重试");
       }
     } finally {
@@ -230,7 +237,7 @@ export function PluginRunPage({
         return;
       }
       if (!snap.supported) {
-        onToastRef.current?.(snap.lastError || "当前设备暂不支持这个插件");
+        onToastRef.current?.(pluginErrorText(snap.lastError, "当前设备暂不支持这个插件"));
       }
     } catch {
       if (!mountedRef.current || leavingRef.current || sessionEpochRef.current !== epoch) {
@@ -250,23 +257,27 @@ export function PluginRunPage({
     if (sessionId && phase === "ready") void syncPluginNavigation(sessionId, needsCloseConfirmation).catch(() => {});
   }, [sessionId, phase, needsCloseConfirmation]);
   useEffect(() => {
-    if (phase !== "closed" || leavingRef.current || !mountedRef.current || launchFailed) return;
+    if ((phase !== "closing" && phase !== "closed") || leavingRef.current || !mountedRef.current || launchFailed) return;
     leavingRef.current = true;
     sessionEpochRef.current += 1;
-    onBack();
-  }, [phase, launchFailed, onBack]);
+    nativeExitRef.current = sessionId;
+    onNativeExit();
+  }, [phase, launchFailed, sessionId, onNativeExit]);
 
-  // API 5：30s 握手倒计时显示 + 视口安全区同步
+  // API 5：视口或盘坊实际主题变化时，同步到当前原生窗口。
   useEffect(() => {
     if (!isApi5) return;
-    const onResize = () => {
+    const syncWindow = () => {
       void api5HostController.syncSafeArea(measureHostSafeAreaInsets());
     };
-    window.addEventListener("resize", onResize);
-    window.addEventListener("orientationchange", onResize);
+    window.addEventListener("resize", syncWindow);
+    window.addEventListener("orientationchange", syncWindow);
+    const themeObserver = new MutationObserver(syncWindow);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     return () => {
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("orientationchange", onResize);
+      themeObserver.disconnect();
+      window.removeEventListener("resize", syncWindow);
+      window.removeEventListener("orientationchange", syncWindow);
     };
   }, [isApi5]);
 
@@ -300,6 +311,7 @@ export function PluginRunPage({
 
     clearApi24Timer();
     execTimerRef.current = window.setTimeout(() => {
+      reportFailure("plugin", "render_timeout", "render deadline");
       setApi24TimedOut(true);
       setApi24Waiting(false);
     }, API24_EXEC_TIMEOUT_MS);
@@ -309,6 +321,7 @@ export function PluginRunPage({
       const stopped = await stopPluginExecution(plugin.pluginId);
       if (stale()) return;
       if (!stopped.ok) {
+        reportFailure("plugin", "stop", stopped.error);
         clearApi24Timer();
         setApi24Waiting(false);
         setApi24TimedOut(false);
@@ -323,6 +336,7 @@ export function PluginRunPage({
     const renderRes = await triggerPluginUiRender(plugin.pluginId, "main");
     if (stale()) return;
     if (!renderRes.ok) {
+      reportFailure("plugin", "render_request", renderRes.error);
       clearApi24Timer();
       setApi24Waiting(false);
       setApi24TimedOut(false);
@@ -404,8 +418,11 @@ export function PluginRunPage({
             pluginId: plugin.pluginId, permission: rule.raw_name, scope: "remembered", granted: true,
           });
         }
-      } catch {
-        if (current()) onToastRef.current?.("部分权限未能保存，可重试或跳过预授权");
+      } catch (error) {
+        if (current()) {
+          reportFailure("plugin", "save_permission", error);
+          onToastRef.current?.("部分权限未能保存，可重试或跳过预授权");
+        }
         return;
       } finally {
         if (current()) setSavingGrants(false);
@@ -429,7 +446,7 @@ export function PluginRunPage({
   }, [plugin, isApi5, isWaitingRuntime, startApi5Container, pendingGrants.length]);
 
   // 确认退出并彻底销毁隔离容器（递增代次并标记 leavingRef 阻断所有在途异步启动）
-  const confirmAndLeave = useCallback(async () => {
+  const confirmAndLeave = useCallback(async (systemBack = false) => {
     if (leavingRef.current) return;
     leavingRef.current = true;
     sessionEpochRef.current += 1;
@@ -440,13 +457,16 @@ export function PluginRunPage({
     } else if (plugin && (api24Waiting || api24TimedOut)) {
       await stopPluginExecution(plugin.pluginId).catch(() => undefined);
     }
-    onBack();
+    if (!systemBack) onBack();
   }, [clearApi24Timer, isApi5, plugin, api24Waiting, api24TimedOut, onBack]);
 
   // 处理返回按钮 / Android 返回手势
   const handleBackRequest = useCallback(() => {
-    if (isApi5 && (api5State.phase === "ready" || api5State.phase === "waiting_handshake" || api5State.phase === "opening")) {
+    if (leavingRef.current || (isApi5 && phase === "closing")) return true;
+    if (isApi5 && (phase === "ready" || phase === "waiting_handshake" || phase === "opening")) {
+      const epoch = sessionEpochRef.current;
       void api5HostController.handleBackGesture().then((action) => {
+        if (leavingRef.current || sessionEpochRef.current !== epoch) return;
         if (action === "confirm_exit") {
           setExitConfirmOpen(true);
         } else if (action === "inactive") {
@@ -460,16 +480,24 @@ export function PluginRunPage({
       return true;
     }
     return false;
-  }, [isApi5, api5State.phase, api24Waiting, onBack]);
+  }, [isApi5, phase, api24Waiting, onBack]);
 
   // 绑定到 App.tsx 的 popstate 返回手势守卫
   useEffect(() => {
     if (!backGuardRef) return;
-    backGuardRef.current = () => handleBackRequest();
+    backGuardRef.current = () => {
+      if (!isApi5 && api24TimedOut) {
+        if (leavingRef.current) return true;
+        // 系统已经弹出当前历史项。发出中断请求后交给外层退栈，不再调用 onBack。
+        void confirmAndLeave(true);
+        return false;
+      }
+      return handleBackRequest();
+    };
     return () => {
       if (backGuardRef.current) backGuardRef.current = null;
     };
-  }, [backGuardRef, handleBackRequest]);
+  }, [backGuardRef, handleBackRequest, isApi5, api24TimedOut, confirmAndLeave]);
 
   const handleHeaderBack = () => {
     const intercepted = handleBackRequest();
@@ -488,7 +516,8 @@ export function PluginRunPage({
         payload,
       }).then((res) => {
         if (!res.ok && res.error) {
-          onToast?.("操作未完成，请稍后重试", "error");
+          reportFailure("plugin", "ui_event", res.error);
+          onToast?.(pluginErrorText(res.error), "error");
         }
       });
     },
@@ -515,68 +544,42 @@ export function PluginRunPage({
       <div
         data-rb="y"
         data-rb-always="1"
-        className="flex-1 overflow-y-auto no-scrollbar pf-gutter subpage-top pb-12 min-w-0 flex flex-col gap-3"
+        className={`flex-1 overflow-y-auto no-scrollbar pf-gutter subpage-top pb-12 min-w-0 flex flex-col gap-3 ${!plugin || plugin.blocked || !plugin.enabled || isApi5 ? "pf-state-layout" : ""}`}
       >
         {loadingPlugin && !plugin ? (
-          <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-8 flex flex-col items-center gap-2 text-[var(--pf-muted)]">
-            <CircleNotch className="size-6 animate-spin text-[var(--pf-primary)]" />
-            <span className="pf-fs-13">正在打开插件…</span>
-          </div>
+          <LoadingState label="正在打开插件…" />
         ) : !plugin ? (
-          <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-6 text-center flex flex-col items-center gap-2">
-            <WarningCircle className="size-8 text-[var(--pf-muted)]" />
-            <p className="pf-fs-15 font-semibold">未找到该插件</p>
-            <PfButton size="sm" variant="secondary" onClick={onBack}>
-              返回
-            </PfButton>
-          </div>
+          <EmptyState alert icon={<WarningCircle />}
+            title={loadedPlugin?.requestedId === pluginId ? "未找到该插件" : "无法读取插件列表，请重新打开"}>
+            <PfButton size="sm" variant="secondary" onClick={onBack}>返回</PfButton>
+          </EmptyState>
         ) : plugin.blocked || !plugin.enabled ? (
-          <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-6 flex flex-col items-center text-center gap-3">
-            <WarningOctagon weight="fill" className="size-10 text-[var(--pf-danger)]" />
-            <h2 className="pf-fs-16 font-semibold text-[var(--pf-ink)]">
-              {plugin.blocked ? "该插件已被安全停用" : "该插件当前处于停用状态"}
-            </h2>
-            <p className="pf-fs-13 text-[var(--pf-muted)]">
-              {plugin.blocked
-                ? "为保护你的设备，平台已暂停此插件。"
-                : "启用后即可打开。"}
-            </p>
+          <EmptyState alert icon={<WarningOctagon />}
+            title={plugin.blocked ? "该插件已被安全停用" : "该插件当前处于停用状态"}
+            note={plugin.blocked ? "为保护你的设备，平台已暂停此插件。" : "启用后即可打开。"}>
             <PfButton size="sm" variant="secondary" onClick={() => onOpenDetail(plugin.pluginId)}>
               前往插件详情
             </PfButton>
-          </div>
+          </EmptyState>
         ) : isWaitingRuntime ? (
           <CpythonRuntimeCard onReady={() => void loadPlugin()} onToast={onToast} />
         ) : isApi5 ? (
-          <section role="status" className="my-auto flex flex-col items-center text-center gap-3">
-            {launchFailed || phase === "timeout" || phase === "error" ? (
-              <>
-                <h2 className="pf-fs-16 font-semibold">{phase === "timeout" ? "插件打开超时" : "无法打开插件"}</h2>
-                <PfButton size="sm" variant="secondary" onClick={() => void startApi5Container()}>重试</PfButton>
-              </>
-            ) : !preflight && phase !== "closed" && phase !== "ready" && (
-              <>
-                <CircleNotch className="size-6 animate-spin text-[var(--pf-primary)]" />
-                <span className="pf-note">正在打开插件…{handshakeRemainSec <= 10 && phase === "waiting_handshake" ? `（${handshakeRemainSec} 秒）` : ""}</span>
-              </>
-            )}
-          </section>
+          launchFailed || phase === "timeout" || phase === "error" ? (
+            <LoadError message={phase === "timeout" ? "插件打开超时" : "无法打开插件"} onRetry={() => void startApi5Container()} />
+          ) : !preflight && phase !== "closed" && phase !== "ready" && (
+            <LoadingState label={"正在打开插件…" + (handshakeRemainSec <= 10 && phase === "waiting_handshake" ? `（${handshakeRemainSec} 秒）` : "")} />
+          )
         ) : (
           /* -------------------- API 2–4 白名单元素树容器 -------------------- */
-          <div className="flex flex-col gap-3">
+          <div className="flex grow flex-col gap-3">
             {api24TimedOut && (
-              <div role="alert" className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 flex flex-col items-center gap-3">
-                <p className="pf-fs-16 font-semibold">插件暂时没有响应</p>
-                <PfButton size="sm" variant="secondary" onClick={() => void requestApi24Render(true)}>重试</PfButton>
-              </div>
+              <LoadError message="插件暂时没有响应" onRetry={() => void requestApi24Render(true)} />
             )}
 
             {api24Note && (
-              <div role="alert" className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 flex flex-col items-center gap-3">
-                <p className="pf-fs-16 font-semibold">暂时无法打开插件</p>
-                <p className="pf-note text-center">{api24Note}</p>
+              <EmptyState title="暂时无法打开插件" note={api24Note} alert>
                 <PfButton size="sm" variant="secondary" onClick={() => setRetry(n => n + 1)}>重试</PfButton>
-              </div>
+              </EmptyState>
             )}
 
             {(mainTree || (!api24Note && !api24TimedOut && cards.length === 0)) && (

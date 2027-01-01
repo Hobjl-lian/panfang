@@ -198,7 +198,7 @@ pub(crate) async fn download_trial(
     code: &str,
     target: Option<&FirmwareTarget>,
     progress: impl FnMut(u64, u64),
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, RuntimeMinRequirement), String> {
     let base = paid::service_base(state)?;
     let (secret, fp, public) = paid::device_identity(state).map_err(|e| e.to_string())?;
     fetch_decrypt(
@@ -216,7 +216,7 @@ pub(crate) async fn download_trial(
         progress,
     )
     .await
-    .map(|(bytes, _)| bytes)
+    .map(|(bytes, _, minimum)| (bytes, minimum))
     .map_err(|e| e.to_string())
 }
 
@@ -257,7 +257,7 @@ pub async fn market_trial_install(
     }
     paid::emit_progress(&app, "download", "正在下载试用版…", Some(0), None);
     let mut last = std::time::Instant::now();
-    let bytes = download_trial(
+    let (bytes, _) = download_trial(
         &state,
         &trial_variant_id,
         &file,

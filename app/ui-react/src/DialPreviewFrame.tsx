@@ -148,7 +148,7 @@ export function AppIconFrame({
             loading="lazy"
             decoding="async"
             onError={() => setFailed(true)}
-            className="w-full h-full block object-cover"
+            className="pf-round-icon-image"
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-[var(--pf-i-25)]">

@@ -1,15 +1,5 @@
-/**
- * 盘坊创作者插件系统 — Phase 4 `ext.bundledResources` DAG 依赖编排器
- *
- * 完整实现方案 §4.5 与 Phase 4 规范：
- * 1. 按资源 ID 去重（同一 ID 多次出现时合并依赖；任一处声明 `required` 即提升为 `required`）；
- * 2. DAG 拓扑排序（被依赖项严格排在依赖者之前，所有 `required` 完成后才放行主资源）；
- * 3. 循环依赖检测（包括自环 `A -> A`、主资源回环 `root -> A -> root` 及任意长环 `A -> B -> C -> A`，
- *    直接报错阻断并输出精确环路，绝不死循环）；
- * 4. 插件依赖健康预检（检测停用 / Kill Switch / 沙盒隔离 / 版本不兼容）；
- * 5. 执行引擎支持逐项状态回传与失败回退（`required` 失败中止主资源并触发已暂存项回滚，`recommend` 失败不阻断主资源）。
- */
-
+import { bundleKey, normalizeBundledSpecRaw } from "./bundleSpec.ts";
+import { bundleInstallPause } from "../app/installIssues.ts";
 import { meetsVersion } from "../app/resourceRequirements.ts";
 import type {
   BundledResourceMode,
@@ -26,25 +16,33 @@ export type BundledItemStatus =
   | "rolled_back"
   | "retained";
 
-export interface BundledDagNode {
-  id: string;
+export interface BundledDagNode extends BundledResourceSpec {
+  key: string;
   name: string;
-  mode: BundledResourceMode;
   kind: string;
-  pluginId: string | null;
-  manifestId: string | null;
-  manifestName: string | null;
-  minVersion: string | null;
-  versionCode: number | null;
-  /** 该节点直接依赖的资源 ID 列表（去重后） */
   dependencies: string[];
-  /** 是否由主资源或必选链条推导为必选 */
   isRequired: boolean;
+  recommended: boolean;
+  installAfterRoot: boolean;
 }
+
+interface BundleEdge {
+  from: string;
+  to: string;
+  unavailableReason?: string;
+  mode: BundledResourceMode;
+  minVersion?: string | null;
+  versionCode?: number | null;
+}
+
+export type BundleStatus = { state: "ready" | "installed" | "unavailable" | "purchase_required"; reason?: string };
+export type BundleCheck = (node: BundledDagNode) => BundleStatus;
 
 export interface BundledPlanResult {
   ok: boolean;
   rootId: string;
+  rootKey: string;
+  edges: BundleEdge[];
   /** 拓扑排序后的依赖列表（不包含 rootId 本身；被依赖项在前，依赖项在后） */
   ordered: BundledDagNode[];
   /** 按 ID 去重统计 */
@@ -63,6 +61,7 @@ export interface BundledNodeHealthIssue {
 }
 
 export interface BundledExecutionItemState {
+  key?: string;
   id: string;
   name: string;
   mode: BundledResourceMode;
@@ -73,6 +72,9 @@ export interface BundledExecutionItemState {
 
 export interface BundledExecutionResult {
   ok: boolean;
+  paused?: boolean;
+  /** 仅由本次主作品的成功回执触发，保留前置项的真实执行结果。 */
+  resumeAfterRoot?: () => Promise<BundledExecutionResult>;
   abortedBeforeRoot: boolean;
   items: BundledExecutionItemState[];
   rolledBackIds: string[];
@@ -80,235 +82,168 @@ export interface BundledExecutionResult {
 }
 
 export type BundledDependencyLookup = (
-  resourceId: string,
+  resourceId: string, spec: BundledResourceSpec,
 ) => readonly BundledResourceSpec[] | undefined;
 
-/**
- * 构建 `ext.bundledResources` 的去重 DAG 并完成环检测与拓扑排序。
- *
- * - `rootId`: 当前要安装的主资源 ID（用于拦截主资源自身形成循环依赖）；
- * - `bundled`: 主资源声明的 `ext.bundledResources` 列表；
- * - `lookupNested`: 可选回调，允许从本地/集市目录继续展开子资源的 `bundledResources`；
- * - 遇到任何循环依赖立即返回 `{ ok: false, cyclePath, error }`，绝不死循环。
- */
 export function buildBundledResourcesPlan(
-  rootId: string,
-  bundled: readonly BundledResourceSpec[],
-  lookupNested?: BundledDependencyLookup,
+  rootId: string, bundled: readonly BundledResourceSpec[],
+  lookupNested?: BundledDependencyLookup, collection: "market" | "products" = "market",
 ): BundledPlanResult {
-  const cleanRootId = rootId.trim() || "__root__";
+  const rootKey = bundleKey({ id: rootId, collection });
   const nodes = new Map<string, BundledDagNode>();
-  // adj: dependentId -> Set<dependencyId> (A depends on B means edge A -> B; install B before A)
-  const depsOf = new Map<string, Set<string>>();
-  depsOf.set(cleanRootId, new Set());
-
-  let totalSeenEntries = 0;
-  const expandedLookupIds = new Set<string>();
-
-  const ensureNode = (spec: BundledResourceSpec, inheritedRequired: boolean): BundledDagNode => {
-    const id = spec.id.trim();
-    const effectiveMode: BundledResourceMode =
-      spec.mode === "required" || inheritedRequired ? "required" : "recommend";
-
-    const existing = nodes.get(id);
-    if (existing) {
-      if (effectiveMode === "required") {
-        existing.mode = "required";
-        existing.isRequired = true;
-      }
-      if (!existing.name || existing.name === existing.id) {
-        if (spec.name?.trim()) existing.name = spec.name.trim();
-      }
-      if (!existing.pluginId && spec.pluginId) existing.pluginId = spec.pluginId;
-      if (!existing.manifestId && spec.manifestId) existing.manifestId = spec.manifestId;
-      if (!existing.manifestName && spec.manifestName) existing.manifestName = spec.manifestName;
-      if (spec.minVersion && !meetsVersion(existing.minVersion, spec.minVersion)) existing.minVersion = spec.minVersion;
-      if (typeof spec.versionCode === "number" && (existing.versionCode === null || existing.versionCode < spec.versionCode)) {
-        existing.versionCode = spec.versionCode;
-      }
-      return existing;
-    }
-
-    const created: BundledDagNode = {
-      id,
-      name: spec.name?.trim() || id,
-      mode: effectiveMode,
-      kind: spec.kind?.trim() || "other",
-      pluginId: spec.pluginId ?? null,
-      manifestId: spec.manifestId ?? null,
-      manifestName: spec.manifestName ?? null,
-      minVersion: spec.minVersion ?? null,
-      versionCode: typeof spec.versionCode === "number" ? spec.versionCode : null,
-      dependencies: [],
-      isRequired: effectiveMode === "required",
-    };
-    nodes.set(id, created);
-    if (!depsOf.has(id)) depsOf.set(id, new Set());
-    return created;
-  };
-
-  const addEdge = (fromId: string, depId: string) => {
-    let set = depsOf.get(fromId);
-    if (!set) {
-      set = new Set();
-      depsOf.set(fromId, set);
-    }
-    set.add(depId);
-  };
-
-  const ingest = (
-    parentId: string,
-    specs: readonly BundledResourceSpec[],
-    parentIsRequired: boolean,
-  ) => {
+  const edges: BundleEdge[] = [];
+  const result: BundledPlanResult = { ok: true, rootId, rootKey, edges, ordered: [], dedupedCount: 0, cyclePath: null, error: null };
+  function fail(error: string): BundledPlanResult {
+    return { ...result, ok: false, ordered: [], error };
+  }
+  const queue = [{ from: rootKey, specs: bundled, depth: 1 }];
+  for (const { from, specs, depth } of queue) {
     for (const spec of specs) {
-      const id = spec.id?.trim();
-      if (!id) continue;
-      totalSeenEntries++;
-      addEdge(parentId, id);
-
-      // 若显式指回主资源自身，记录边但不把 rootId 塞进 nodes，交由下方 DFS 精确报环
-      if (id === cleanRootId) {
-        continue;
-      }
-
-      const node = ensureNode(spec, parentIsRequired && spec.mode === "required");
-      const childRequired = node.isRequired;
-
-      // 显式声明的 dependencies 列表（A 依赖 B：先装 B 再装 A）
-      if (Array.isArray(spec.dependencies)) {
-        for (const rawDep of spec.dependencies) {
-          const depId = rawDep.trim();
-          if (!depId) continue;
-          addEdge(id, depId);
-          if (depId !== cleanRootId) {
-            if (!nodes.has(depId)) {
-              ensureNode({ id: depId, mode: childRequired ? "required" : "recommend" }, childRequired);
-            } else if (childRequired) {
-              const existingDep = nodes.get(depId)!;
-              existingDep.mode = "required";
-              existingDep.isRequired = true;
-            }
-          }
+      if (!spec.id?.trim()) continue;
+      if (spec.invalidMode || !["recommend", "required"].includes(spec.mode)) return fail("捆绑资源的安装方式无效，请联系作者");
+      const key = bundleKey(spec);
+      if (edges.length >= 256) return fail("捆绑依赖关系超过 256 条");
+      edges.push({ from, to: key, mode: spec.mode, minVersion: spec.minVersion, versionCode: spec.versionCode,
+        unavailableReason: spec.available === false ? spec.unavailableReason || "暂不可用" : undefined });
+      if (key === rootKey) continue;
+      let node = nodes.get(key);
+      if (!node) {
+        if (nodes.size >= 64) return fail("捆绑资源超过 64 项");
+        if (depth > 8) return fail("捆绑资源嵌套超过 8 层");
+        const plugin = spec.type === "plugin" || spec.kind === "plugin";
+        node = { ...spec, key, id: spec.id.trim(), name: spec.name?.trim() || spec.id,
+          type: plugin ? "plugin" : "resource", collection: plugin ? "plugins" : spec.collection ?? (spec.paid ? "products" : "market"),
+          pluginId: spec.pluginId || (plugin ? spec.id : null), kind: spec.kind || (plugin ? "plugin" : "other"),
+          available: undefined, unavailableReason: undefined, dependencies: [], installAfterRoot: false,
+          isRequired: false, recommended: false, minVersion: null, versionCode: null };
+        nodes.set(key, node);
+        const extra = lookupNested?.(node.id, node);
+        if (extra?.length) queue.push({ from: key, specs: extra, depth: depth + 1 });
+      } else {
+        result.dedupedCount++;
+        for (const [field, value] of Object.entries(spec)) {
+          if (["mode", "minVersion", "versionCode", "dependencies", "bundledResources", "available", "unavailableReason"].includes(field)) continue;
+          if (value != null && (Reflect.get(node, field) == null || (field === "name" && node.name === node.id) ||
+              (field === "kind" && node.kind === "other"))) Reflect.set(node, field, value);
         }
       }
-
-      // 嵌套 bundledResources 数组
-      if (Array.isArray(spec.bundledResources) && spec.bundledResources.length > 0) {
-        ingest(id, spec.bundledResources, childRequired);
-      }
-
-      // 通过外部目录解析该依赖自身的捆绑依赖（防重复展开死循环）
-      if (lookupNested && !expandedLookupIds.has(id)) {
-        expandedLookupIds.add(id);
-        const extra = lookupNested(id);
-        if (extra && extra.length > 0) {
-          ingest(id, extra, childRequired);
-        }
-      }
-    }
-  };
-
-  ingest(cleanRootId, bundled, true);
-
-  // 同步节点 dependencies 字段
-  for (const [id, node] of nodes) {
-    node.dependencies = Array.from(depsOf.get(id) ?? []);
-  }
-
-  // 传递闭包提升：任何被必选（required）节点直接或间接依赖的前置项，强制提升为 required（硬依赖，绝不可跳过）
-  const promoteQueue: string[] = [];
-  for (const [id, node] of nodes) {
-    if (node.isRequired) promoteQueue.push(id);
-  }
-  while (promoteQueue.length > 0) {
-    const curId = promoteQueue.shift()!;
-    const deps = depsOf.get(curId);
-    if (!deps) continue;
-    for (const depId of deps) {
-      const depNode = nodes.get(depId);
-      if (depNode && !depNode.isRequired) {
-        depNode.isRequired = true;
-        depNode.mode = "required";
-        promoteQueue.push(depId);
-      }
+      if (spec.mode === "recommend") node.recommended = true;
+      if (spec.dependencies?.length) queue.push({ from: key, depth: depth + 1,
+        specs: spec.dependencies.map(dep => typeof dep === "string"
+          ? { id: dep, mode: "required" as const }
+          : normalizeBundledSpecRaw(dep, depth + 1, "required"))
+          .filter((item): item is BundledResourceSpec => !!item) });
+      if (spec.bundledResources?.length) queue.push({ from: key, depth: depth + 1, specs: spec.bundledResources });
     }
   }
-
-  // 三色 DFS：既做环检测（返回精确环路），又做后序拓扑排序（被依赖项先出栈）
-  const color = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=visited
-  const stack: string[] = [];
-  const orderedIds: string[] = [];
-  let detectedCycle: string[] | null = null;
-
-  const dfs = (u: string): boolean => {
-    color.set(u, 1);
-    stack.push(u);
-
-    const deps = depsOf.get(u);
-    if (deps) {
-      for (const v of deps) {
-        const c = color.get(v) ?? 0;
-        if (c === 1) {
-          const idx = stack.indexOf(v);
-          detectedCycle = [...stack.slice(idx), v];
-          return false;
-        }
-        if (c === 0) {
-          if (!dfs(v)) return false;
-        }
-      }
+  const hard = (key: string) => [...new Set(edges.filter(e => e.from === key && e.mode === "required").map(e => e.to))];
+  const required = new Set([rootKey]);
+  for (const key of required) for (const dep of hard(key)) required.add(dep);
+  const visiting: string[] = [];
+  const done = new Set<string>();
+  function visit(key: string): boolean {
+    if (done.has(key)) return true;
+    const start = visiting.indexOf(key);
+    if (start >= 0) {
+      result.cyclePath = [...visiting.slice(start), key].map(k => nodes.get(k)?.id || rootId);
+      return false;
     }
-
-    stack.pop();
-    color.set(u, 2);
-    if (u !== cleanRootId && nodes.has(u)) {
-      orderedIds.push(u);
+    visiting.push(key);
+    const deps = hard(key);
+    for (const dep of deps) if (!visit(dep)) return false;
+    visiting.pop();
+    done.add(key);
+    const node = nodes.get(key);
+    if (node) {
+      node.dependencies = deps;
+      node.installAfterRoot = deps.some(dep => dep === rootKey || nodes.get(dep)?.installAfterRoot);
+      node.isRequired = required.has(key);
+      node.mode = node.isRequired ? "required" : "recommend";
+      result.ordered.push(node);
     }
     return true;
-  };
-
-  if (!dfs(cleanRootId)) {
-    const pathText = (detectedCycle ?? []).join(" → ");
-    return {
-      ok: false,
-      rootId: cleanRootId,
-      ordered: [],
-      dedupedCount: Math.max(0, totalSeenEntries - nodes.size),
-      cyclePath: detectedCycle,
-      error: `检测到捆绑资源循环依赖（${pathText}），已中止安装以防死循环`,
-    };
   }
+  for (const key of [rootKey, ...nodes.keys()]) {
+    if (!visit(key)) return fail("检测到捆绑资源循环依赖：" + result.cyclePath?.join(" → "));
+  }
+  // 共享节点可能先从短路径到达，仍需限制较长路径。回到访问中的推荐项时停止展开。
+  const deepest = new Map<string, number>();
+  function exceedsDepth(key: string, depth: number): boolean {
+    if (visiting.includes(key) || depth <= (deepest.get(key) ?? -1)) return false;
+    if (depth > 8) return true;
+    deepest.set(key, depth);
+    visiting.push(key);
+    const tooDeep = edges.some(e => e.from === key && exceedsDepth(e.to, depth + 1));
+    visiting.pop();
+    return tooDeep;
+  }
+  if (exceedsDepth(rootKey, 0)) return fail("捆绑资源嵌套超过 8 层");
+  result.ordered = deriveBundleSelection(result, new Set()).ordered;
+  return result;
+}
 
-  // 检查是否还有孤立子图未访问（防御性）
-  for (const id of nodes.keys()) {
-    if ((color.get(id) ?? 0) === 0) {
-      if (!dfs(id)) {
-        const pathText = (detectedCycle ?? []).join(" → ");
-        return {
-          ok: false,
-          rootId: cleanRootId,
-          ordered: [],
-          dedupedCount: Math.max(0, totalSeenEntries - nodes.size),
-          cyclePath: detectedCycle,
-          error: `检测到捆绑资源循环依赖（${pathText}），已中止安装以防死循环`,
-        };
+function selectedKeys(plan: BundledPlanResult, ids: ReadonlySet<string>) {
+  // 旧调用只传裸 ID 时，仅在可以唯一定位的情况下兼容。
+  return new Set(plan.ordered.filter(n => ids.has(n.key) ||
+    (ids.has(n.id) && plan.ordered.filter(v => v.id === n.id).length === 1)).map(n => n.key));
+}
+
+export function deriveBundleSelection(plan: BundledPlanResult, choices: ReadonlySet<string>) {
+  const selected = selectedKeys(plan, choices);
+  const active = new Set([plan.rootKey, ...selected]);
+  const locked = new Set<string>();
+  const versions = new Map<string, Pick<BundledResourceSpec, "minVersion" | "versionCode" | "available" | "unavailableReason">>();
+  for (const key of active) {
+    for (const edge of plan.edges) {
+      if (edge.from !== key) continue;
+      if (edge.mode === "required") {
+        active.add(edge.to);
+        if (edge.to !== plan.rootKey) locked.add(edge.to);
+      } else if (!selected.has(edge.to)) continue;
+      const version = versions.get(edge.to) ?? {};
+      if (edge.minVersion && !meetsVersion(version.minVersion, edge.minVersion)) version.minVersion = edge.minVersion;
+      if (edge.versionCode != null && (version.versionCode ?? -1) < edge.versionCode) version.versionCode = edge.versionCode;
+      if (edge.unavailableReason) {
+        version.available = false;
+        version.unavailableReason = edge.unavailableReason;
       }
+      versions.set(edge.to, version);
     }
   }
+  // 仅由后置推荐带入的组件也等主作品成功。与前置项共享时，按最早需要它的顺序安装一次。
+  const before = new Set(plan.ordered.filter(n => n.isRequired || (selected.has(n.key) && !n.installAfterRoot))
+    .map(n => n.key));
+  for (const key of before) {
+    for (const edge of plan.edges) if (edge.from === key && edge.mode === "required") before.add(edge.to);
+  }
+  const ordered = plan.ordered.map(node => {
+    const version = versions.get(node.key);
+    const installAfterRoot = node.installAfterRoot || (active.has(node.key) && !before.has(node.key));
+    return { ...node, installAfterRoot, minVersion: null, versionCode: null, ...version };
+  });
+  const preRootOrder = ordered.filter(n => active.has(n.key) && !n.installAfterRoot);
+  const postRootOrder = ordered.filter(n => active.has(n.key) && n.installAfterRoot);
+  return { active, locked, ordered, preRootOrder, postRootOrder };
+}
 
-  const ordered = orderedIds
-    .map((id) => nodes.get(id))
-    .filter((n): n is BundledDagNode => Boolean(n));
-
-  return {
-    ok: true,
-    rootId: cleanRootId,
-    ordered,
-    dedupedCount: Math.max(0, totalSeenEntries - nodes.size),
-    cyclePath: null,
-    error: null,
-  };
+export function bundleChoices(plan: BundledPlanResult, check: BundleCheck) {
+  const choices = new Map<string, BundleStatus>();
+  for (const candidate of plan.ordered) {
+    const { ordered, active } = deriveBundleSelection(plan, new Set(candidate.isRequired ? [] : [candidate.key]));
+    const statuses = new Map<string, BundleStatus>();
+    for (const node of ordered) {
+      if (!active.has(node.key)) continue;
+      let status = check(node);
+      const missing = node.dependencies.find(key => ["unavailable", "purchase_required"].includes(statuses.get(key)?.state ?? ""));
+      if (missing && status.state !== "purchase_required") {
+        status = { state: "unavailable", reason: "需要「" + ordered.find(n => n.key === missing)?.name + "」：" +
+          (statuses.get(missing)?.reason || "暂不可用") };
+      }
+      statuses.set(node.key, status);
+    }
+    choices.set(candidate.key, statuses.get(candidate.key)!);
+  }
+  return choices;
 }
 
 /**
@@ -412,6 +347,7 @@ export function bundledDeviceInstallRollback(
 
 export interface ExecuteBundledPlanOptions {
   plan: BundledPlanResult;
+  isCurrent?: () => boolean;
   /** 用户勾选要安装的 `recommend` 资源 ID 集合（`required` 始终强制执行） */
   selectedRecommendIds?: ReadonlySet<string>;
   /** 逐项安装执行回调（抛出异常或返回 `{ ok: false, error }` 表示失败） */
@@ -435,75 +371,14 @@ export interface BundledSelectionValidation {
   error: string | null;
 }
 
-/**
- * 计算不可取消勾选的硬依赖锁定集合：
- * - 所有 `required` 节点及其传递依赖；
- * - 所有被当前已勾选的 `recommend` 节点直接或间接依赖的前置节点。
- */
-export function computeLockedDependencyIds(
-  plan: BundledPlanResult,
-  selectedRecommendIds?: ReadonlySet<string>,
-): Set<string> {
-  const byId = new Map<string, BundledDagNode>();
-  for (const node of plan.ordered) {
-    byId.set(node.id, node);
-  }
-
-  const locked = new Set<string>();
-  const visitDeps = (startId: string) => {
-    const stack = [...(byId.get(startId)?.dependencies ?? [])];
-    while (stack.length > 0) {
-      const depId = stack.pop()!;
-      if (depId === plan.rootId || !byId.has(depId) || locked.has(depId)) continue;
-      locked.add(depId);
-      const depNode = byId.get(depId);
-      if (depNode) {
-        for (const next of depNode.dependencies) {
-          stack.push(next);
-        }
-      }
-    }
-  };
-
-  for (const node of plan.ordered) {
-    if (node.isRequired) {
-      locked.add(node.id);
-      visitDeps(node.id);
-    } else if (selectedRecommendIds?.has(node.id)) {
-      visitDeps(node.id);
-    }
-  }
-
-  return locked;
+export function computeLockedDependencyIds(plan: BundledPlanResult, selected: ReadonlySet<string> = new Set()) {
+  return deriveBundleSelection(plan, selected).locked;
 }
 
-/**
- * 勾选指定推荐项集合时，自动展开并并入它们依赖的全部前置推荐项，确保 UI 选择集合自洽。
- */
-export function expandSelectedWithHardDependencies(
-  plan: BundledPlanResult,
-  selectedRecommendIds: ReadonlySet<string>,
-): Set<string> {
-  const byId = new Map<string, BundledDagNode>();
-  for (const node of plan.ordered) {
-    byId.set(node.id, node);
-  }
-
-  const next = new Set<string>(selectedRecommendIds);
-  const stack = Array.from(selectedRecommendIds);
-  while (stack.length > 0) {
-    const curId = stack.pop()!;
-    const node = byId.get(curId);
-    if (!node) continue;
-    for (const depId of node.dependencies) {
-      const depNode = byId.get(depId);
-      if (depNode && !depNode.isRequired && !next.has(depId)) {
-        next.add(depId);
-        stack.push(depId);
-      }
-    }
-  }
-  return next;
+export function expandSelectedWithHardDependencies(plan: BundledPlanResult, selected: ReadonlySet<string>) {
+  const keys = deriveBundleSelection(plan, selected).active;
+  keys.delete(plan.rootKey);
+  return keys;
 }
 
 /**
@@ -514,20 +389,12 @@ export function validateSelectedBundledDependencies(
   plan: BundledPlanResult,
   selectedRecommendIds?: ReadonlySet<string>,
 ): BundledSelectionValidation {
-  const byId = new Map<string, BundledDagNode>();
-  const effectiveIds = new Set<string>();
-  for (const node of plan.ordered) {
-    byId.set(node.id, node);
-    if (node.isRequired || selectedRecommendIds?.has(node.id)) {
-      effectiveIds.add(node.id);
-    }
-  }
-
+  const { active: effectiveIds } = deriveBundleSelection(plan, selectedRecommendIds ?? new Set());
+  const byId = new Map(plan.ordered.map(node => [node.key, node]));
   const missingDependencies: MissingHardDependency[] = [];
   for (const node of plan.ordered) {
-    if (!effectiveIds.has(node.id)) continue;
+    if (!effectiveIds.has(node.key)) continue;
     for (const depId of node.dependencies) {
-      if (depId === plan.rootId) continue;
       if (!effectiveIds.has(depId)) {
         const depNode = byId.get(depId);
         missingDependencies.push({
@@ -555,7 +422,7 @@ export function validateSelectedBundledDependencies(
 /**
  * 按拓扑顺序执行 `ext.bundledResources` 安装编排：
  * - 计划含环（`!plan.ok`）直接阻断返回；
- * - 执行前强校验硬依赖闭包：缺少任一硬依赖直接阻断报错，绝不跳过硬依赖；
+ * - 根据用户选择自动加入必装前置项，仅应用实际选中分支的版本约束；
  * - 未勾选且未被依赖的 `recommend` 项标记 `skipped`；
  * - 任意 `required` 项失败：立即中止后续安装，并逆序执行已安装项提供的回退操作；
  * - `recommend` 项失败：记录失败状态，跳过依赖它的后续推荐项，但不阻断主资源安装。
@@ -563,7 +430,7 @@ export function validateSelectedBundledDependencies(
 export async function executeBundledInstallPlan(
   options: ExecuteBundledPlanOptions,
 ): Promise<BundledExecutionResult> {
-  const { plan, selectedRecommendIds, installNode, onProgress } = options;
+  const { plan, selectedRecommendIds } = options;
 
   if (!plan.ok) {
     return {
@@ -575,29 +442,25 @@ export async function executeBundledInstallPlan(
     };
   }
 
-  const depCheck = validateSelectedBundledDependencies(plan, selectedRecommendIds);
-  if (!depCheck.ok) {
-    const blockedItems: BundledExecutionItemState[] = plan.ordered.map((node) => ({
-      id: node.id,
-      name: node.name,
-      mode: node.mode,
-      status: "skipped",
-      detail: depCheck.missingDependencies.some((m) => m.missingDepId === node.id)
-        ? "缺少必要组件，无法继续"
-        : "必要组件不完整",
-    }));
-    onProgress?.(blockedItems.map((s) => ({ ...s })));
-    return {
-      ok: false,
-      abortedBeforeRoot: true,
-      items: blockedItems,
-      rolledBackIds: [],
-      error: depCheck.error ?? "缺少必要组件，无法继续",
-    };
-  }
+  const selection = deriveBundleSelection(plan, selectedRecommendIds ?? new Set());
+  const succeededIds = new Set<string>();
+  // 保留未勾选项的 skipped 状态，后置项只在收到主作品成功回执后进入执行清单。
+  const pre = await executeBundlePhase(options, selection.ordered.filter(n => !n.installAfterRoot || !selection.active.has(n.key)),
+    selection.active, succeededIds);
+  if (!pre.ok || !selection.postRootOrder.length) return pre;
+  let resumed: Promise<BundledExecutionResult> | undefined;
+  return { ...pre, resumeAfterRoot: () => {
+    succeededIds.add(plan.rootKey);
+    return resumed ??= executeBundlePhase(options, selection.postRootOrder, selection.active, succeededIds);
+  } };
+}
 
-  const states: BundledExecutionItemState[] = plan.ordered.map((node) => ({
-    id: node.id,
+async function executeBundlePhase(
+  options: ExecuteBundledPlanOptions, ordered: BundledDagNode[], active: ReadonlySet<string>, succeededIds: Set<string>,
+): Promise<BundledExecutionResult> {
+  const { plan, installNode, onProgress } = options;
+  const states: BundledExecutionItemState[] = ordered.map((node) => ({
+    key: node.key, id: node.id,
     name: node.name,
     mode: node.mode,
     status: "pending",
@@ -606,14 +469,11 @@ export async function executeBundledInstallPlan(
   notify();
 
   const rollbacks: { index: number; rollback: BundledRollback }[] = [];
-  const succeededIds = new Set<string>();
   const rolledBackIds: string[] = [];
 
-  for (let i = 0; i < plan.ordered.length; i++) {
-    const node = plan.ordered[i];
-    const shouldInstall =
-      node.isRequired || (selectedRecommendIds ? selectedRecommendIds.has(node.id) : false);
-
+  for (let i = 0; i < ordered.length; i++) {
+    const node = ordered[i];
+    const shouldInstall = active.has(node.key);
     if (!shouldInstall) {
       states[i] = { ...states[i], status: "skipped", detail: "用户未勾选推荐项" };
       notify();
@@ -621,11 +481,9 @@ export async function executeBundledInstallPlan(
     }
 
     // 运行期二次硬依赖校验：若某个前置依赖未成功完成，绝不跳过它继续安装依赖者
-    const failedDepId = node.dependencies.find(
-      (depId) => depId !== plan.rootId && !succeededIds.has(depId),
-    );
+    const failedDepId = node.dependencies.find(depId => !succeededIds.has(depId));
     if (failedDepId) {
-      const depName = plan.ordered.find((n) => n.id === failedDepId)?.name ?? failedDepId;
+      const depName = plan.ordered.find((n) => n.key === failedDepId)?.name ?? failedDepId;
       states[i] = {
         ...states[i],
         status: "failed",
@@ -649,23 +507,27 @@ export async function executeBundledInstallPlan(
 
     let res: BundledInstallNodeResult;
     try {
-      res = await installNode(node);
+      res = options.isCurrent && !options.isCurrent() ? { ok: false, pause: "设备连接已变更，请重新安装" }
+        : await installNode(node);
     } catch (err) {
-      res = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      res = { ok: false, pause: bundleInstallPause(err), error: err instanceof Error ? err.message : String(err) };
     }
 
+    if (!res.ok) res.pause ??= bundleInstallPause(res.error);
+    if (!res.pause && options.isCurrent && !options.isCurrent()) res.pause = "设备连接已变更，请重新安装";
+    if (!res.pause && !res.ok && /已取消|用户取消|CANCELLED_BY_USER/.test(res.error || "")) res.pause = "已取消配套资源安装";
     if (res.pause) {
-      states[i] = { ...states[i], status: res.ok ? "succeeded" : "retained", detail: res.pause };
+      states[i] = { ...states[i], status: res.ok ? "succeeded" : /取消|连接已变更/.test(res.pause) ? "skipped" : "retained", detail: res.pause };
       for (let j = i + 1; j < states.length; j++) {
         states[j] = { ...states[j], status: "skipped", detail: "已暂停安装" };
       }
       notify();
-      return { ok: false, abortedBeforeRoot: true, items: states, rolledBackIds, error: res.pause };
+      return { ok: false, paused: true, abortedBeforeRoot: !succeededIds.has(plan.rootKey), items: states, rolledBackIds, error: res.pause };
     }
 
     if (res.ok) {
-      if (res.rollback) rollbacks.push({ index: i, rollback: res.rollback });
-      succeededIds.add(node.id);
+      if (res.rollback && !node.paid && node.collection !== "products" && node.type !== "plugin") rollbacks.push({ index: i, rollback: res.rollback });
+      succeededIds.add(node.key);
       states[i] = { ...states[i], status: "succeeded", detail: res.detail ?? "安装完成" };
       notify();
       continue;
@@ -718,4 +580,13 @@ export async function executeBundledInstallPlan(
     rolledBackIds,
     error: null,
   };
+}
+
+export function bundleStatusLabel(node: BundledResourceSpec, status: BundleStatus) {
+  switch (status.state) {
+    case "installed": return "已安装";
+    case "purchase_required": return "需另购" + (node.priceText ? " " + node.priceText : "");
+    case "unavailable": return /适配|固件|不支持/.test(status.reason ?? "") ? "不适配当前设备" : "暂不可用";
+    case "ready": return node.collection === "products" || node.paid ? "已购" : "可一键安装";
+  }
 }

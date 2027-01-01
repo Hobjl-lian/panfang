@@ -2,7 +2,8 @@ import { useLayoutEffect, useRef, type PointerEvent, type ReactNode } from "reac
 import { SheetLayer } from "./ModalSheet"
 
 /** 只移动抽屉和遮罩。指针移动不更新 AppContext，列表也无需重绘。 */
-export function DeviceDrawerFrame({ children, onClose, exiting = false }: {
+export function DeviceDrawerFrame({ children, onClose, label, exiting = false }: {
+  label: string
   children: ReactNode
   onClose: () => void
   exiting?: boolean
@@ -69,7 +70,7 @@ export function DeviceDrawerFrame({ children, onClose, exiting = false }: {
   }
 
   return (
-    <SheetLayer label="切换设备" exiting={exiting} onClick={onClose}
+    <SheetLayer label={label} exiting={exiting} onClick={onClose}
       className="pf-device-layer absolute inset-0 z-50 flex flex-col justify-end">
       <div ref={mask} className="pf-device-mask absolute inset-0 bg-[var(--pf-mask)]" />
       <div ref={panel} className="pf-device-panel relative bg-[var(--pf-card)] pf-card-border rounded-t-[28px] max-h-[88%] flex flex-col overflow-hidden"

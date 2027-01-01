@@ -157,6 +157,10 @@ mod tests {
         ] {
             assert!(event("host-close-state", invalid).is_err());
         }
+        for kind in ["host-exit-ready", "host-request-back"] {
+            assert_eq!(event(kind, "null").unwrap().event_type, kind);
+            assert!(event(kind, "{}").is_err());
+        }
         assert!(event("navigation-state", r#"{"hostNeedsCloseConfirmation":false}"#).is_err());
     }
 
@@ -261,6 +265,7 @@ mod tests {
             generation: 1,
             html: "<html><body>ok</body></html>".into(),
             title: format!("  {}  ", "标".repeat(135)),
+            theme: None,
             safe_area: SafeAreaInsets {
                 top: 44.0,
                 right: 0.0,

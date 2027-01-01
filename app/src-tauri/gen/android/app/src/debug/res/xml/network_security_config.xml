@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 仅 debug 构建放行明文 HTTP（如真机联调连接局域网开发服务）；release 走 main 的严格本机回环白名单 -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

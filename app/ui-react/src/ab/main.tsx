@@ -617,6 +617,18 @@ function App() {
           />
         </main>
       )}
+      <footer className="ab-footer">
+        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer nofollow">
+          粤ICP备2026135374号-1
+        </a>
+        <a
+          href="https://beian.mps.gov.cn/#/query/webSearch?code=44060602003591"
+          target="_blank"
+          rel="noopener noreferrer nofollow"
+        >
+          粤公网安备44060602003591号
+        </a>
+      </footer>
       {access && (
         <Dialog title={access.title} onClose={() => setAccess(undefined)}>
           <p>

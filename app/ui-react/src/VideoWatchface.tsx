@@ -1,6 +1,15 @@
+import { useSoftKeyboard } from "./hooks/useSoftKeyboard"
+import { useAppCtx } from "./app/AppContext"
+import { reportFailure } from "./app/diagnosticEvents.ts";
+import { guideUpgrade, issueText, safeMessage, specificIssue } from "./app/errorDisplay";
 import { motionList, usePreviewMotion } from "./hooks/listMotion"
+import type { NavigationHistory } from "./app/navigationHistory";
+import { StudioScreens } from "./components/StudioScreens"
+import { useCreatorHomeReady } from "./components/CreatorPlayback"
+import CreatorWebpCover from "./components/CreatorWebpCover"
 import { scrollBehavior, usePageMotion } from "./hooks/usePageMotion"
-import { PreviewGrid, usePreviewHeight } from "./components/PageElements"
+import { useProjectAction } from "./hooks/useProjectAction"
+import { EmptyState, LoadingState, LoadError, PreviewGrid, usePreviewHeight } from "./components/PageElements"
 /**
  * 视频表盘（动态表盘）制作页。
  *
@@ -72,6 +81,7 @@ import {
   bytesToB64,
   frameSizeFor,
   invoke,
+  projectOverview,
   rotateVec,
   setInstallBackLock,
   setKeepScreenOn,
@@ -290,6 +300,7 @@ type Project = {
 };
 
 type Props = {
+  suspended?: boolean;
   onBack: () => void;
   deviceAddr: string;
   deviceName: string;
@@ -302,13 +313,12 @@ type Props = {
   initialCanvas?: [number, number];
   /** App 的返回守卫：页内不是首页时接管系统返回，逐级退 */
   backGuardRef?: { current: (() => boolean) | null };
-  /** 页内进/退一级时同步 App 的 navDepth（页内也占历史条目，必须和 App 记的深度一致） */
-  onInternalDepthChange?: (delta: number) => void;
+  navigation: NavigationHistory;
   /** 统一安装任务浮层（用于安装完成后紧接着同步预览组件槽位） */
   onInstallTask?: (task: {
     name: string;
     kind?: "watchface" | "quickapp";
-    run: () => Promise<void>;
+    run: (onInstall: (step: "install_video") => void) => Promise<void>;
     onSuccess?: () => void;
   }) => Promise<boolean>;
   onInstalled?: () => void;
@@ -518,6 +528,15 @@ function needsVideoBin(p: Project): boolean {
   return !!p.job_id && p.job_status === "done" && !p.has_bin;
 }
 
+// 完整列表也经过这里，避免轮询和首页提醒长期持有预览图。
+function videoHomeJob(p: Project): Project {
+  return {
+    id: p.id, job_id: p.job_id, job_status: p.job_status, has_bin: p.has_bin,
+    pending_submit: p.pending_submit, draft_changed: p.draft_changed,
+    job_created_at: p.job_created_at, created_at: p.created_at, updated_at: p.updated_at,
+  };
+}
+
 function readyVideoJob(p: Project): string | undefined {
   return p.has_bin && p.job_status === "done" ? p.job_id : undefined;
 }
@@ -581,7 +600,7 @@ function jobErrorHint(code?: string | null, raw?: string): string | undefined {
     case "TIMEOUT":
       return "这次制作超时，请稍后重新生成。";
     case "QUOTA_EXCEEDED":
-      return raw || "制作次数已达上限，等配额恢复后再提交。";
+      return safeMessage(raw, "制作次数已达上限，等配额恢复后再提交。");
     case "TEMPLATE_ERROR":
       return "模板暂时无法制作，请换一个样式后重试。";
     case "EXPORT_FAILED":
@@ -597,7 +616,10 @@ function jobErrorHint(code?: string | null, raw?: string): string | undefined {
 function friendlyErr(e: unknown): string {
   const error = videoRequestError(e);
   const raw = (error.message || "").replace(/^Error:\s*/i, "").trim();
-  console.error("[video]", e);
+  const upgrade = guideUpgrade(error);
+  if (upgrade) return upgrade;
+  const issue = specificIssue(raw);
+  if (issue) return issueText(issue);
   const hint = jobErrorHint(error.error_code, raw);
   if (hint) return hint;
   if (error.error_code === "NETWORK" || /network|fetch|connection|dns|502|503|网络/i.test(raw)) {
@@ -606,7 +628,7 @@ function friendlyErr(e: unknown): string {
   if (/80\s*mb|too large|size limit|payload|文件.{0,6}(超|上限)/i.test(raw)) {
     return "文件太大，请剪短后重试";
   }
-  return /[\u4e00-\u9fff]/.test(raw) ? raw : "操作未完成，请重试";
+  return safeMessage(raw, "视频处理未完成，请重新打开作品后再试");
 }
 
 function friendlyJobError(err?: string | null, code?: string | null, message?: string): string {
@@ -620,7 +642,7 @@ function friendlyJobError(err?: string | null, code?: string | null, message?: s
   if (/帧包|frame\s*pack|80\s*mb|too large|payload/i.test(s)) {
     return "画面体积太大，请缩短时长或调低流畅度";
   }
-  return /[\u4e00-\u9fff]/.test(s) ? s : "这次没有制作成功，请稍后重试。";
+  return safeMessage(s, "这次没有制作成功，请稍后重试。");
 }
 
 function roundedRectPath(
@@ -838,7 +860,11 @@ async function captureByPlaying(
     };
     const armTimeout = () => {
       window.clearTimeout(timer);
-      timer = window.setTimeout(handleEnd, 2500);
+      timer = window.setTimeout(() => {
+        // 后台暂停或解码卡住也会停止送帧，只有真正到达片尾才能补尾。
+        if (video.ended || video.currentTime >= start + duration) handleEnd();
+        else handleError();
+      }, 2500);
     };
     const play = async () => {
       armTimeout();
@@ -891,6 +917,7 @@ async function captureByPlaying(
 let cachedVideoTemplates: Template[] = [];
 
 export default function VideoWatchface({
+  suspended = false,
   onBack,
   deviceAddr,
   deviceName,
@@ -900,7 +927,7 @@ export default function VideoWatchface({
   initialTemplateId,
   initialCanvas,
   backGuardRef,
-  onInternalDepthChange,
+  navigation,
   onInstallTask,
   onInstalled,
   onOpenPaid,
@@ -911,8 +938,15 @@ export default function VideoWatchface({
     initialProjectId ? "project" : initialTemplateId ? "templates" : "home",
   );
   /** 页内转场序号：每次前进/返回都换 key，保证缩放淡入动画重新播放 */
-  const { seq: screenSeq, className: screenAnimClass, move: moveScreen } = usePageMotion();
+  const motion = usePageMotion(screen);
+  const onHome = screen === "home";
+  const homeReady = useCreatorHomeReady(onHome, suspended || !!motion.leaving);
+  const { move: moveScreen } = motion;
+  const editMounted = screen === "edit" || motion.leaving === "edit";
+  const projectMounted = screen === "project" || motion.leaving === "project";
   const [projects, setProjects] = useState<Project[]>([]);
+  const [homeCount, setHomeCount] = useState<number>();
+  const [latestJob, setLatestJob] = useState<Project>();
   const projectListVersion = useRef(0);
   const appliedProjectVersion = useRef(0);
   const [seenVideoJobs, setSeenVideoJobs] = useState<Record<string, string>>(() => {
@@ -927,8 +961,6 @@ export default function VideoWatchface({
   const [downloadStates, setDownloadStates] = useState<Record<string, BinDownloadState>>({});
   const downloads = useRef(new Map<string, BinDownload>());
   const downloadQueue = useRef(Promise.resolve());
-  /** style_id → 布局叠层 URL（历史/详情预览用） */
-  const [overlayByStyle, setOverlayByStyle] = useState<Record<string, string>>({});
   const [loadingProjects, setLoadingProjects] = useState(!!invoke);
   const [projectsError, setProjectsError] = useState("");
   const [pollRevision, setPollRevision] = useState(0);
@@ -990,6 +1022,13 @@ export default function VideoWatchface({
   const [customCount, setCustomCount] = useState("");
   /** 自定义帧数输入框是否展开（和内容是否为空分开：清空不能把输入框卸载） */
   const [customOpen, setCustomOpen] = useState(false);
+  const keyboard = useSoftKeyboard();
+  const countField = useRef<HTMLInputElement>(null);
+  const typingCount = screen === "edit" && customOpen && keyboard !== null &&
+    !!countField.current && countField.current === document.activeElement;
+  useLayoutEffect(() => {
+    if (typingCount) countField.current?.scrollIntoView({ block: "center" });
+  }, [typingCount, keyboard]);
   const [mode, setMode] = useState<"loop" | "once">("once");
   const [playing, setPlaying] = useState(false);
   /** 播放头（秒）：进度条与轨道上的白线共用 */
@@ -1036,12 +1075,13 @@ export default function VideoWatchface({
   const detailFrameUrlRef = useRef("");
   const detailBgUrlRef = useRef("");
   /** style_id → 完整样式元数据：老作品 meta 缺 slot_config / frame_colors 时补全 */
-  const [styleMetaById, setStyleMetaById] = useState<Record<string, Style>>({});
-  const [styleMetaReady, setStyleMetaReady] = useState(false);
-  const styleMetaRef = useRef<Record<string, Style>>({});
-  styleMetaRef.current = styleMetaById;
-  /** 模板元数据正在刷新：挡住详情页在旧 map 上抢先拉一遍大体积原素材 */
-  const styleMetaLoadingRef = useRef(false);
+  const styleMetaById = useMemo(() => {
+    const byId: Record<string, Style> = {};
+    for (const tpl of templates) {
+      for (const st of tpl.styles || []) if (st?.id) byId[st.id] = st;
+    }
+    return byId;
+  }, [templates]);
   /** 历史记录批量管理：勾选模式、已选项目、删除方式弹窗 */
   const [manageMode, setManageMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -1057,6 +1097,7 @@ export default function VideoWatchface({
   const [trialSize, setTrialSize] = useState<[number, number] | undefined>(initialCanvas);
 
   const templateSeq = useRef(0);
+  const templateRequest = useRef<{ bound: boolean; promise: Promise<Template[] | null> } | null>(null);
   const [unlockTarget, setUnlockTarget] = useState<Template | null>(null);
 
   // —— 页内各屏的滚动位置记忆 ——
@@ -1136,10 +1177,7 @@ export default function VideoWatchface({
   const draftCreatedRef = useRef(false);
   /** 退出确认后放行一次返回，避免守卫再弹一次 */
   const exitConfirmedRef = useRef(false);
-  /** 退出弹窗是否由 popstate 触发（浏览器历史已退掉一层） */
-  const exitPoppedHistoryRef = useRef(false);
-  const exitAskRef = useRef(false);
-  exitAskRef.current = exitAsk;
+  const finishingExit = useRef(false);
   /** 复用的离屏缩略图解码器，避免每次缩放轨道都创建/销毁 MediaCodec */
   const thumbVideoRef = useRef<HTMLVideoElement | null>(null);
   const thumbVideoUrlRef = useRef("");
@@ -1172,6 +1210,7 @@ export default function VideoWatchface({
   const screensRef = useRef<Screen[]>([
     initialProjectId ? "project" : initialTemplateId ? "templates" : "home",
   ]);
+  const beginProjectAction = useProjectAction(screensRef, screen, screen === "job" ? projectId : project?.id, suspended, setBusy);
 
   const pushScreen = (next: Screen) => {
     if (screensRef.current[screensRef.current.length - 1] === next) return;
@@ -1180,12 +1219,22 @@ export default function VideoWatchface({
     resetScroll(SCREEN_SCROLL_KEYS[next]);
     moveScreen("forward");
     setScreen(next);
-    try {
-      window.history.pushState({ panfang: true, route: "video" }, "", "#video");
-    } catch {
-      /* 无 history：至少页内状态对 */
-    }
-    onInternalDepthChange?.(1);
+    navigation.push("video");
+  };
+
+  // 进度的固定回程是我的作品 → 视频首页 → 外部来源。所有内部历史均为 #video，
+  // 入场时复用已有槽位，只补齐缺少的层或退掉多余层，退出时和普通页一样只退一层。
+  const enterJob = () => {
+    const previous = screensRef.current;
+    const next: Screen[] = ["home", "projects", "job"];
+    if (!previous.includes("projects")) resetScroll(SCREEN_SCROLL_KEYS.projects);
+    resetScroll(SCREEN_SCROLL_KEYS.job);
+    screensRef.current = next;
+    const delta = next.length - previous.length;
+    if (delta < 0) navigation.back(-delta);
+    for (let i = 0; i < delta; i++) navigation.push("video");
+    moveScreen("forward");
+    setScreen("job");
   };
 
   const replaceScreen = (next: Screen) => {
@@ -1194,62 +1243,47 @@ export default function VideoWatchface({
     resetScroll(SCREEN_SCROLL_KEYS[next]);
     moveScreen("forward");
     setScreen(next);
-    try {
-      window.history.replaceState({ panfang: true, route: "video" }, "", "#video");
-    } catch {
-      /* 忽略 */
-    }
+    navigation.replace("video");
   };
 
-  /** 退一级（popstate 到达时历史已经被系统弹掉，这里只改页内状态与 depth） */
+  /** 页内按钮和系统返回共用同一个退屏与草稿保护逻辑。 */
   const popScreen = (): boolean => {
     const stack = screensRef.current;
     if (stack.length <= 1) return false;
-    if (!exitConfirmedRef.current && screen === "edit" && draftDirty) {
+    if (!exitConfirmedRef.current && stack[stack.length - 1] === "edit" && draftDirty) {
       if (!hasSource && draftCreatedRef.current) {
         void discardDraft();
       } else if (hasSource) {
-        // 不在 popstate 回调里调用 history.pushState（WebView 会把 canGoBack 弄乱）；
-        // 同步减少 depth，并记住「历史已弹出一格」，用户选取消/保存失败时再补回历史条目。
-        if (!exitAskRef.current) {
-          exitPoppedHistoryRef.current = true;
-          onInternalDepthChange?.(-1);
-          setExitAsk(true);
-        }
+        navigation.push("video");
+        setExitAsk(true);
         return true;
       }
     }
     exitConfirmedRef.current = false;
-    exitPoppedHistoryRef.current = false;
-    // 从制作进度退出：不回编辑/模板，直接落到历史记录，让用户能看到任务还在跑
-    if (screen === "job") {
-      const depthBefore = stack.length - 1;
-      screensRef.current = ["home", "projects"];
-      moveScreen("back");
-      setScreen("projects");
-      onInternalDepthChange?.(1 - depthBefore);
-      return true;
-    }
     screensRef.current = stack.slice(0, -1);
     moveScreen("back");
     setScreen(screensRef.current[screensRef.current.length - 1]);
-    onInternalDepthChange?.(-1);
     return true;
   };
-  if (backGuardRef) backGuardRef.current = popScreen;
+  const closeEditMode = () => {
+    if (finishingExit.current) return true;
+    if (screen === "projects" && manageMode) {
+      setManageMode(false);
+      setSelectedIds([]);
+    } else if (screen === "edit" && slotEditOpen) setSlotEditOpen(false);
+    else if (screen === "edit" && customOpen) setCustomOpen(false);
+    else return false;
+    return true;
+  };
+  if (backGuardRef) backGuardRef.current = () => {
+    if (!closeEditMode()) return popScreen();
+    navigation.push("video");
+    return true;
+  };
 
-  /** 页内顶栏的返回：真的走一次历史返回，让 guard / popstate 统一处理 */
   const backFromScreen = () => {
-    exitPoppedHistoryRef.current = false;
-    if (screensRef.current.length <= 1) {
-      onBack();
-      return;
-    }
-    try {
-      window.history.back();
-    } catch {
-      popScreen();
-    }
+    if (screensRef.current.length <= 1) onBack();
+    else navigation.requestBack(popScreen);
   };
 
   useEffect(
@@ -1418,24 +1452,37 @@ export default function VideoWatchface({
     }
     const version = ++projectListVersion.current;
     try {
-      const v = (await invoke("video_project_list")) as { items?: Project[]; read_errors?: number };
+      const home = screensRef.current[screensRef.current.length - 1] === "home";
+      const v = home ? await projectOverview<Project>(invoke, "video")
+        : await invoke("video_project_list") as { items?: Project[]; count?: number; read_errors?: number };
+      if (home && !v) {
+        if (version === projectListVersion.current) setHomeCount(undefined);
+        return [];
+      }
       if (!Array.isArray(v?.items)) throw new Error("读取作品列表失败");
       if (version > appliedProjectVersion.current) {
         appliedProjectVersion.current = version;
-        setProjects(v.items);
+        setHomeCount(v.count ?? v.items.length);
+        const jobTime = (p: Project) => p.job_created_at ?? p.created_at ?? p.updated_at ?? 0;
+        const latest = v.items.reduce<Project | undefined>((latest, p) => (
+          p.job_id && (!latest || jobTime(p) > jobTime(latest)) ? p : latest
+        ), undefined);
+        setLatestJob(latest && videoHomeJob(latest));
+        if (!home && screensRef.current[screensRef.current.length - 1] !== "home") setProjects(v.items);
         setProjectsError(v.read_errors ? "有些作品暂时读不到" : "");
       }
       return v.items;
     } catch (e) {
       const message = friendlyErr(e);
       if (version > appliedProjectVersion.current) {
+        reportFailure("video", "project_list", e);
         appliedProjectVersion.current = version;
         setProjectsError(message);
       }
       if (!silent) toastRef.current(message, "error");
       return null;
     } finally {
-      setLoadingProjects(false);
+      if (version === projectListVersion.current) setLoadingProjects(false);
     }
   }, []);
 
@@ -1472,6 +1519,7 @@ export default function VideoWatchface({
     };
     // 先前已发出的本地列表读取不能盖掉刚收到的任务状态。
     appliedProjectVersion.current = ++projectListVersion.current;
+    setLatestJob(p => p && update(p));
     setProjects((items) => items.map(update));
     setProject((p) => p && update(p));
   }, []);
@@ -1492,7 +1540,7 @@ export default function VideoWatchface({
         const items = await loadProjects(true);
         const ready = items?.find((item) => item.id === p.id && item.job_id === jobId && item.has_bin);
         if (ready) {
-          setProject((current) => current?.id === p.id && current.job_id === jobId && needsVideoBin(current) ? ready : current);
+          setProject((current) => current?.id === p.id && current.job_id === jobId && needsVideoBin(current) ? { ...current, ...ready } : current);
         }
         downloads.current.delete(jobId);
         setJobNotices((notices) => ({ ...notices, [jobId]: "" }));
@@ -1502,6 +1550,7 @@ export default function VideoWatchface({
           return next;
         });
       } catch (error) {
+        reportFailure("video", "download", error);
         const issue = videoRequestError(error);
         if (issue.error_code === "EXPIRED" || issue.status === 404) await loadProjects(true);
         const message = issue.status === 404
@@ -1571,6 +1620,7 @@ export default function VideoWatchface({
         setProject((item) => item?.id === p.id && item.job_id === p.job_id
           ? { ...item, preview_b64: saved.preview_b64, preview_composited: true } : item);
       } catch (err) {
+        reportFailure("video", "preview_rebuild", err);
         console.warn("[video] 补生成作品预览失败", err);
       }
     })();
@@ -1615,11 +1665,6 @@ export default function VideoWatchface({
     [unsupportedProjects]
   );
 
-  /** 是否有任何作品或进行中的任务：「我的作品」空态不可进入 */
-  const hasAnyWork =
-    allVisibleProjects.length > 0 ||
-    projects.some((p) => p.job_status === "queued" || p.job_status === "running");
-
   /** 历史记录里可批量处理的条目：制作中的任务不允许删除，也不可勾选 */
   const selectableIds = useMemo(
     () =>
@@ -1659,7 +1704,7 @@ export default function VideoWatchface({
     }
   };
 
-  const loadTemplates = useCallback(async (): Promise<Template[] | null> => {
+  const fetchTemplates = useCallback(async (): Promise<Template[] | null> => {
     if (!invoke) return null;
     const seq = ++templateSeq.current;
     setLoadingTemplates(true);
@@ -1672,21 +1717,26 @@ export default function VideoWatchface({
       setTemplates(list);
       return list;
     } catch (e) {
+      if (seq === templateSeq.current) reportFailure("video", "templates", e);
       if (seq === templateSeq.current) setTemplatesError(friendlyErr(e));
       return null;
     } finally {
       if (seq === templateSeq.current) setLoadingTemplates(false);
     }
-  }, [paidBound]);
+  }, []);
 
-  /** 外跳系统浏览器（购买链接）；无原生桥时回退新窗口 */
-  const openExternal = (url: string) => {
-    if (invoke) {
-      void invoke("open_external", { url }).catch(() => {})
-      return
-    }
-    window.open(url, "_blank", "noopener,noreferrer")
-  }
+  // 同一轮加载只整理和发布一次。绑定状态变化必须重新核实解锁状态。
+  const loadTemplates = useCallback(() => {
+    const current = templateRequest.current;
+    if (current && current.bound === paidBound) return current.promise;
+    const promise = fetchTemplates().finally(() => {
+      if (templateRequest.current?.promise === promise) templateRequest.current = null;
+    });
+    templateRequest.current = { bound: paidBound, promise };
+    return promise;
+  }, [fetchTemplates, paidBound]);
+
+  const { openPublicLink } = useAppCtx()
 
   /** 当前样式所属模板：从作品进入编辑时也能靠它拿到同模板的其他样式 */
   const activeTemplate = useMemo(
@@ -1733,15 +1783,19 @@ export default function VideoWatchface({
 
   // 从爱发电买完回到 App：解锁状态当场刷新，别让用户对着「未解锁」自己找刷新。
   useEffect(() => {
-    if (screen !== "templates" && screen !== "edit" && screen !== "project") return;
+    if (suspended || (screen !== "templates" && screen !== "edit" && screen !== "project")) return;
     const onVisible = () => {
       if (document.visibilityState === "visible") void loadTemplates();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [screen, loadTemplates]);
+  }, [suspended, screen, loadTemplates]);
 
-  const showJobStatus = screen !== "templates" && screen !== "edit";
+  const showJobStatus = onHome ? homeReady : screen !== "templates" && screen !== "edit";
+
+  useEffect(() => {
+    if (homeReady) setProjects(items => items.length ? [] : items);
+  }, [homeReady]);
 
   // 入口、网格和详情共用一轮状态查询。收到结果就更新，下载成品在队列中独立执行。
   useEffect(() => {
@@ -1752,19 +1806,23 @@ export default function VideoWatchface({
     let refreshOnReturn = false;
     let timer: number | undefined;
     let fails = 0;
+    // 不让网络查询和下载队列长时间持有整批缩略图。
+    const pendingJobs = async () => {
+      const items = await loadProjects(true);
+      return items?.filter(p => p.job_id && (jobIsActive(p.job_status) || needsVideoBin(p))).map(videoHomeJob) ?? null;
+    };
     const tick = async (retryDownloads = false) => {
       if (!alive || inFlight || document.visibilityState !== "visible") return;
       inFlight = true;
       let needsRefresh = false;
       try {
-        const items = await loadProjects(true);
+        const pending = await pendingJobs();
         if (!alive) return;
-        if (items === null) {
+        if (pending === null) {
           fails++;
           needsRefresh = true;
           return;
         }
-        const pending = items.filter((p) => p.job_id && (jobIsActive(p.job_status) || needsVideoBin(p)));
         let statusFailed = false;
         const remaining = await Promise.all(pending.map(async (p) => {
           let current = p;
@@ -1777,10 +1835,12 @@ export default function VideoWatchface({
               if (!alive) return false;
               if (job && job.id === p.job_id && job.status) {
                 setJobNotices((notices) => ({ ...notices, [job.id]: "" }));
+                if (job.status === "failed") reportFailure("video", "job_failed", job.error_code || job.error || job.status);
                 publishJobStatus(p.id, job);
                 current = { ...p, job_status: job.status };
               }
             } catch (error) {
+              if (alive) reportFailure("video", "job_status", error);
               statusFailed = true;
               const issue = videoRequestError(error);
               const notice = issue.status === 404
@@ -1825,7 +1885,7 @@ export default function VideoWatchface({
       document.removeEventListener("visibilitychange", onVis);
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [showJobStatus, loadProjects, publishJobStatus, requestVideoBin, pollRevision]);
+  }, [showJobStatus, onHome, loadProjects, publishJobStatus, requestVideoBin, pollRevision]);
 
   useEffect(() => {
     try {
@@ -1894,45 +1954,6 @@ export default function VideoWatchface({
     return () => document.removeEventListener("visibilitychange", acknowledge);
   }, [screen, projects, projectId, job?.id]);
 
-  // 历史/详情/首页预览叠层与样式元数据：进页面时建 style_id → overlay_url 映射，
-  // 同时补全 slot_config / frame_colors，老作品也能正确播映双槽与固定相框。
-  useEffect(() => {
-    const inv = invoke;
-    if (!inv || (screen !== "home" && screen !== "projects" && screen !== "project")) return;
-    let alive = true;
-    // 换页重新拉一次模板：先压回未就绪，详情页会等样式元数据到齐再起播，老作品也不会漏相框/槽位
-    styleMetaLoadingRef.current = true;
-    setStyleMetaReady(false);
-    (async () => {
-      try {
-        const v = (await inv("video_templates")) as any;
-        const map: Record<string, string> = {};
-        const metaMap: Record<string, Style> = {};
-        for (const t of v?.items || []) {
-          for (const s of t.styles || []) {
-            if (!s?.id) continue;
-            metaMap[s.id] = s as Style;
-            if (s.overlay_url) map[s.id] = s.overlay_url;
-          }
-        }
-        if (alive) {
-          setOverlayByStyle(map);
-          setStyleMetaById(metaMap);
-        }
-      } catch {
-        /* 离线/未登录：不叠层，详情页仍按本地 meta 播映 */
-      } finally {
-        if (alive) {
-          styleMetaLoadingRef.current = false;
-          setStyleMetaReady(true);
-        }
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [screen, invoke]);
-
   const openTemplates = () => {
     pushScreen("templates");
     void loadTemplates();
@@ -1942,7 +1963,7 @@ export default function VideoWatchface({
   useEffect(() => {
     const inv = invoke;
     const sid = style?.id || "";
-    if (!inv || screen !== "edit" || !sid || !frameColor) {
+    if (!inv || !editMounted || !sid || !frameColor) {
       if (frameUrlRef.current) {
         URL.revokeObjectURL(frameUrlRef.current);
         frameUrlRef.current = "";
@@ -1969,14 +1990,15 @@ export default function VideoWatchface({
         const url = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
         frameUrlRef.current = url;
         setFramePreviewUrl(url);
-      } catch {
+      } catch (error) {
+        if (alive) reportFailure("video", "frame_preview", error);
         /* 预览失败不报错：成品仍会带相框 */
       }
     })();
     return () => {
       alive = false;
     };
-  }, [screen, style?.id, frameColor]);
+  }, [editMounted, style?.id, frameColor]);
 
   // 卸载时释放相框 Blob URL
   useEffect(
@@ -2149,7 +2171,8 @@ export default function VideoWatchface({
 
   const editExisting = async (p: Project, nav: "push" | "replace" = "push") => {
     if (!invoke) return;
-    setBusy("正在读取本地视频…");
+    const action = beginProjectAction(nav === "replace" ? "job" : "project", p.id, "正在读取本地视频…");
+    if (!action) return;
     try {
       const st: Style = {
         id: p.style_id || "",
@@ -2185,6 +2208,7 @@ export default function VideoWatchface({
           /* 离线：用本地快照，没有叠层就不显示 */
         }
       }
+      if (!action.current()) return;
       setSlotSelectionByStyle({ [st.id]: slotSelectionFromPicks(st.slots ?? [], p.slot_picks) });
       setFrameColors(colors);
       const savedColor =
@@ -2215,6 +2239,7 @@ export default function VideoWatchface({
             projectId: p.id,
             kind: "bg_photo",
           })) as { data_b64: string };
+          if (!action.current()) return;
           if (bp?.data_b64) {
             const mime = bp.data_b64.startsWith("iVBOR") ? "image/png" : "image/jpeg";
             const durl = `data:${mime};base64,${bp.data_b64}`;
@@ -2227,6 +2252,7 @@ export default function VideoWatchface({
           /* 底图照片未留档时，由用户重选 */
         }
       }
+      if (!action.current()) return;
       setStyle(st);
       setTemplate(null);
       setProject(p);
@@ -2268,6 +2294,7 @@ export default function VideoWatchface({
           projectId: p.id,
           kind: "video",
         })) as { data_b64: string };
+        if (!action.current()) return;
         const bytes = Uint8Array.from(atob(v.data_b64), (c) => c.charCodeAt(0));
         if (p.source_kind === "gif") {
           // 动图项目：原 GIF 落盘留着，重开时重新解码（不存解码后的位图）
@@ -2304,9 +2331,11 @@ export default function VideoWatchface({
       if (nav === "replace") replaceScreen("edit");
       else pushScreen("edit");
     } catch (e) {
+      if (!action.current()) return;
+      reportFailure("video", "open_project", e);
       showToast(friendlyErr(e), "error");
     } finally {
-      setBusy("");
+      action.finish();
     }
   };
 
@@ -2378,9 +2407,23 @@ export default function VideoWatchface({
     );
   }, []);
 
+  // 内部切屏的旧画面仍挂载一小段时间，只冻结正在退出的播放器。
+  useLayoutEffect(() => {
+    if (motion.leaving === "edit") videoRef.current?.pause();
+    if (motion.leaving === "project") detailVideoRef.current?.pause();
+  }, [motion.leaving]);
+
+  // 绑定页只遮住当前节点，暂停预览时不改播放意图、时间轴和素材。
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (!video || isGif || screen !== "edit") return;
+    if (suspended) video.pause();
+    else if (playing && video.paused) void video.play().catch(() => setPlaying(false));
+  }, [suspended, screen, playing, isGif]);
+
   /** GIF 播放：rAF 按真实时间推进播放头，播到片段终点停住 */
   useEffect(() => {
-    if (!isGif || !playing) return;
+    if (suspended || !isGif || !playing) return;
     let raf = 0;
     const from =
       playheadRef.current > trimStart + 0.01 && playheadRef.current < trimEnd - 0.05
@@ -2401,7 +2444,7 @@ export default function VideoWatchface({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isGif, playing, trimStart, trimEnd, drawGifAt]);
+  }, [suspended, isGif, playing, trimStart, trimEnd, drawGifAt]);
 
   // 拖动画面、改缩放、切素材或切样式后都重画一次当前帧
   // （切样式会改变槽位窗口尺寸，GIF 画布宽高属性也会变，必须补画）
@@ -2508,6 +2551,7 @@ export default function VideoWatchface({
       setTlZoom(1);
       setViewStart(0);
     } catch (e) {
+      reportFailure("video", "save_video", e);
       showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
@@ -2580,6 +2624,7 @@ export default function VideoWatchface({
       // 等画布挂载完再画第一帧
       requestAnimationFrame(() => drawGifAt(0));
     } catch (e) {
+      reportFailure("video", "save_gif", e);
       showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
@@ -2647,6 +2692,7 @@ export default function VideoWatchface({
           "error"
         );
       } catch (err) {
+        reportFailure("video", "import_media", err);
         showToast(/权限|denied|permission/i.test(String(err)) ? "无法读取视频，请重新选择并允许访问。" :
           "无法导入视频，请确认文件可播放，或换一个视频再试。", "error");
       } finally {
@@ -2715,6 +2761,7 @@ export default function VideoWatchface({
       const durl = cv.toDataURL("image/jpeg", 0.92);
       await commitBgPhotoDataUrl(durl);
     } catch (e) {
+      reportFailure("video", "save_background", e);
       showToast(friendlyErr(e), "error");
     } finally {
       if (objUrl) URL.revokeObjectURL(objUrl);
@@ -2749,6 +2796,7 @@ export default function VideoWatchface({
         setBgFlipX(videoFlipX);
         setBgFlipY(videoFlipY);
       } catch (e) {
+        reportFailure("video", "preview_frame", e);
         showToast(friendlyErr(e), "error");
       } finally {
         setBusy("");
@@ -2802,6 +2850,7 @@ export default function VideoWatchface({
       setBgFlipX(videoFlipX);
       setBgFlipY(videoFlipY);
     } catch (e) {
+      reportFailure("video", "preview_frame", e);
       showToast(friendlyErr(e), "error");
     } finally {
       try {
@@ -2960,6 +3009,7 @@ export default function VideoWatchface({
     const t = timeAtX(clientX);
     if (which === "start") {
       const next = Math.max(0, Math.max(trimEnd - 5, Math.min(t, trimEnd - 0.3)));
+      if (next !== trimStart) setDraftDirty(true);
       setTrimStart(next);
       // 播放头只跟进度条走：拖把手/拖选区都不碰它
       // 拖出边缘时视野跟过去（贴着边缘继续拖 = 自动平移）
@@ -2972,6 +3022,7 @@ export default function VideoWatchface({
       return;
     }
     const next = Math.min(duration, Math.min(trimStart + 5, Math.max(t, trimStart + 0.3)));
+    if (next !== trimEnd) setDraftDirty(true);
     setTrimEnd(next);
     // 拖出边缘时视野跟过去
     if (next > viewEndSafe) setViewStart(Math.min(maxViewStart, next - viewSpan));
@@ -3055,6 +3106,7 @@ export default function VideoWatchface({
     }
     const dt = ((e.clientX - g.startX) / trackWidth()) * viewSpan;
     const ns = Math.max(0, Math.min(duration - g.clip, g.startTrim + dt));
+    if (ns !== trimStart) setDraftDirty(true);
     setTrimStart(ns);
     setTrimEnd(ns + g.clip);
     if (ns < viewStartSafe) setViewStart(Math.max(0, ns));
@@ -3388,8 +3440,12 @@ export default function VideoWatchface({
         ? invoke("video_frame_asset", { styleId: style.id, color: frameColor })
           .then((asset) => previewImage("data:image/png;base64," + (asset as { b64: string }).b64))
         : Promise.resolve(null);
+      const missingLayer = (error: unknown) => {
+        reportFailure("video", "preview_layer", error);
+        return null;
+      };
       const [frameImage, layers] = await Promise.all([
-        frame.catch(() => null), Promise.all(slotOverlayUrls.map(url => previewImage(url).catch(() => null))),
+        frame.catch(missingLayer), Promise.all(slotOverlayUrls.map(url => previewImage(url).catch(missingLayer))),
       ]);
       const overlays = layers.filter((img): img is HTMLImageElement => !!img);
       const frameBehindWindow =
@@ -3410,6 +3466,7 @@ export default function VideoWatchface({
         frameBehindWindow ? frameImage : null,
       );
     } catch (err) {
+      reportFailure("video", "preview", err);
       console.warn("[video] 合成作品预览失败", err);
     }
   };
@@ -3618,9 +3675,10 @@ export default function VideoWatchface({
       setJob(result.job);
       draftCreatedRef.current = false;
       setDraftDirty(false);
-      replaceScreen("job");
+      enterJob();
       showToast("已提交，制作期间可以退出 App");
     } catch (e) {
+      reportFailure("video", "generate", e);
       showToast(friendlyErr(e), "error");
     } finally {
       setKeepScreenOn(false);
@@ -3641,9 +3699,10 @@ export default function VideoWatchface({
       })) as { job: VideoJobStatus };
       setProjectId(p.id);
       setJob(job);
-      pushScreen("job");
+      enterJob();
       showToast("制作任务已确认");
     } catch (error) {
+      reportFailure("video", "resume", error);
       showToast(friendlyErr(error), "error");
     } finally {
       setKeepScreenOn(false);
@@ -3697,6 +3756,7 @@ export default function VideoWatchface({
       }
       console.warn("[video] 组件同步结果", res?.reason);
     } catch (e) {
+      reportFailure("video", "sync_slots", e);
       console.error("[video] 组件同步失败", e);
     } finally {
       syncingSlotsRef.current = false;
@@ -3730,8 +3790,9 @@ export default function VideoWatchface({
       return;
     }
 
-    const run = async () => {
+    const run = async (onInstall?: (step: "install_video") => void) => {
       ensureCurrentScreen();
+      onInstall?.("install_video");
       try {
         await inv("video_project_install", {
           addr: deviceAddr, projectId: pid, jobId: target.job_id ?? null, recoverPrevious,
@@ -3774,12 +3835,13 @@ export default function VideoWatchface({
     try {
       await invoke("video_project_clear", { projectId: pid, kinds });
       showToast("已清理");
-      const items = await loadProjects();
-      const cur = items?.find((x) => x.id === pid);
-      if (cur) setProject(cur);
     } catch (e) {
+      reportFailure("video", "clear_files", e);
       showToast(friendlyErr(e), "error");
     } finally {
+      const items = await loadProjects();
+      const cur = items?.find((x) => x.id === pid);
+      if (cur) setProject(prev => prev?.id === pid ? cur : prev);
       setBusy("");
     }
   };
@@ -3793,17 +3855,21 @@ export default function VideoWatchface({
       showToast("任务还在制作中，暂时不能删除", "error");
       return;
     }
-    setBusy("正在删除…");
+    const action = beginProjectAction("project", pid, "正在删除…");
+    if (!action) return;
     try {
       await invoke("video_project_delete", { projectId: pid });
+      void loadProjects();
+      if (!action.current()) return;
       setConfirmDelete(false);
       showToast("项目已删除");
       backFromScreen();
-      void loadProjects();
     } catch (e) {
+      if (!action.current()) return;
+      reportFailure("video", "delete", e);
       showToast(friendlyErr(e), "error");
     } finally {
-      setBusy("");
+      action.finish();
     }
   };
 
@@ -3825,6 +3891,7 @@ export default function VideoWatchface({
           await invoke("video_project_delete", { projectId: pid });
           deleted.add(pid);
         } catch (e) {
+          reportFailure("video", "delete", e);
           failed.push({ id: pid, message: friendlyErr(e) });
         }
       }
@@ -3838,6 +3905,7 @@ export default function VideoWatchface({
         showToast(`已删除 ${deleted.size} 个项目`);
       }
     } catch (e) {
+      reportFailure("video", "delete", e);
       showToast(friendlyErr(e), "error");
     } finally {
       setBusy("");
@@ -3861,7 +3929,9 @@ export default function VideoWatchface({
       await loadProjects();
       showToast("已清理，保留了安装包");
     } catch (e) {
+      reportFailure("video", "clear_files", e);
       showToast(friendlyErr(e), "error");
+      await loadProjects(true);
     } finally {
       setBusy("");
     }
@@ -3944,6 +4014,7 @@ export default function VideoWatchface({
       }
       return true;
     } catch (e) {
+      reportFailure("video", "save_draft", e);
       showToast(friendlyErr(e), "error");
       return false;
     } finally {
@@ -3966,23 +4037,12 @@ export default function VideoWatchface({
   };
 
   /** 退出弹窗：取消离开 */
-  const cancelExitAsk = () => {
-    setExitAsk(false);
-    if (exitPoppedHistoryRef.current) {
-      exitPoppedHistoryRef.current = false;
-      try {
-        window.history.pushState({ panfang: true, route: "video" }, "", "#video");
-        onInternalDepthChange?.(1);
-      } catch {
-        /* 忽略 */
-      }
-    }
-  };
+  const cancelExitAsk = () => setExitAsk(false);
 
   /** 编辑页的返回：有未保存草稿先问；只选了底图没选素材时静默清理空草稿 */
   const requestLeaveEdit = () => {
+    if (closeEditMode()) return;
     if (hasSource && draftDirty) {
-      exitPoppedHistoryRef.current = false;
       setExitAsk(true);
       return;
     }
@@ -3994,43 +4054,18 @@ export default function VideoWatchface({
 
   /** 退出弹窗：保存 / 不保存后真正返回 */
   const confirmExit = async (mode: "save" | "discard") => {
-    // 先收起弹窗：保存要走异步，避免用户连点两次把返回多退一级
+    if (finishingExit.current) return;
+    finishingExit.current = true;
     setExitAsk(false);
-    if (mode === "save") {
-      const ok = await saveDraft();
-      if (!ok) {
-        if (exitPoppedHistoryRef.current) {
-          exitPoppedHistoryRef.current = false;
-          try {
-            window.history.pushState({ panfang: true, route: "video" }, "", "#video");
-            onInternalDepthChange?.(1);
-          } catch {
-            /* 忽略 */
-          }
-        }
-        return;
-      }
-    } else {
-      await discardDraft();
-    }
-    if (exitPoppedHistoryRef.current) {
-      exitPoppedHistoryRef.current = false;
-      const stack = screensRef.current;
-      if (stack.length > 1) {
-        const next = stack.slice(0, -1);
-        screensRef.current = next;
-        moveScreen("back");
-        setScreen(next[next.length - 1]);
-      }
-      return;
+    try {
+      if (mode === "save") {
+        if (!await saveDraft()) return;
+      } else await discardDraft();
+    } finally {
+      finishingExit.current = false;
     }
     exitConfirmedRef.current = true;
-    try {
-      window.history.back();
-    } catch {
-      exitConfirmedRef.current = false;
-      popScreen();
-    }
+    backFromScreen();
   };
 
   const openJob = (p: Project) => {
@@ -4038,16 +4073,10 @@ export default function VideoWatchface({
     setProject(p);
     setProjectId(p.id);
     setJob({ id: p.job_id, status: p.job_status || "queued", error: p.job_error, error_code: p.job_error_code });
-    pushScreen("job");
+    enterJob();
   };
 
   // ---------------------------------------------------------------- 小部件
-
-  const Empty = ({ text }: { text: string }) => (
-    <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-6 text-center">
-      <p className="pf-fs-13 font-normal text-[var(--pf-muted)]">{text}</p>
-    </div>
-  );
 
   // ---------------------------------------------------------------- 首页
 
@@ -4080,17 +4109,16 @@ export default function VideoWatchface({
     const proj = project;
     const inv = invoke;
     if (
-      screen !== "project" ||
+      !projectMounted ||
       !proj ||
       !inv ||
       !proj.has_video ||
-      !styleMetaReady ||
-      styleMetaLoadingRef.current
+      loadingTemplates
     ) {
       return;
     }
 
-    const meta = proj.style_id ? styleMetaRef.current[proj.style_id] : undefined;
+    const meta = proj.style_id ? styleMetaById[proj.style_id] : undefined;
     const effSlot = proj.slot_config || meta?.slot_config || null;
     if (proj.slot_picks?.length && !meta?.slots?.length) return;
     // 双槽作品拿不到槽位配置时宁可停在静态成品图，也不按单槽铺满播错模板
@@ -4242,7 +4270,7 @@ export default function VideoWatchface({
       detailGifRef.current = null;
     };
   }, [
-    screen,
+    projectMounted,
     project?.id,
     project?.has_video,
     project?.source_kind,
@@ -4252,7 +4280,8 @@ export default function VideoWatchface({
     project?.has_slot,
     project?.bg_mode,
     project?.bg_fill,
-    styleMetaReady,
+    loadingTemplates,
+    styleMetaById,
   ]);
 
   // 详情页 GIF：按 trim 片段无缝循环；暂停时停在当前帧
@@ -4292,7 +4321,7 @@ export default function VideoWatchface({
       detailGifTimeRef.current = start;
     }
     draw(detailGifTimeRef.current);
-    if (!detailPlaying) return;
+    if (suspended || !detailPlaying) return;
     let raf = 0;
     const base = detailGifTimeRef.current;
     const t0 = performance.now();
@@ -4306,6 +4335,7 @@ export default function VideoWatchface({
     return () => cancelAnimationFrame(raf);
   }, [
     screen,
+    suspended,
     detailGifToken,
     detailLiveReady,
     detailPlaying,
@@ -4320,19 +4350,20 @@ export default function VideoWatchface({
   ]);
 
   // 详情页 MP4：合成层全部就绪后才开始播，播放状态与 <video> 元素保持一致
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (screen !== "project") return;
     const v = detailVideoRef.current;
     if (!v || !detailVideoReady) return;
-    if (!detailLiveReady) {
+    if (suspended || !detailLiveReady) {
       v.pause();
       return;
     }
     if (detailPlaying) void v.play().catch(() => {});
     else v.pause();
-  }, [screen, detailPlaying, detailVideoReady, detailLiveReady, detailVideoUrl]);
+  }, [suspended, screen, detailPlaying, detailVideoReady, detailLiveReady, detailVideoUrl]);
 
 
+  const renderStudio = (page: React.ReactNode) => <StudioScreens motion={motion}>{page}</StudioScreens>;
   const templateSizes = (screen === "home" || screen === "templates")
     ? templates.flatMap(t => t.styles.map(s => [s.canvas_w, s.canvas_h] as [number, number]))
     : [];
@@ -4348,39 +4379,37 @@ export default function VideoWatchface({
       const st = tpl.styles.find(s => s.canvas_w === selectedSize?.[0] && s.canvas_h === selectedSize?.[1])
         ?? (deviceConnected ? undefined : tpl.styles[0]);
       if (!st) return [];
-      const matchingFaces = marketFaces.filter(f => f.videoTemplateId === tpl.id && f.showcaseUrl);
+      const matchingFaces = marketFaces.filter(f => f.videoTemplateId === tpl.id && (f.showcaseUrl || f.animationUrl));
       const face = matchingFaces.find(f => f.screen[0] === st.canvas_w && f.screen[1] === st.canvas_h)
         ?? matchingFaces[0];
       const url = navigator.onLine ? face?.showcaseUrl : undefined;
       const screen: [number, number] = (url && face?.screen) || [st.canvas_w, st.canvas_h];
       return [{ id: tpl.id, name: tpl.name, screen, tpl, st, face, url }];
     });
-    const jobTime = (p: Project) => p.job_created_at ?? p.created_at ?? p.updated_at ?? 0;
-    const latestJob = projects.reduce<Project | undefined>((latest, p) => (
-      p.job_id && (!latest || jobTime(p) > jobTime(latest)) ? p : latest
-    ), undefined);
     const latestStatus = latestJob && videoWorkStatus(
       latestJob,
       downloadStates[latestJob.job_id ?? ""],
       seenVideoJobs[latestJob.id] !== `done:${latestJob.job_id}`,
     );
     const showShowcase = showcaseItems.length > 0 || (loadingTemplates && !templatesError);
-    return (
+    return renderStudio(
       <CreatorHomePage
-        key={`${screen}-${screenSeq}`}
         title="视频表盘"
         heroTitle="用视频或动图制作表盘"
         showcase={showShowcase && (
           <CreatorShowcaseCarousel
+            frozen={suspended || !!busy}
             items={showcaseItems}
             loading={loadingTemplates}
             fallbackScreen={selectedSize ?? deviceScreen ?? [336, 480]}
             onSelect={({ tpl, st }) => startNew(tpl, st)}
-            renderCover={({ tpl, st, face, url }, active) => {
+            renderCover={({ tpl, st, face, url }, active, frozen) => {
               const fallback = st.preview_url ? new URL(st.preview_url, API_BASE).href : face?.coverUrl;
               const Cover = tpl.id === "awos" || face?.paidProductId === "p_jgrf0i51hcyt" ? AwosCover : CollectionCover;
               return url
-                ? <Cover key={url} url={url} fallback={fallback || ""} forceActive={active} loop />
+                ? <Cover key={url} url={url} fallback={fallback || ""} forceActive={active} frozen={frozen} loop />
+                : face?.animationUrl && navigator.onLine
+                ? <CreatorWebpCover key={face.animationUrl} animation={face.animationUrl} poster={face.coverUrl || fallback || ""} centered={active} frozen={frozen} />
                 : fallback && <img src={fallback} alt="" className="size-full object-cover" />;
             }}
           />
@@ -4388,7 +4417,7 @@ export default function VideoWatchface({
         trial={templates.length > 0 && templates.every(t => !t.unlocked)}
         heroIcon={<VideoCamera className="w-6 h-6" />}
         worksIcon={<FilmStrip className="w-6 h-6" />}
-        worksCountLabel={allVisibleProjects.length > 0 ? `${allVisibleProjects.length} 个` : projectsError ? "读取失败" : "暂无作品"}
+        worksCountLabel={homeCount ? `${homeCount} 个` : projectsError ? "读取失败" : loadingProjects ? "读取中…" : homeCount == null ? "查看作品" : "暂无作品"}
         worksBadge={
           latestStatus ? (
             <span
@@ -4405,15 +4434,15 @@ export default function VideoWatchface({
         onBack={onBack}
         onStart={openTemplates}
         onOpenWorks={() => {
-          if (!loadingProjects && !hasAnyWork && !projectsError) {
+          if (!loadingProjects && homeCount === 0 && !projectsError) {
             showToast("当前暂无作品", "info");
             return;
           }
+          setLoadingProjects(!!invoke);
           pushScreen("projects");
         }}
         scrollRef={homeScroll.ref}
         onScroll={homeScroll.onScroll}
-        animClass={screenAnimClass}
         busy={busy || null}
       />
     );
@@ -4458,7 +4487,7 @@ export default function VideoWatchface({
         Math.round(cellMaxW * 2.55)
       );
       const thumbScale = previewImageScale(thumbScreen);
-      const overlayRel = p.style_id ? overlayByStyle[p.style_id] : "";
+      const overlayRel = p.style_id ? styleMetaById[p.style_id]?.overlay_url : "";
       const overlaySrc = overlayRel ? `${API_BASE}${overlayRel}` : "";
       const isChecked = selectedIds.includes(p.id);
       const cellRadius = previewCornerRadius(thumbScreen, cardFrame.w) + 3;
@@ -4562,11 +4591,9 @@ export default function VideoWatchface({
         </button>
       );
     };
-    return (
+    return renderStudio(
       <WorksGridPage
-        key={`${screen}-${screenSeq}`}
-        animClass={screenAnimClass}
-        onBack={backFromScreen}
+        onBack={() => { if (!closeEditMode()) backFromScreen(); }}
         manageMode={manageMode}
         onToggleManage={() => {
           if (manageMode) {
@@ -4642,27 +4669,17 @@ export default function VideoWatchface({
           />
         }
       >
-        {projectsError && (
-          <div className="text-center">
-            <p role="alert" className="pf-note">{projectsError}</p>
-            <button className="pf-fs-13 text-[var(--pf-primary)] py-3" onClick={() => void loadProjects()}>
-              重试
-            </button>
-          </div>
+        {projectsError && !loadingProjects && (
+          <LoadError message={projectsError} onRetry={() => void loadProjects()} />
         )}
         {loadingProjects ? (
-          <Empty text="读取中…" />
+          <LoadingState label="读取中…" />
         ) : !projectsError && allVisibleProjects.length === 0 ? (
-          <div className="py-20 flex flex-col items-center justify-center gap-4">
-            <button
-              type="button"
-              onClick={openTemplates}
-              aria-label="制作视频表盘"
-              className="w-20 h-28 rounded-3xl border border-dashed border-[var(--pf-bd-15)] bg-[var(--pf-card)] text-[var(--pf-muted)] flex items-center justify-center pf-press cursor-pointer"
-            >
-              <Plus className="w-7 h-7 stroke-[2]" />
-            </button>
-          </div>
+          <EmptyState title="暂无作品">
+            <PfButton size="sm" variant="secondary" onClick={openTemplates}>
+              <Plus size={16} />制作视频表盘
+            </PfButton>
+          </EmptyState>
         ) : compatibleProjects.length > 0 ? (
           <div ref={motionList} className={mainLayout.gridClass}>
             {compatibleProjects.map((p) =>
@@ -4683,10 +4700,9 @@ export default function VideoWatchface({
       ...t, styles: t.styles.filter(s => s.canvas_w === selected?.[0] && s.canvas_h === selected?.[1]),
     })).filter(t => t.styles.length).sort((a, b) => Number(b.id === initialTemplateId) - Number(a.id === initialTemplateId));
     const hasTrial = shownTemplates.some(t => !t.unlocked);
-    return (
+    return renderStudio(
       <div
-        key={`${screen}-${screenSeq}`}
-        className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+        className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
       >
         <TopBar
           title="选择模板"
@@ -4707,30 +4723,25 @@ export default function VideoWatchface({
             onScroll={templatesScroll.onScroll}
             data-rb="y"
             data-rb-always="1"
-            className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
+            className="pf-state-layout h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10"
           >
         {!deviceConnected && selected && <TrialCanvasPicker sizes={sizes} value={[selected[0], selected[1]]} onChange={setTrialSize} />}
         {deviceConnected && !deviceScreen ? (
-          <Empty text={unsupportedDeviceMessage} />
+          <EmptyState title={unsupportedDeviceMessage} icon={<DeviceMobile />} />
         ) : loadingTemplates ? (
-          <Empty text="正在读取模板…" />
+          <LoadingState label="正在读取模板…" />
         ) : templatesError ? (
-          <div className="bg-[var(--pf-card)] pf-card-border rounded-3xl p-5 text-center">
-            <p className="pf-fs-13 font-medium text-[var(--pf-muted)]">{templatesError}</p>
-            <button
-              type="button"
-              onClick={() => {
-                if (templatesError.includes("绑定")) onOpenPaid();
-                else void loadTemplates();
-              }}
-              className="mt-3 h-11 px-5 rounded-full bg-[var(--pf-primary-solid)] text-white pf-fs-14 font-semibold cursor-pointer"
-            >
+          <EmptyState title={templatesError} alert>
+            <PfButton size="sm" variant="secondary" onClick={() => {
+              if (templatesError.includes("绑定")) onOpenPaid();
+              else void loadTemplates();
+            }}>
               {templatesError.includes("绑定") ? "绑定" : "重试"}
-            </button>
-          </div>
+            </PfButton>
+          </EmptyState>
         ) : shownTemplates.length === 0 ? (
-          <Empty
-            text={
+          <EmptyState
+            title={
               deviceScreen
                 ? `当前设备（${deviceScreen[0]}×${deviceScreen[1]}）还没有可用的视频表盘模板。`
                 : "还没有可用的视频表盘模板。"
@@ -4840,10 +4851,9 @@ export default function VideoWatchface({
     const canDragBg = bgMode === "photo" && !!bgPhotoUrl;
     const activePreviewMode = slotEditOpen && editableSlots.length > 0
       ? "slots" : canDragBg ? dragTarget : "video";
-    return (
+    return renderStudio(
       <div
-        key={`${screen}-${screenSeq}`}
-        className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+        className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
       >
         <TopBar
           title={project ? "继续制作" : "制作视频表盘"}
@@ -5121,11 +5131,16 @@ export default function VideoWatchface({
             />
           </div>
         )}
-        <div className={hasSource ? "flex-1 min-h-0 overflow-hidden relative" : "hidden"}>
+        <div
+          className={!hasSource ? "hidden" : typingCount
+            ? "absolute inset-x-0 z-20 bg-[var(--pf-page)] overflow-hidden"
+            : "flex-1 min-h-0 overflow-hidden relative"}
+          style={typingCount ? { top: TOPBAR_H, bottom: keyboard } : undefined}
+        >
           <div
             data-rb="y"
             data-rb-always="1"
-            className="h-full overflow-y-auto overflow-x-hidden no-scrollbar px-3.5 pt-1 pb-28"
+            className="h-full overflow-y-auto overflow-x-hidden no-scrollbar px-3.5 pt-1 pb-4"
           >
             {slotEditOpen && editableSlots.length > 0 && (
               <SlotPreviewPanel
@@ -5493,11 +5508,12 @@ export default function VideoWatchface({
                   onClick={() => {
                     setQuality(level.key);
                     const n = framesForQuality(level.key, clipLen);
+                    if (n !== count) setDraftDirty(true);
                     setCount(n);
                     setCustomCount(String(n));
                     setCustomOpen(false);
                   }}
-                  className={`relative h-10 rounded-xl pf-fs-13 pf-press cursor-pointer ${
+                  className={`relative min-h-11 rounded-xl pf-fs-13 pf-press cursor-pointer ${
                     quality === level.key
                       ? "bg-[var(--pf-primary-solid)] text-white font-semibold"
                       : "bg-[var(--pf-bg-4)] text-[var(--pf-i-60)] font-medium"
@@ -5519,7 +5535,7 @@ export default function VideoWatchface({
               ))}
             </div>
             {!customOpen && (
-              <p className="pf-note">{quality === "custom" ? `自定义 · ${count} 帧` : "越流畅，生成的文件通常越大"}</p>
+              <p className="pf-note tabular-nums">{quality === "custom" ? `自定义，${count} 帧` : "越流畅，生成的文件通常越大"}</p>
             )}
             {customOpen && (
               <div className="flex flex-col gap-1.5">
@@ -5529,16 +5545,18 @@ export default function VideoWatchface({
                     type="text"
                     inputMode="numeric"
                     pattern="[0-9]*"
+                    ref={countField}
                     id="video-custom-count"
                     aria-label="自定义帧数"
                     aria-invalid={fpsBad}
-                    aria-describedby={fpsBad ? "video-fps-warning" : undefined}
+                    aria-describedby={fpsBad ? "video-fps-warning" : count > 255 ? "video-export-warning" : undefined}
                     value={customCount}
                     onChange={(e) => {
                       const s = e.target.value.replace(/[^\d]/g, "").slice(0, 3);
                       setCustomCount(s);
                       const n = parseInt(s, 10);
                       if (Number.isFinite(n) && n >= 1 && n <= 300) {
+                        if (n !== count) setDraftDirty(true);
                         setCount(n);
                         setQuality("custom");
                       }
@@ -5551,21 +5569,37 @@ export default function VideoWatchface({
                       }
                       if (Number.isFinite(n)) {
                         const v = Math.max(1, Math.min(300, n));
+                        if (v !== count) setDraftDirty(true);
                         setCustomCount(String(v));
                         setCount(v);
                         setQuality("custom");
                       }
                     }}
-                    className="w-full h-10 rounded-xl bg-[var(--pf-bg-4)] px-3 pf-fs-14 font-medium text-[var(--pf-ink)] outline-none"
+                    className="w-full h-11 rounded-xl bg-[var(--pf-bg-4)] px-3 tabular-nums font-medium text-[var(--pf-ink)] outline-none"
                     placeholder="1~300"
                   />
                   <span className="pf-fs-12 font-normal text-[var(--pf-muted)] shrink-0">帧</span>
                 </div>
-                <p className="pf-fs-12 font-normal text-[var(--pf-muted)]">
+                <p className="pf-fs-12 font-normal text-[var(--pf-muted)] tabular-nums">
                   {clipLen > 0
                     ? `每秒约 ${(count / clipLen).toFixed(1)} 帧，最多 ${maxFrames} 帧`
                     : "选择素材后可自定义帧数"}
                 </p>
+              </div>
+            )}
+            {/* 部分编辑器把单组帧数写成一个字节。保留历史参数，由用户决定是否调整。 */}
+            {!fpsBad && count > 255 && (
+              <div className="pf-note">
+                <p id="video-export-warning" role="status">超过 255 帧，部分模板可能无法生成。减少帧数不会缩短片段。</p>
+                <button type="button" className="min-h-11 pf-press text-[var(--pf-primary)] font-medium"
+                  onClick={() => {
+                    setCount(255);
+                    setDraftDirty(true);
+                    setCustomCount("255");
+                    setQuality("custom");
+                  }}>
+                  调整为 255 帧
+                </button>
               </div>
             )}
             {fpsBad && (
@@ -5582,7 +5616,7 @@ export default function VideoWatchface({
             <div className="flex rounded-full bg-[var(--pf-bg-5)] p-1">
               <button aria-label="循环播放"
                 type="button"
-                onClick={() => setMode("loop")}
+                onClick={() => { if (mode !== "loop") setDraftDirty(true); setMode("loop"); }}
                 className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
                   mode === "loop" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold" : "text-[var(--pf-muted)] font-medium"
                 }`}
@@ -5591,7 +5625,7 @@ export default function VideoWatchface({
               </button>
               <button aria-label="播放一次"
                 type="button"
-                onClick={() => setMode("once")}
+                onClick={() => { if (mode !== "once") setDraftDirty(true); setMode("once"); }}
                 className={`flex-1 h-9 rounded-full pf-fs-13 transition-all cursor-pointer ${
                   mode === "once" ? "bg-[var(--pf-card)] text-[var(--pf-ink)] shadow-sm font-semibold" : "text-[var(--pf-muted)] font-medium"
                 }`}
@@ -5605,7 +5639,7 @@ export default function VideoWatchface({
           </div>
         </div>
 
-        {hasSource && <BottomBar>
+        {hasSource && !typingCount && <BottomBar>
           <div className="w-full">
             {videoReady && fpsBad && !busy && (
               <div className="flex items-center justify-center gap-2 pf-fs-13">
@@ -5689,10 +5723,9 @@ export default function VideoWatchface({
     } else if (job?.id && jobNotices[job.id]) {
       taskDescription = jobNotices[job.id];
     }
-    return (
+    return renderStudio(
       <div
-        key={`${screen}-${screenSeq}`}
-        className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+        className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
       >
         <TopBar title="制作进度" onBack={backFromScreen} />
         <div className="flex-1 min-h-0 overflow-hidden relative">
@@ -5775,7 +5808,7 @@ export default function VideoWatchface({
   const detailTemplate = templates.find(t => t.styles.some(st => st.id === p?.style_id));
   const detailMeta = p?.style_id ? styleMetaById[p.style_id] : undefined;
   const detailSlot = p ? p.slot_config || detailMeta?.slot_config || null : null;
-  const detailOverlaySrc = p?.style_id ? overlayByStyle[p.style_id] || "" : "";
+  const detailOverlaySrc = p?.style_id ? styleMetaById[p.style_id]?.overlay_url || "" : "";
   const detailLayers = videoOverlayUrls(detailMeta, slotSelectionFromPicks(detailMeta?.slots ?? [], p?.slot_picks));
   const detailScreen: [number, number] = [p?.canvas_w || cw, p?.canvas_h || ch];
   // 这里只取等比后的 w/h；屏面圆角由 DialPreviewFrame 按真实画布重算
@@ -5880,7 +5913,7 @@ export default function VideoWatchface({
           } catch {
             /* 忽略 */
           }
-          void v.play().catch(() => {});
+          if (!suspended) void v.play().catch(() => {});
         }}
         className="absolute max-w-none select-none object-fill"
         style={{
@@ -5893,10 +5926,9 @@ export default function VideoWatchface({
       />
     ) : null;
   if (!p) {
-    return (
+    return renderStudio(
       <div
-        key={`${screen}-${screenSeq}`}
-        className={`flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] ${screenAnimClass} select-none relative`}
+        className="flex-1 flex flex-col overflow-hidden bg-[var(--pf-page)] select-none relative"
       >
         <TopBar title="视频表盘" onBack={backFromScreen} />
         <div className="flex-1 min-h-0 overflow-hidden relative">
@@ -5905,9 +5937,9 @@ export default function VideoWatchface({
             onScroll={projectScroll.onScroll}
             data-rb="y"
             data-rb-always="1"
-            className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10 flex flex-col"
+            className="h-full overflow-y-auto no-scrollbar subpage-top px-6 pb-10 pf-state-layout"
           >
-            <Empty text={loadingProjects ? "读取中…" : "作品不存在"} />
+            {loadingProjects ? <LoadingState label="读取中…" /> : <EmptyState title="作品不存在" />}
           </div>
         </div>
         <BusyOverlay text={busy || null} />
@@ -5915,11 +5947,9 @@ export default function VideoWatchface({
     );
   }
 
-  return (
+  return renderStudio(
     <WorkDetailPage
-      key={`${screen}-${screenSeq}`}
       title={p.title || "视频表盘"}
-      animClass={screenAnimClass}
       onBack={backFromScreen}
       scrollRef={projectScroll.ref}
       onScroll={projectScroll.onScroll}
@@ -6192,7 +6222,7 @@ export default function VideoWatchface({
           onBuy={() => {
             const url = unlockTarget?.buy_url || "https://afdian.com/a/Hobjl"
             setUnlockTarget(null)
-            openExternal(url)
+            void openPublicLink(url)
           }}
           onRefresh={async () => {
             const list = await loadTemplates()

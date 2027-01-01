@@ -62,7 +62,7 @@ export function AppUpdateSheet() {
       <BoundedScroll viewportClassName="min-h-0 shrink" data-rb-soft="1"
         className="px-6 pb-4 text-center [overflow-wrap:anywhere]">
         {appUpdate.notes?.trim() ? (
-          <p className="rounded-2xl bg-[var(--pf-bg-4)] px-4 py-3 text-left pf-note font-normal leading-relaxed whitespace-pre-line">
+          <p className="rounded-2xl bg-[var(--pf-bg-4)] px-4 py-3 text-center text-balance pf-note font-normal leading-relaxed whitespace-pre-line">
             {appUpdate.notes.trim()}
           </p>
         ) : (

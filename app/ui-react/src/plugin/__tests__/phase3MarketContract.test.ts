@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { encryptedDownload } from "./encryptedDownload.ts";
 import {
   buildPluginCapabilityHeaders,
   checkMarketPluginUpdates,
@@ -16,6 +17,7 @@ import {
 import {
   evaluateInstalledPluginsKillSwitch,
   isKillSwitchRuleActive,
+  loadCachedKillSwitchSnapshot,
   matchKillSwitchRule,
   syncPluginUpdatesAndKillSwitch,
 } from "../killSwitchSync.ts";
@@ -246,6 +248,28 @@ describe("Phase 3 服务端接口契约对齐与能力头", () => {
     }
   });
 
+  it("新版插件画廊保留混合尺寸和缩略图，明确清空后不回退到旧截图", async () => {
+    const baseUrl = "https://example.invalid";
+    const gallery = [
+      { url: "/band", w: 212, h: 520, thumb_url: "/thumb" },
+      { url: "/poster", w: 1080, h: 1080 },
+      { url: "/wide", w: 1920, h: 1080 },
+    ];
+    for (const items of [gallery, []]) {
+      const result = await fetchMarketPluginDetail("test", {
+        baseUrl,
+        fetchImpl: async () => makeJsonResponse({
+          id: "test", gallery: items, screenshots: [{ url: "/old", w: 212, h: 520 }],
+        }),
+      });
+      assert.equal(result.status, "ok");
+      if (result.status === "ok") {
+        assert.deepEqual(result.data.screenshots.map(item => item.url), items.map(item => baseUrl + item.url));
+        if (items.length) assert.equal(result.data.screenshots[0].thumb_url, baseUrl + "/thumb");
+      }
+    }
+  });
+
   it("POST /v1/plugins/:version_id/download 识别 403 plugin_kill_switched 及正常签名直链/回退链", async () => {
     const blockedFetch: typeof fetch = async () =>
       makeJsonResponse(
@@ -275,8 +299,13 @@ describe("Phase 3 服务端接口契约对齐与能力头", () => {
         runtime: "javascript",
         sha256_plain: "c".repeat(64),
         size: 128809,
-        download_url: "https://cdn.hobjl-shop.top/plugins/pv_01.abp?sig=1",
-        fallback_url: "https://api.hobjl-shop.top/v1/plugins/download/pv_01/file?exp=999&sig=abc",
+        alg: "AES-256-GCM",
+        cipher_size: 128825,
+        file_nonce: encryptedDownload.fileNonce,
+        sha256_cipher: encryptedDownload.sha256Cipher,
+        key_wrap: encryptedDownload.keyWrap,
+        download_url: "https://api.hobjl-shop.top/v1/plugins/download/pv_01/file?sig=1",
+        fallback_url: "https://api.hobjl-shop.top/v1/plugins/download/pv_01/file?exp=999&sig=abc&direct=1",
         expires_at: 1730000300,
       });
     };
@@ -289,13 +318,61 @@ describe("Phase 3 服务端接口契约对齐与能力头", () => {
     assert.equal(okRes.status, "ok");
     if (okRes.status === "ok") {
       assert.equal(okRes.data.sha256Plain, "c".repeat(64));
-      assert.equal(okRes.data.downloadUrl, "https://cdn.hobjl-shop.top/plugins/pv_01.abp?sig=1");
+      assert.equal(okRes.data.alg, "AES-256-GCM");
+      assert.equal(okRes.data.cipherSize, 128825);
+      assert.equal(okRes.data.fileNonce, encryptedDownload.fileNonce);
+      assert.equal(okRes.data.sha256Cipher, encryptedDownload.sha256Cipher);
+      assert.deepEqual(okRes.data.keyWrap, encryptedDownload.keyWrap);
+      assert.equal(okRes.data.downloadUrl, "https://api.hobjl-shop.top/v1/plugins/download/pv_01/file?sig=1");
       assert.equal(
         okRes.data.fallbackUrl,
-        "https://api.hobjl-shop.top/v1/plugins/download/pv_01/file?exp=999&sig=abc",
+        "https://api.hobjl-shop.top/v1/plugins/download/pv_01/file?exp=999&sig=abc&direct=1",
       );
       assert.equal(okRes.data.expiresAt, 1730000300);
     }
+  });
+
+  it("拒绝明文、残缺加密信息和伪造的包大小，识别升级提示", async () => {
+    const manifest = { ...encryptedDownload, size: 64, sha256Plain: "a".repeat(64) };
+    for (const invalid of [
+      { size: 64, sha256Plain: manifest.sha256Plain },
+      { ...manifest, sha256Cipher: "bad" }, { ...manifest, fileNonce: "" },
+      { ...manifest, keyWrap: { ...manifest.keyWrap, salt: "" } },
+      { ...manifest, keyWrap: { ...manifest.keyWrap, salt: btoa("s".repeat(32)) } },
+      { ...manifest, cipherSize: "80" }, { ...manifest, cipherSize: 79 },
+      { ...manifest, cipherSize: undefined, size: 128 * 1024 * 1024 + 1 },
+    ]) {
+      const res = await requestPluginDownloadManifest("v", { fetchImpl: async () => makeJsonResponse(invalid) });
+      assert.equal(res.status, "error");
+    }
+    const upgrade = await requestPluginDownloadManifest("v", {
+      fetchImpl: async () => makeJsonResponse({ error: "client_upgrade_required" }, { status: 426 }),
+    });
+    assert.equal(upgrade.status, "error");
+    if (upgrade.status === "error") {
+      assert.equal(upgrade.httpStatus, 426);
+      assert.equal(upgrade.code, "client_upgrade_required");
+      assert.equal(upgrade.message, "当前盘坊版本过旧，请先更新到最新版本后重试");
+    }
+  });
+
+  it("集市请求仅接受当前版本，配套插件仍可指定已过审版本", async () => {
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.require_current) {
+        return makeJsonResponse({ error: "plugin_version_changed", message: "插件版本已变化" }, { status: 409 });
+      }
+      assert.deepEqual(body, {});
+      return makeJsonResponse({ plugin_id: "demo", version_id: "v2", size: 64, ...encryptedDownload });
+    };
+    const stale = await requestPluginDownloadManifest("v2", { requireCurrent: true, fetchImpl });
+    assert.equal(stale.status, "error");
+    if (stale.status === "error") {
+      assert.equal(stale.code, "plugin_version_changed");
+      assert.equal(stale.httpStatus, 409);
+    }
+    const pinned = await requestPluginDownloadManifest("v2", { fetchImpl });
+    assert.equal(pinned.status, "ok");
   });
 
   it("POST /v1/plugins/updates 与 GET /v1/plugins/runtime-assets / kill-switch 精确对齐服务端结构", async () => {
@@ -576,5 +653,63 @@ describe("Kill Switch 规则解析、匹配与在线同步桥接", () => {
     assert.equal(state.killSwitch.ruleVersion, 12);
     assert.equal(state.hits.length, 1);
     assert.equal(state.hits[0].pluginId, "org.bad.app");
+  });
+
+  it("旧请求晚到不会覆盖更新列表和离线停用规则，同版本按时间选取", async () => {
+    const installed = [makeInstalledPlugin()];
+    const response = (version: number, time: number) => makeJsonResponse({
+      updates: [{ plugin_id: "demo", version_id: "v" + version, version: version + ".0.0" }],
+      kill_switch: { rule_version: version, fetched_at: time, rules: [] },
+    });
+    const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    let saved: string | null = null;
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      getItem: () => saved, setItem: (_key: string, value: string) => { saved = value; },
+    } });
+    try {
+      let finish!: (res: Response) => void;
+      const pending = new Promise<Response>(resolve => { finish = resolve; });
+      const first = syncPluginUpdatesAndKillSwitch({ installed, fetchImpl: () => pending });
+      await syncPluginUpdatesAndKillSwitch({ installed, fetchImpl: async () => response(30, 400) });
+      finish(response(29, 500));
+      const state = await first;
+      assert.equal(state.updates[0].versionId, "v30");
+      assert.equal(state.killSwitch.ruleVersion, 30);
+      assert.equal(loadCachedKillSwitchSnapshot().ruleVersion, 30);
+      const delayed = await syncPluginUpdatesAndKillSwitch({ installed, fetchImpl: async () => response(30, 300) });
+      assert.equal(delayed.killSwitch.fetchedAt, 400);
+      assert.equal(loadCachedKillSwitchSnapshot().fetchedAt, 400);
+    } finally {
+      if (original) Object.defineProperty(globalThis, "localStorage", original);
+      else Reflect.deleteProperty(globalThis, "localStorage");
+    }
+  });
+
+  it("201 个插件分批检查，后续批次失败保留上次完整结果和最新规则", async () => {
+    const installed = Array.from({ length: 201 }, (_, i) => makeInstalledPlugin({
+      manifest: { ...makeInstalledPlugin().manifest, id: "p" + i },
+    }));
+    const batches: number[] = [];
+    let interrupt = false;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      if (!init?.body) throw new Error("offline");
+      const items = JSON.parse(String(init.body)).plugins;
+      batches.push(items.length);
+      const last = items[0].manifest_id === "p200";
+      if (interrupt && last) throw new Error("offline");
+      return makeJsonResponse({
+        updates: last ? [{ plugin_id: "p200", version_id: "v2", version: "2.0.0" }] : [],
+        kill_switch: { rule_version: interrupt ? 33 : last ? 31 : 32, fetched_at: 500, rules: [] },
+      });
+    };
+    const complete = await syncPluginUpdatesAndKillSwitch({ installed, fetchImpl });
+    assert.deepEqual(batches, [200, 1]);
+    assert.equal(complete.killSwitch.ruleVersion, 32);
+    assert.deepEqual(complete.updates.map(u => u.pluginId), ["p200"]);
+    interrupt = true;
+    const partial = await syncPluginUpdatesAndKillSwitch({ installed, fetchImpl });
+    assert.ok(partial.lastError);
+    assert.equal(partial.killSwitch.ruleVersion, 33);
+    assert.deepEqual(partial.updates, complete.updates);
   });
 });

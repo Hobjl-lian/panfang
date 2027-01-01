@@ -1,0 +1,391 @@
+/* 插图随页面和弹窗共用主题。只有设备材质及屏幕内容保留自身颜色。 */
+.pf-guide-art {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 304px;
+  height: 232px;
+  margin: 0 auto;
+  color: var(--pf-ink);
+  text-align: left;
+  line-height: 1.25;
+  user-select: none;
+  pointer-events: none;
+}
+
+.pf-guide-panel {
+  background: var(--pf-card);
+  border: 1px solid var(--pf-bd-6);
+  box-shadow: inset 0 1px var(--pf-card-hi), var(--pf-popover-shadow);
+}
+
+/* 应用信息 */
+.pf-guide-phone { height: 212px; }
+.pf-guide-settings {
+  width: 100%;
+  max-width: 276px;
+  padding: 12px 16px 16px;
+  border-radius: 28px;
+  display: grid;
+  grid-template-rows: 21px 64px 46px 36px;
+}
+.pf-guide-health {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 13px;
+  color: #fffcf6;
+  background: linear-gradient(150deg, #ffad44, #ff6513 62%, #f04a0d);
+  box-shadow: inset 0 1px 2px #fff7, inset 0 -2px 3px #98270730, 0 3px 7px var(--pf-xiaomi-15);
+}
+.pf-guide-health[data-vivo="true"] {
+  background: linear-gradient(145deg, #58b9ff, var(--pf-primary-solid));
+  box-shadow: inset 0 1px 2px #fff7, 0 3px 7px var(--pf-primary-15);
+}
+.pf-guide-status, .pf-guide-stop, .pf-guide-progress {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 99px;
+  font-weight: 600;
+}
+.pf-guide-status {
+  flex: none;
+  color: var(--pf-amber);
+  background: var(--pf-amber-10);
+  padding: 5px 8px;
+  gap: 4px;
+}
+.pf-guide-status > span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--pf-amber-solid);
+}
+.pf-guide-toggle {
+  border-radius: 20px;
+  background: var(--pf-bg-20);
+  box-shadow: inset 0 1px 2px var(--pf-bd-6);
+  padding: 2px 15px 2px 2px;
+}
+.pf-guide-toggle::after {
+  content: "";
+  display: block;
+  width: 16px;
+  height: 16px;
+  background: var(--pf-inverse-ink);
+  border-radius: 50%;
+  box-shadow: 0 1px 3px #07132f33;
+}
+[data-theme="dark"] .pf-guide-toggle::after { background: var(--pf-inverse); }
+.pf-guide-stop {
+  position: relative;
+  color: var(--pf-danger);
+  background: var(--pf-danger-10);
+  box-shadow: 0 0 0 2px var(--pf-card), 0 0 0 4px var(--pf-danger-8);
+}
+.pf-guide-tap {
+  position: absolute;
+  right: 17%;
+  bottom: 1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 2px var(--pf-card), 0 0 0 6px var(--pf-danger-10);
+}
+.pf-guide-tap::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  opacity: .38;
+}
+.pf-guide-phone[data-stopped="true"] .pf-guide-status,
+.pf-guide-phone[data-stopped="true"] .pf-guide-stop {
+  color: var(--pf-ok);
+  background: var(--pf-ok-12);
+  box-shadow: none;
+}
+
+/* 软胶表带、拉丝表冠和抛光中框。表带末端逐渐融入页面。 */
+.pf-guide-device {
+  --radius: 50px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+}
+.pf-guide-device::before {
+  content: "";
+  position: absolute;
+  width: 72%;
+  height: 98%;
+  border-radius: 22% / 8%;
+  background:
+    linear-gradient(to bottom, #b2c6e750, transparent 4%, #0b162daa 11%, #0b162daa 89%, transparent 97%, #0b162d77),
+    repeating-linear-gradient(90deg, transparent 0 3px, #13284233 3px 4px),
+    linear-gradient(90deg, #233047, #556885 5%, #394d6a 18%, #273a57 80%, #50647f 96%, #1b2a43);
+  box-shadow: inset 0 1px 2px #c7d3e58c, var(--pf-dial-shadow);
+}
+.pf-guide-case {
+  position: relative;
+  padding: 10px;
+  border-radius: var(--radius);
+  background: linear-gradient(128deg, #778292, #e3e7ec 14%, #949fad 27%, #434e62 48%, #a9b3c1 72%, #f6f8fa 82%, #465061 95%);
+  box-shadow: inset 0 0 0 1px #212b3b80, inset 0 0 0 2px #eff6ff75,
+    0 13px 22px -7px #12234050, var(--pf-dial-shadow);
+}
+.pf-guide-case::before {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: calc(var(--radius) - 4px);
+  background: #080b10;
+  box-shadow: 0 0 0 1px #1f2631, inset 1px 1px 2px #e4f2ff80, inset -1px -1px 2px #9eacbf80;
+}
+.pf-guide-case::after {
+  content: "";
+  position: absolute;
+  right: -7px;
+  top: 26%;
+  height: 18%;
+  width: 8px;
+  border-radius: 2px 4px 4px 2px;
+  background: repeating-linear-gradient(0deg, #13233b66 0 1px, transparent 1px 2px),
+    linear-gradient(#586479, #eef5fc 24%, #afb8c4 54%, #505a6b);
+  box-shadow: inset 2px 0 2px #101629aa, 1px 1px 1px #192138;
+}
+.pf-guide-menu {
+  position: relative;
+  display: grid;
+  align-content: center;
+  gap: 7px;
+  width: 168px;
+  height: 174px;
+  padding: 0 8px;
+  border-radius: calc(var(--radius) - 10px);
+  background: var(--pf-dial-glare), #06090f;
+  color: #eff4ff;
+}
+.pf-guide-option {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 32px;
+  border-radius: 24px;
+  color: #a6b1c5;
+  background: #191e27;
+}
+.pf-guide-option:last-child { opacity: .86; }
+.pf-guide-target {
+  position: relative;
+  height: 40px;
+  background: linear-gradient(155deg, #537bff, var(--pf-primary-solid) 64%, #344ed1);
+  color: #fafdff;
+  font-weight: 600;
+  box-shadow: inset 0 1px 1px #b2d2ff9c, 0 0 0 3px #597bff33, 0 4px 14px #2647c55c;
+}
+.pf-guide-target .pf-guide-tap {
+  bottom: -4px;
+  right: 12%;
+  box-shadow: 0 0 0 5px #d8e9ff50, 0 0 12px #98bbff;
+}
+.pf-guide-device[data-band="true"] { --radius: 63px; }
+.pf-guide-device[data-band="true"] .pf-guide-menu {
+  width: 106px;
+  height: 200px;
+  padding: 0 5px;
+  gap: 10px;
+}
+.pf-guide-device[data-band="true"] .pf-guide-case::after {
+  top: 34%;
+  height: 19%;
+  width: 5px;
+  right: -3px;
+  background: linear-gradient(#757f8d, #e4e9ee, #505a6b);
+}
+
+/* 账号位于左上方，光轨从账号下方引向右下方的资源架。 */
+.pf-guide-sync {
+  position: relative;
+  width: 100%;
+  max-width: 300px;
+  height: 202px;
+}
+.pf-guide-account {
+  position: absolute;
+  top: 0;
+  left: 2%;
+  width: 110px;
+  height: 132px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 26px;
+  background-image: linear-gradient(150deg, var(--pf-afdian-10), transparent 60%);
+  transform: rotate(-6deg);
+}
+.pf-guide-account img {
+  border-radius: 28%;
+  box-shadow: 0 5px 12px var(--pf-afdian-20);
+}
+.pf-guide-library {
+  position: absolute;
+  right: 1%;
+  bottom: 3px;
+  width: 160px;
+  padding: 14px 14px 16px;
+  border-radius: 24px;
+  transform: rotate(4deg);
+  background-image: linear-gradient(155deg, var(--pf-primary-7), transparent 56%);
+}
+.pf-guide-library::before, .pf-guide-library::after {
+  content: "";
+  position: absolute;
+  border: 1px solid var(--pf-bd-6);
+  border-bottom: 0;
+  border-radius: 20px 20px 0 0;
+}
+.pf-guide-library::before {
+  inset: -17px 19px 100%;
+  background: var(--pf-primary-10);
+}
+.pf-guide-library::after {
+  inset: -9px 9px 100%;
+  background: var(--pf-control-bg);
+}
+.pf-guide-trail {
+  position: absolute;
+  right: 172px;
+  top: 58%;
+  width: 84px;
+  height: auto;
+}
+.pf-guide-signal { stroke-dasharray: 18 160; }
+
+/* 安装预览 */
+.pf-guide-install {
+  position: relative;
+  width: 270px;
+  height: 228px;
+}
+.pf-guide-sample {
+  position: absolute;
+  top: 53px;
+  left: 12px;
+  transform: rotate(-13deg);
+}
+.pf-guide-install .pf-guide-device {
+  position: absolute;
+  right: 12px;
+  top: -8px;
+  transform: rotate(8deg);
+  --radius: 44px;
+}
+.pf-guide-progress {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  height: 44px;
+  padding: 0 16px;
+  white-space: nowrap;
+}
+.pf-guide-progress span {
+  margin-left: 5px;
+  width: 56px;
+  height: 5px;
+  border-radius: 4px;
+  background: var(--pf-ok-solid);
+}
+
+/* 步骤切换时保持舞台中心、标题和操作按钮的位置稳定。 */
+.pf-guide-page {
+  width: 100%;
+  max-width: 460px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+.pf-guide-slide { padding: 12px 0; }
+.pf-guide-stage {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 240px;
+  margin-bottom: clamp(14px, 4vh, 40px);
+}
+.pf-guide-copy {
+  width: 100%;
+  min-height: calc(62px + 106px * var(--pf-fs-scale));
+  overflow-wrap: anywhere;
+}
+.pf-guide-copy p {
+  max-width: 19em;
+  margin: 10px auto 0;
+  line-height: 1.65;
+  white-space: pre-line;
+}
+.pf-guide-count {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--pf-muted);
+}
+.pf-guide-count strong { color: var(--pf-primary); }
+.pf-guide-footer { padding: 10px 0 12px; }
+@media (max-width: 350px) {
+  .pf-guide-page { padding: 0 16px; }
+  .pf-guide-settings { padding-right: 12px; padding-left: 12px; }
+  .pf-guide-settings > .flex { gap: 5px; }
+  .pf-guide-health { width: 34px; height: 34px; border-radius: 11px; }
+  .pf-guide-status { padding: 5px 6px; }
+}
+@media (max-height: 700px) {
+  .pf-guide-slide { padding: 4px 0; }
+  .pf-guide-stage { height: 232px; margin-bottom: 12px; }
+  .pf-guide-copy { min-height: calc(54px + 100px * var(--pf-fs-scale)); }
+  .pf-guide-count { margin-bottom: 6px; }
+  .pf-guide-copy p { margin-top: 6px; line-height: 1.5; }
+  .pf-guide-footer { padding: 6px 0 8px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .pf-guide-slide[data-guide-motion="back"] { --slide-offset: -28px; }
+  .pf-guide-slide[data-guide-motion] {
+    animation: pf-guide-enter 300ms var(--pf-slide) both;
+  }
+  .pf-guide-stop, .pf-guide-status {
+    transition: background-color 280ms, color 280ms, box-shadow 280ms;
+  }
+  .pf-guide-tap::after { animation: pf-guide-touch 1.6s var(--pf-ease-out) 3; }
+  .pf-guide-signal { animation: pf-guide-sync 1.8s ease-in-out 3; }
+  .pf-guide-progress span {
+    transform-origin: left;
+    animation: pf-guide-install 950ms var(--pf-slide) both;
+  }
+  .pf-guide-progress svg { animation: pf-guide-confirm 250ms 650ms var(--pf-ease-out) both; }
+  @keyframes pf-guide-enter {
+    from { opacity: 0; transform: translateX(var(--slide-offset, 28px)); }
+  }
+  @keyframes pf-guide-touch {
+    from { transform: scale(.6); opacity: .9; }
+    85%, to { transform: scale(1.55); opacity: 0; }
+  }
+  @keyframes pf-guide-sync { to { stroke-dashoffset: -178; } }
+  @keyframes pf-guide-install { from { transform: scaleX(.12); } }
+  @keyframes pf-guide-confirm { from { transform: scale(.6); opacity: 0; } }
+}

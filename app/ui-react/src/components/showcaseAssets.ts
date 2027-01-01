@@ -1,9 +1,9 @@
 /**
  * 动态展柜全局素材缓存池与优先级解码调度器：
  * - 已解码图片按 URL 做 LRU 内存缓存（封面解完点进详情直接 0ms 复用，不重复拉图解码）；
- * - 全局同时最多解码 3 张图片，防止一屏多张付费表盘同时 decode 阻塞主线程；
+ * - 全局同时最多解码 2 张图片，防止一屏多张付费表盘同时 decode 阻塞主线程；
  * - 详情页（"high"）始终插队优先于集市列表封面（"normal"）；
- * - 卡片滚出视口或切页时可通过 AbortSignal 取消队列中尚未开始的解码任务。
+ * - 卡片移出视口时取消自己的等待，已开始的解码仍可供其他卡片或详情页复用。
  *
  * 注意保持 Chrome 83 旧 WebView 兼容：不使用 AbortSignal.any / structuredClone 等新 API。
  */
@@ -24,7 +24,6 @@ type DecodeJob = {
   reject: (err: unknown) => void;
   signal?: AbortSignal;
   cleanup?: () => void;
-  cancelled: boolean;
 };
 
 const highQueue: DecodeJob[] = [];
@@ -90,26 +89,25 @@ function pumpQueue() {
   while (activeDecodes < MAX_CONCURRENT_DECODES) {
     const job = highQueue.shift() ?? normalQueue.shift();
     if (!job) return;
-    if (job.cleanup) job.cleanup();
-    if (job.cancelled || job.signal?.aborted) continue;
+    if (job.signal?.aborted) {
+      job.cleanup?.();
+      job.reject(new DOMException("Aborted", "AbortError"));
+      continue;
+    }
 
     const cached = getCachedShowcaseImage(job.url);
     if (cached) {
+      job.cleanup?.();
       job.resolve(cached);
       continue;
     }
 
+    // 保留监听到解码完成。取消只会提前结束这个请求，实际解码仍占用名额。
     activeDecodes++;
     decodeOnce(job.url)
-      .then(
-        img => {
-          if (!job.cancelled && !job.signal?.aborted) job.resolve(img);
-        },
-        err => {
-          if (!job.cancelled && !job.signal?.aborted) job.reject(err);
-        }
-      )
+      .then(job.resolve, job.reject)
       .finally(() => {
+        job.cleanup?.();
         activeDecodes = Math.max(0, activeDecodes - 1);
         pumpQueue();
       });
@@ -156,11 +154,10 @@ export function loadShowcaseImage(
   }
 
   return new Promise<HTMLImageElement>((resolve, reject) => {
-    const job: DecodeJob = { url, priority, resolve, reject, signal, cancelled: false };
+    const job: DecodeJob = { url, priority, resolve, reject, signal };
     const queue = priority === "high" ? highQueue : normalQueue;
     if (signal) {
       const onAbort = () => {
-        job.cancelled = true;
         const idx = queue.indexOf(job);
         if (idx >= 0) queue.splice(idx, 1);
         reject(new DOMException("Aborted", "AbortError"));

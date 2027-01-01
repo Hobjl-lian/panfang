@@ -1,8 +1,8 @@
 import { useId, useState } from "react";
 import { CaretRight, CheckCircle, Circle } from "@phosphor-icons/react";
 import { formatBytes, type MarketTrialFile, type TrialSelection } from "../tauri";
-import { PfButton, SheetCloseButton } from "./Button";
-import { BottomSheet } from "./ModalSheet";
+import { PfButton } from "./Button";
+import { BottomSheet, SheetHeader } from "./ModalSheet";
 
 export function MarketTrialPicker({ selection, onClose, onHistory, onInstall }: {
   selection: TrialSelection;
@@ -19,18 +19,15 @@ export function MarketTrialPicker({ selection, onClose, onHistory, onInstall }: 
   const total = chosen.reduce((n, file) => n + file.size, 0);
   return (
     <BottomSheet open plainMask labelledBy={title} onClose={onClose} maxWidthClass="max-w-md">
-      <div className="flex items-center shrink-0 pl-5 pr-3 pt-3 pb-2">
-        <div className="min-w-0 flex-1">
-          <h2 id={title} className="pf-title">选择试用包</h2>
-          {files.length > 1 && version && <p className="pf-meta mt-0.5">试用版 {version}</p>}
-          <p className="pf-meta mt-0.5 truncate">{selection.face.name}</p>
-        </div>
-        <SheetCloseButton onClick={onClose} />
+      <div className="shrink-0 px-5 pt-3 pb-2">
+        <SheetHeader id={title} onClose={onClose}>选择试用包</SheetHeader>
+        {files.length > 1 && version && <p className="pf-meta mt-0.5">试用版 {version}</p>}
+        <p className="pf-meta mt-0.5 pf-scroll-name pf-confirm-name no-scrollbar">{selection.face.name}</p>
       </div>
       <div className="min-h-0 overflow-y-auto px-5">
-        <button type="button" onClick={onHistory} className="w-full text-left py-3 pf-press">
-          <span className="flex items-center pf-fs-14 font-medium">
-            试用版更新历史<CaretRight aria-hidden className="ml-auto size-4 text-[var(--pf-muted)]" />
+        <button type="button" onClick={onHistory} className="w-full text-center text-balance py-3 pf-press">
+          <span className="flex items-center justify-center gap-1 pf-fs-14 font-medium">
+            试用版更新历史<CaretRight aria-hidden className="size-4 text-[var(--pf-muted)]" />
           </span>
           {latestChangelog?.summary && <span className="pf-note mt-1 line-clamp-3 [overflow-wrap:anywhere]">{latestChangelog.summary}</span>}
         </button>
@@ -40,7 +37,7 @@ export function MarketTrialPicker({ selection, onClose, onHistory, onInstall }: 
           const Icon = checked ? CheckCircle : Circle;
           return (
             <button key={file.id} type="button" role="checkbox" aria-checked={checked}
-              className="flex w-full items-center text-left border-t border-[var(--pf-bd-5)] py-3 pf-press"
+              className="flex w-full items-center text-center text-balance border-t border-[var(--pf-bd-5)] py-3 pf-press"
               onClick={() => setSelected(prev => {
                 const next = new Set(prev);
                 if (next.has(file.id)) next.delete(file.id);

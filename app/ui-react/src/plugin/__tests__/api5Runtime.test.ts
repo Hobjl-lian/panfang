@@ -35,6 +35,76 @@ describe("API 5 宿主控制器：并发 8 限流、超时代管、返回手势�
     assert.equal(controller.getSnapshot().phase, "error");
   });
 
+  it("原生退出等待宿主画好一帧，迟到的握手与重复关闭不会抢先销毁窗口", async (t) => {
+    const frames: FrameRequestCallback[] = [];
+    const calls: string[] = [];
+    const original = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = cb => frames.push(cb);
+    t.after(() => { globalThis.requestAnimationFrame = original; });
+    const controller = new Api5HostController({
+      adapter: {
+        openWebView: async () => ({ supported: true, platform: "android" }),
+        closeWebView: async sid => { calls.push("close:" + sid); },
+        updateSafeArea: async () => {},
+        postEvent: async (sid, event) => { calls.push(event + ":" + sid); },
+      },
+    });
+    const info = { pluginId: "demo.v5", pluginName: "Demo", runtimeGeneration: 1,
+      generation: 1, sessionId: "first", html: "<html></html>" };
+    await controller.startSession(info);
+    const signal = (event: string) => controller.handleLifecycleEvent({ ...info, event });
+    signal("closing");
+    signal("ready");
+    signal("closing");
+    assert.equal(controller.getSnapshot().phase, "closing");
+    assert.equal(controller.getSnapshot().handshakeDeadlineAt, null);
+    assert.equal(controller.isActiveSession(info.sessionId), false);
+    await controller.handleBackGesture();
+    controller.releaseRunPage(info.sessionId);
+    frames.shift()!(0);
+    assert.deepEqual(calls, []);
+    frames.shift()!(16);
+    assert.deepEqual(calls, ["host-exit-ready:first"]);
+    signal("closed");
+    assert.equal(controller.getSnapshot().phase, "closed");
+    controller.releaseRunPage(info.sessionId);
+    assert.equal(frames.length, 0);
+    assert.deepEqual(calls, ["host-exit-ready:first"]);
+  });
+
+  it("超时先关窗、再打开新窗口时，旧回执和关闭事件均失效，异常卸载仍直接清理", async (t) => {
+    const frames: FrameRequestCallback[] = [];
+    const original = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = cb => frames.push(cb);
+    t.after(() => { globalThis.requestAnimationFrame = original; });
+    const calls: string[] = [];
+    const controller = new Api5HostController({
+      adapter: {
+        openWebView: async () => ({ supported: true, platform: "android" }),
+        closeWebView: async sid => { calls.push("close:" + sid); },
+        updateSafeArea: async () => {},
+        postEvent: async (sid, event) => { calls.push(event + ":" + sid); },
+      },
+    });
+    const old = { pluginId: "demo.v5", pluginName: "Demo", runtimeGeneration: 1,
+      generation: 1, sessionId: "old", html: "<html></html>" };
+    await controller.startSession(old);
+    controller.handleLifecycleEvent({ ...old, event: "closing" });
+    controller.releaseRunPage("old");
+    controller.handleLifecycleEvent({ ...old, event: "closed" });
+    await controller.startSession({ ...old, sessionId: "new", generation: 2 });
+    for (const event of ["closing", "closed"]) {
+      controller.handleLifecycleEvent({ ...old, event });
+      controller.handleLifecycleEvent({ ...old, sessionId: "new", event });
+    }
+    while (frames.length) frames.shift()!(16);
+    assert.equal(controller.getSnapshot().phase, "waiting_handshake");
+    assert.deepEqual(calls, []);
+    controller.releaseRunPage(null);
+    await Promise.resolve();
+    assert.deepEqual(calls, ["close:new"]);
+  });
+
   it("并发上限 8 精确限流并按 FIFO 排空后续请求", async () => {
     const scheduler = new Api5RpcScheduler({ maxConcurrent: 8, defaultTimeoutMs: 5000 });
     let active = 0;
@@ -290,7 +360,8 @@ describe("API 5 宿主控制器：并发 8 限流、超时代管、返回手势�
     });
   }
 
-  it("P1-2：adapter.openWebView 永不返回时，启动即计时的握手超时仍能触发超时关闭", async () => {
+  it("P1-2：adapter.openWebView 永不返回时，启动即计时的握手超时仍能触发超时关闭", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const closedSessions: string[] = [];
     const controller = new Api5HostController({
       handshakeTimeoutMs: 210,
@@ -316,12 +387,16 @@ describe("API 5 宿主控制器：并发 8 限流、超时代管、返回手势�
     });
     assert.equal(controller.getSnapshot().phase, "opening");
 
-    await new Promise((r) => setTimeout(r, 270));
+    t.mock.timers.tick(209);
+    assert.equal(controller.getSnapshot().phase, "opening");
+    assert.deepEqual(closedSessions, []);
+    t.mock.timers.tick(1);
     assert.equal(controller.getSnapshot().phase, "timeout");
     assert.deepEqual(closedSessions, ["wv-open-hang"]);
   });
 
-  it("启动握手超时自动关闭原生隔离 WebView 并清理挂起请求", async () => {
+  it("启动握手超时自动关闭原生隔离 WebView 并清理挂起请求", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const closedSessions: string[] = [];
     const controller = new Api5HostController({
       handshakeTimeoutMs: 210,
@@ -347,7 +422,10 @@ describe("API 5 宿主控制器：并发 8 限流、超时代管、返回手势�
 
     assert.equal(controller.getSnapshot().phase, "waiting_handshake");
 
-    await new Promise((r) => setTimeout(r, 260));
+    t.mock.timers.tick(209);
+    assert.equal(controller.getSnapshot().phase, "waiting_handshake");
+    assert.deepEqual(closedSessions, []);
+    t.mock.timers.tick(1);
     assert.equal(controller.getSnapshot().phase, "timeout");
     assert.deepEqual(closedSessions, ["wv-hang-1"]);
   });
@@ -397,12 +475,12 @@ describe("API 5 宿主控制器：并发 8 限流、超时代管、返回手势�
     assert.equal(Array.from(controller.getSnapshot().title).length, API5_MAX_TITLE_CHARS);
     assert.equal(controller.getSnapshot().canGoBack, true);
 
-    // 拦截返回手势：因为 canGoBack=true 委托给插件
+    // 原生端掌握最新的内部导航和未完成操作，统一由原生处理返回。
     const backRes1 = await controller.handleBackGesture();
     assert.equal(backRes1, "delegated");
-    assert.equal(sentEvents.some((e) => e.eventType === "navigate-back"), true);
+    assert.equal(sentEvents.at(-1)?.eventType, "host-request-back");
 
-    // 当插件在根页面时（canGoBack=false），返回 confirm_exit
+    // 根页面不再由宿主重复弹出退出确认。
     controller.handleLifecycleEvent({
       sessionId: "wv-ok-1",
       pluginId: "demo.v5",
@@ -411,7 +489,8 @@ describe("API 5 宿主控制器：并发 8 限流、超时代管、返回手势�
       detail: { canGoBack: false },
     });
     const backRes2 = await controller.handleBackGesture();
-    assert.equal(backRes2, "confirm_exit");
+    assert.equal(backRes2, "delegated");
+    assert.equal(sentEvents.at(-1)?.eventType, "host-request-back");
 
     // 挂起一个未完成 RPC，关闭会话时必须立即被中断
     const pendingRpc = controller.rpcScheduler.schedule(

@@ -56,6 +56,8 @@ type ScrollMemoryOptions = {
 export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) {
   const { active = true, ready = true, itemCount, retained = false } = options;
   const ref = useRef<HTMLDivElement | null>(null);
+  // A retained page can update its floating controls before paint, including delayed restores.
+  const onRestoreRef = useRef<((top: number) => void) | null>(null);
   /** 还没恢复成功的目标位置（null = 没有待恢复） */
   const pendingRef = useRef<number | null>(null);
   /** 最近一次程序写入的 scrollTop：用来分辨随后的 scroll 事件是不是自己造成的 */
@@ -77,9 +79,18 @@ export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) 
     const el = ref.current;
     const target = pendingRef.current;
     if (!el || target === null) return;
-    el.scrollTop = target;
-    appliedRef.current = el.scrollTop;
-    if (el.scrollTop + 1 >= target) {
+    let top = el.scrollTop;
+    // 保活页常已在目标位置。内容尚短时，夹到相同位置也无需反复写入。
+    if (Math.abs(top - target) > 0.5) {
+      const next = Math.min(target, Math.max(0, el.scrollHeight - el.clientHeight));
+      if (next !== top) {
+        el.scrollTop = target;
+        top = el.scrollTop;
+      }
+    }
+    appliedRef.current = top;
+    onRestoreRef.current?.(top);
+    if (top + 1 >= target) {
       // 到位了：清掉待恢复标记，之后用户怎么滚都不会被旧位置覆盖
       pendingRef.current = null;
       cancelFrame();
@@ -98,25 +109,21 @@ export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) 
 
   // 容器挂载 / 页面重新激活：把离开时的位置写回去（在绘制前执行，避免先闪一下顶部）
   useLayoutEffect(() => {
-    if (!active) {
-      pendingRef.current = null;
-      cancelFrame();
-      return;
-    }
-    if (!ref.current) return;
+    cancelFrame();
+    pendingRef.current = null;
+    if (!active || !ref.current) return;
     const saved = scrollPositions.get(key) ?? 0;
     pendingRef.current = saved > 0 || retained ? saved : null;
     appliedRef.current = null;
-    attemptsRef.current = 0;
-    if (pendingRef.current !== null) applyPending();
-  }, [key, active, retained, applyPending, cancelFrame]);
+  }, [key, active, retained, cancelFrame]);
 
-  // 异步数据到达 / 列表长度变化：还没恢复成功就再补一次
+  // 首次恢复与异步补恢复共用一个入口，数据更新时替换尚未执行的帧。
   useLayoutEffect(() => {
     if (!active || pendingRef.current === null) return;
+    cancelFrame();
     attemptsRef.current = 0;
     applyPending();
-  }, [key, active, ready, itemCount, applyPending]);
+  }, [key, active, retained, ready, itemCount, applyPending, cancelFrame]);
 
   // 用户一上手就放弃补恢复：别让「数据晚到」把用户刚滚到的位置拽回去
   useEffect(() => {
@@ -160,5 +167,5 @@ export function useScrollMemory(key: string, options: ScrollMemoryOptions = {}) 
     [key, active, cancelFrame]
   );
 
-  return { ref, onScroll };
+  return { ref, onScroll, onRestoreRef };
 }

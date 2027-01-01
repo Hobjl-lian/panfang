@@ -53,6 +53,8 @@ struct PersistedState {
     // Keep older digests across restarts until the corresponding owner supplies its digest.
     #[serde(default, rename = "package_sha256", skip_serializing_if = "BTreeMap::is_empty")]
     legacy_package_sha256: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    market_installs: BTreeMap<String, (String, String)>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -132,6 +134,7 @@ impl Default for PersistedState {
             kill_switch: BTreeSet::new(),
             remote_kill_switch: KillSwitchSnapshot::default(),
             legacy_package_sha256: BTreeMap::new(),
+            market_installs: BTreeMap::new(),
         }
     }
 }
@@ -325,6 +328,35 @@ impl PluginStore {
         &self.state.remote_kill_switch
     }
 
+    pub(super) fn record_market_install(
+        &mut self,
+        local: &str,
+        source: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        self.update(|state| {
+            state.market_installs.remove(local);
+            if let Some((market, sha)) = source {
+                state
+                    .market_installs
+                    .insert(local.into(), (market.into(), sha.into()));
+            }
+        })
+    }
+
+    pub(super) fn matches_market_install(&self, local: &str, market: &str, sha: &str) -> bool {
+        self.state
+            .market_installs
+            .get(local)
+            .is_some_and(|(id, digest)| id == market && digest.eq_ignore_ascii_case(sha))
+            && self
+                .state
+                .market_installs
+                .values()
+                .filter(|(id, _)| id == market)
+                .count()
+                == 1
+    }
+
     pub(super) fn legacy_package_sha256(&self, plugin_id: &str) -> Option<&str> {
         self.state.legacy_package_sha256.get(plugin_id).map(String::as_str)
     }
@@ -402,6 +434,7 @@ impl PluginStore {
         self.update(|state| {
             state.disabled_plugins.remove(plugin_id);
             state.legacy_package_sha256.remove(plugin_id);
+            state.market_installs.remove(plugin_id);
         })
     }
 

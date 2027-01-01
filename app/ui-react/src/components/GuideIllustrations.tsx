@@ -1,16 +1,22 @@
+import { useId } from "react"
 import {
-  ArrowDown,
-  ArrowsLeftRight,
+  ArrowLeft,
+  ArrowClockwise,
   CaretRight,
+  Check,
   CheckCircle,
+  CloudCheck,
+  DeviceMobile,
+  DotsThree,
   Heartbeat,
-  Lightning,
+  Info,
   Power,
 } from "@phosphor-icons/react"
+import afdianIcon from "../assets/afdian-icon.svg"
+import DialPreviewFrame from "../DialPreviewFrame"
+import "./OnboardingGuide.css"
 
-const STAGE = "mx-auto flex h-[192px] w-full max-w-[304px] items-center justify-center text-left select-none"
-
-/** 应用信息中的强停与自启动设置。 */
+/** 自启动开关只示范目标位置，系统实际能确认的只有强停状态。 */
 export function StopFitnessAppIllustration({
   appName,
   stopped,
@@ -20,43 +26,43 @@ export function StopFitnessAppIllustration({
 }) {
   return (
     <div
-      className={STAGE}
+      className="pf-guide-art pf-guide-phone"
+      data-stopped={stopped}
       role="img"
-      aria-label={`${appName}${stopped ? "已停止" : "未停止"}。在应用信息里强行停止，并关闭自启动。`}
+      aria-label={`${appName}${stopped ? "已停止" : "未停止"}。应用信息示例，如有自启动选项，请关闭。`}
     >
-      <div className="w-full max-w-[272px] rounded-3xl bg-[var(--pf-card)] pf-card-border p-4 shadow-sm">
-        <div className="flex items-center gap-2.5">
-          <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-[var(--pf-primary)] text-[var(--pf-inverse-ink)]">
-            <Heartbeat size={22} weight="bold" />
-          </div>
-          <span className="min-w-0 flex-1 truncate pf-fs-15 font-semibold text-[var(--pf-ink)]">
-            {appName}
+      <div className="pf-guide-panel pf-guide-settings">
+        <div className="flex items-center justify-between pf-fs-13 font-semibold">
+          <ArrowLeft size={17} weight="bold" />
+          应用信息
+          <DotsThree size={19} weight="bold" />
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="pf-guide-health" data-vivo={/vivo/i.test(appName)}>
+            <Heartbeat size={27} weight="bold" />
           </span>
-          <span
-            className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 pf-fs-11 font-medium text-[var(--pf-i-75)] ${
-              stopped ? "bg-[var(--pf-ok-12)]" : "bg-[var(--pf-bg-5)]"
-            }`}
-          >
-            {stopped && <CheckCircle size={13} weight="fill" className="text-[var(--pf-ok)]" />}
+          <span className="min-w-0 flex-1 truncate pf-fs-15 font-semibold">{appName}</span>
+          <span className="pf-guide-status pf-fs-11">
+            {stopped ? <Check size={12} weight="bold" /> : <span />}
             {stopped ? "已停止" : "未停止"}
           </span>
         </div>
-        <div className="mt-3 flex h-10 items-center justify-between gap-2 border-t border-[var(--pf-bd-5)] pf-fs-13 font-medium text-[var(--pf-ink)]">
+        <div className="flex items-center border-t border-[var(--pf-bd-6)] pf-fs-13 font-medium">
           自启动
-          <span className="flex h-5 w-9 shrink-0 items-center rounded-full bg-[var(--pf-bg-15)] px-0.5">
-            <span className="size-4 rounded-full bg-[var(--pf-card)] shadow-sm" />
-          </span>
+          <span className="ml-auto mr-2 pf-fs-12 text-[var(--pf-muted)]">已关闭</span>
+          <span className="pf-guide-toggle" />
         </div>
-        <div className="mt-1 flex h-8 items-center justify-center gap-1.5 rounded-full bg-[var(--pf-danger)] pf-fs-12 font-semibold text-[var(--pf-media)]">
-          <Power size={15} weight="bold" />
-          强行停止
+        <div className="pf-guide-stop pf-fs-13">
+          {stopped ? <CheckCircle size={17} weight="fill" /> : <Power size={16} weight="bold" />}
+          {stopped ? "已安全停止" : "强行停止"}
+          {!stopped && <span className="pf-guide-tap" />}
         </div>
       </div>
     </div>
   )
 }
 
-/** 手表端系统设置中的连接入口。 */
+/** 屏幕中的布局跟随设备宽度。手环保留完整菜单文案，省略行首图标。 */
 export function WatchPairIllustration({
   devWord = "手环",
   pathText = "设置 → 系统 → 连接新手机",
@@ -64,30 +70,28 @@ export function WatchPairIllustration({
   devWord?: string
   pathText?: string
 }) {
+  const band = devWord === "手环"
   const systemLabel = pathText.includes("系统管理") ? "系统管理" : "系统"
 
   return (
-    <div className={STAGE} role="img" aria-label={`${devWord}连接路径：${pathText}`}>
-      <div className="relative w-full max-w-[190px] rounded-[36px] border border-[var(--pf-bd-10)] bg-[var(--pf-elev)] p-1.5 shadow-[var(--pf-dial-shadow)]">
-        <span className="absolute top-14 -right-1 h-6 w-1 rounded-r-full bg-[var(--pf-bd-10)]" />
-        <div className="rounded-[30px] bg-[var(--pf-card)] pf-card-border px-3 pb-3.5 pt-3">
-          <div className="flex items-center justify-center gap-1 pf-fs-11 font-medium text-[var(--pf-i-60)]">
-            设置
-            <CaretRight size={10} />
-            {systemLabel}
-          </div>
-          <div className="mt-3 flex flex-col gap-2">
-            <div className="mx-1 flex h-6 items-center gap-2 rounded-full bg-[var(--pf-bg-5)] px-3 opacity-65 blur-[0.5px]">
-              <span className="size-2 rounded-full bg-[var(--pf-bg-10)]" />
-              <span className="h-1 w-11 rounded-full bg-[var(--pf-bg-10)]" />
+    <div className="pf-guide-art pf-guide-pair" role="img" aria-label={`${devWord}连接路径：${pathText}`}>
+      <div className="pf-guide-device" data-band={band}>
+        <div className="pf-guide-case">
+          <div className="pf-guide-menu">
+            <div className="flex items-center justify-center gap-1 pf-fs-12 font-medium">
+              设置 <CaretRight size={11} weight="bold" /> {systemLabel}
             </div>
-            <div className="flex h-9 items-center justify-between rounded-full bg-[var(--pf-primary)] px-3 pf-fs-13 font-semibold text-[var(--pf-inverse-ink)] ring-4 ring-[var(--pf-primary-15)]">
+            <div className="pf-guide-option pf-fs-12">
+              {!band && <ArrowClockwise size={15} weight="bold" />}重启
+            </div>
+            <div className="pf-guide-option pf-guide-target pf-fs-14">
+              {!band && <DeviceMobile size={18} weight="bold" />}
               连接新手机
-              <CaretRight size={14} weight="bold" />
+              {!band && <CaretRight size={13} weight="bold" />}
+              <span className="pf-guide-tap" />
             </div>
-            <div className="mx-1 flex h-6 items-center gap-2 rounded-full bg-[var(--pf-bg-5)] px-3 opacity-65 blur-[0.5px]">
-              <span className="size-2 rounded-full bg-[var(--pf-bg-10)]" />
-              <span className="h-1 w-8 rounded-full bg-[var(--pf-bg-10)]" />
+            <div className="pf-guide-option pf-fs-12">
+              {!band && <Info size={15} weight="bold" />}关于
             </div>
           </div>
         </div>
@@ -96,35 +100,119 @@ export function WatchPairIllustration({
   )
 }
 
-/** 从爱发电同步到我的资源。 */
-export function AfdianSyncIllustration() {
+/** 同一对表盘从「我的资源」延续到安装示例，复用集市的圆角和盖板反光。 */
+function GlacierFace() {
+  const id = useId()
   return (
-    <div className={STAGE} role="img" aria-label="将爱发电已购资源同步到我的资源">
-      <div className="flex w-full items-center rounded-3xl bg-[var(--pf-card)] pf-card-border p-3 shadow-sm">
-        <div className="flex w-[68px] shrink-0 flex-col items-center gap-2">
-          <div className="flex size-14 items-center justify-center rounded-2xl bg-[var(--pf-afdian)] text-[var(--pf-inverse-ink)] ring-4 ring-[var(--pf-afdian-10)]">
-            <Lightning size={26} weight="fill" />
-          </div>
-          <span className="pf-fs-12 font-semibold text-[var(--pf-ink)]">爱发电</span>
-        </div>
-        <div className="mx-2 flex min-w-0 flex-1 items-center">
-          <span className="min-w-0 flex-1 border-t border-dashed border-[var(--pf-primary-50)]" />
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-[var(--pf-primary-10)] text-[var(--pf-primary)]">
-            <ArrowsLeftRight size={15} weight="bold" />
+    <svg viewBox="0 0 120 144" className="h-full w-full">
+      <defs>
+        <linearGradient id={id} x2="0.24" y2="1">
+          <stop stopColor="#102653" />
+          <stop offset=".48" stopColor="#739eee" />
+          <stop offset=".72" stopColor="#ffb48c" />
+          <stop offset="1" stopColor="#fce8c1" />
+        </linearGradient>
+      </defs>
+      <rect width="120" height="144" fill={`url(#${id})`} />
+      <circle cx="100" cy="92" r="17" fill="#ffdda6" />
+      <g transform="translate(0 2) scale(1 .88)" fill="none" stroke="#f4f8ff" strokeWidth="10" strokeLinejoin="round">
+        <path d="M25 26 38 17v39" />
+        <rect x="57" y="17" width="32" height="34" rx="16" />
+        <rect x="20" y="68" width="32" height="34" rx="16" />
+        <rect x="66" y="68" width="32" height="17" rx="8.5" />
+        <rect x="65" y="85" width="34" height="18" rx="9" />
+      </g>
+      <path fill="#bbdafa" d="m0 88 22 5 19-12 16 9 6-3 13 7 25-12 19 11v51H0Z" />
+      <path fill="#688bd0" d="m0 102 21-8 20-13-9 13 13-5 10 8 6-2 13 8 27-21-3 11 22 1v50H0Z" />
+      <path fill="#2a519c" d="m0 87 14 6 17 12 10-4 23 12 23-10 13-1 20-13v55H0Z" />
+      <path fill="#142f64" d="m0 117 27-9 22 3 12-5 13 3 26-16 20 9v42H0Z" />
+      <path fill="#0c1d3c" d="m0 99 9 8 9-1 12 7 18 4 17 6 20-5 35-13v39H0Z" />
+      <text x="60" y="133" textAnchor="middle" fontSize="9" letterSpacing="1.5" fill="#e9f1ff">FRI  16</text>
+    </svg>
+  )
+}
+
+function MeridianFace() {
+  const id = useId()
+  return (
+    <svg viewBox="0 0 120 144" className="h-full w-full">
+      <defs>
+        <linearGradient id={id} x2=".75" y2="1">
+          <stop stopColor="#fbfaf2" />
+          <stop offset="1" stopColor="#d4dedf" />
+        </linearGradient>
+      </defs>
+      <rect width="120" height="144" fill={`url(#${id})`} />
+      <circle cx="60" cy="72" r="46" fill="#e9efee" />
+      <path d="M60 26a46 46 0 0 1 0 92Z" fill="#dce6e9" />
+      <g fill="#1a3245" textAnchor="middle" fontWeight="700">
+        <text x="60" y="16" fontSize="12">12</text>
+        <text x="60" y="137" fontSize="12">6</text>
+        <text x="60" y="45" fontSize="6" letterSpacing="1">WRISTRY</text>
+      </g>
+      {Array.from({ length: 60 }, (_, i) => (
+        <path
+          key={i}
+          transform={`rotate(${i * 6} 60 72)`}
+          d={i % 5 ? "M60 18v3" : "M60 18v8"}
+          stroke={i % 5 ? "#526879" : "#152e41"}
+          strokeWidth={i % 5 ? 0.9 : 2.6}
+        />
+      ))}
+      <circle cx="60" cy="98" r="13" fill="#1b3950" />
+      <circle cx="60" cy="98" r="10" fill="none" stroke="#b4cfde" strokeDasharray="1 2.14" strokeWidth="2" />
+      <path d="M60 100v-9" stroke="#ff7946" strokeWidth="1.7" transform="rotate(52 60 98)" />
+      <g strokeLinecap="round">
+        <path d="M60 72 34 55" stroke="#142638" strokeWidth="7" />
+        <path d="M60 72 94 43" stroke="#2766ba" strokeWidth="5" />
+        <path d="M54 60 82 116" stroke="#f65421" strokeWidth="1.6" />
+      </g>
+      <circle cx="60" cy="72" r="4" fill="#f65421" />
+      <circle cx="60" cy="72" r="1.5" fill="#f4f6e6" />
+    </svg>
+  )
+}
+
+function GuideDial({ width, analog = false }: { width: number; analog?: boolean }) {
+  return (
+    <DialPreviewFrame screen={[432, 514]} width={width} height={Math.round(width * 1.2)}>
+      {analog ? <MeridianFace /> : <GlacierFace />}
+    </DialPreviewFrame>
+  )
+}
+
+export function AfdianSyncIllustration() {
+  const id = useId()
+  return (
+    <div className="pf-guide-art" role="img" aria-label="授权示例：将爱发电已购资源同步到盘坊「我的资源」">
+      <div className="pf-guide-sync">
+        <svg className="pf-guide-trail" viewBox="0 0 110 80" fill="none">
+          <defs>
+            <linearGradient id={id} x2="1" y2="1">
+              <stop stopColor="var(--pf-afdian)" />
+              <stop offset="1" stopColor="var(--pf-primary)" />
+            </linearGradient>
+          </defs>
+          <path d="M10 0V18Q10 66 59 66H105" stroke={`url(#${id})`} strokeWidth="10" opacity=".1" />
+          <path d="M10 0V18Q10 66 59 66H105" stroke={`url(#${id})`} strokeWidth="2" />
+          <path className="pf-guide-signal" d="M10 0V18Q10 66 59 66H105" stroke="var(--pf-dial-sheen-top)" strokeWidth="2" strokeLinecap="round" />
+          <path d="m93 59 8 7-8 7" stroke="var(--pf-primary)" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <div className="pf-guide-panel pf-guide-account">
+          <img src={afdianIcon} width={48} height={48} alt="" draggable={false} />
+          <strong className="pf-fs-15">爱发电</strong>
+          <span className="flex items-center gap-1 pf-fs-12 font-medium text-[var(--pf-ok)]">
+            <CheckCircle weight="fill" size={15} />已授权
           </span>
-          <span className="min-w-0 flex-1 border-t border-dashed border-[var(--pf-primary-50)]" />
         </div>
-        <div className="w-[130px] shrink-0 rounded-2xl bg-[var(--pf-bg-3)] pf-card-border p-2.5">
-          <div className="pf-fs-12 font-semibold text-[var(--pf-ink)]">我的资源</div>
-          <div className="mt-2 grid grid-cols-2 gap-1.5">
-            <div className="flex h-[66px] flex-col items-center justify-center gap-1.5 rounded-xl border border-[var(--pf-primary)] bg-[var(--pf-primary-10)] text-[var(--pf-ink)]">
-              <span className="pf-fs-12 font-bold leading-none tracking-tight tabular-nums">09:41</span>
-              <span className="h-0.5 w-4 rounded-full bg-[var(--pf-primary-50)]" />
-            </div>
-            <div className="flex h-[66px] flex-col items-center justify-center gap-1.5 rounded-xl bg-[var(--pf-card)] pf-card-border text-[var(--pf-i-75)]">
-              <span className="pf-fs-11 font-medium leading-none tracking-tight tabular-nums">09:41</span>
-              <Heartbeat size={10} className="text-[var(--pf-i-55)]" />
-            </div>
+        <div className="pf-guide-panel pf-guide-library">
+          <div className="flex items-center justify-between pf-fs-14 font-semibold">
+            我的资源
+            <CloudCheck size={21} weight="duotone" className="text-[var(--pf-primary)]" />
+          </div>
+          <div className="mt-3 flex justify-between">
+            <GuideDial width={60} />
+            <GuideDial width={60} analog />
           </div>
         </div>
       </div>
@@ -132,35 +220,18 @@ export function AfdianSyncIllustration() {
   )
 }
 
-/** 双表盘预览，突出当前款式与安装进度。 */
 export function InstallDialIllustration() {
   return (
-    <div className={STAGE} role="img" aria-label="选择资源并安装到设备">
-      <div className="grid w-full max-w-[254px] grid-cols-2 gap-3.5">
-        <div className="rounded-[22px] bg-[var(--pf-card)] pf-card-border p-1.5 shadow-sm">
-          <div className="flex h-[144px] flex-col items-center justify-center gap-2 rounded-2xl bg-[var(--pf-bg-5)] text-[var(--pf-i-75)]">
-            <span className="text-xl font-medium leading-none tracking-tighter tabular-nums">09:41</span>
-            <div className="flex items-center gap-1 rounded-full bg-[var(--pf-bg-5)] px-1.5 py-1 text-[var(--pf-i-55)]">
-              <Heartbeat size={12} />
-              <span className="h-0.5 w-4 rounded-full bg-[var(--pf-bg-15)]" />
-            </div>
-          </div>
+    <div className="pf-guide-art" role="img" aria-label="安装示例：从我的资源选中表盘，安装到设备">
+      <div className="pf-guide-install">
+        <div className="pf-guide-sample"><GuideDial width={112} /></div>
+        <div className="pf-guide-device">
+          <div className="pf-guide-case"><GuideDial width={132} analog /></div>
         </div>
-        <div className="relative rounded-[22px] border border-[var(--pf-primary)] bg-[var(--pf-card)] p-1.5 shadow-[var(--pf-dial-shadow)]">
-          <div className="flex h-[144px] flex-col items-center justify-center rounded-2xl bg-[var(--pf-primary-10)] bg-[radial-gradient(ellipse_at_top_right,var(--pf-primary-20),transparent_70%)] pb-6 text-[var(--pf-ink)]">
-            <div className="flex flex-col text-[38px] font-extrabold leading-[0.84] tracking-tighter tabular-nums">
-              <span>09</span>
-              <span className="text-[var(--pf-primary)]">41</span>
-            </div>
-          </div>
-          <span className="absolute top-2 right-2 flex size-6 items-center justify-center rounded-full bg-[var(--pf-card)] text-[var(--pf-ok)]">
-            <CheckCircle size={21} weight="fill" />
-          </span>
-          <div className="absolute inset-x-2.5 bottom-2.5 flex h-6 items-center justify-center gap-0.5 overflow-hidden rounded-full bg-[var(--pf-card)] pf-card-border pf-fs-10 font-semibold whitespace-nowrap text-[var(--pf-ink)]">
-            <span className="absolute inset-y-0 left-0 w-3/4 rounded-full bg-[var(--pf-primary-20)]" />
-            <ArrowDown size={11} weight="bold" className="relative text-[var(--pf-primary)]" />
-            <span className="relative">安装到手表</span>
-          </div>
+        <div className="pf-guide-panel pf-guide-progress pf-fs-13 font-semibold">
+          <CheckCircle weight="fill" size={20} className="text-[var(--pf-ok)]" />
+          安装到设备
+          <span />
         </div>
       </div>
     </div>

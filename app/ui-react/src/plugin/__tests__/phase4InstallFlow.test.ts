@@ -1,3 +1,5 @@
+import { loadBundleCatalogue, pluginBundleStatus } from "../../app/bundleCatalogue.ts";
+import { bundleKey } from "../bundleSpec.ts";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { pluginErrorText } from "../displayError.ts";
@@ -34,7 +36,7 @@ import {
   waitForPluginQueueTask,
 } from "../resourceInstallBridge.ts";
 import {
-  buildBundledResourcesPlan,
+  buildBundledResourcesPlan, bundleChoices, deriveBundleSelection, bundleStatusLabel,
   bundledDeviceInstallRollback,
   computeLockedDependencyIds,
   executeBundledInstallPlan,
@@ -43,6 +45,7 @@ import {
 } from "../bundledResources.ts";
 import { Phase4InstallOverlayStore } from "../phase4OverlayStore.ts";
 import { installPluginFromUrl } from "../pluginMarketApi.ts";
+import { encryptedDownload } from "./encryptedDownload.ts";
 import {
   confirmAndDispatchExternalFile,
   extractFileExtension,
@@ -119,19 +122,26 @@ function makePlugin(overrides: Partial<InstalledPluginInfo> = {}): InstalledPlug
 }
 
 describe("Phase 4：download_key 全量双向映射与 ResourceInstallRequest 转换器", () => {
-  it("完整覆盖方案 §3.5 全部 11 款设备双向映射与云端 model 渠道后缀归一化", () => {
+  it("插件各版本机型下载键双向映射与地区后缀归一化", () => {
     const expectedPairs: Array<[string, string]> = [
       ["xmb9", "n66"],
       ["xmb9p", "n67"],
       ["xmb10", "o66"],
+      ["xmb10nfc", "o66nfc"],
       ["xmb10p", "p67"],
       ["xmb11", "q66"],
+      ["xmb11nfc", "q66nfc"],
       ["xmrw5", "o65"],
       ["xmrw5xring", "o65m"],
       ["xmrw6", "p65"],
       ["xmws3", "n62"],
       ["xmws4", "o62"],
+      ["xmws4xring", "o62m"],
+      ["xmws441", "o63"],
+      ["xmws4sport", "n62s"],
       ["xmws5", "p62"],
+      ["xmws541", "q63"],
+      ["xmw5", "o61"],
     ];
 
     for (const [deviceCode, downloadKey] of expectedPairs) {
@@ -143,7 +153,7 @@ describe("Phase 4：download_key 全量双向映射与 ResourceInstallRequest �
 
     // 原始云端型号与地区/NFC/渠道后缀
     assert.equal(deviceCodeToDownloadKey("miwear.watch.p67tc"), "p67");
-    assert.equal(deviceCodeToDownloadKey("miwear.watch.o66nfccn"), "o66");
+    assert.equal(deviceCodeToDownloadKey("miwear.watch.o66nfccn"), "o66nfc");
     assert.equal(deviceCodeToDownloadKey("miwear.watch.o66lj"), "o66");
     assert.equal(deviceCodeToDownloadKey("miwear.watch.o65mcn"), "o65m");
     assert.equal(deviceCodeToDownloadKey("mijia.watch.o62"), "o62");
@@ -171,6 +181,65 @@ describe("Phase 4：download_key 全量双向映射与 ResourceInstallRequest �
       }),
       "p67",
     );
+  });
+
+  it("具体设备型号优先于普通款名称，插件专用包不跨款", () => {
+    for (const [model, code, key, other] of [
+      ["miwear.watch.o63gl", "xmws441", "o63", "xmws4"],
+      ["miwear.watch.q63", "xmws541", "q63", "xmws5"],
+      ["miwear.watch.n62s", "xmws4sport", "n62s", "xmws3"],
+      ["miwear.watch.o62m", "xmws4xring", "o62m", "xmws4"],
+      ["miwear.watch.o61lte", "xmw5", "o61", "xmws5"],
+      ["M2456B1", "xmb10nfc", "o66nfc", "xmb10"],
+      ["M2617B1", "xmb11nfc", "q66nfc", "xmb11"],
+    ]) {
+      assert.equal(resolveDownloadKey({ deviceCode: other, deviceModel: model }), key);
+      const env = {
+        isDeviceConnected: true,
+        vendor: "xiaomi" as const,
+        xiaomiDeviceInfo: { model, productDevice: "", serialNumber: "", firmwareVersion: "1.0" },
+      };
+      assert.equal(evaluatePurePluginCompatibility({ supportedModels: [code] }, env).compatible, true);
+      assert.equal(evaluatePurePluginCompatibility({ supportedModels: [other] }, env).compatible, false);
+      assert.equal(evaluatePurePluginCompatibility({
+        supportedModels: [other], exactFirmwares: ["1.0"],
+      }, env).compatible, false);
+    }
+    assert.equal(resolveDownloadKey({ deviceCode: "xmws541", deviceModel: "Xiaomi Watch S5" }), "q63");
+    assert.equal(resolveDownloadKey({ deviceCode: "xmb10nfc", deviceModel: "miwear.watch.o66" }), "o66nfc");
+    assert.equal(resolveDownloadKey({ deviceCode: "xmb11nfc", deviceModel: "miwear.watch.q66cn" }), "q66nfc");
+    assert.equal(deviceCodeToDownloadKey("Xiaomi Watch 5"), "o61");
+    assert.equal(deviceCodeToDownloadKey("Xiaomi Watch S5 41mm"), "q63");
+    assert.equal(deviceCodeToDownloadKey("xmws404"), null);
+  });
+
+  it("下载键尊重旧包兼容名单、同代手环和插件自定义键", () => {
+    const request = {
+      resourceId: "face", resourceName: "表盘", resourceKind: "watchface",
+      deviceAddr: "11:22:33:44:55:66", deviceCode: "xmws441", explicitDownloadKey: "o62",
+    };
+    assert.throws(() => buildResourceInstallRequest(request), /不支持/);
+    assert.equal(buildResourceInstallRequest({ ...request, compatibleDevices: ["xmws441"] }).downloadKey, "o62");
+    assert.equal(buildResourceInstallRequest({
+      ...request, deviceCode: "xmws541", resourceKind: "quickapp", explicitDownloadKey: "p62", compatibleDevices: ["xmws541"],
+    }).downloadKey, "p62");
+    for (const resourceKind of ["watchface", "quickapp", "native_bin"]) {
+      assert.equal(buildResourceInstallRequest({
+        ...request, deviceCode: "xmb11nfc", explicitDownloadKey: "q66", resourceKind,
+      }).downloadKey, "q66");
+    }
+    assert.equal(buildResourceInstallRequest({ ...request, explicitDownloadKey: "custom" }).downloadKey, "custom");
+    assert.throws(() => buildResourceInstallRequest({ ...request, resourceKind: "quickapp" }), /不支持/);
+    assert.throws(() => buildResourceInstallRequest({ ...request, deviceCode: null }), /不支持/);
+    assert.equal(buildResourceInstallRequest({
+      ...request, deviceCode: "xmrw5xring", explicitDownloadKey: "o65", resourceKind: "quickapp",
+    }).downloadKey, "o65");
+    assert.throws(() => buildResourceInstallRequest({
+      ...request, deviceCode: "xmws4", explicitDownloadKey: "o63",
+    }), /不支持/);
+    assert.throws(() => buildResourceInstallRequest({
+      ...request, deviceCode: "xmws541", explicitDownloadKey: "p62",
+    }), /不支持/);
   });
 
   it("ResourceInstallRequest 严格转换 quickapp→quick_app、阻断内部枚举泄漏、校验 JSON 与 16 KiB 上限", () => {
@@ -470,9 +539,11 @@ describe("Phase 4：ext.bundledResources DAG 拓扑排序、去重、环检测�
     const emit = await queue.listener;
     await new Promise<void>(resolve => setImmediate(resolve));
     emit({ taskId: "job", status: "installing", progress: 0.2 });
-    t.mock.timers.tick(4 * 60_000);
+    t.mock.timers.tick(120_000);
+    emit({ taskId: "job", status: "installing", progress: 0.4 });
+    t.mock.timers.tick(120_000);
     emit({ taskId: "job", status: "waiting_device" });
-    t.mock.timers.tick(4 * 60_000);
+    t.mock.timers.tick(120_000);
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.deepEqual(active, ["job"]);
     emit({ taskId: "job", status: "succeeded", moduleId: "clock", rebootRequired: true });
@@ -755,7 +826,7 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
     assert.equal(getTwoStageInstallState()?.phase, "stage2_running");
     assert.equal(getTwoStageInstallState()?.taskId, "paid-stage2-task");
 
-    // redeem 分支推进至 completed 并触发 redeem 回调
+    // redeem 保留待确认 并触发 redeem 回调
     let redeemCaptured = "";
     await completeTwoStageCompanionInstall({
       config: ext.pluginInstall,
@@ -770,7 +841,15 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
         redeemCaptured = d.message;
       },
     });
-    assert.equal(getTwoStageInstallState()?.phase, "completed");
+    assert.equal(getTwoStageInstallState()?.phase, "stage2_handed_off");
+    const fallback = await completeTwoStageCompanionInstall({
+      config: { ...ext.pluginInstall, fallbackMode: "fallback" },
+      resourceId: "prod_paid_99", resourceName: "付费原生伴侣包", resourceKind: "native_bin",
+      deviceAddr: "AA:BB:CC:DD:EE:FF", deviceCode: "xmb10p", installedPlugins: [makePlugin()],
+      invoker: async () => ({ kind: "pass" }),
+    });
+    assert.equal(fallback.decision.action, "fallback");
+    assert.equal(fallback.state?.phase, "stage2_handed_off");
     assert.match(redeemCaptured, /激活/);
     clearTwoStageProgress();
   });
@@ -792,6 +871,21 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
       deviceCode: "xmb10p",
       installedPlugins: [makePlugin()],
     };
+
+    it("付费直装缺少唯一任务或插件要求兑换、回退时均保留待确认", async () => {
+      for (const outcome of [{ kind: "queued" }, { kind: "redeem", message: "继续激活" }, { kind: "pass" }] as const) {
+        const queue = mockQueueEvents();
+        try {
+          const result = await completeDirectTakeoverInstall({
+            ...options, moduleDeliveryId: "delivery", hasEntityPackage: false,
+            config: { ...config, deliveryMode: "plugin_generated" },
+            subscribe: queue.subscribe, invoker: async () => outcome,
+          });
+          assert.equal(result.state?.phase, "stage2_handed_off");
+          assert.match(result.state?.detail ?? "", /待确认/);
+        } finally { clearTwoStageProgress(); }
+      }
+    });
 
     it("返回 taskId 时提前回放早到失败终态，且不受同插件旧任务干扰", async () => {
       const queue = mockQueueEvents();
@@ -1219,26 +1313,18 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
 
     // 勾选 rec_top 时，rec_dep 被锁定不可取消
     const locked = computeLockedDependencyIds(planB, new Set(["rec_top"]));
-    assert.equal(locked.has("rec_dep"), true);
+    assert.equal(locked.has("resource:market:rec_dep"), true);
 
-    // 若强行只传 rec_top 而漏掉硬依赖 rec_dep，执行器必须强校验阻断报错，绝不跳过硬依赖继续安装
+    // 用户只勾上层，执行器独立计算并先装它的前置项。
     const validation = validateSelectedBundledDependencies(planB, new Set(["rec_top"]));
-    assert.equal(validation.ok, false);
-    assert.equal(validation.missingDependencies[0]?.missingDepId, "rec_dep");
-
-    let calledNodes: string[] = [];
-    const execBlocked = await executeBundledInstallPlan({
-      plan: planB,
-      selectedRecommendIds: new Set(["rec_top"]),
-      installNode: async (n) => {
-        calledNodes.push(n.id);
-        return { ok: true };
-      },
+    assert.equal(validation.ok, true);
+    const calledNodes: string[] = [];
+    const result = await executeBundledInstallPlan({
+      plan: planB, selectedRecommendIds: new Set(["rec_top"]),
+      installNode: async n => { calledNodes.push(n.id); return { ok: true }; },
     });
-    assert.equal(execBlocked.ok, false);
-    assert.equal(execBlocked.abortedBeforeRoot, true);
-    assert.deepEqual(calledNodes, []);
-    assert.match(execBlocked.error ?? "", /必要组件/);
+    assert.equal(result.ok, true);
+    assert.deepEqual(calledNodes, ["rec_dep", "rec_top"]);
 
     // 场景 C：Phase4InstallOverlayStore 确认后不得清空弹层，进度更新正确作用到各条目
     const store = new Phase4InstallOverlayStore();
@@ -1290,8 +1376,9 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
     const baseReq = {
       pluginId: "plg_demo",
       versionId: "ver_1",
-      downloadUrl: "https://cdn.hobjl-shop.top/demo.abp",
-      fallbackUrl: "https://api.hobjl-shop.top/v1/plugins/ver_1/file",
+      ...encryptedDownload,
+      downloadUrl: "https://api.hobjl-shop.top/v1/plugins/download/ver_1/file",
+      fallbackUrl: "https://api.hobjl-shop.top/v1/plugins/download/ver_1/file?direct=1",
       sha256Plain: validSha,
       fileName: "demo-1.0.0.abp",
     };
@@ -1314,8 +1401,9 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
     // 2. 主命令不存在时兼容回退 plugin_install_from_market
     const triedCmds: string[] = [];
     const compatRes = await installPluginFromUrl(baseReq, {
-      invokeImpl: async (cmd) => {
+      invokeImpl: async (cmd, args) => {
         triedCmds.push(cmd);
+        assert.deepEqual(args, baseReq);
         if (cmd === "plugin_install_from_url") {
           throw new Error("Command plugin_install_from_url not found");
         }
@@ -1340,6 +1428,15 @@ describe("Phase 4 终审阻塞项回归测试（P1-4 / P1-5 / P1-6 / P1-8 / 暂�
     const badShaRes = await installPluginFromUrl({ ...baseReq, sha256Plain: "not-a-sha" });
     assert.equal(badShaRes.ok, false);
     assert.match(badShaRes.message, /SHA-256/);
+    for (const invalid of [
+      { sha256Cipher: "" }, { fileNonce: "invalid" }, { cipherSize: 16 },
+      { cipherSize: 128 * 1024 * 1024 + 17 }, { cipherSize: 80.5 },
+      { keyWrap: { ...baseReq.keyWrap, cipher: "" } },
+    ]) {
+      const result = await installPluginFromUrl({ ...baseReq, ...invalid });
+      assert.equal(result.ok, false);
+      assert.match(result.message, /加密信息/);
+    }
   });
 
   it("收尾项：confirmAndDispatchExternalFile 在失败或未入队时务必清理新建暂存副本", async () => {
@@ -1809,5 +1906,217 @@ describe("安装队列状态找回", () => {
     assert.deepEqual(calls, ["base", "mod"]);
     assert.equal(res.abortedBeforeRoot, true);
     assert.equal(res.error, "请先重启");
+  });
+});
+
+describe("捆绑资源联装", () => {
+  const rec = (id: string, ...children: BundledResourceSpec[]): BundledResourceSpec =>
+    ({ id, mode: "recommend", bundledResources: children });
+  const req = (id: string, ...children: BundledResourceSpec[]): BundledResourceSpec =>
+    ({ id, mode: "required", bundledResources: children });
+  const plugin = (id: string) => ({ pluginId: id, pluginName: "插件" + id, versionId: "v1", version: "2.0", sha256Plain: "a".repeat(64) });
+
+  it("混合依赖保留插件安装信息、版本与子依赖，同时合并显式子捆绑", () => {
+    const b: BundledResourceSpec = {
+      id: "B", mode: "required", bundledResources: [req("D")],
+      dependencies: ["base", {
+        id: "C", name: "组件 C", type: "plugin", collection: "plugins", mode: "required",
+        pluginInstallSpec: plugin("C"), minVersion: "1.2.0", versionCode: 12,
+        dependencies: [{ id: "E" }],
+      }, { id: "extra", mode: "recommend" }],
+    };
+    const normalized = normalizeResourcePluginExt({ bundledResources: [b] }).bundledResources;
+    assert.deepEqual(normalized[0].dependencies, ["base"]);
+    assert.deepEqual(normalized[0].bundledResources?.map(n => n.id).sort(), ["C", "D", "extra"]);
+    for (const input of [normalized, [b]]) {
+      const plan = buildBundledResourcesPlan("A", input);
+      assert.equal(plan.ok, true);
+      const required = plan.ordered.filter(n => n.isRequired).map(n => n.id);
+      assert.deepEqual([...required].sort(), ["B", "C", "D", "E", "base"]);
+      assert.ok(required.indexOf("E") < required.indexOf("C"));
+      assert.equal(required.at(-1), "B");
+      const c = plan.ordered.find(n => n.key === "plugin:plugins:C")!;
+      assert.equal(c.name, "组件 C");
+      assert.equal(c.minVersion, "1.2.0");
+      assert.equal(c.versionCode, 12);
+      assert.deepEqual(c.pluginInstallSpec, plugin("C"));
+      assert.equal(plan.ordered.find(n => n.id === "extra")?.mode, "recommend");
+    }
+  });
+
+  it("带版本的对象依赖回到主作品时阻止安装", () => {
+    const { bundledResources } = normalizeResourcePluginExt({ bundledResources: [
+      { id: "B", mode: "required", dependencies: [{ id: "C", minVersion: "1.2.0", dependencies: [{ id: "A" }] }] },
+    ] });
+    const plan = buildBundledResourcesPlan("A", bundledResources);
+    assert.equal(plan.ok, false);
+    assert.deepEqual(plan.cyclePath, ["A", "B", "C", "A"]);
+  });
+
+  it("双向推荐、必装后推荐主作品均放行，推荐不随上级变为必装", () => {
+    for (const initial of [rec, req]) {
+      const plan = buildBundledResourcesPlan("A", [initial("B", rec("A"), rec("C"))]);
+      assert.equal(plan.ok, true);
+      assert.equal(plan.ordered.some(n => n.id === "A"), false);
+      assert.equal(plan.ordered.find(n => n.id === "C")?.isRequired, false);
+    }
+    assert.equal(buildBundledResourcesPlan("A", [req("B", req("A"))]).ok, false);
+    assert.equal(buildBundledResourcesPlan("A", [rec("B", req("C", req("B")))]).ok, false);
+  });
+
+  it("推荐项直接或间接必装主作品时，等主作品确认后才按依赖顺序执行", async () => {
+    for (const nested of [false, true]) {
+      const plan = buildBundledResourcesPlan("A", [rec("B", nested ? req("C", req("A")) : req("A")), req("P")]);
+      assert.equal(plan.ok, true);
+      const selected = new Set(["B"]);
+      const { preRootOrder, postRootOrder, locked } = deriveBundleSelection(plan, selected);
+      assert.deepEqual(preRootOrder.map(n => n.id), ["P"]);
+      assert.deepEqual(postRootOrder.map(n => n.id), nested ? ["C", "B"] : ["B"]);
+      assert.deepEqual(postRootOrder[0].dependencies, [plan.rootKey]);
+      assert.equal(locked.has(plan.rootKey), false);
+      assert.equal(bundleChoices(plan, () => ({ state: "ready" })).get(bundleKey(rec("B")))?.state, "ready");
+      const seen: string[] = [];
+      const pre = await executeBundledInstallPlan({ plan, selectedRecommendIds: selected,
+        installNode: async node => { seen.push(node.id); return { ok: true }; } });
+      assert.deepEqual(seen, ["P"]);
+      assert.ok(pre.resumeAfterRoot);
+      seen.push("A");
+      await Promise.all([pre.resumeAfterRoot(), pre.resumeAfterRoot()]);
+      assert.deepEqual(seen, nested ? ["P", "A", "C", "B"] : ["P", "A", "B"]);
+    }
+    const cycle = buildBundledResourcesPlan("A", [req("B", req("A"))]);
+    assert.equal(cycle.ok, false);
+    assert.deepEqual(cycle.cyclePath, ["A", "B", "A"]);
+  });
+
+  it("仅随推荐项勾选的组件等主作品装好，取消释放，与主作品共享时只前置安装一次", async () => {
+    const b = rec("B", req("A"), req("D"));
+    const plan = buildBundledResourcesPlan("A", [b]);
+    const selected = new Set(["B"]);
+    const d = bundleKey(req("D"));
+    assert.equal(deriveBundleSelection(plan, selected).locked.has(d), true);
+    const empty = deriveBundleSelection(plan, new Set());
+    assert.equal(empty.active.has(d), false);
+    assert.equal(empty.locked.has(d), false);
+    assert.deepEqual(empty.postRootOrder, []);
+    for (const shared of [false, true]) {
+      const seen: string[] = [];
+      const pre = await executeBundledInstallPlan({ plan: shared ? buildBundledResourcesPlan("A", [b, req("D")]) : plan,
+        selectedRecommendIds: selected, installNode: async node => { seen.push(node.id); return { ok: true }; } });
+      assert.deepEqual(seen, shared ? ["D"] : []);
+      seen.push("A");
+      await pre.resumeAfterRoot?.();
+      assert.deepEqual(seen, shared ? ["D", "A", "B"] : ["A", "D", "B"]);
+    }
+  });
+
+  it("主作品成功后断连或后置组件失败，均不再安装依赖它的推荐项", async () => {
+    for (const stop of ["before", "during", "failure"]) {
+      let connected = true;
+      const seen: string[] = [];
+      const pre = await executeBundledInstallPlan({
+        plan: buildBundledResourcesPlan("A", [rec("B", req("C", req("A")))]),
+        selectedRecommendIds: new Set(["B"]), isCurrent: () => connected,
+        installNode: async node => { seen.push(node.id); connected = stop !== "during"; return { ok: stop !== "failure" }; },
+      });
+      connected = stop !== "before";
+      const post = await pre.resumeAfterRoot?.();
+      assert.equal(post?.abortedBeforeRoot, false);
+      assert.deepEqual(seen, stop === "before" ? [] : ["C"]);
+    }
+  });
+
+  it("共享组件按当前勾选锁定，取消高版本推荐后恢复低版本，取消全部释放", () => {
+    const plan = buildBundledResourcesPlan("A", [
+      rec("B", { ...req("C"), minVersion: "1.0" }), rec("D", { ...req("C"), minVersion: "3.0" }),
+    ]);
+    const c = bundleKey(req("C"));
+    const selected = new Set(["B", "D"]);
+    const state = () => deriveBundleSelection(plan, selected);
+    assert.equal(state().ordered.find(n => n.key === c)?.minVersion, "3.0");
+    selected.delete("D");
+    assert.equal(state().locked.has(c), true);
+    assert.equal(state().ordered.find(n => n.key === c)?.minVersion, "1.0");
+    selected.delete("B");
+    assert.equal(state().active.has(c), false);
+    assert.equal(plan.ordered.find(n => n.key === c)?.recommended, false);
+    const choices = bundleChoices(plan, n => n.minVersion === "3.0" ? { state: "unavailable", reason: "固件不适配" } : { state: "ready" });
+    assert.equal(choices.get(bundleKey(rec("B")))?.state, "ready");
+    assert.match(choices.get(bundleKey(rec("D")))?.reason ?? "", /固件不适配/);
+  });
+
+  it("同编号的手表作品、付费推荐与插件彼此隔离，多插件完整保留安装信息", () => {
+    const { bundledResources } = normalizeResourcePluginExt({ bundledResources: [
+      { id: "a", type: "resource", mode: "recommended" },
+      { id: "a", type: "plugin", mode: "required" },
+      { id: "a", type: "plugin", mode: "required", pluginInstallSpec: plugin("a"), iconUrl: "/a" },
+      { id: "b", kind: "plugin", mode: "required", pluginInstallSpec: plugin("b") },
+      { id: "a", paid: true, collection: "products", mode: "recommend", feature: "联动", priceText: "¥2" },
+    ] });
+    assert.equal(bundledResources[0].mode, "recommend");
+    const plan = buildBundledResourcesPlan("root", bundledResources);
+    assert.equal(plan.ordered.length, 4);
+    const plugins = plan.ordered.filter(n => n.type === "plugin");
+    assert.deepEqual(plugins.map(n => n.pluginInstallSpec), [plugin("a"), plugin("b")]);
+    assert.equal(plugins[0].iconUrl, "/a");
+    assert.deepEqual(plugins.map(n => n.pluginId), ["a", "b"]);
+    assert.equal(pluginBundleStatus(plugins[0], [], new Set(), []).state, "ready");
+    assert.equal(pluginBundleStatus(plugins[0], null, new Set(), []).state, "unavailable");
+    const invalid = normalizeResourcePluginExt({ bundledResources: [{ id: "z", mode: "unknown" }] });
+    assert.equal(buildBundledResourcesPlan("root", invalid.bundledResources).ok, false);
+  });
+
+  it("未购推荐禁选且不阻断，已购可选并等待终态，付费资源永不自动撤销", async () => {
+    const plan = buildBundledResourcesPlan("a", [{ ...rec("p"), collection: "products", priceText: "¥2" }, rec("q")]);
+    const paid = plan.ordered[0];
+    const choices = bundleChoices(plan, n => ({ state: n.key === paid.key ? "purchase_required" : "ready" }));
+    assert.equal(bundleStatusLabel(paid, choices.get(paid.key)!), "需另购 ¥2");
+    const skipped = await executeBundledInstallPlan({ plan, selectedRecommendIds: new Set(["q"]),
+      installNode: async node => ({ ok: node.id === "q" }) });
+    assert.equal(skipped.ok, true);
+    assert.equal(skipped.items[0].status, "skipped");
+    const sequence: string[] = [];
+    const result = await executeBundledInstallPlan({ plan, selectedRecommendIds: new Set([paid.key, "q"]),
+      installNode: async node => {
+        sequence.push(node.id);
+        if (node.id === "p") { await Promise.resolve(); sequence.push("已确认"); }
+        return { ok: true };
+      } });
+    assert.equal(result.ok, true);
+    assert.deepEqual(sequence, ["p", "已确认", "q"]);
+    let removed = false;
+    const failure = await executeBundledInstallPlan({ plan: buildBundledResourcesPlan("root", [
+      { ...req("p"), collection: "products" }, req("x"),
+    ]), installNode: async node => ({ ok: node.id !== "x", rollback: async () => { removed = true; } }) });
+    assert.equal(failure.ok, false);
+    assert.equal(removed, false);
+  });
+
+  it("主资源与后续任务在主动取消或断连后停止", async () => {
+    for (const cancel of [true, false]) {
+      let current = true;
+      const seen: string[] = [];
+      const result = await executeBundledInstallPlan({ plan: buildBundledResourcesPlan("root", [rec("p"), rec("q")]),
+        selectedRecommendIds: new Set(["p", "q"]), isCurrent: () => current,
+        installNode: async node => { seen.push(node.id); current = cancel; return { ok: !cancel, error: "已取消" }; } });
+      assert.equal(result.abortedBeforeRoot, true);
+      assert.deepEqual(seen, ["p"]);
+    }
+  });
+
+  it("限制 8 层、64 项和 256 条关系，按 32 项分批查询", async () => {
+    const chain = (n: number): BundledResourceSpec => n === 1 ? req("1") : req(String(n), chain(n - 1));
+    assert.equal(buildBundledResourcesPlan("root", [chain(8)]).ok, true);
+    assert.equal(buildBundledResourcesPlan("root", [chain(9)]).ok, false);
+    const many = Array.from({ length: 65 }, (_, i) => rec(String(i)));
+    assert.equal(buildBundledResourcesPlan("root", many).ok, false);
+    assert.equal(buildBundledResourcesPlan("root", Array(257).fill(rec("one"))).ok, false);
+    const batches: number[] = [];
+    const loaded = await loadBundleCatalogue("root", false, many.slice(0, 64), [], async items => {
+      batches.push(items.length);
+      return { items: [] };
+    });
+    assert.deepEqual(batches, [32, 32]);
+    assert.equal(loaded.plan.ordered.every(n => n.available === false), true);
   });
 });

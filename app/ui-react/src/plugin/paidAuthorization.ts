@@ -12,6 +12,11 @@ export interface PaidPluginGrant {
   plugin_sha256_plain: string;
   resource_kind: string;
   delivery_permit?: string | null;
+  module_delivery_id?: string;
+  paid_delivery_id?: string;
+  delivery_permit_expires_at?: number;
+  delivery_config_digest?: string;
+  min_runtime?: Record<string, number> | null;
   ext: ResourcePluginExt;
 }
 
@@ -44,4 +49,27 @@ export function verifiedInstaller(
     throw new Error("配套插件尚未启动就绪，请先在插件页等待运行环境就绪后再试");
   }
   return plugin;
+}
+
+function sameSnapshot(a: PaidPluginGrant, b: PaidPluginGrant) {
+  const runtime = (grant: PaidPluginGrant) => grant.min_runtime == null ? grant.min_runtime :
+    JSON.stringify(Object.entries(grant.min_runtime).sort(([a], [b]) => a.localeCompare(b)));
+  return !!a.delivery_config_digest && b.ok && a.product_id === b.product_id &&
+    a.delivery_config_digest === b.delivery_config_digest && a.plugin_id === b.plugin_id &&
+    a.plugin_version_id === b.plugin_version_id && a.plugin_sha256_plain === b.plugin_sha256_plain &&
+    a.manifest_id === b.manifest_id && a.plugin_version === b.plugin_version &&
+    a.resource_kind === b.resource_kind && runtime(a) === runtime(b);
+}
+
+export async function redeemPaidInstaller(initial: PaidPluginGrant,
+  authorize: (prepare: boolean, permit?: string) => Promise<PaidPluginGrant>, now = Date.now) {
+  const fresh = (grant: PaidPluginGrant) => grant.delivery_permit &&
+    Number.isFinite(grant.delivery_permit_expires_at) && grant.delivery_permit_expires_at! * 1000 > now() + 5000;
+  const prepared = fresh(initial) ? initial : await authorize(true);
+  const changed = "作品或插件已变更，请刷新后重新安装";
+  if (!sameSnapshot(initial, prepared)) throw new Error(changed);
+  if (!fresh(prepared)) throw new Error("安装许可已过期，请重试");
+  const result = await authorize(false, prepared.delivery_permit!);
+  if (!sameSnapshot(initial, result)) throw new Error(changed);
+  return result;
 }

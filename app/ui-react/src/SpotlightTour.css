@@ -1,0 +1,165 @@
+.pf-tour-stage {
+  position: absolute;
+  inset: var(--pf-safe-top) env(safe-area-inset-right, 0px) var(--pf-bottom-inset) env(safe-area-inset-left, 0px);
+}
+
+.pf-tour-hole {
+  position: absolute;
+  pointer-events: none;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .8), 0 0 0 150vmax var(--pf-mask);
+}
+.pf-tour-hole::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 4px var(--pf-primary-50);
+  opacity: .72;
+}
+
+.pf-tour-card {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  border-radius: 24px;
+  background: var(--pf-card);
+  box-shadow: 0 0 0 1px var(--pf-bd-10), 0 12px 32px rgba(0, 0, 0, .16);
+  --pad: 18px;
+  --shift: clamp(50% - var(--bound), var(--offset), var(--bound) - 50%);
+}
+.pf-tour-arrow {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: inherit;
+  transform: translate(-50%, -50%) rotate(45deg);
+  pointer-events: none;
+  /* 横向或纵向偏移都按实测卡片中心计算，尖角两侧留出圆角和半个箭头。 */
+  --anchor: clamp(32px, 50% + var(--offset), 100% - 32px);
+}
+.pf-tour-arrow[data-side="top"] { top: 0; left: var(--anchor); }
+.pf-tour-arrow[data-side="bottom"] { top: 100%; left: var(--anchor); }
+.pf-tour-arrow[data-side="left"], .pf-tour-arrow[data-side="right"] {
+  top: clamp(32px, 50% + var(--offset) - var(--shift), 100% - 32px);
+}
+.pf-tour-arrow[data-side="left"] { left: 0; }
+.pf-tour-arrow[data-side="right"] { left: 100%; }
+
+.pf-tour-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 16px var(--pad) 0;
+  border-radius: inherit;
+}
+.pf-tour-head, .pf-tour-actions, .pf-tour-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.pf-tour-head { flex: none; margin-right: 48px; }
+.pf-tour-badge {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 14px;
+  color: var(--pf-primary);
+  background: var(--pf-primary-10);
+}
+.pf-tour-skip {
+  position: absolute;
+  right: 10px;
+  top: 13px;
+  border-radius: 14px;
+}
+.pf-tour-copy {
+  margin-top: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.pf-tour-copy p { margin-top: 5px; }
+.pf-tour-actions {
+  flex: none;
+  padding: 18px var(--pad) 16px;
+}
+.pf-tour-progress {
+  flex: 1;
+  gap: 4px;
+  margin-right: auto;
+  max-width: 92px;
+}
+.pf-tour-progress span {
+  flex: 1;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--pf-bd-10);
+}
+.pf-tour-progress [data-lit] { background: var(--pf-primary); }
+.pf-tour-card .pf-tour-next {
+  border-radius: 999px;
+  padding-inline: 18px;
+}
+.pf-tour-card button:focus-visible {
+  outline: 2px solid var(--pf-primary);
+  outline-offset: 2px;
+}
+
+.pf-tour-card[data-compact] { --pad: 12px; }
+.pf-tour-card[data-compact] .pf-tour-panel { padding-top: 6px; }
+.pf-tour-card[data-compact] .pf-tour-head { min-height: 40px; }
+.pf-tour-card[data-compact] .pf-tour-badge { width: 32px; height: 32px; border-radius: 12px; }
+.pf-tour-card[data-compact] .pf-tour-skip { top: 4px; right: 6px; }
+.pf-tour-card[data-compact] .pf-tour-copy { margin-top: 2px; }
+.pf-tour-card[data-compact] .pf-tour-actions { padding-block: 8px; }
+.pf-tour-card[data-narrow] { --pad: 12px; }
+.pf-tour-card[data-narrow] .pf-tour-actions { gap: 6px; }
+.pf-tour-card[data-narrow] .pf-tour-progress { gap: 2px; }
+.pf-tour-card[data-narrow] .pf-tour-next { padding-inline: 10px; }
+
+/* 矮横屏遇到通栏目标，将动作和说明并排，只有说明需要时可滚动。 */
+.pf-tour-card[data-strip] {
+  flex-direction: row;
+  align-items: center;
+  border-radius: 18px;
+  padding: 0 10px;
+  gap: 8px;
+}
+.pf-tour-card[data-strip] .pf-tour-panel {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  max-height: inherit;
+  padding: 4px 2px;
+  flex: 1;
+}
+.pf-tour-card[data-strip] .pf-tour-head {
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+}
+.pf-tour-card[data-strip] .pf-tour-skip { position: static; }
+.pf-tour-card[data-strip] .pf-tour-actions { padding: 0; }
+.pf-tour-card[data-strip] .pf-tour-progress { display: none; }
+.pf-tour-card[data-strip] .pf-tour-copy { margin: 0; align-self: stretch; }
+.pf-tour-card[data-strip] .pf-tour-copy p { margin-top: 2px; line-height: 1.4; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .pf-tour-hole {
+    transition-property: left, top, width, height, border-radius;
+    transition-duration: 260ms;
+    transition-timing-function: cubic-bezier(.22, .8, .24, 1);
+  }
+  .pf-tour-hole::after { animation: pf-tour-pulse 2.6s ease-in-out infinite alternate; }
+  .pf-tour-copy { animation: pf-tour-enter 200ms ease-out both; }
+  .pf-tour-progress span { transition: background-color 180ms ease; }
+}
+@keyframes pf-tour-pulse {
+  from { opacity: .45; }
+  to { opacity: 1; }
+}
+@keyframes pf-tour-enter {
+  from { opacity: 0; transform: translateY(4px); }
+}

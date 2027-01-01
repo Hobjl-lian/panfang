@@ -1,8 +1,10 @@
+import { reportClaimFailure, reportFailure } from "../app/diagnosticEvents.ts";
+import { orderClaimError } from "../app/errorDisplay";
 import { useEffect, useId, useRef, useState } from "react";
 import { CircleNotch, ClipboardText } from "@phosphor-icons/react";
 import { invoke } from "../tauri";
-import { PfButton, SheetCloseButton } from "./Button";
-import { BottomSheet } from "./ModalSheet";
+import { PfButton } from "./Button";
+import { BottomSheet, SheetHeader } from "./ModalSheet";
 
 export interface OrderClaimResult {
   ok?: boolean;
@@ -90,6 +92,7 @@ export function OrderClaimSheet({
     if (!cleaned || inFlightRef.current) return;
     if (cleaned !== orderNo) setOrderNo(cleaned);
     if (isWechatPayTradeNo(cleaned)) {
+      reportFailure("order_claim", "wechat_trade_no", "unsupported trade number");
       setError("这是微信单号，请改用爱发电订单号");
       return;
     }
@@ -105,18 +108,18 @@ export function OrderClaimSheet({
       }
       const status = await invoke("paid_status") as { afdian_bound?: boolean; afdian_user_id?: string };
       if (!!status.afdian_bound !== !!account || (account && (status.afdian_user_id ?? "") !== accountId)) {
+        reportFailure("order_claim", "account_changed", "account changed before claim");
         setError("账号状态已变化，请关闭后核对当前账号，再重新激活。");
         return;
       }
       const res = (await invoke("paid_claim_order", { outTradeNo: cleaned })) as OrderClaimResult;
+      if (res.ok === false) throw res;
       setOrderNo("");
       await onSuccess(res);
       onClose();
     } catch (err) {
-      const reason = String(err);
-      setError(/timeout|network|connect|网络|超时/i.test(reason) ? "暂时无法连接，请检查网络后重试。" :
-        /已绑定|已关联|已使用|claimed/i.test(reason) ? "订单已关联账号，请登录购买时使用的爱发电账号。" :
-        /频繁|too many|429/i.test(reason) ? "尝试次数较多，请稍后再试。" : "激活失败，请核对爱发电订单号后重试。");
+      reportClaimFailure(err, cleaned);
+      setError(orderClaimError(err));
     } finally {
       inFlightRef.current = false;
       setBusy(false);
@@ -126,30 +129,23 @@ export function OrderClaimSheet({
   return (
     <BottomSheet open={open} onClose={handleClose} zIndexClass="z-[135]" maxWidthClass="max-w-md" labelledBy={titleId}>
       <div className="px-4 pt-3 pb-4 min-h-0 overflow-y-auto">
-        <div className="grid grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-2 mb-3">
-          <span aria-hidden="true" className="w-11" />
-          <h2 id={titleId} className="text-center pf-fs-17 font-semibold text-[var(--pf-ink)]">
-            使用订单号激活
-          </h2>
-          <SheetCloseButton disabled={busy} onClick={handleClose} />
-        </div>
-
-        <form onSubmit={e => void handleSubmit(e)} className="space-y-3.5">
-          <div className="rounded-2xl bg-[var(--pf-bg-4)] px-3.5 py-3 text-left pf-note leading-relaxed [overflow-wrap:anywhere]">
+        <SheetHeader id={titleId} disabled={busy} onClose={handleClose}>使用订单号激活</SheetHeader>
+        <form onSubmit={e => void handleSubmit(e)} className="mt-3 space-y-3.5">
+          <div className="rounded-2xl bg-[var(--pf-bg-4)] px-3.5 py-3 text-center text-balance pf-note leading-relaxed [overflow-wrap:anywhere]">
             {account ? (
               <>
-                <p>请确认「{account}」是购买时使用的爱发电账号，激活后无法自行转移。</p>
-                <button type="button" className="mt-1 inline-flex min-h-9 items-center text-[var(--pf-primary)] font-medium cursor-pointer pf-press"
+                <p>请确认购买账号为「{account}」。激活后无法自行转移。</p>
+                <button type="button" className="mt-1 inline-flex min-h-11 items-center text-[var(--pf-primary)] font-medium cursor-pointer pf-press"
                   disabled={busy} onClick={onSwitch}>切换爱发电账号</button>
               </>
             ) : (
-              <p>在爱发电「我的 → 订单」复制订单号粘贴到下方。仅建议激活同一账号的订单，换机后绑定原账号即可恢复。</p>
+              <p>从爱发电「我的 → 订单」复制订单号。建议只激活同一账号的订单。换机后绑定原账号即可恢复。</p>
             )}
           </div>
           {account && (
-            <label htmlFor={fieldId} className="block px-1 text-left pf-meta">在爱发电「我的 → 订单」复制订单号</label>
+            <label htmlFor={fieldId} className="block px-1 text-center text-balance pf-meta">在爱发电「我的 → 订单」复制订单号</label>
           )}
-          <div className="flex items-center gap-2 rounded-2xl bg-[var(--pf-bg-5)] pl-3.5 pr-1.5 py-1.5">
+          <div className="flex items-center gap-2 rounded-2xl bg-[var(--pf-bg-5)] pl-3.5 pr-1.5 py-1">
             <input
               id={fieldId}
               aria-label="爱发电订单号"
@@ -165,12 +161,12 @@ export function OrderClaimSheet({
               placeholder="爱发电订单号"
               autoComplete="off"
               spellCheck={false}
-              className="min-w-0 flex-1 bg-transparent pf-fs-15 font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-muted)] outline-none py-1.5"
+              className="scroll-mb-24 min-w-0 flex-1 min-h-11 bg-transparent select-text font-medium text-[var(--pf-ink)] placeholder:text-[var(--pf-muted)] outline-none py-1.5"
             />
             <button
               type="button"
               onClick={() => void handlePaste()}
-              className="shrink-0 min-h-9 min-w-[80px] justify-center inline-flex items-center gap-1 rounded-full bg-[var(--pf-card)] pf-card-border px-3 pf-fs-14 font-medium text-[var(--pf-i-75)] pf-press cursor-pointer"
+              className="shrink-0 min-h-11 min-w-[80px] justify-center inline-flex items-center gap-1 rounded-full bg-[var(--pf-card)] pf-card-border px-3 pf-fs-14 font-medium text-[var(--pf-i-75)] pf-press cursor-pointer"
             >
               <ClipboardText className="size-3.5" />
               粘贴

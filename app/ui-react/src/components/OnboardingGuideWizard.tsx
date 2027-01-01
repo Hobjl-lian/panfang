@@ -67,6 +67,7 @@ export function OnboardingGuideWizard({
   }
 
   const [active, setActive] = useState(firstIncompleteStep)
+  const [direction, setDirection] = useState<"forward" | "back">()
   const [openingSettings, setOpeningSettings] = useState(false)
   const initialLocated = useRef(false)
   const userNavigated = useRef(false)
@@ -84,28 +85,28 @@ export function OnboardingGuideWizard({
     setActive(firstIncompleteStep())
   }, [fitness.loading, fitness.stopped, isDeviceConnected, paidBound, hasInstalledDials])
 
-  const pairPath =
-    vendor === "vivo" ? "设置 → 系统管理 → 连接新手机" : "设置 → 系统 → 连接新手机"
+  const systemLabel = vendor === "vivo" ? "系统管理" : "系统"
+  const pairPath = `设置 → ${systemLabel} → 连接新手机`
 
   const steps: WizardStep[] = [
     {
-      title: `关掉${appName}`,
-      desc: "在手机应用设置里强行停止，如有自启动选项请关闭",
+      title: `关闭${/^[a-z]/i.test(appName) ? " " : ""}${appName}`,
+      desc: "在「应用信息」里点「强行停止」。\n如果有「自启动」，也请关闭。",
       done: fitness.stopped || isDeviceConnected,
     },
     {
       title: "打开「连接新手机」",
-      desc: `在${devWord}上打开后，再回盘坊连接`,
+      desc: `在${devWord}上进入设置 → ${systemLabel}，\n选「连接新手机」后回盘坊连接。`,
       done: isDeviceConnected,
     },
     {
       title: "登录爱发电",
-      desc: "同步已购资源",
+      desc: "用购买资源时的爱发电账号登录，\n已购内容会同步到「我的资源」。",
       done: paidBound,
     },
     {
       title: "安装已购资源",
-      desc: "在「我的资源」中选择要安装的资源",
+      desc: `在「我的资源」里选择已购内容，\n按提示安装到${devWord}。`,
       done: paidBound && hasInstalledDials,
     },
   ]
@@ -114,7 +115,10 @@ export function OnboardingGuideWizard({
 
   const goTo = (index: number) => {
     userNavigated.current = true
-    setActive(Math.max(0, Math.min(steps.length - 1, index)))
+    const next = Math.max(0, Math.min(steps.length - 1, index))
+    if (next === active) return
+    setDirection(next > active ? "forward" : "back")
+    setActive(next)
   }
 
   const openFitnessSettings = async () => {
@@ -190,7 +194,7 @@ export function OnboardingGuideWizard({
     <div className="flex-1 flex flex-col min-h-0">
       <BoundedScroll
         data-rb-always="1"
-        className="flex-1 no-scrollbar px-7 subpage-top"
+        className="flex-1 no-scrollbar subpage-top"
         style={{ touchAction: "pan-y" }}
         onPointerDown={handlePointerDown}
         onPointerUp={handlePointerUp}
@@ -198,7 +202,7 @@ export function OnboardingGuideWizard({
           swipeStart.current = null
         }}
       >
-        <div className="min-h-full flex flex-col">
+        <div className="pf-guide-page min-h-full flex flex-col">
           <div className="flex shrink-0 items-center gap-3">
             <div className="flex min-w-0 flex-1 items-center gap-1.5" role="group" aria-label="引导进度">
               {steps.map((item, index) => (
@@ -208,10 +212,10 @@ export function OnboardingGuideWizard({
                   onClick={() => goTo(index)}
                   aria-label={`第 ${index + 1} 步：${item.title}`}
                   aria-current={index === active ? "step" : undefined}
-                  className="h-9 min-w-0 flex-1 cursor-pointer rounded-full focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+                  className="min-h-[44px] min-w-[44px] flex-1 cursor-pointer rounded-full focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
                 >
                   <span
-                    className={`block h-1.5 rounded-full transition-colors duration-200 ${
+                    className={`block h-1 rounded-full motion-safe:transition-colors motion-safe:duration-200 ${
                       index === active
                         ? "bg-[var(--pf-primary)]"
                         : item.done
@@ -225,53 +229,54 @@ export function OnboardingGuideWizard({
             <button
               type="button"
               onClick={handleSkip}
-              className="h-9 shrink-0 cursor-pointer whitespace-nowrap rounded-full px-1.5 pf-fs-13 font-medium text-[var(--pf-i-60)] active:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+              className="min-h-[44px] min-w-[44px] shrink-0 cursor-pointer whitespace-nowrap rounded-full px-1.5 pf-fs-14 font-medium text-[var(--pf-muted)] active:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
             >
               跳过
             </button>
           </div>
 
-          <div className="my-auto w-full py-5">
-            <div key={active} className="pf-tab-fade flex flex-col items-center text-center">
-              {active === 0 && (
-                <StopFitnessAppIllustration appName={appName} stopped={fitness.stopped} />
-              )}
-              {active === 1 && <WatchPairIllustration devWord={devWord} pathText={pairPath} />}
-              {active === 2 && <AfdianSyncIllustration />}
-              {active === 3 && <InstallDialIllustration />}
-
-              <div className="mt-3 flex max-w-full items-center justify-center gap-1.5">
-                {step.done && (
-                  <CheckCircle
-                    weight="fill"
-                    className="w-5 h-5 shrink-0 text-[var(--pf-ok)]"
-                    aria-hidden="true"
-                  />
+          <div className="my-auto w-full shrink-0" aria-live="polite" aria-atomic="true">
+            <div key={active} data-guide-motion={direction} className="pf-guide-slide text-center">
+              <div className="pf-guide-stage">
+                {active === 0 && (
+                  <StopFitnessAppIllustration appName={appName} stopped={fitness.stopped} />
                 )}
-                <h2 className="min-w-0 truncate pf-fs-22 font-bold text-[var(--pf-ink)] tracking-tight leading-tight">
-                  {step.title}
-                </h2>
+                {active === 1 && <WatchPairIllustration devWord={devWord} pathText={pairPath} />}
+                {active === 2 && <AfdianSyncIllustration />}
+                {active === 3 && <InstallDialIllustration />}
               </div>
-
-              <p className="mt-2 max-w-[304px] pf-fs-13 leading-relaxed text-[var(--pf-i-60)]">
-                {step.desc}
-              </p>
-              {active === 1 && (
-                <button aria-label="连不上？看排查"
-                  type="button"
-                  onClick={onOpenConnectHelp}
-                  className="mt-2.5 inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--pf-bg-5)] px-3 pf-fs-12 font-medium text-[var(--pf-i-60)] active:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
-                >
-                  <Question size={14} aria-hidden="true" />
-                  排查
-                </button>
-              )}
+              <div className="pf-guide-copy">
+                <div className="pf-guide-count pf-fs-13">
+                  <strong>{String(active + 1).padStart(2, "0")}</strong>
+                  <span className="text-[var(--pf-i-35)]">/</span>
+                  {String(steps.length).padStart(2, "0")}
+                  {step.done && (
+                    <span className="ml-1 inline-flex items-center gap-1 text-[var(--pf-ok)]">
+                      <CheckCircle weight="fill" size={16} aria-hidden="true" />
+                      已完成
+                    </span>
+                  )}
+                </div>
+                <h2 className="pf-fs-24 font-bold tracking-tight leading-snug">{step.title}</h2>
+                <p className="pf-fs-15 text-[var(--pf-muted)]">{step.desc}</p>
+                {active === 1 && (
+                  <button
+                    aria-label="连不上？看排查"
+                    type="button"
+                    onClick={onOpenConnectHelp}
+                    className="mt-1 inline-flex min-h-[44px] items-center gap-1.5 rounded-full px-3 pf-fs-14 font-medium text-[var(--pf-primary)] active:opacity-60"
+                  >
+                    <Question size={17} weight="bold" aria-hidden="true" />
+                    连接排查
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
       </BoundedScroll>
 
-      <div className="relative flex shrink-0 items-center gap-3 bg-[var(--pf-page)] px-7 pt-3 pb-4 safe-bottom">
+      <div className="relative shrink-0 bg-[var(--pf-page)] safe-bottom">
         <div
           className="pointer-events-none absolute -top-6 left-0 right-0 h-6"
           style={{
@@ -280,25 +285,29 @@ export function OnboardingGuideWizard({
           }}
         />
 
-        {active > 0 && (
-          <button
-            type="button"
-            onClick={() => goTo(active - 1)}
-            aria-label="上一步"
-            className="flex size-[52px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] active:bg-[var(--pf-bg-10)] focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
-          >
-            <CaretLeft size={20} weight="bold" aria-hidden="true" />
-          </button>
-        )}
-        <PfButton
-          size="lg"
-          fullWidth={active === 0}
-          className={active > 0 ? "flex-1" : undefined}
-          onClick={handlePrimary}
-          disabled={openingSettings}
-        >
-          {openingSettings ? "打开中" : primaryLabel}
-        </PfButton>
+        <div className="pf-guide-page">
+          <div className="pf-guide-footer flex items-center gap-3">
+            {active > 0 && (
+              <button
+                type="button"
+                onClick={() => goTo(active - 1)}
+                aria-label="上一步"
+                className="flex size-[52px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--pf-bg-5)] text-[var(--pf-i-75)] active:bg-[var(--pf-bg-10)] focus-visible:outline-2 focus-visible:outline-[var(--pf-primary)]"
+              >
+                <CaretLeft size={20} weight="bold" aria-hidden="true" />
+              </button>
+            )}
+            <PfButton
+              size="lg"
+              fullWidth={active === 0}
+              className={active > 0 ? "flex-1" : undefined}
+              onClick={handlePrimary}
+              disabled={openingSettings}
+            >
+              {openingSettings ? "打开中" : primaryLabel}
+            </PfButton>
+          </div>
+        </div>
       </div>
     </div>
   )

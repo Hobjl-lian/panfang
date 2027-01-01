@@ -1290,19 +1290,27 @@ fn wearable_family_key(name: &str, model: &str) -> Option<String> {
     }
 
     let hardware_code = crate::bridge::xiaomi_hardware_device_code(model, "")
-        .or_else(|| crate::bridge::xiaomi_hardware_device_code(name, ""));
+        .or_else(|| crate::bridge::xiaomi_hardware_device_code(name, ""))
+        .or_else(|| crate::bridge::xiaomi_watch_name_code(&compact));
     let hardware_family = match hardware_code {
         Some("xmb9") => Some("mi-band-9"),
         Some("xmb9p") => Some("mi-band-9-pro"),
         Some("xmb10") => Some("mi-band-10"),
+        Some("xmb10nfc") => Some("mi-band-10-nfc"),
         Some("xmb10p") => Some("mi-band-10-pro"),
         Some("xmb11") => Some("mi-band-11"),
+        Some("xmb11nfc") => Some("mi-band-11-nfc"),
         Some("xmrw5") => Some("redmi-watch-5"),
         Some("xmrw5xring") => Some("redmi-watch-5-esim"),
         Some("xmrw6") => Some("redmi-watch-6"),
         Some("xmws3") => Some("xiaomi-watch-s3"),
         Some("xmws4") => Some("xiaomi-watch-s4"),
+        Some("xmws441") => Some("xiaomi-watch-s4-41mm"),
+        Some("xmws4xring") => Some("xiaomi-watch-s4-xring"),
+        Some("xmws4sport") => Some("xiaomi-watch-s4-sport"),
         Some("xmws5") => Some("xiaomi-watch-s5"),
+        Some("xmws541") => Some("xiaomi-watch-s5-41mm"),
+        Some("xmw5") => Some("xiaomi-watch-5"),
         _ => None,
     };
     if let Some(family) = hardware_family {
@@ -1354,6 +1362,8 @@ fn wearable_family_key(name: &str, model: &str) -> Option<String> {
     if let Some(num) = extract_series_number(&compact, &["小米手环", "xiaomismartband", "mismartband", "xiaomiband", "miband", "smartband"]) {
         return Some(if is_pro {
             format!("mi-band-{num}-pro")
+        } else if matches!(num.as_str(), "10" | "11") && compact.contains("nfc") {
+            format!("mi-band-{num}-nfc")
         } else if is_active {
             format!("mi-band-{num}-active")
         } else {
@@ -1638,7 +1648,13 @@ mod tests {
             ("miwear.watch.o66lj", "Xiaomi Smart Band 10", "mi-band-10"),
             ("miwear.watch.p67tc", "Xiaomi Smart Band 10 Pro", "mi-band-10-pro"),
             ("miwear.watch.q66ys", "小米手环 11 原神版", "mi-band-11"),
-            ("miwear.watch.n62s", "Xiaomi Watch S3", "xiaomi-watch-s3"),
+            ("miwear.watch.n62s", "Xiaomi Watch S4 Sport", "xiaomi-watch-s4-sport"),
+            ("M2456B1", "小米手环 10 NFC", "mi-band-10-nfc"),
+            ("miwear.watch.q66nfc", "Xiaomi Smart Band 11 NFC", "mi-band-11-nfc"),
+            ("miwear.watch.o63", "Xiaomi Watch S4 41mm", "xiaomi-watch-s4-41mm"),
+            ("miwear.watch.o62m", "小米手表 S4 eSIM 15周年纪念版", "xiaomi-watch-s4-xring"),
+            ("miwear.watch.q63", "小米 Watch S5 41 mm", "xiaomi-watch-s5-41mm"),
+            ("miwear.watch.o61", "Xiaomi Watch 5", "xiaomi-watch-5"),
             ("mijia.watch.o62", "Xiaomi Watch S4", "xiaomi-watch-s4"),
             ("miwear.watch.p62lte", "小米 Watch S5", "xiaomi-watch-s5"),
             ("miwear.watch.o65cn", "REDMI Watch 5", "redmi-watch-5"),
@@ -1649,8 +1665,7 @@ mod tests {
         }
         assert_eq!(wearable_family_key("小米手环 10", "mijia.watch.o62").as_deref(), Some("xiaomi-watch-s4"));
         assert_eq!(wearable_family_key("q66ys", "").as_deref(), Some("mi-band-11"));
-        assert_eq!(wearable_family_key("", "miwear.watch.o61"), None);
-        assert_eq!(wearable_family_key("", "miwear.watch.q63"), None);
+        assert_eq!(wearable_family_key("Xiaomi Watch S5", "miwear.watch.q63").as_deref(), Some("xiaomi-watch-s5-41mm"));
     }
 
     #[test]

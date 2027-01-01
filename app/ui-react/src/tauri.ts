@@ -1,3 +1,4 @@
+import { diagnosticText } from "./app/diagnosticPrivacy.ts";
 import type { ResourcePluginExt } from "./plugin/types";
 
 /**
@@ -13,6 +14,25 @@ import type { ResourcePluginExt } from "./plugin/types";
  */
 
 type InvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<any>;
+/** 老端没有摘要命令时保留作品入口。首页不能为查数量回退到带缩略图的完整列表。 */
+export async function projectOverview<T>(invoke: InvokeFn, kind: "video" | "depth") {
+  const command = kind === "video" ? "video_projects_overview" : "depth_projects_count";
+  try {
+    const data = await invoke(command);
+    if (!Number.isSafeInteger(data?.count) || data.count < 0 ||
+        (kind === "video" && !Array.isArray(data.items))) return null;
+    return { count: data.count as number, items: (data.items ?? []) as T[], read_errors: data.read_errors };
+  } catch (error) {
+    if (/not found|unknown command|unsupported|not implemented|未找到命令/i.test(String(error))) return null;
+    throw error;
+  }
+}
+
+export async function launchQuickApp(deviceAddr: string, packageName: string) {
+  if (!invoke) throw new Error("请在盘坊客户端打开快应用");
+  await invoke("quickapp_launch", { deviceAddr, packageName });
+}
+
 type ListenFn = (
   event: string,
   handler: (ev: { payload: any }) => void,
@@ -35,17 +55,27 @@ export const hasTauri: boolean = typeof g?.core?.invoke === "function";
 const nativeInvoke = hasTauri ? g!.core!.invoke! : null;
 export const invoke: InvokeFn | null = nativeInvoke
   ? (command, args) => nativeInvoke(command, args).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Command rejected";
-    if (!command.startsWith("diag_") && !(command === "device_connect" && message === "CONNECT_CANCELLED")) {
-      void nativeInvoke("diag_ui_error", {
-        kind: "bridge_rejection",
-        command,
-        message: message.slice(0, 1600),
-      }).catch(() => undefined);
-    }
+    try {
+      const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Command rejected";
+      if (!command.startsWith("diag_") && !(command === "device_connect" && message === "CONNECT_CANCELLED")) {
+        const order = typeof args?.outTradeNo === "string" ? args.outTradeNo : undefined;
+        void sendDiagnostic("diag_ui_error", {
+          kind: "bridge_rejection",
+          command,
+          message: diagnosticText(message, order).slice(0, 1600),
+        });
+      }
+    } catch { /* 诊断副本不能改变业务命令的原始失败 */ }
     throw error;
   })
   : null;
+
+// 直接走原始通道，诊断本身的同步异常和异步拒绝都不能再次进入错误捕获。
+export async function sendDiagnostic(command: "diag_report" | "diag_ui_error", args: Record<string, unknown>) {
+  try {
+    await nativeInvoke?.(command, args);
+  } catch { /* 诊断不可用时不影响原操作 */ }
+}
 
 /** Tauri 事件监听（浏览器里为 null） */
 export const listen: ListenFn | null =
@@ -460,7 +490,7 @@ export interface GenPlan {
    * none = 这个表盘本来就没配方案（走本地通用方案）；network = 取不到且无缓存；
    * mismatch = 有方案但画布对不上；bad = 方案内容/表盘 id 有问题。
    */
-  code?: "none" | "network" | "mismatch" | "bad";
+  code?: "none" | "network" | "mismatch" | "bad" | "assets";
 }
 
 /**
@@ -696,6 +726,7 @@ export interface MarketTrialFile {
 }
 
 export interface MarketTrialManifest {
+  compatible_devices?: string[] | null;
   formalVariantId?: string;
   ext?: ResourcePluginExt | null;
   productId: string;
@@ -720,7 +751,14 @@ export interface TrialSelection {
 /** `market_list` 返回的一个表盘 */
 export type ResourceKind = "watchface" | "quickapp" | "native_bin" | "canopus_module" | "resource_pack";
 
-export interface FirmwareResource {
+export interface PhotoDetection {
+  supportsPhoto?: boolean;
+  supports_photo?: boolean;
+  securityDisabled?: boolean;
+  security_disabled?: boolean;
+}
+export interface FirmwareResource extends PhotoDetection {
+  compatible_devices?: string[] | null;
   kind?: ResourceKind | "free" | "paid" | null;
   resource_kind?: ResourceKind | null;
   resourceKind?: ResourceKind | null;
@@ -740,6 +778,7 @@ export interface FirmwareResource {
 
 export interface MarketGalleryItem {
   url: string;
+  thumb_url?: string;
   w: number;
   h: number;
 }
@@ -801,6 +840,9 @@ export async function fetchResourceChangelogs(query: ResourceChangelogQuery): Pr
 }
 
 export interface MarketFace extends FirmwareResource {
+  animationUrl?: string;
+  categories?: { styles?: string[]; features?: string[]; appCategories?: string[]; gamePlays?: string[] };
+  surgeScore?: number;
   officialComponent?: {
     component: "canopus" | "corona";
     managerVersion?: string;
@@ -831,7 +873,7 @@ export interface MarketFace extends FirmwareResource {
   device?: string | null;
   /** 服务端从 .bin 内嵌预览解出来的封面（PNG，含原始圆角） */
   coverUrl: string;
-  /** 快应用界面预览图画廊（服务端已按当前设备画布尺寸精确筛选） */
+  /** 作品共用的已发布画廊，支持混合尺寸，保留作者排序 */
   gallery?: MarketGalleryItem[];
   /** 付费表盘动态展柜清单 URL（仅已有展柜素材的付费表盘返回；免费表盘为空） */
   showcaseUrl?: string | null;
@@ -872,6 +914,8 @@ export interface MarketFace extends FirmwareResource {
   listPrice?: string | null;
   /** 带「会员尊享」标签：8 元及以上会员 0 元，6 元会员按原价 */
   memberOnly?: boolean;
+  /** 当前设备行维护期间不提供更新。 */
+  maintenance?: boolean;
   /** 本机装过这个设备行 */
   installed?: boolean;
   /** 装过，且服务端内容已变（可更新） */
@@ -886,13 +930,13 @@ export interface MarketFace extends FirmwareResource {
   /** 第三方来源署名（详情页「作者 · 来自 AstroBox」） */
   sourceLabel?: string | null;
   size?: number;
-  /** 上架时间（秒级时间戳）：用于推流的新品加权（14 天内） */
+  /** 上架时间（秒级时间戳） */
   createdAt?: number;
-  /** 下载量：用于推流的热度加权 */
+  listedAt?: number;
   downloads?: number;
+  /** 服务端提供的参考值 */
   orderScore?: number;
   downloadScore?: number;
-  /** 人工排序：负数 = 置顶（推流里给最高权重） */
   sortOrder?: number;
 }
 
@@ -903,7 +947,73 @@ export interface MarketBanner {
   linkUrl?: string | null;
 }
 
+export interface FeaturedBanner extends MarketBanner {
+  title?: string;
+  subtitle?: string;
+  imageMode?: "full" | "layered";
+  targetType?: "url" | "workbench_video" | "workbench_depth" | "workbench_album" | "market_category" | "market_quick" | "market_face" | "ranking";
+  targetId?: string;
+  vendor?: string;
+  sortOrder?: number;
+}
+
+export interface MarketHome {
+  configRevision?: number;
+  banners: FeaturedBanner[];
+  taxonomy?: Record<string, Array<{code:string; label:string}>>;
+}
+
+export interface MarketOrderRequest {
+  scene: "home_curation" | "feed" | "ranking" | "photo";
+  w?: number;
+  h?: number;
+  app?: string;
+  vendor?: string;
+  model?: string;
+  device?: string;
+  member?: string;
+  deviceCode?: string;
+  deviceFirmware?: string;
+  previewUnconnected?: boolean;
+  channel?: "watchface" | "app" | "ext_theme" | "plugin";
+  code?: string;
+  dim?: number;
+  zone?: string;
+  apiLevel?: number;
+  ownedProductIds?: string[];
+  installedPackages?: string[];
+  ownedKeys?: string[];
+  editableKeys?: string[];
+}
+
+export interface FeaturedShelfOrder {
+  section: "watchface" | "app";
+  code: string;
+  title: string;
+  ids: string[];
+  pinned?: boolean;
+}
+
+export interface MarketOrder {
+  shelves?: FeaturedShelfOrder[];
+  nextTransitionAt?: number | null;
+  configRevision: number;
+  orderRevision: string | number;
+  featured?: Record<string, string[]>;
+  categoryPreviews?: Record<string, Record<string, string[]>>;
+  dynamicIds?: string[];
+  ids?: string[];
+  homeKeys?: string[];
+  catalogKeys?: string[];
+}
+
+export async function marketOrder(request: MarketOrderRequest): Promise<MarketOrder> {
+  if (!invoke) throw new Error("集市服务不可用");
+  return invoke("market_order", { request });
+}
+
 export interface MarketList {
+  configRevision?: number;
   hasCanopusModules?: boolean;
   hasResourcePacks?: boolean;
   offset?: number;

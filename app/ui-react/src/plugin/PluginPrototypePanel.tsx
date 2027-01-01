@@ -312,7 +312,7 @@ export function PluginPrototypePanel({ onBack, onToast }: PluginPrototypePanelPr
     });
     const unsubProgress = subscribePluginProgress((ev) => {
       setProgressNote(
-        `${ev.plugin} · ${ev.stage}${ev.detail ? `（${ev.detail}）` : ""}`,
+        `${ev.plugin}，${ev.stage}${ev.detail ? `（${ev.detail}）` : ""}`,
       );
     });
     const unsubLifecycle = subscribePluginWebViewLifecycle((ev) => {
@@ -688,7 +688,7 @@ export function PluginPrototypePanel({ onBack, onToast }: PluginPrototypePanelPr
                   key={idx}
                   className="pf-fs-12 text-[var(--pf-danger)] leading-relaxed [overflow-wrap:anywhere]"
                 >
-                  • {err}
+                  {err}
                 </p>
               ))}
             </div>
@@ -1067,7 +1067,7 @@ export function PluginPrototypePanel({ onBack, onToast }: PluginPrototypePanelPr
                                 >
                                   <span>{rule.name_zh}</span>
                                   <span className="opacity-75 pf-fs-11">
-                                    · {meta.shortLabel}
+                                   ，{meta.shortLabel}
                                   </span>
                                 </span>
                               );

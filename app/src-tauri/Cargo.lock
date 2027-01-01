@@ -10122,7 +10122,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wf_installer"
-version = "0.6.2"
+version = "0.6.8"
 dependencies = [
  "account",
  "aes-gcm",
@@ -10132,6 +10132,7 @@ dependencies = [
  "base64 0.22.1",
  "bluetooth",
  "btclassic-spp",
+ "chrono",
  "cipher 0.4.4",
  "connkeep",
  "corelib",
@@ -10139,6 +10140,7 @@ dependencies = [
  "frontbridge",
  "hex",
  "hkdf",
+ "iana-time-zone",
  "image",
  "inappbrowser",
  "jni 0.21.1",
@@ -10172,6 +10174,7 @@ dependencies = [
  "uuid",
  "vivo-msgpack",
  "x25519-dalek",
+ "zeroize",
  "zip 0.6.6",
 ]
 

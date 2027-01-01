@@ -25,6 +25,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::bridge::AppState;
 
+mod batch;
+
 /// 密钥包裹的 KDF 上下文，必须与服务端一致（`server/src/crypto.rs`）
 const WRAP_INFO: &[u8] = b"wf-cek-wrap-v1";
 const SESSION_INFO: &[u8] = b"wf-session-v1";
@@ -82,7 +84,10 @@ fn pooled_http(gzip: bool) -> Result<reqwest::Client> {
     static JSON: Pool = OnceLock::new();
     let pool = if gzip { &JSON } else { &RAW };
     let res = pool.get_or_init(|| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("X-Panfang-Capabilities", reqwest::header::HeaderValue::from_static("runtime-min-v1,paid-supplement-v1"));
         reqwest::Client::builder()
+            .default_headers(headers)
             .gzip(gzip)
             .user_agent(concat!("Panfang/", env!("CARGO_PKG_VERSION"), " (watchface-installer)"))
             .timeout(std::time::Duration::from_secs(120))
@@ -121,6 +126,11 @@ pub struct Ctx {
     pub pub_b64: String,
     pub fp: String,
     pub session: Option<Session>,
+    // 只存在于当前进程。新尝试、订单认领和退出都会使上一轮回执失效。
+    delivery_session: uuid::Uuid,
+    binding_revision: u64,
+    oauth_state: Option<String>,
+    pending_session: Option<Session>,
 }
 
 impl Ctx {
@@ -179,6 +189,10 @@ impl Ctx {
             pub_b64,
             fp,
             session: None,
+            delivery_session: uuid::Uuid::new_v4(),
+            binding_revision: 0,
+            oauth_state: None,
+            pending_session: None,
         };
         ctx.session = ctx.load_session();
         ctx
@@ -217,13 +231,67 @@ impl Ctx {
                 .map_err(|_| anyhow!("登录态加密失败"))?,
         );
         atomic_write(&self.dir.join("session.enc"), &out)?;
+        if self.token() != Some(s.license_token.as_str()) {
+            self.revoke_deliveries();
+        }
         self.session = Some(s);
         Ok(())
     }
 
-    pub fn clear_session(&mut self) {
-        let _ = std::fs::remove_file(self.dir.join("session.enc"));
+    fn reset_binding(&mut self) -> u64 {
+        self.binding_revision += 1;
+        self.oauth_state = None;
+        self.pending_session = None;
+        self.binding_revision
+    }
+
+    fn check_binding(&self, attempt: u64) -> Result<()> {
+        if attempt != self.binding_revision || attempt == 0 {
+            bail!("绑定流程已结束，请重新授权");
+        }
+        Ok(())
+    }
+
+    fn cancel_binding(&mut self, attempt: u64) {
+        if self.binding_revision == attempt {
+            self.reset_binding();
+        }
+    }
+
+    fn stage_binding(&mut self, attempt: u64, session: Session) -> Result<()> {
+        self.check_binding(attempt)?;
+        self.pending_session = Some(session);
+        self.oauth_state = None;
+        Ok(())
+    }
+
+    fn confirm_binding(&mut self, attempt: u64) -> Result<Value> {
+        self.check_binding(attempt)?;
+        let s = self.pending_session.as_ref().ok_or_else(|| anyhow!("请先完成授权"))?.clone();
+        self.save_session(s.clone()).map_err(|_| anyhow!("本机保存失败，请检查存储空间后重试"))?;
+        self.reset_binding();
+        Ok(json!({
+            "bound": true, "afdian_bound": true, "display": s.display,
+            "afdian_user_id": s.afdian_user_id, "afdian_name": s.afdian_name,
+            "expires_at": s.expires_at,
+        }))
+    }
+
+    fn revoke_deliveries(&mut self) {
+        let old = std::mem::replace(&mut self.delivery_session, uuid::Uuid::new_v4());
+        crate::plugin::revoke_deliveries(old);
+    }
+
+    fn clear_session(&mut self) -> Result<()> {
+        self.revoke_deliveries();
+        self.reset_binding();
+        if let Err(e) = std::fs::remove_file(self.dir.join("session.enc")) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                bail!("本机登录信息未清除，请重试退出");
+            }
+        }
         self.session = None;
+        Ok(())
     }
 
     /// 登录态是否可用（未过期）
@@ -302,20 +370,35 @@ fn installed_package_key(p: &InstalledPackage) -> String {
 // 旧账没有设备标识，只接受这台设备留档与安装指纹一致的表盘。
 // 留档不会跟随卸载删除，因此每台设备只迁移一次，后续完全以分渠道记录为准。
 fn migrate_legacy_installs(state: &AppState, addr: &str) {
-    if addr.trim().is_empty() { return; }
-    let dir = dir_of(state);
+    let _ = migrate_legacy_in(&dir_of(state), addr);
+}
+
+// 账本不可读时整批暂缓。单个留档异常只重试该项，不阻塞已核实的其他安装记录。
+fn migrate_legacy_in(dir: &Path, addr: &str) -> Result<()> {
+    if addr.trim().is_empty() { return Ok(()); }
     let device = crate::market::device_key(addr);
     let marker = dir.join(format!("migrated-{device}"));
-    if marker.exists() { return; }
-    let Some(root) = dir.parent() else { return; };
+    if marker.try_exists()? { return Ok(()); }
+    let Some(root) = dir.parent() else { return Ok(()); };
     let mac: String = addr.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let archive = root.join("watchface_archive").join(mac);
     let mut imported = Vec::new();
-    for rec in load_installs(&dir).into_iter().filter(|r| r.device.is_empty()) {
+    let records = crate::market::read_records::<InstallRecord>(&installs_path(dir))?;
+    let market = root.join("market");
+    let excluded = crate::market::legacy_exclusions(&market, &marker, &device)?;
+    let mut complete = true;
+    for rec in records.into_iter().filter(|r| r.device.is_empty()) {
         for id in &rec.dials {
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) { continue; }
-            let Ok(raw) = std::fs::read(archive.join(format!("{id}.bin"))) else { continue; };
-            let Ok(bytes) = open_archive(&dir, &raw) else { continue; };
+            if id.is_empty() || excluded.contains(id) || !id.bytes().all(|b| b.is_ascii_alphanumeric()) { continue; }
+            let raw = match std::fs::read(archive.join(format!("{id}.bin"))) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => { complete = false; continue; }
+                Ok(raw) => raw,
+            };
+            let Ok(bytes) = open_archive(dir, &raw) else {
+                complete = false;
+                continue;
+            };
             let sha = sha256_hex(&bytes);
             let package = rec.packages.iter().find(|p| p.watchface_id == *id);
             let matches = match package {
@@ -332,9 +415,8 @@ fn migrate_legacy_installs(state: &AppState, addr: &str) {
             });
         }
     }
-    if crate::market::import_legacy(state, imported) {
-        let _ = atomic_write(&marker, &[]);
-    }
+    crate::market::import_legacy(&market, &marker, imported, complete)?;
+    Ok(())
 }
 
 /// 逐包比较：返回与 `latest` 一一对应的 `(needs_update, is_new)`。
@@ -364,13 +446,6 @@ fn package_flags(latest: &[Value], installed: &[InstalledPackage]) -> Vec<(bool,
 
 fn installs_path(dir: &Path) -> PathBuf {
     dir.join("installs.json")
-}
-
-fn load_installs(dir: &Path) -> Vec<InstallRecord> {
-    std::fs::read(installs_path(dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<InstallRecord>>(&b).ok())
-        .unwrap_or_default()
 }
 
 /// 版本内容指纹：按文件顺序把各包 `sha256_plain` 用 `|` 连起来再 sha256。
@@ -405,7 +480,7 @@ fn dir_of(state: &AppState) -> PathBuf {
         .join("paid")
 }
 
-fn with_ctx<T>(state: &AppState, f: impl FnOnce(&mut Ctx) -> Result<T>) -> Result<T> {
+pub(crate) fn with_ctx<T>(state: &AppState, f: impl FnOnce(&mut Ctx) -> Result<T>) -> Result<T> {
     let m = ctx(&dir_of(state));
     let mut g = m.lock();
     let c = g.as_mut().ok_or_else(|| anyhow!("付费模块未初始化"))?;
@@ -552,7 +627,7 @@ async fn get_json(base: &str, path: &str, token: Option<&str>) -> Result<Value> 
     get_json_url(&url, token, "请求失败").await
 }
 
-fn wearable_id(info: &Value, vivo: bool) -> Option<String> {
+pub(crate) fn wearable_id(info: &Value, vivo: bool) -> Option<String> {
     let raw = info["serialNumber"].as_str().or_else(|| info["serial_number"].as_str())?;
     let sn = raw.trim().to_ascii_uppercase();
     if !(6..=96).contains(&sn.len()) || !sn.bytes().all(|b| b.is_ascii_graphic())
@@ -573,6 +648,59 @@ pub async fn paid_wearables(state: tauri::State<'_, AppState>) -> Result<Value, 
 }
 
 /// 每次插件接管付费作品前在线核对。只用当前连接实际返回的设备身份和固件。
+#[derive(Clone)]
+pub(crate) struct DeliverySession {
+    pub(crate) session: uuid::Uuid,
+    pub(crate) request: Value,
+}
+
+impl DeliverySession {
+    fn current(&self, ctx: &Ctx) -> bool {
+        self.session == ctx.delivery_session && ctx.token().is_some()
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        if CTX
+            .get()
+            .is_some_and(|ctx| ctx.lock().as_ref().is_some_and(|c| self.current(c)))
+        {
+            Ok(())
+        } else {
+            Err("账号已变化，请重新同步已购资源".into())
+        }
+    }
+
+    pub(crate) async fn recheck(&self) -> Result<(), String> {
+        let changed = "作品授权或安装配置已变化，请重新确认";
+        let (base, token) = {
+            let guard = CTX.get().ok_or(changed)?.lock();
+            let c = guard.as_ref().filter(|c| self.current(c)).ok_or(changed)?;
+            (c.base.clone(), c.token().ok_or(changed)?.to_owned())
+        };
+        const ROUTE: &str = "/v1/plugin-install/authorize";
+        let response = http()
+            .map_err(|_| changed)?
+            .post(format!("{}{ROUTE}", base.trim_end_matches('/')))
+            .header("X-Panfang-App-Version", PLUGIN_RESOURCE_CLIENT_VERSION)
+            .timeout(DOWNLOAD_IDLE_LIMIT)
+            .bearer_auth(token)
+            .json(&self.request)
+            .send()
+            .await
+            .map_err(|_| "无法联网复核已购权益")?;
+        let reply = read_download_authorization(response, ROUTE)
+            .await
+            .map_err(|_| changed)?;
+        if reply["ok"] != true
+            || reply["product_id"] != self.request["product_id"]
+            || reply["delivery_config_digest"] != self.request["verify_config"]
+        {
+            return Err(changed.into());
+        }
+        self.verify()
+    }
+}
+
 #[tauri::command]
 pub async fn paid_plugin_authorize(
     window: tauri::WebviewWindow,
@@ -586,48 +714,76 @@ pub async fn paid_plugin_authorize(
     prepare_only: bool,
     delivery_permit: Option<String>,
 ) -> Result<Value, String> {
-    if window.label() != "main" || product_id.trim().is_empty() || plugin_id.trim().is_empty()
+    if window.label() != "main"
+        || product_id.trim().is_empty()
+        || plugin_id.trim().is_empty()
         || device_code.trim().is_empty()
     {
         return Err("请从作品详情重新确认安装".into());
     }
     let observed = crate::integrity::resource_check()?;
-    let (base, token, fp) = with_ctx(&state, |c| {
-        Ok((c.base.clone(), c.token().map(str::to_owned), c.fp.clone()))
-    }).map_err(|e| e.to_string())?;
+    let (base, token, fp, session) = with_ctx(&state, |c| {
+        Ok((
+            c.base.clone(),
+            c.token().map(str::to_owned),
+            c.fp.clone(),
+            c.delivery_session,
+        ))
+    })
+    .map_err(|e| e.to_string())?;
     let token = token.ok_or("请先登录并同步已购资源")?;
     let supervisor = crate::conn::get().ok_or("请先连接设备")?;
     let generation = supervisor.install_generation(&addr).ok_or("请先连接设备")?;
     let link = supervisor.install_link_started_at().ok_or("请先连接设备")?;
-    let verify = || {
-        if !supervisor.install_link_ready(&addr, generation)
-            || supervisor.install_link_started_at() != Some(link)
-        {
-            return Err("设备连接已变化，请重新确认安装".to_owned());
-        }
-        if !with_ctx(&state, |c| Ok(c.base == base && c.token() == Some(token.as_str())))
+    let verify =
+        || {
+            if !supervisor.install_link_ready(&addr, generation)
+                || supervisor.install_link_started_at() != Some(link)
+            {
+                return Err("设备连接已变化，请重新确认安装".to_owned());
+            }
+            if !with_ctx(&state, |c| {
+                Ok(c.delivery_session == session
+                    && c.base == base
+                    && c.token() == Some(token.as_str()))
+            })
             .map_err(|_| "无法确认登录状态")?
-        {
-            return Err("账号已变化，请重新同步已购资源".to_owned());
-        }
-        Ok(())
-    };
+            {
+                return Err("账号已变化，请重新同步已购资源".to_owned());
+            }
+            Ok(())
+        };
     if crate::vivo::is_vivo(&addr).await {
         return Err("当前插件安装仅支持小米设备".into());
     }
     let info = crate::bridge::device_get_data(addr.clone(), "info".into()).await?;
     let model = info["model"].as_str().unwrap_or_default();
-    let product = info["productDevice"].as_str().or_else(|| info["product_device"].as_str()).unwrap_or_default();
-    let firmware = info["firmwareVersion"].as_str().or_else(|| info["firmware_version"].as_str()).unwrap_or_default();
-    if (model.is_empty() && product.is_empty()) || firmware.is_empty()
-        || device_firmware.as_deref().is_some_and(|f| !f.is_empty() && f != firmware)
-        || device_model.as_deref().is_some_and(|m| !m.is_empty() && m != model && m != product &&
-            crate::bridge::xiaomi_hardware_device_code(m, "") != Some(&device_code))
+    let product = info["productDevice"]
+        .as_str()
+        .or_else(|| info["product_device"].as_str())
+        .unwrap_or_default();
+    let firmware = info["firmwareVersion"]
+        .as_str()
+        .or_else(|| info["firmware_version"].as_str())
+        .unwrap_or_default();
+    if (model.is_empty() && product.is_empty())
+        || firmware.is_empty()
+        || device_firmware
+            .as_deref()
+            .is_some_and(|f| !f.is_empty() && f != firmware)
+        || device_model.as_deref().is_some_and(|m| {
+            !m.is_empty()
+                && m != model
+                && m != product
+                && crate::bridge::xiaomi_hardware_device_code(m, "") != Some(&device_code)
+        })
     {
         return Err("暂时无法确认设备型号和固件，请重连后再试".into());
     }
     let target = crate::bridge::FirmwareTarget {
-        device_code: device_code.clone(), model: model.into(), product_device: product.into(),
+        device_code: device_code.clone(),
+        model: model.into(),
+        product_device: product.into(),
         firmware_version: firmware.into(),
     };
     if crate::bridge::xiaomi_hardware_device_code(model, product) != Some(&device_code) {
@@ -636,28 +792,65 @@ pub async fn paid_plugin_authorize(
     let digest = wearable_id(&info, false).ok_or("无法确认穿戴设备身份，请重新连接")?;
     verify()?;
     const ROUTE: &str = "/v1/plugin-install/authorize";
-    let response = http().map_err(|e| e.to_string())?
+    let mut request = json!({
+        "product_id":product_id, "plugin_id":plugin_id, "prepare_only":prepare_only,
+        "device_code":device_code, "device_model":target.download_device_model(),
+        "device_firmware":firmware, "wearable_digest":digest, "device_fp":fp,
+        "debugger_observed":observed, "delivery_permit":delivery_permit,
+    });
+    let response = http()
+        .map_err(|e| e.to_string())?
         .post(format!("{}{ROUTE}", base.trim_end_matches('/')))
         .header("X-Panfang-App-Version", PLUGIN_RESOURCE_CLIENT_VERSION)
         .timeout(DOWNLOAD_IDLE_LIMIT)
         .bearer_auth(&token)
-        .json(&json!({
-            "product_id": product_id,
-            "plugin_id": plugin_id,
-            "prepare_only": prepare_only,
-            "device_code": device_code,
-            "device_model": target.download_device_model(),
-            "device_firmware": firmware,
-            "wearable_digest": digest,
-            "device_fp": fp,
-            "debugger_observed": observed,
-            "delivery_permit": delivery_permit,
-        }))
-        .send().await.map_err(|_| "无法联网核对已购权益，请稍后重试")?;
-    let permit = read_download_authorization(response, ROUTE).await.map_err(|e| e.to_string())?;
+        .json(&request)
+        .send()
+        .await
+        .map_err(|_| "无法联网核对已购权益，请稍后重试")?;
+    let mut permit = read_download_authorization(response, ROUTE)
+        .await
+        .map_err(|e| e.to_string())?;
     verify()?;
-    if permit["ok"] != true || permit["product_id"] != product_id || permit["plugin_id"] != plugin_id {
+    if permit["ok"] != true
+        || permit["product_id"] != product_id
+        || permit["plugin_id"] != plugin_id
+    {
         return Err("作品或插件授权信息已变化，请刷新后重试".into());
+    }
+    if !prepare_only {
+        let identity = crate::plugin::PaidPlugin::capture(&permit).await?;
+        let device = supervisor.plugin_link(&addr)?;
+        verify()?;
+        request["prepare_only"] = json!(true);
+        request.as_object_mut().unwrap().remove("delivery_permit");
+        request["verify_config"] = permit["delivery_config_digest"].clone();
+        let binding = DeliverySession { session, request };
+        // 签发与退出使用同一把锁，避免旧请求在清空授权后写回。
+        let id = with_ctx(&state, |ctx| {
+            if !binding.current(ctx) {
+                bail!("账号已变化，请重新同步已购资源");
+            }
+            crate::plugin::issue_module_delivery(
+                &permit,
+                device,
+                device_code,
+                firmware,
+                identity,
+                binding,
+            )
+            .map_err(anyhow::Error::msg)
+        })
+        .map_err(|e| e.to_string())?;
+        if let Some(ext) = permit["ext"].as_object_mut() {
+            ext.remove("installData");
+            if let Some(nested) = ext.get_mut("pluginInstall").and_then(Value::as_object_mut) {
+                nested.remove("data");
+                nested.remove("installData");
+            }
+        }
+        permit["paid_delivery_id"] = json!(id);
+        permit["module_delivery_id"] = json!(id);
     }
     Ok(permit)
 }
@@ -670,6 +863,19 @@ pub async fn me(base: &str, token: &str) -> Result<Value> {
 /// GET /v1/manifest —— 某设备行的版本清单
 pub async fn manifest(base: &str, token: &str, product_id: &str, variant_id: &str) -> Result<Value> {
     manifest_for_device(base, token, product_id, variant_id, None).await
+}
+
+pub(crate) async fn paid_module_manifest(
+    state: &AppState, product: &str, variant: &str, device: &str,
+) -> Result<Value, String> {
+    let base = service_base(state)?;
+    let token = license_token(state).map_err(|e| e.to_string())?.ok_or("请先登录并同步已购资源")?;
+    let reply = manifest_for_device(&base, &token, product, variant, Some(device))
+        .await.map_err(|e| e.to_string())?;
+    if service_base(state)? != base || license_token(state).map_err(|e| e.to_string())?.as_ref() != Some(&token) {
+        return Err("账号已变化，请重新同步已购资源".into());
+    }
+    Ok(reply)
 }
 
 async fn manifest_for_device(base: &str, token: &str, product_id: &str, variant_id: &str, device: Option<&str>) -> Result<Value> {
@@ -686,6 +892,31 @@ async fn manifest_for_device(base: &str, token: &str, product_id: &str, variant_
     .await
 }
 
+// 只从当次下载授权读取，不接受前端入队参数或历史安装记录作为凭据。
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RuntimeMinRequirement {
+    #[serde(alias = "canopus_framework_revision")]
+    pub canopus_framework_revision: Option<u32>,
+    #[serde(alias = "corona_version")]
+    pub corona_version: Option<u32>,
+}
+
+impl RuntimeMinRequirement {
+    pub(crate) fn from_authorization(reply: &Value) -> Result<Self> {
+        let mut minimum = Self::default();
+        for source in [reply, &reply["file"]] {
+            if let Some(value) = source.get("min_runtime").or_else(|| source.get("minRuntime")).filter(|v| !v.is_null()) {
+                let req: Self = serde_json::from_value(value.clone())
+                    .map_err(|_| anyhow!("无法核实运行环境要求，请刷新作品后重试"))?;
+                minimum.canopus_framework_revision = minimum.canopus_framework_revision.max(req.canopus_framework_revision);
+                minimum.corona_version = minimum.corona_version.max(req.corona_version);
+            }
+        }
+        Ok(minimum)
+    }
+}
+
 pub(crate) async fn download_canopus(
     state: &AppState,
     resource: &str,
@@ -693,7 +924,7 @@ pub(crate) async fn download_canopus(
     target: &crate::bridge::FirmwareTarget,
     wearable: &Value,
     expected_kind: &str,
-) -> Result<(Vec<u8>, crate::market::MarketInstall), String> {
+) -> Result<(Vec<u8>, crate::market::MarketInstall, RuntimeMinRequirement), String> {
     let (base, token) = with_ctx(state, |context| {
         Ok((context.base.clone(), context.token().map(str::to_owned)))
     }).map_err(|e| e.to_string())?;
@@ -717,9 +948,9 @@ pub(crate) async fn download_canopus(
     let file_id = file["file_id"].as_str().ok_or("安装包缺少文件编号")?;
     let digest = validate_wearable_info(Ok(wearable.clone()), false)?;
     let (secret, fp, public) = device_identity(state).map_err(|e| e.to_string())?;
-    let bytes = fetch_decrypt(
+    let (bytes, minimum) = fetch_decrypt_checked(
         &base, &token, &secret, &fp, &public, "盘坊 App", file_id, Some(target),
-        Some(&target.device_code), Some(&digest), |_, _| {},
+        Some(&target.device_code), Some(&digest), None, |_, _| {},
     ).await.map_err(|e| e.to_string())?;
     if bytes.len() > cap {
         return Err("安装包大小无效".into());
@@ -730,7 +961,7 @@ pub(crate) async fn download_canopus(
         sha: sha256_hex(&bytes), version: version["version"].as_str().unwrap_or_default().into(),
         latest_sha: manifest_sha(files), ..Default::default()
     };
-    Ok((bytes, rec))
+    Ok((bytes, rec, minimum))
 }
 
 fn urlencode(s: &str) -> String {
@@ -760,7 +991,7 @@ pub(crate) fn unwrap_and_decrypt_owned(
     secret: &StaticSecret,
     key_wrap: &Value,
     file_nonce_b64: &str,
-    mut cipher: Vec<u8>,
+    cipher: Vec<u8>,
 ) -> Result<Vec<u8>> {
     let epk: [u8; 32] = b64d(key_wrap["epk"].as_str().unwrap_or_default())?
         .try_into()
@@ -774,13 +1005,13 @@ pub(crate) fn unwrap_and_decrypt_owned(
 
     let shared = secret.diffie_hellman(&PublicKey::from(epk));
     let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
-    let mut kek = [0u8; 32];
-    hk.expand(WRAP_INFO, &mut kek).map_err(|_| anyhow!("派生失败"))?;
+    let mut kek = zeroize::Zeroizing::new([0u8; 32]);
+    hk.expand(WRAP_INFO, &mut *kek).map_err(|_| anyhow!("派生失败"))?;
 
-    let cipher_kek = Aes256Gcm::new_from_slice(&kek).map_err(|e| anyhow!("AES: {e}"))?;
-    let cek = cipher_kek
+    let cipher_kek = Aes256Gcm::new_from_slice(&*kek).map_err(|e| anyhow!("AES: {e}"))?;
+    let cek = zeroize::Zeroizing::new(cipher_kek
         .decrypt(Nonce::from_slice(&wrap_nonce), Payload { msg: &wrapped, aad: &[] })
-        .map_err(|_| anyhow!("解不开密钥（设备不匹配？）"))?;
+        .map_err(|_| anyhow!("解不开密钥（设备不匹配？）"))?);
     if cek.len() != 32 {
         bail!("密钥长度异常");
     }
@@ -790,10 +1021,11 @@ pub(crate) fn unwrap_and_decrypt_owned(
         bail!("文件随机数异常");
     }
     let cipher_file = Aes256Gcm::new_from_slice(&cek).map_err(|e| anyhow!("AES: {e}"))?;
+    let mut cipher = zeroize::Zeroizing::new(cipher);
     cipher_file
-        .decrypt_in_place(Nonce::from_slice(&nonce), b"wf-file-v1", &mut cipher)
+        .decrypt_in_place(Nonce::from_slice(&nonce), b"wf-file-v1", &mut *cipher)
         .map_err(|_| anyhow!("文件解密失败"))?;
-    Ok(cipher)
+    Ok(std::mem::take(&mut *cipher))
 }
 
 /// 下载一个文件并解密（内存），校验后返回明文。
@@ -808,8 +1040,28 @@ pub async fn fetch_decrypt(
     firmware_target: Option<&crate::bridge::FirmwareTarget>,
     device_code: Option<&str>,
     wearable_digest: Option<&str>,
-    mut on_progress: impl FnMut(u64, u64),
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>> {
+    fetch_decrypt_checked(
+        base, token, secret, device_fp, device_pub_b64, device_name, file_id, firmware_target,
+        device_code, wearable_digest, None, on_progress,
+    ).await.map(|(bytes, _)| bytes)
+}
+
+async fn fetch_decrypt_checked(
+    base: &str,
+    token: &str,
+    secret: &StaticSecret,
+    device_fp: &str,
+    device_pub_b64: &str,
+    device_name: &str,
+    file_id: &str,
+    firmware_target: Option<&crate::bridge::FirmwareTarget>,
+    device_code: Option<&str>,
+    wearable_digest: Option<&str>,
+    expected_sha: Option<&str>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(Vec<u8>, RuntimeMinRequirement)> {
     let observed = crate::integrity::resource_check().map_err(anyhow::Error::msg)?;
     // Mint a fresh grant for each package. Never cache it in a manifest or a trace.
     let mut body = json!({
@@ -861,8 +1113,14 @@ pub async fn fetch_decrypt(
             anyhow!("download_authorize_request_failed: 获取下载凭证失败: {}", error.without_url())
         })?;
     let d = read_download_authorization(r, ROUTE).await?;
+    let minimum = RuntimeMinRequirement::from_authorization(&d)?;
     let url = authorized_download_url(&d, ROUTE)?;
     let sha_plain = d["file"]["sha256_plain"].as_str().unwrap_or_default().to_string();
+    // A package can change between reading the manifest and requesting this file.
+    // Check before downloading, then use the existing content verification below.
+    if expected_sha.is_some_and(|sha| sha != sha_plain) {
+        bail!(batch::CHANGED);
+    }
     let total = d["file"]["size"].as_u64().unwrap_or(0);
 
     // 2) 下载密文（流式，报进度）
@@ -876,7 +1134,7 @@ pub async fn fetch_decrypt(
     if !sha_plain.is_empty() && sha256_hex(&plain) != sha_plain {
         bail!("文件校验失败（内容与服务端不一致）");
     }
-    Ok(plain)
+    Ok((plain, minimum))
 }
 
 pub(crate) async fn read_download_authorization(
@@ -884,10 +1142,17 @@ pub(crate) async fn read_download_authorization(
     route: &str,
 ) -> Result<Value> {
     let status = response.status();
+    if status.as_u16() == 426 {
+        crate::integrity::request_upgrade();
+        bail!("client_upgrade_required");
+    }
     let body = response.bytes().await.map_err(|error| {
         crate::diag::trace::stage("download_authorize_body_failed", json!({
             "route": route, "http_status": status.as_u16(), "timeout": error.is_timeout(),
         }));
+        if error.is_timeout() {
+            return anyhow!("download_authorize_body_timeout: 读取下载凭证响应超时");
+        }
         anyhow!("download_authorize_body_failed: 读取下载凭证响应失败")
     })?;
     let data: Value = serde_json::from_slice(&body).map_err(|_| {
@@ -907,6 +1172,9 @@ pub(crate) async fn read_download_authorization(
         crate::diag::update_context("install", json!({
             "phase": "authorization", "http_status": status.as_u16(), "error_code": code,
         }));
+        if status.as_u16() == 403 && code.is_none() {
+            bail!("download_forbidden: HTTP 403");
+        }
         let message = api_error_text(&data, "获取下载凭证失败");
         bail!("{}", crate::diag::trace::safe_text(&message, 450));
     }
@@ -1014,6 +1282,7 @@ mod download_tests {
                 let headers = BufReader::new(&stream).lines()
                     .map(|line| line.unwrap().to_ascii_lowercase())
                     .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                assert!(headers.iter().any(|line| line == "x-panfang-capabilities: runtime-min-v1,paid-supplement-v1"));
                 assert_eq!(headers.iter().any(|line| line.starts_with("accept-encoding:")
                     && line.contains("gzip")), compressed);
                 // gzip-compressed empty JSON object.
@@ -1032,6 +1301,25 @@ mod download_tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn runtime_minimum_comes_from_flat_or_nested_download_authorization() {
+        let parse = |reply| RuntimeMinRequirement::from_authorization(&reply);
+        for reply in [json!({}), json!({"min_runtime":null}), json!({"file":{"min_runtime":{}}})] {
+            assert_eq!(parse(reply).unwrap(), RuntimeMinRequirement::default());
+        }
+        let expected = RuntimeMinRequirement { canopus_framework_revision: Some(3), corona_version: Some(7) };
+        for reply in [
+            json!({"min_runtime":{"canopusFrameworkRevision":3, "coronaVersion":7}}),
+            json!({"file":{"min_runtime":{"canopus_framework_revision":3, "corona_version":7}}}),
+            json!({"min_runtime":{"canopusFrameworkRevision":3}, "file":{"min_runtime":{"canopusFrameworkRevision":2, "coronaVersion":7}}}),
+        ] {
+            assert_eq!(parse(reply).unwrap(), expected);
+        }
+        for value in [json!(-1), json!(4294967296_u64), json!("3"), json!(1.5)] {
+            assert!(parse(json!({"min_runtime":{"coronaVersion":value}})).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn authorization_distinguishes_rejection_body_json_and_missing_url() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1040,6 +1328,8 @@ mod download_tests {
             for (status, body, missing_bytes) in [
                 ("429 Too Many Requests", r#"{"error":"download_burst_limited","message":"请稍后再试"}"#, 0),
                 ("403 Forbidden", r#"{"error":"wearable_limit"}"#, 0),
+                ("403 Forbidden", "{}", 0),
+                ("426 Upgrade Required", "not json", 0),
                 ("200 OK", "{}", 4),
                 ("200 OK", "{", 0),
                 ("200 OK", "{}", 0),
@@ -1056,7 +1346,8 @@ mod download_tests {
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         for code in [
-            "download_burst_limited", "wearable_limit", "download_authorize_body_failed",
+            "download_burst_limited", "wearable_limit", "download_forbidden", "client_upgrade_required",
+            "download_authorize_body_failed",
             "download_authorize_json_failed", "download_authorize_missing_url",
         ] {
             let response = client.get(&url).send().await.unwrap();
@@ -1067,6 +1358,28 @@ mod download_tests {
             assert!(!error.contains("private-query"));
         }
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn authorization_timeout_after_headers_keeps_timeout_guidance() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/market/download", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n").unwrap();
+            socket // 保持连接打开，只返回响应头。
+        });
+        let client = reqwest::Client::builder().no_proxy()
+            .read_timeout(std::time::Duration::from_millis(500)).build().unwrap();
+        let response = client.get(url).send().await.unwrap();
+        let _socket = server.join().unwrap();
+        let error = read_download_authorization(response, "/v1/market/download").await.unwrap_err();
+        assert!(error.to_string().starts_with("download_authorize_body_timeout:"));
     }
 
     #[tokio::test]
@@ -1210,10 +1523,10 @@ pub async fn paid_device_screen(
                 match crate::vivo::device_info(a).await {
                     Ok(info) => {
                         let m = info.get("model").and_then(Value::as_str).unwrap_or("");
-                        log::info!("[paid] vivo 设备型号 model={m}");
                         scr = vivo_model_screen(m);
+                        log::info!("[paid] vivo 读设备信息成功，匹配到屏幕规格={}", scr.is_some());
                     }
-                    Err(e) => log::warn!("[paid] 读 vivo 设备信息失败：{e:#}"),
+                    Err(_) => log::warn!("[paid] 读 vivo 设备信息失败"),
                 }
             }
         }
@@ -1242,6 +1555,11 @@ mod screen_tests {
             assert_eq!(answer["screen"], Value::Null, "{model} / {device}");
         }
         for (model, device, screen) in [
+            ("miwear.watch.q63", "Xiaomi Watch S5", [464, 464]),
+            ("Xiaomi Watch S5", "小米 Watch S5 41mm", [464, 464]),
+            ("Xiaomi Watch S5", "M2607W1", [464, 464]),
+            ("M2530W1", "Xiaomi Watch S5 41mm", [480, 480]),
+            ("miwear.watch.o61", "Xiaomi Watch 5", [480, 480]),
             ("", "Redmi Watch 5", [432, 514]),
             ("", "Redmi Watch 5 eSIM", [432, 514]),
             ("", "Redmi Watch 6", [432, 514]),
@@ -1263,6 +1581,16 @@ fn screen_from_device_identity(model: &str, device: &str) -> Option<(u32, u32)> 
     };
     if [model, device].into_iter().any(is_redmi_watch_6_active) {
         return None;
+    }
+    // 旧连接记录可能只保存了系列名，不能让它盖过硬件型号或明确的小表款名称。
+    if crate::bridge::xiaomi_hardware_device_code(model, "").is_none() {
+        let small_s5 = crate::bridge::xiaomi_watch_name_code(model) == Some("xmws5")
+            && crate::bridge::xiaomi_watch_name_code(device) == Some("xmws541");
+        if small_s5 || crate::bridge::xiaomi_hardware_device_code(device, "").is_some() {
+            if let Some(screen) = device_screen(device) {
+                return Some(screen);
+            }
+        }
     }
     device_screen(model).or_else(|| {
         if [model, device].into_iter().any(is_non_vivo_device) {
@@ -1329,6 +1657,7 @@ pub async fn paid_bind_mode(state: tauri::State<'_, AppState>) -> Result<Value, 
 pub async fn paid_set_base(state: tauri::State<'_, AppState>, base: String) -> Result<(), String> {
     crate::dev_only("切换服务地址")?;
     with_ctx(&state, |c| {
+        if c.base != base { c.revoke_deliveries(); }
         c.base = base.clone();
         let _ = std::fs::write(c.dir.join("base.txt"), &base);
         Ok(())
@@ -1336,10 +1665,30 @@ pub async fn paid_set_base(state: tauri::State<'_, AppState>, base: String) -> R
     .map_err(|e| e.to_string())
 }
 
+/// 同步分配本轮编号，网络请求的返回次序不能决定哪一次绑定生效。
+#[tauri::command]
+pub fn paid_binding_begin(state: tauri::State<'_, AppState>) -> Result<u64, String> {
+    with_ctx(&state, |c| Ok(c.reset_binding())).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn paid_binding_cancel(state: tauri::State<'_, AppState>, attempt: u64) -> Result<(), String> {
+    with_ctx(&state, |c| {
+        c.cancel_binding(attempt);
+        Ok(())
+    }).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn paid_binding_confirm(state: tauri::State<'_, AppState>, attempt: u64) -> Result<Value, String> {
+    with_ctx(&state, |c| c.confirm_binding(attempt)).map_err(|e| e.to_string())
+}
+
 /// 绑定（仅开发联调模式可用；正式包禁用）
 #[tauri::command]
 pub async fn paid_bind(
     state: tauri::State<'_, AppState>,
+    attempt: u64,
     mi_user_id: String,
     device_name: Option<String>,
 ) -> Result<Value, String> {
@@ -1350,7 +1699,10 @@ pub async fn paid_bind(
     } else {
         mi_user_id.trim().to_string()
     };
-    let (base, pub_b64) = with_ctx(&state, |c| Ok((c.base.clone(), c.pub_b64.clone())))
+    let (base, pub_b64) = with_ctx(&state, |c| {
+        c.check_binding(attempt)?;
+        Ok((c.base.clone(), c.pub_b64.clone()))
+    })
         .map_err(|e| e.to_string())?;
     let s = bind_dev(
         &base,
@@ -1360,9 +1712,9 @@ pub async fn paid_bind(
     )
     .await
     .map_err(|e| e.to_string())?;
-    with_ctx(&state, |c| c.save_session(s.clone()))
+    with_ctx(&state, |c| c.stage_binding(attempt, s))
         .map_err(|e| e.to_string())?;
-    Ok(json!({ "ok": true, "bound": true, "display": s.display, "expires_at": s.expires_at }))
+    Ok(json!({ "ok": true }))
 }
 
 /// 当前登录的小米账号 UID（绑定的主体就是它）
@@ -1444,8 +1796,7 @@ pub async fn bind_oauth_poll(base: &str, state: &str) -> Result<Value> {
     Ok(v)
 }
 
-/// 轮询到授权完成 → 把服务端备好的登录态存到本机（与联调绑定同一套存储）
-pub fn save_oauth_session(state: &tauri::State<'_, AppState>, v: &Value) -> Result<Session> {
+fn oauth_session(v: &Value) -> Result<Session> {
     let s = Session {
         license_token: v["license_token"].as_str().unwrap_or_default().to_string(),
         expires_at: v["expires_at"].as_i64().unwrap_or(0),
@@ -1458,19 +1809,19 @@ pub fn save_oauth_session(state: &tauri::State<'_, AppState>, v: &Value) -> Resu
     if s.license_token.is_empty() {
         bail!("授权结果不完整，请重试");
     }
-    with_ctx(state, |c| c.save_session(s.clone()))
-        .map_err(|e| anyhow!("{e}"))?;
     Ok(s)
 }
 
-/// 发起绑定：返回 { state, url }，前端用系统浏览器打开 url
+/// 会话号仅保存在原生端，前端用系统浏览器打开授权地址。
 #[tauri::command]
 pub async fn paid_bind_oauth_start(
     state: tauri::State<'_, AppState>,
+    attempt: u64,
     device_name: Option<String>,
 ) -> Result<Value, String> {
     let mi_uid = current_subject_id(&state)?;
     let (base, fp, pub_b64, existing_token) = with_ctx(&state, |c| {
+        c.check_binding(attempt)?;
         Ok((
             c.base.clone(),
             c.fp.clone(),
@@ -1489,31 +1840,32 @@ pub async fn paid_bind_oauth_start(
     )
     .await
     .map_err(|e| e.to_string())?;
-    Ok(v)
+    with_ctx(&state, |c| {
+        c.check_binding(attempt)?;
+        let key = v["state"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("未收到授权会话"))?;
+        c.oauth_state = Some(key.to_owned());
+        Ok(json!({ "url": v["url"] }))
+    }).map_err(|e| e.to_string())
 }
 
-/// 轮询授权结果；拿到 ok 时顺手把登录态存下（省得前端再调一次）
+/// 一次性回执只暂存在本机内存，界面仍在等待同一轮绑定时才确认写入。
 #[tauri::command]
 pub async fn paid_bind_oauth_poll(
     state: tauri::State<'_, AppState>,
-    state_key: String,
+    attempt: u64,
 ) -> Result<Value, String> {
-    let base = with_ctx(&state, |c| Ok(c.base.clone())).map_err(|e| e.to_string())?;
+    let (base, state_key) = with_ctx(&state, |c| {
+        c.check_binding(attempt)?;
+        let key = c.oauth_state.clone().ok_or_else(|| anyhow!("当前没有待确认的授权"))?;
+        Ok((c.base.clone(), key))
+    }).map_err(|e| e.to_string())?;
     let v = bind_oauth_poll(&base, &state_key)
         .await
         .map_err(|e| e.to_string())?;
     if v["status"] == json!("ok") {
-        let s = save_oauth_session(&state, &v).map_err(|e| e.to_string())?;
-        return Ok(json!({
-            "status": "ok",
-            "bound": true,
-            "afdian_bound": true,
-            "auth_kind": "afdian",
-            "display": s.display,
-            "afdian_user_id": s.afdian_user_id,
-            "afdian_name": s.afdian_name,
-            "expires_at": s.expires_at,
-        }));
+        with_ctx(&state, |c| c.stage_binding(attempt, oauth_session(&v)?))
+            .map_err(|e| e.to_string())?;
+        return Ok(json!({ "status": "ok" }));
     }
     Ok(json!({
         "status": v["status"].as_str().unwrap_or("pending"),
@@ -1582,9 +1934,9 @@ pub async fn paid_claim_order(
     if trimmed.is_empty() {
         return Err("请输入爱发电订单号".to_string());
     }
-    let (base, existing_token, install_id) = with_ctx(&state, |c| {
+    let (base, existing_token, install_id, revision) = with_ctx(&state, |c| {
         let id = load_or_create_claim_install_id(&c.dir)?;
-        Ok((c.base.clone(), c.token().map(|t| t.to_string()), id))
+        Ok((c.base.clone(), c.token().map(|t| t.to_string()), id, c.reset_binding()))
     })
     .map_err(|e| format!("初始化本机认领标识失败: {e}"))?;
 
@@ -1601,6 +1953,10 @@ pub async fn paid_claim_order(
 
     let r = req.send().await.map_err(|e| format!("网络请求失败: {e}"))?;
     let status = r.status();
+    if status.as_u16() == 426 {
+        crate::integrity::request_upgrade();
+        return Err("client_upgrade_required".into());
+    }
     let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
     if !status.is_success() {
         return Err(api_error_text(&v, "订单激活失败，请核对订单号后重试"));
@@ -1623,7 +1979,7 @@ pub async fn paid_claim_order(
                 auth_kind: "order_claim".to_string(),
             };
             with_ctx(&state, |c| {
-                // 若在请求在途期间用户已经完成了正式绑定（已有有效令牌），不要用匿名令牌覆盖
+                c.check_binding(revision)?;
                 if c.token().is_some() {
                     return Ok(());
                 }
@@ -1650,22 +2006,20 @@ async fn unbind_remote(base: &str, token: &str) -> Result<()> {
 
 #[tauri::command]
 pub async fn paid_unbind(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    // 2026-10-15：退出登录改成**两端都退** —— 先在服务端把令牌作废（否则泄露的令牌能一直用到过期），
-    // 再清本地。网络失败不阻塞退出：用户点了「退出登录」就必须退得出去。
-    if let Ok((base, token)) = with_ctx(&state, |c| Ok((c.base.clone(), c.token().map(|t| t.to_string())))) {
-        if let Some(t) = token {
-            let _ = unbind_remote(&base, &t).await;
-        }
-    }
+    // 本机清理成功才报告退出。网络回执不再清除正在使用的新会话。
+    let (base, token) = with_ctx(&state, |c| {
+        let token = c.token().map(str::to_owned);
+        c.clear_session()?;
+        Ok((c.base.clone(), token))
+    }).map_err(|e| e.to_string())?;
     clear_authed_etag_cache();
     if let Some(app_dir) = state.app_data_dir.as_deref() {
         crate::depth::clear_template_cache(app_dir);
     }
-    with_ctx(&state, |c| {
-        c.clear_session();
-        Ok(())
-    })
-    .map_err(|e| e.to_string())
+    if let Some(t) = token {
+        let _ = unbind_remote(&base, &t).await;
+    }
+    Ok(())
 }
 
 /// 从 `/v1/me` 的 `afdian` 段补齐本机登录态里的爱发电身份（老服务端没有这一段就跳过）。
@@ -1887,6 +2241,7 @@ pub async fn paid_installs_get(state: tauri::State<'_, AppState>, addr: Option<S
 #[tauri::command]
 pub async fn paid_latest_file(
     state: tauri::State<'_, AppState>,
+    addr: String,
     product_id: String,
     variant_id: String,
     device_code: Option<String>,
@@ -1910,14 +2265,23 @@ pub async fn paid_latest_file(
     if files.is_empty() {
         return Err("该版本没有文件".to_string());
     }
+    let batch_id = batch::Preview::new(
+        &addr, &token, &product_id, &variant_id, latest["version"].as_str().unwrap_or(""), &files,
+    )?.register();
     let total: u64 = files.iter().filter_map(|f| f["size"].as_u64()).sum();
     Ok(json!({
+        "batchId": batch_id,
         "version": latest["version"],
         "count": files.len(),
         "totalSize": total,
         "file": files[0],
         "files": files,
     }))
+}
+
+#[tauri::command]
+pub fn discard_paid_batch(batch_id: u64) {
+    batch::discard(batch_id);
 }
 
 /// 「装完当前就停」的中断标记：付费安装一次只允许一个（前端有 busy 锁），
@@ -2227,7 +2591,7 @@ async fn vivo_dial_free_bytes(addr: &str) -> Option<u64> {
     .and_then(|r| r.ok())?;
     // raw 太小说明不是字节单位（或者手表真的只剩几百字节），按未知处理，不做硬判断。
     if raw < 10_000 {
-        log::info!("[paid] vivo dial free raw={raw} 单位不确定，按未知处理");
+        log::info!("[paid] vivo 表盘空间单位不确定，按未知处理");
         return None;
     }
     Some(vivo_free_bytes_estimate(raw))
@@ -2279,7 +2643,6 @@ pub(crate) async fn prepare_vivo_trial(
     }
     if dials.iter().any(|d| d.id == dial) {
         vivo_remove_existing_dial(app, addr, &str::to_owned, dial, &dials).await?;
-        crate::market::forget_install_by_watchface_id(app, addr, dial);
     }
     Ok(())
 }
@@ -2300,9 +2663,7 @@ where
         return Ok(dials.to_vec());
     };
     log::info!(
-        "[paid] vivo dial {} 已在手表上（version {:?}，current={}），先卸载再重装",
-        target.id,
-        target.version,
+        "[paid] vivo 表盘已在手表上，先卸载再重装，当前正在使用={}",
         target.is_current
     );
 
@@ -2333,6 +2694,8 @@ where
     crate::vivo::uninstall(addr, target_id)
         .await
         .map_err(|e| format!("删除手表上的旧表盘失败：{e}"))?;
+    // 正式版与试用版共用卸载结果。后续传输失败也不能继续显示旧包已装。
+    crate::market::forget_install_by_watchface_id(app, addr, target_id);
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     emit_progress(app, "install", &phase("正在刷新表盘列表…"), None, None);
     if let Some(fresh) = vivo_dial_snapshot(addr).await {
@@ -2355,9 +2718,7 @@ async fn vivo_recover_installed_dial(
         (expected_version.as_ref(), found.version.as_ref())
     {
         if expected != installed {
-            log::warn!(
-                "[paid] vivo dial {dial_id} 超时后仍在手表上，但版本 {installed} != 期望 {expected}，不按成功处理"
-            );
+            log::warn!("[paid] vivo 安装超时后表盘版本不符，不按成功处理");
             return None;
         }
     }
@@ -2369,7 +2730,7 @@ async fn vivo_recover_installed_dial(
 /// 返回 `{ lastId, installed, total, doneIds, cancelled }`：前端据此设当前表盘与显示「装了 N/M 个」。
 /// 表盘 id 是设备往返解析出来的，个别情况下解析不出来 —— 那种情况**安装本身已经成功**，
 /// `lastId` 给 None 让界面照常走成功页（不能反过来报「安装失败」骗用户重装）。
-/// `file_ids` = 只装选中的这些包（多包体「勾选安装」）；None = 全装。
+/// 普通表盘只装本轮预览并确认的包。快应用和固件包走各自的单包校验。
 /// 记账：整行 `sha` 仍按全量包体算（老逻辑兼容）；逐包快照只更新这次**真正装了的**包，
 /// 这次没勾（或中断没装）的包保留上次指纹（下次仍会提示它有更新）。
 #[tauri::command]
@@ -2381,6 +2742,7 @@ pub async fn paid_install(
     variant_id: String,
     device_name: Option<String>,
     file_ids: Option<Vec<String>>,
+    batch_id: Option<u64>,
     firmware_target: Option<crate::bridge::FirmwareTarget>,
     device_code: Option<String>,
     resource_kind: Option<String>,
@@ -2396,13 +2758,22 @@ pub async fn paid_install(
         metadata,
         async {
             let result = paid_install_inner(
-                app, state, addr, product_id, variant_id, device_name, file_ids,
+                app, state, addr, product_id, variant_id, device_name, file_ids, batch_id,
                 firmware_target, device_code, resource_kind, package_name, &active.0,
             ).await;
             active.0.finish();
-            if active.0.is_cancelled() {
+            if let Some(id) = batch_id {
+                if result.is_ok() || active.0.is_cancelled() {
+                    batch::discard(id);
+                }
+            }
+            // 「装完当前就停」仍要把已完成的清单交给界面，统计上同样属于主动停止。
+            let stopped = result.as_ref().is_ok_and(|value| value["cancelled"] == true);
+            if active.0.is_cancelled() || stopped {
                 crate::diag::trace::stage("install_cancelled", json!({"error_code": "CANCELLED_BY_USER"}));
                 crate::diag::update_context("install", json!({"phase": "cancelled", "error_code": "CANCELLED_BY_USER"}));
+            }
+            if active.0.is_cancelled() {
                 return Err(CANCELLED_BY_USER.into());
             }
             result
@@ -2419,6 +2790,7 @@ async fn paid_install_inner(
     variant_id: String,
     device_name: Option<String>,
     file_ids: Option<Vec<String>>,
+    batch_id: Option<u64>,
     firmware_target: Option<crate::bridge::FirmwareTarget>,
     device_code: Option<String>,
     resource_kind: Option<String>,
@@ -2455,23 +2827,37 @@ async fn paid_install_inner(
     let (files, version, expected_package) = {
         let m = control.until_cancelled(manifest_for_device(&base, &token, &product_id, &variant_id, device_code.as_deref()))
             .await?
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let message = e.to_string();
+                if batch_id.is_some() && (message.ends_with("（not_found）") || message.starts_with("规格不存在")) {
+                    batch::CHANGED.to_owned()
+                } else {
+                    message
+                }
+            })?;
+        if batch_id.is_some() && (m["resource_kind"].as_str().is_some_and(|kind| kind != "watchface")
+            || m["product_id"].as_str().is_some_and(|id| id != product_id)
+            || m["variant_id"].as_str().is_some_and(|id| id != variant_id))
+        {
+            return Err(batch::CHANGED.into());
+        }
         if m["resource_kind"].as_str().is_some_and(|kind| matches!(kind, "canopus_module" | "resource_pack") || (kind == "quickapp") != is_app) {
             return Err("资源类型已变化，请刷新已购列表后再安装".into());
         }
         let expected_package = m["package_name"].as_str().map(str::to_owned);
+        let missing = |reason: &str| if batch_id.is_some() { batch::CHANGED.to_owned() } else { reason.to_owned() };
         let latest = m["versions"]
             .as_array()
             .and_then(|a| a.iter().find(|v| v["is_latest"] == json!(true)))
             .or_else(|| m["versions"].as_array().and_then(|a| a.first()))
             .cloned()
-            .ok_or_else(|| "该设备暂无可用包体".to_string())?;
+            .ok_or_else(|| missing("该设备暂无可用包体"))?;
         let files = latest["files"]
             .as_array()
             .cloned()
-            .ok_or_else(|| "该版本没有文件".to_string())?;
+            .ok_or_else(|| missing("该版本没有文件"))?;
         if files.is_empty() {
-            return Err("该版本没有文件".to_string());
+            return Err(missing("该版本没有文件"));
         }
         if is_app
             && (files.len() != 1
@@ -2499,17 +2885,18 @@ async fn paid_install_inner(
     // 勾选安装时只装选中的包，进度里的「第 N/M 个表盘」仍按全量序号报 —— 与选择列表的
     // 表盘1..表盘M 编号一一对应（用户勾的是「表盘2」，进度就报「第 2/M 个」）。
     let total = files.len();
-    let install_files: Vec<Value> = match &file_ids {
-        Some(ids) if !ids.is_empty() => files
-            .iter()
-            .filter(|f| ids.iter().any(|id| id == f["file_id"].as_str().unwrap_or("")))
-            .cloned()
-            .collect(),
-        _ => files.clone(),
+    let install_files = if is_app || firmware_target.is_some() {
+        if batch_id.is_some() || file_ids.is_some() {
+            return Err(batch::CHANGED.into());
+        }
+        files.clone()
+    } else {
+        batch::select(
+            batch_id.ok_or(batch::CHANGED)?,
+            batch::Preview::new(&addr, &token, &product_id, &variant_id, &version, &files)?,
+            &files, file_ids.as_deref().ok_or(batch::CHANGED)?,
+        )?
     };
-    if install_files.is_empty() {
-        return Err("选中的表盘已不存在，请重新安装".to_string());
-    }
 
     let is_vivo_dial = is_vivo && !is_app;
     // vivo：先看一眼当前表盘列表（同 ID 先删后装要用）。
@@ -2545,18 +2932,29 @@ async fn paid_install_inner(
         crate::diag::update_context("install", json!({"phase": "read_device_info", "error_code": code}));
     })?;
     let mut target = PaidTarget { digest: &wearable_digest, vivo: is_vivo, verified_link };
-    let mut last_id: Option<String> = None;
+    let confirmed = match batch_id {
+        Some(id) => batch::resume(id, &wearable_digest)?,
+        None => Vec::new(),
+    };
+    let previous = confirmed.len();
     // 这一批装上去的表盘 id（记账用：管理页据此标「可更新」）
-    let mut dial_ids: Vec<String> = Vec::new();
+    let mut dial_ids: Vec<String> = confirmed.into_iter().flatten().collect();
+    let mut last_id = dial_ids.last().cloned();
     // 这次**真正装完**的包（中断时用来记账与回报「装了 N/M 个」）
-    let mut completed: Vec<String> = Vec::new();
+    let mut completed: Vec<String> = install_files.iter().take(previous)
+        .map(|file| file["file_id"].as_str().unwrap_or_default().to_owned()).collect();
     let mut cancelled = false;
-    for (idx, file) in install_files.iter().enumerate() {
+    for (idx, file) in install_files.iter().enumerate().skip(previous) {
         // 用户点了「装完当前就停」：上一个包已经完整装完，这里不再开始下一个。
         // 放在取包之前检查，保证不会出现「下到一半掐断」的半成品。
-        if idx > 0 && PAID_STOP_AFTER_CURRENT.load(Ordering::SeqCst) {
+        if idx > previous && PAID_STOP_AFTER_CURRENT.load(Ordering::SeqCst) {
             cancelled = true;
             break;
+        }
+        if let Some(id) = batch_id {
+            crate::conn::emit_if_available(&app, "wf-paid-progress", json!({
+                "phase": "batch", "batchId": id, "remaining": install_files.len() - idx,
+            }));
         }
         control.prepare_next_package();
         if supervisor.install_generation(&addr) != Some(generation) {
@@ -2569,7 +2967,7 @@ async fn paid_install_inner(
                 .position(|f| f["file_id"] == file["file_id"])
                 .map(|i| i + 1)
                 .unwrap_or(idx + 1);
-            format!("第 {}/{} 个表盘", n, total)
+            format!("第 {}/{} 个{}", n, total, if is_app { "应用" } else { "表盘" })
         } else {
             String::new()
         };
@@ -2604,13 +3002,8 @@ async fn paid_install_inner(
                 vivo_dials.as_ref().map(|d| d.len()),
             );
             if let Some(free) = free {
-                log::info!(
-                    "[paid] vivo space precheck free={}MB need={}MB package={}MB",
-                    free / 1_048_576,
-                    need / 1_048_576,
-                    package_size / 1_048_576
-                );
                 if package_size > 0 && free < need {
+                    log::info!("[paid] vivo 表盘空间预检不足");
                     let msg = phase(&format!(
                         "安装失败：手表剩余空间不足（约 {} MB，这个表盘需要约 {} MB）。请先在手表上删掉几个不用的表盘，重启手表后再试",
                         (free / 1_048_576).max(1),
@@ -2640,7 +3033,7 @@ async fn paid_install_inner(
         let tag2 = tag.clone();
         let plain = {
             let mut last_emit = std::time::Instant::now();
-            let r = control.until_cancelled(fetch_decrypt(
+            let r = control.until_cancelled(fetch_decrypt_checked(
                 &base,
                 &token,
                 &secret,
@@ -2651,6 +3044,7 @@ async fn paid_install_inner(
                 firmware_target.as_ref(),
                 device_code.as_deref(),
                 Some(&wearable_digest),
+                batch_id.and_then(|_| file["sha256_plain"].as_str()),
                 |sent, total_bytes| {
                     if sent == 0 || last_emit.elapsed().as_millis() >= 120 || sent == total_bytes {
                         last_emit = std::time::Instant::now();
@@ -2665,11 +3059,12 @@ async fn paid_install_inner(
             ))
             .await;
             match r {
-                Ok(Ok(v)) => v,
+                Ok(Ok((bytes, _))) => bytes,
                 Err(_) => break,
                 Ok(Err(e)) => {
-                    emit_progress(&app2, "error", &format!("{e}"), None, None);
-                    return Err(e.to_string());
+                    let message = phase(&format!("安装失败：{e}"));
+                    emit_progress(&app2, "error", &message, None, None);
+                    return Err(message);
                 }
             }
         };
@@ -2794,12 +3189,10 @@ async fn paid_install_inner(
                         }
                     }
                 }
-                if let Some((dial_id, _dials)) = found_unconfirmed {
+                if let Some((_dial_id, _dials)) = found_unconfirmed {
                     // 列表里有，但没收到安装结果：不能当成功（它可能是半成品），
                     // 也不能让买家去点它 —— 半成品表盘会让手表在切换时直接崩掉。
-                    log::warn!(
-                        "[paid] vivo 安装没回结果，但手表上已有表盘 {dial_id}，按未确认处理：{raw_msg}"
-                    );
+                    log::warn!("[paid] vivo 安装结果超时，手表已有表盘，按未确认处理");
                     let msg = phase(
                         "安装未确认：手表上已出现这张表盘，但没收到安装完成的结果。请先重启手表，暂时不要切换表盘；重新安装会先删除它再装",
                     );
@@ -2821,6 +3214,9 @@ async fn paid_install_inner(
             name: file["file_name"].as_str().unwrap_or_default().into(),
             version: version.clone(), latest_sha: manifest_sha(&files), ..Default::default()
         });
+        if let Some(id) = batch_id {
+            batch::confirm(id, installed_id.clone())?;
+        }
         if let Some(id) = installed_id {
             dial_ids.push(id.clone());
             last_id = Some(id);
@@ -2877,6 +3273,79 @@ async fn paid_install_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_session_cannot_survive_switch_logout_expiry_or_same_account_relogin() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut c = Ctx::load_or_create(dir.clone());
+        let login = |name: &str| Session {
+            license_token: name.into(),
+            expires_at: i64::MAX,
+            ..Default::default()
+        };
+        c.save_session(login("a")).unwrap();
+        let capture = |c: &Ctx| DeliverySession {
+            session: c.delivery_session,
+            request: Value::Null,
+        };
+        let first = capture(&c);
+        c.save_session(login("a")).unwrap();
+        assert!(first.current(&c));
+        c.save_session(login("b")).unwrap();
+        assert!(!first.current(&c));
+        let second = capture(&c);
+        c.clear_session().unwrap();
+        c.save_session(login("b")).unwrap();
+        assert!(!second.current(&c));
+        let third = capture(&c);
+        c.session.as_mut().unwrap().expires_at = 0;
+        assert!(!third.current(&c));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binding_only_commits_the_current_attempt_once() {
+        let dir = std::env::temp_dir().join(format!("wf-bind-{}", rand::random::<u64>()));
+        let mut c = Ctx::load_or_create(dir.clone());
+        let session = |name: &str| Session { display: name.into(), ..Default::default() };
+        let a = c.reset_binding();
+        c.stage_binding(a, session("first")).unwrap();
+        assert!(c.load_session().is_none());
+        let b = c.reset_binding();
+        c.cancel_binding(a);
+        assert!(c.stage_binding(a, session("late")).is_err());
+        assert!(c.confirm_binding(a).is_err());
+        c.stage_binding(b, session("second")).unwrap();
+        let result = c.confirm_binding(b).unwrap();
+        assert!(result.get("license_token").is_none());
+        assert!(c.confirm_binding(b).is_err());
+        assert_eq!(c.load_session().unwrap().display, "second");
+        let pending = c.reset_binding();
+        c.stage_binding(pending, session("stale")).unwrap();
+        c.clear_session().unwrap();
+        assert!(c.confirm_binding(pending).is_err());
+        assert!(c.load_session().is_none());
+        c.clear_session().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binding_cleanup_reports_failure_without_exposing_paths() {
+        let dir = std::env::temp_dir().join(format!("wf-exit-{}", rand::random::<u64>()));
+        let mut c = Ctx::load_or_create(dir.clone());
+        c.session = Some(Session::default());
+        let path = dir.join("session.enc");
+        std::fs::create_dir(&path).unwrap();
+        let attempt = c.reset_binding();
+        let error = c.clear_session().unwrap_err().to_string();
+        assert_eq!(error, "本机登录信息未清除，请重试退出");
+        assert!(c.session.is_some());
+        assert!(c.stage_binding(attempt, Session::default()).is_err());
+        std::fs::remove_dir(path).unwrap();
+        c.clear_session().unwrap();
+        assert!(c.session.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn wearable_serial_normalization() {
@@ -2970,6 +3439,47 @@ mod tests {
             package_flags(&latest, &installed),
             vec![(false, false), (true, false), (true, true)]
         );
+    }
+
+    #[test]
+    fn legacy_import_blocks_bad_ledger_but_retries_archives_individually() {
+        let root = std::env::temp_dir().join(format!("paid-retry-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("paid");
+        let archive = root.join("watchface_archive/demo");
+        let marker = dir.join(format!("migrated-{}", crate::market::device_key("demo")));
+        let target = root.join("market/installs.json");
+        let migrate = || migrate_legacy_in(&dir, "demo");
+        atomic_write(&installs_path(&dir), b"[").unwrap();
+        assert!(migrate().is_err());
+        assert!(!marker.exists());
+        let hash = sha256_hex(sha256_hex(b"fixture").as_bytes());
+        let old = ["1", "2", "3", "4"].map(|id| json!({
+            "product_id":"item", "variant_id":"v", "version":"1", "at":1,
+            "dials":[id], "sha":hash
+        }));
+        atomic_write(&installs_path(&dir), &serde_json::to_vec(&old).unwrap()).unwrap();
+        atomic_write(&archive.join("1.bin"), b"fixture").unwrap();
+        atomic_write(&archive.join("2.bin"), ARCHIVE_MAGIC).unwrap();
+        atomic_write(&archive.join("3.bin"), b"different").unwrap();
+        migrate().unwrap();
+        assert!(!marker.exists());
+        let rows = crate::market::read_records::<crate::market::MarketInstall>(&target).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].watchface_id, "1");
+        // 格式化原记录，重复迁移无新结果时不该重写已有内容。
+        let existing = serde_json::to_vec_pretty(&rows).unwrap();
+        atomic_write(&target, &existing).unwrap();
+        migrate().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), existing);
+        // 已成功导入的一项此时即使留档损坏，也不再阻塞其他项收尾。
+        atomic_write(&archive.join("1.bin"), ARCHIVE_MAGIC).unwrap();
+        atomic_write(&archive.join("2.bin"), b"fixture").unwrap();
+        migrate().unwrap();
+        migrate().unwrap();
+        assert!(marker.exists());
+        let rows = crate::market::read_records::<crate::market::MarketInstall>(&target).unwrap();
+        assert_eq!(rows.iter().map(|row| row.watchface_id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 老版本写的 installs.json 没有 packages 字段，必须还能读出来

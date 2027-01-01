@@ -138,3 +138,29 @@ test("只保留按设备、真实包编号区分的管理说明，同名不同�
   clearResourceRecords("DEV")
   assert.equal(readResourceRecords("dev").length, 0)
 })
+
+test("多个必装手机组件逐个核实，推荐、未知模式和同编号手表资源不能替代", () => {
+  const requirements = ["one", "two"].map(resourceId =>
+    ({ name: resourceId, target: "phone", role: "required", resourceId, minVersion: "2.0" }))
+  const ext = { resourceProfile: { requirements }, bundledResources: requirements.map(r =>
+    ({ id: r.resourceId, type: "plugin", mode: "required", minVersion: "2.1" })) }
+  assert.equal(missingRequirement(ext, "quickapp"), undefined)
+  for (const mode of ["recommended", "recommend", "unknown"]) {
+    ext.bundledResources[1].mode = mode
+    assert.equal(missingRequirement(ext, "quickapp"), "two")
+  }
+  ext.bundledResources[1] = { id: "two", type: "resource", mode: "required", minVersion: "2.1" }
+  assert.equal(missingRequirement(ext, "quickapp"), "two")
+  ext.requiredPlugin = { pluginId: "two", version: "2.0" }
+  assert.equal(missingRequirement(ext, "quickapp"), undefined)
+})
+
+test("只记录本次安装已确认成功的捆绑项，不记录未勾选和失败的推荐", () => {
+  const store = new Map()
+  globalThis.localStorage = { getItem: k => store.get(k), setItem: (k, v) => store.set(k, v) }
+  const item = { ...player, ext: { bundledResources: ["ok", "failed", "unchecked"].map(id => ({ id, mode: "recommend" })) } }
+  recordResource("dev", item, "player", "播放器", "music", undefined, ["ok"])
+  assert.deepEqual(readResourceRecords("dev")[0].dependencies, ["ok"])
+  recordResource("dev", item, "player", "播放器", "music")
+  assert.deepEqual(readResourceRecords("dev")[0].dependencies, [])
+})

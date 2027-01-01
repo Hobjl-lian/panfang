@@ -10,7 +10,7 @@
 import type {
   BundledExecutionItemState,
   BundledNodeHealthIssue,
-  BundledPlanResult,
+  BundledPlanResult, BundleStatus, BundledDagNode, BundleCheck,
 } from "./bundledResources";
 
 export interface PluginRedeemPrompt {
@@ -34,18 +34,26 @@ export interface BundledConfirmPrompt {
   resourceName: string;
   plan: BundledPlanResult;
   healthIssues: BundledNodeHealthIssue[];
+  choices?: ReadonlyMap<string, BundleStatus>;
+  check?: BundleCheck;
+  view?: (node: BundledDagNode) => void;
+  queryError?: string;
   /** 实时执行状态（确认前为空数组；确认后保持弹层并持续更新各项进度） */
   executionItems: BundledExecutionItemState[];
   executing: boolean;
   confirmed: boolean;
+  selectedRecommendIds?: string[];
   executionError: string | null;
+  paused?: boolean;
+  afterRoot?: boolean;
 }
 
+type BundleDecision = { confirmed: boolean; selectedRecommendIds: string[]; retry?: boolean };
 interface InternalBundledEntry {
   prompt: BundledConfirmPrompt;
   resolved: boolean;
   resolvePartial?: (proceed: boolean) => void;
-  resolve: (result: { confirmed: boolean; selectedRecommendIds: string[] }) => void;
+  resolve: (result: BundleDecision) => void;
 }
 
 interface InternalManualFallbackEntry {
@@ -142,7 +150,11 @@ export class Phase4InstallOverlayStore {
     resourceName: string;
     plan: BundledPlanResult;
     healthIssues: BundledNodeHealthIssue[];
-  }): Promise<{ confirmed: boolean; selectedRecommendIds: string[] }> {
+    choices?: ReadonlyMap<string, BundleStatus>;
+    check?: BundleCheck;
+    view?: (node: BundledDagNode) => void;
+    queryError?: string;
+  }): Promise<BundleDecision> {
     this.bundledEntry?.resolvePartial?.(false);
     if (this.bundledEntry && !this.bundledEntry.resolved) {
       this.bundledEntry.resolved = true;
@@ -153,8 +165,9 @@ export class Phase4InstallOverlayStore {
         prompt: {
           id: `bundled-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           resourceName: args.resourceName,
+          queryError: args.queryError,
           plan: args.plan,
-          healthIssues: args.healthIssues,
+          healthIssues: args.healthIssues, choices: args.choices, check: args.check, view: args.view,
           executionItems: [],
           executing: false,
           confirmed: false,
@@ -171,6 +184,7 @@ export class Phase4InstallOverlayStore {
     items: BundledExecutionItemState[],
     executing: boolean,
     executionError: string | null = null,
+    paused = false,
   ): void {
     if (!this.bundledEntry) return;
     this.bundledEntry = {
@@ -180,17 +194,34 @@ export class Phase4InstallOverlayStore {
         executionItems: items.map((item) => ({ ...item })),
         executing,
         executionError,
+        paused,
       },
     };
     this.emit();
   }
 
-  /**
-   * 结算捆绑确认弹窗：
-   * - `confirmed === false`：立即关闭弹窗并返回取消；
-   * - `confirmed === true`：**不清空弹层条目**，立即切换为 `executing: true` 并初始化各项 `pending` 状态，
-   *   使后续 `updateBundledProgress` 实时更新每一项 `pending → installing → succeeded / failed / rolled_back`。
-   */
+  /** 主作品已成功，沿用原选择显示后置项进度，无需用户再次确认。 */
+  startBundledFollowUp(resourceName: string, plan: BundledPlanResult, selectedRecommendIds: string[]): void {
+    this.closeBundledSheet();
+    this.bundledEntry = {
+      prompt: {
+        id: `follow-up-${Date.now()}`, resourceName, plan, selectedRecommendIds, afterRoot: true,
+        healthIssues: [], executionItems: [], executing: true, confirmed: true, executionError: null,
+      },
+      resolved: true, resolve: () => {},
+    };
+    this.emit();
+  }
+
+  retryBundleQuery(): void {
+    const entry = this.bundledEntry;
+    if (!entry?.prompt.queryError || entry.resolved) return;
+    this.bundledEntry = null;
+    this.emit();
+    entry.resolve({ confirmed: false, selectedRecommendIds: [], retry: true });
+  }
+
+  /** 取消时关闭，确认后保留条目以跟踪每一项的结果。 */
   resolveBundledConfirm(confirmed: boolean, selectedRecommendIds: string[] = []): void {
     const entry = this.bundledEntry;
     if (!entry) return;
@@ -210,7 +241,7 @@ export class Phase4InstallOverlayStore {
     entry.resolved = true;
 
     const initialItems: BundledExecutionItemState[] = entry.prompt.plan.ordered.map((node) => ({
-      id: node.id,
+      key: node.key, id: node.id,
       name: node.name,
       mode: node.mode,
       status: "pending",
@@ -220,7 +251,7 @@ export class Phase4InstallOverlayStore {
       ...entry,
       prompt: {
         ...entry.prompt,
-        confirmed: true,
+        confirmed: true, selectedRecommendIds,
         executing: true,
         executionError: null,
         executionItems:
@@ -249,6 +280,12 @@ export class Phase4InstallOverlayStore {
       entry.resolved = true;
       entry.resolve({ confirmed: false, selectedRecommendIds: [] });
     }
+  }
+
+  dismissVisibleBundle(): boolean {
+    if (!this.bundledEntry || this.bundledEntry.prompt.executing) return false;
+    this.closeBundledSheet();
+    return true;
   }
 
   /** 清理全部未决浮层（卸载/重置兜底） */
